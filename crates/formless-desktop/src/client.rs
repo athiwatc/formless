@@ -238,6 +238,11 @@ pub enum Update {
         destination: Destination,
         notice: String,
     },
+    JobSchedulePreview {
+        prompt: String,
+        schedule: String,
+        result: Result<Value, String>,
+    },
 }
 
 pub enum Command {
@@ -250,6 +255,10 @@ pub enum Command {
         destination: Destination,
         request: Request,
         label: String,
+    },
+    PreviewJobSchedule {
+        prompt: String,
+        schedule: String,
     },
     StageAttachments(attachments::Operation),
     UndoDelete(uuid::Uuid),
@@ -860,6 +869,10 @@ enum Pending {
         undo: bool,
         run_job: bool,
         add: Option<(String, String)>,
+    },
+    JobSchedulePreview {
+        prompt: String,
+        schedule: String,
     },
     Attachment(Box<attachments::Work>),
     RunReconcile(Box<run_actions::Recovery>),
@@ -2339,6 +2352,22 @@ impl Engine {
                     });
                 }
             }
+            Command::PreviewJobSchedule { prompt, schedule } => {
+                if self.ready {
+                    self.request(
+                        Request::PreviewSchedule {
+                            schedule: schedule.clone(),
+                        },
+                        Pending::JobSchedulePreview { prompt, schedule },
+                    );
+                } else {
+                    self.updates.push(Update::JobSchedulePreview {
+                        prompt,
+                        schedule,
+                        result: Err("Not connected; nothing was sent.".into()),
+                    });
+                }
+            }
             Command::Refresh => {
                 self.recover_run_actions();
                 self.stream_reload();
@@ -3496,6 +3525,13 @@ impl Engine {
                 if self.page == Some(destination) {
                     self.invalidate_page(destination);
                 }
+            }
+            Pending::JobSchedulePreview { prompt, schedule } => {
+                self.updates.push(Update::JobSchedulePreview {
+                    prompt,
+                    schedule,
+                    result,
+                });
             }
             Pending::Page {
                 destination,
@@ -6062,6 +6098,37 @@ mod tests {
                 matches!(engine.updates.last(), Some(Update::Page { destination: d, result: Ok(_), .. }) if *d == destination)
             );
         }
+    }
+
+    #[test]
+    fn job_schedule_preview_is_read_only_until_the_user_confirms() {
+        let mut engine = ready();
+        engine.command(Command::PreviewJobSchedule {
+            prompt: "synthetic task".into(),
+            schedule: "weekly".into(),
+        });
+        let request = engine.outgoing.pop_front().unwrap();
+        assert!(
+            matches!(request.request, Request::PreviewSchedule { schedule } if schedule == "weekly")
+        );
+        respond(
+            &mut engine,
+            request.id,
+            json!({
+                "schedule":"weekly",
+                "cron":"0 0 * * 1",
+                "assumptions":["weekly defaults to Monday"],
+                "next":["2027-01-04T00:00:00Z"]
+            }),
+        );
+        assert!(matches!(
+            engine.updates.last(),
+            Some(Update::JobSchedulePreview { prompt, schedule, result: Ok(value) })
+                if prompt == "synthetic task"
+                    && schedule == "weekly"
+                    && value["assumptions"][0] == "weekly defaults to Monday"
+        ));
+        assert!(engine.outgoing.is_empty(), "preview must not add a Job");
     }
 
     #[test]

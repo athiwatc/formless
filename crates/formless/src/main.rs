@@ -3,6 +3,10 @@ mod cli_attach;
 mod cli_commands;
 #[cfg(test)]
 mod cli_help_tests;
+#[cfg(test)]
+mod cli_jobs_confirmation_tests;
+#[cfg(test)]
+mod cli_jobs_receipt_tests;
 mod cli_main_chat;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
@@ -55,7 +59,7 @@ use formless_protocol::{
 };
 use formless_tui::local_timestamp;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 use table::{c, t, Table, Tone};
 
@@ -453,8 +457,9 @@ enum Cmd {
         /// image handling as /attach)
         #[arg(long = "attach", value_name = "FILE")]
         attach: Vec<std::path::PathBuf>,
-        /// Pause the Run after this many steps (as /limit; overrides
-        /// limits.run_steps for this Run)
+        /// Pause after this many completed main-loop turns (as /limit;
+        /// overrides limits.run_steps). Retries, sub-agent turns, and
+        /// Tool-side model completions are excluded.
         #[arg(long, value_name = "N")]
         max_steps: Option<u32>,
         #[command(flatten)]
@@ -1136,6 +1141,9 @@ enum JobsAction {
     },
     /// Schedule a prompt: --every "weekday at 9am" or --cron "0 3 * * *"
     /// (recurring), or --at "in 30m"
+    #[command(
+        long_about = "Schedule a prompt using cron or supported plain English. Plain-English defaults: weekly is Monday at 00:00; monthly is day 1 at 00:00; yearly/annually is January 1 at 00:00; 60 minutes is hourly at minute 0; 24 hours is daily at 00:00 unless a time is stated; hourly uses minute 0; other hour intervals shorter than 24 hours that divide 24 are anchored at 00:00; minute intervals that divide 60 restart at minute 0 each hour; an omitted time is 00:00; morning is 09:00; evening is 18:00; night is 00:00. A schedule that uses a default is echoed and confirmed before storage. Use --yes to confirm non-interactively while still printing the interpretation."
+    )]
     Add {
         /// Task text to send to the agent when the job fires
         prompt: String,
@@ -1165,6 +1173,22 @@ enum JobsAction {
         /// POST the answer (JSON) to this URL
         #[arg(long)]
         webhook: Option<String>,
+        /// Confirm schedule assumptions without an interactive prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Replace a job's recurring schedule
+    #[command(
+        long_about = "Replace a recurring job's schedule with cron or supported plain English. Any default assumption is shown and confirmed before the schedule is stored; --yes confirms explicitly without prompting."
+    )]
+    EditSchedule {
+        /// Scheduled job ID
+        id: String,
+        /// Replacement schedule (cron or supported plain English)
+        schedule: String,
+        /// Confirm schedule assumptions without an interactive prompt
+        #[arg(long)]
+        yes: bool,
     },
     /// Preview projected times for a recurring schedule
     #[command(
@@ -5849,10 +5873,10 @@ fn run_headless(
         }));
     }
     if max_steps.is_some() {
-        client.send(Request::SetStepLimit {
+        critical.insert(client.send(Request::SetStepLimit {
             session_id: session_id.clone(),
             max_steps,
-        });
+        }));
     }
     let mut sends = formless_tui::client::SendTracker::default();
     if cfg.limits.forecast_confirm_usd.is_some() {
@@ -8471,10 +8495,18 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("-");
+                let schedule = match (j["schedule_text"].as_str(), j["cron"].as_str()) {
+                    (Some(source), Some(cron)) if source != cron => {
+                        format!("{source} → {cron}")
+                    }
+                    (Some(source), _) => source.to_string(),
+                    (_, Some(cron)) => cron.to_string(),
+                    _ => "once".to_string(),
+                };
                 tbl.row(vec![
                     c(j["id"].as_str().unwrap_or_default()),
                     state,
-                    c(j["cron"].as_str().unwrap_or("once")),
+                    c(schedule),
                     c(j["next_run"]
                         .as_str()
                         .map(local_timestamp)
@@ -8505,7 +8537,23 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             notify,
             to_file,
             webhook,
+            yes,
         } => {
+            if let Some(schedule) = cron.as_deref() {
+                let preview = daemon(Request::PreviewSchedule {
+                    schedule: schedule.to_string(),
+                })?;
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                let mut input = stdin.lock();
+                let mut output = stdout.lock();
+                if !confirm_schedule_preview(schedule, &preview, yes, &mut input, &mut output)? {
+                    println!("schedule not stored");
+                    return Ok(());
+                }
+            } else if let Some(at) = at.as_deref() {
+                println!("One-shot schedule: {at}");
+            }
             let mut deliver = serde_json::Map::new();
             if notify {
                 deliver.insert("notify".into(), true.into());
@@ -8525,15 +8573,31 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 overlap,
                 deliver: (!deliver.is_empty()).then(|| deliver.into()),
             })?;
-            println!(
-                "scheduled {} ({})",
-                j["id"].as_str().unwrap_or_default(),
-                j["cron"].as_str().unwrap_or("once")
-            );
-            println!("  next: {}", j["next_run"].as_str().unwrap_or("-"));
+            println!("{}", job_add_receipt(&j)?);
             if let Some(w) = j["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
+        }
+        JobsAction::EditSchedule { id, schedule, yes } => {
+            let preview = daemon(Request::PreviewSchedule {
+                schedule: schedule.clone(),
+            })?;
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut input = stdin.lock();
+            let mut output = stdout.lock();
+            if !confirm_schedule_preview(&schedule, &preview, yes, &mut input, &mut output)? {
+                println!("schedule not changed");
+                return Ok(());
+            }
+            let job = daemon(Request::UpdateJobSchedule {
+                id: id.clone(),
+                schedule,
+            })?;
+            println!(
+                "updated {id} schedule ({})",
+                job["cron"].as_str().unwrap_or_default()
+            );
         }
         JobsAction::Preview { schedule, json } => {
             let preview = daemon(Request::PreviewSchedule { schedule })?;
@@ -8550,6 +8614,11 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 .iter()
                 .map(|time| time.as_str().context("invalid time in schedule preview"))
                 .collect::<Result<Vec<_>>>()?;
+            for assumption in preview["assumptions"].as_array().into_iter().flatten() {
+                if let Some(assumption) = assumption.as_str() {
+                    println!("Assumption: {assumption}");
+                }
+            }
             println!("Cron: {cron}");
             if next.is_empty() {
                 println!("No upcoming times were returned.");
@@ -8637,6 +8706,59 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn job_add_receipt(job: &Value) -> Result<String> {
+    let mut receipt = format!(
+        "scheduled {} ({})",
+        job["id"].as_str().unwrap_or_default(),
+        job["cron"].as_str().unwrap_or("once")
+    );
+    {
+        let next_run = job["next_run"]
+            .as_str()
+            .context("job creation did not return a resolved next_run")?;
+        receipt.push_str(&format!("\nNext run: {next_run}"));
+    }
+    Ok(receipt)
+}
+
+fn confirm_schedule_preview<R: BufRead, W: Write>(
+    schedule: &str,
+    preview: &Value,
+    yes: bool,
+    input: &mut R,
+    output: &mut W,
+) -> Result<bool> {
+    let cron = preview["cron"]
+        .as_str()
+        .context("schedule preview did not return a cron expression")?;
+    writeln!(output, "Schedule: {schedule}")?;
+    writeln!(output, "Cron: {cron}")?;
+    let assumptions = preview["assumptions"].as_array();
+    for assumption in assumptions.into_iter().flatten() {
+        if let Some(assumption) = assumption.as_str() {
+            writeln!(output, "Assumption: {assumption}")?;
+        }
+    }
+    for next in preview["next"].as_array().into_iter().flatten() {
+        if let Some(next) = next.as_str() {
+            writeln!(output, "  next: {next}")?;
+        }
+    }
+    if yes || assumptions.map_or(true, |values| values.is_empty()) {
+        return Ok(true);
+    }
+    write!(output, "Store this schedule? [y/N] ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    if input.read_line(&mut answer)? == 0 {
+        bail!("schedule confirmation is required; use --yes for non-interactive use");
+    }
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn validate_runs_filters(cli: &Cli) -> Result<()> {

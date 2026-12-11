@@ -1633,11 +1633,13 @@ pub struct Daemon {
     /// Chunked attachment uploads in progress (#909).
     uploads: StdMutex<HashMap<String, Upload>>,
     attachment_limits: formless_protocol::AttachmentLimits,
-    /// Spending warnings already given ("run:<id>:<limit>", "day:<date>"),
-    /// and Sessions allowed past the limits for their next Run (Resume
-    /// from a budget pause).
+    /// Spending warnings already given ("run:<id>:<limit>", "day:<date>").
     budget_warned: StdMutex<std::collections::HashSet<String>>,
+    /// Sessions allowed past dollar limits for their next Run after resuming
+    /// from a dollar-budget pause.
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// Sessions allowed past the step limit for a Run resumed from a step pause.
+    step_limit_waived: StdMutex<std::collections::HashSet<String>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
     backup_retry_pending: AtomicBool,
@@ -1939,6 +1941,7 @@ impl Daemon {
             relay_memory: Arc::new(crate::relay_buffers::Pool::default()),
             budget_warned: StdMutex::new(Default::default()),
             budget_waived: Arc::new(StdMutex::new(Default::default())),
+            step_limit_waived: StdMutex::new(Default::default()),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
             backup_retry_pending: AtomicBool::new(false),
@@ -3969,7 +3972,7 @@ impl Daemon {
                     resume: true,
                     ..Default::default()
                 };
-                let ((msg, budget), id, admission) =
+                let ((msg, budget, step_budget), id, admission) =
                     self.admit_action(&session_id, &cfg, &input, |st| {
                         let (run, status) = st
                             .last_run(&session_id)?
@@ -3980,18 +3983,24 @@ impl Daemon {
                         if st.pipeline_policy_marker(&run)?.is_some() {
                             return Err(RequestFailure::invalid("Run-only pipeline options cannot be recovered by Resume; submit a new pipeline Run with its options").into());
                         }
-                        let budget = st
-                            .run_error(&run)?
+                        let error = st.run_error(&run)?;
+                        let budget = error
+                            .as_deref()
                             .is_some_and(|e| e.starts_with("budget:"));
+                        let step_budget = error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("budget: this Run took "));
                         st.set_run_status(&run, "resumed")?;
                         let msg = st.append_message(
                             &session_id,
                             "system-note",
                             &crate::forecast::resume_note(&status),
                         )?;
-                        Ok((msg, budget))
+                        Ok((msg, budget, step_budget))
                     })?;
-                if budget {
+                if step_budget {
+                    self.step_limit_waived.locked().insert(session_id.clone());
+                } else if budget {
                     self.budget_waived.locked().insert(session_id.clone());
                 }
                 self.broadcast(Event::MessageAppended {
@@ -5199,6 +5208,7 @@ impl Daemon {
                     bail!("prompt required");
                 }
                 // Plain English ("every weekday at 9am") is stored as cron.
+                let schedule_text = cron.as_deref().or(at.as_deref()).map(str::to_string);
                 let cron = cron.as_deref().map(crate::jobs::to_cron).transpose()?;
                 check_overlap(overlap.as_deref())?;
                 let next =
@@ -5206,13 +5216,14 @@ impl Daemon {
                 let job = self.with_store(|st| {
                     st.transaction(|st| {
                         Self::validate_job_target(st, session_id.as_deref())?;
-                        let job = st.create_job(
+                        let job = st.create_job_with_schedule(
                             &prompt,
                             session_id.as_deref(),
                             cron.as_deref(),
                             &next.to_rfc3339(),
                             true,
                             "user",
+                            schedule_text.as_deref(),
                         )?;
                         st.set_job_options(&job.id, overlap.as_deref(), deliver.as_ref())?;
                         Ok(st.get_job(&job.id)?.unwrap_or(job))
@@ -5227,12 +5238,18 @@ impl Daemon {
                 Ok(v)
             }
             Request::PreviewSchedule { schedule } => {
-                let cron = crate::jobs::to_cron(&schedule)?;
-                let next: Vec<String> = crate::jobs::next_runs(&cron, chrono::Local::now(), 3)?
-                    .iter()
-                    .map(|t| t.to_rfc3339())
-                    .collect();
-                Ok(json!({"cron": cron, "next": next}))
+                let parsed = crate::jobs::parse_schedule(&schedule)?;
+                let next: Vec<String> =
+                    crate::jobs::next_runs(&parsed.cron, chrono::Local::now(), 3)?
+                        .iter()
+                        .map(|t| t.to_rfc3339())
+                        .collect();
+                Ok(json!({
+                    "schedule": schedule,
+                    "cron": parsed.cron,
+                    "assumptions": parsed.assumptions,
+                    "next": next
+                }))
             }
             Request::RunJobNow { id } => {
                 let job = self
@@ -5268,6 +5285,22 @@ impl Daemon {
                     st.set_job_options(&id, overlap.as_deref(), deliver.as_ref())
                 })?;
                 let _ = self.with_store(|st| st.audit("user", "job.options", &id));
+                self.broadcast(Event::JobsChanged);
+                Ok(serde_json::to_value(
+                    self.with_store(|st| st.get_job(&id))?,
+                )?)
+            }
+            Request::UpdateJobSchedule { id, schedule } => {
+                let parsed = crate::jobs::parse_schedule(&schedule)?;
+                let next = crate::jobs::first_run(Some(&parsed.cron), None, chrono::Local::now())?;
+                if !self.with_store(|st| {
+                    st.update_job_schedule(&id, &schedule, &parsed.cron, &next.to_rfc3339())
+                })? {
+                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
+                        "no recurring job '{id}'"
+                    ))));
+                }
+                let _ = self.with_store(|st| st.audit("user", "job.schedule_update", &id));
                 self.broadcast(Event::JobsChanged);
                 Ok(serde_json::to_value(
                     self.with_store(|st| st.get_job(&id))?,
@@ -7604,6 +7637,16 @@ impl Daemon {
                 } else {
                     None
                 };
+                let run_usd_parent = if let Some(previous) = resumed_from.as_deref() {
+                    let step_budget = st
+                        .run_error(previous)?
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("budget: this Run took "));
+                    let carries_spend = st.run_usd_parent(previous)?.is_some();
+                    (step_budget || carries_spend).then(|| previous.to_string())
+                } else {
+                    None
+                };
                 let output = mutation(st)?;
                 // Freeze the same pre-Run request the forecast described.
                 let admission = self.prepare_run_admission(
@@ -7626,6 +7669,9 @@ impl Daemon {
                     })
                     .unwrap_or_default();
                 let id = st.create_run(session_id)?;
+                if let Some(parent) = run_usd_parent.as_deref() {
+                    st.set_run_usd_parent(&id, parent)?;
+                }
                 st.record_forecast(&id, &forecast)?;
                 if let Some(previous) = resumed_from.as_deref() {
                     st.rebind_pending_steers_for_resume(session_id, previous, &id, &candidate_ids)?;
@@ -8346,6 +8392,10 @@ impl Daemon {
             hook();
         }
         self.budget_waived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        self.step_limit_waived
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
@@ -12199,7 +12249,7 @@ impl Daemon {
             .with_reader(|st| st.list_jobs())?
             .into_iter()
             .filter(|j| j.cron.is_some())
-            .map(|j| json!({"prompt": j.prompt, "session_id": j.source_session_id.as_ref().or(j.session_id.as_ref()), "cron": j.cron, "overlap": j.overlap, "deliver": j.deliver, "enabled": j.enabled}))
+            .map(|j| json!({"prompt": j.prompt, "session_id": j.source_session_id.as_ref().or(j.session_id.as_ref()), "cron": j.cron, "schedule_text": j.schedule_text, "overlap": j.overlap, "deliver": j.deliver, "enabled": j.enabled}))
             .collect();
         let (config, blanked) = self.config()?.portable();
         let mut out = json!({
@@ -12443,6 +12493,7 @@ impl Daemon {
                 continue;
             };
             let session_id = j["session_id"].as_str().map(str::to_string);
+            let schedule_text = j["schedule_text"].as_str().unwrap_or(cron);
             let overlap = j["overlap"].as_str().unwrap_or("skip").to_string();
             let delivery = delivery_identity(j.get("deliver"));
             let identity = (
@@ -12465,7 +12516,15 @@ impl Daemon {
             };
             let made = self.with_store(|st| {
                 st.transaction(|st| {
-                    let job = st.create_job(prompt, None, Some(cron), &next, true, "import")?;
+                    let job = st.create_job_with_schedule(
+                        prompt,
+                        None,
+                        Some(cron),
+                        &next,
+                        true,
+                        "import",
+                        Some(schedule_text),
+                    )?;
                     if let Some(source_session_id) = session_id.as_deref() {
                         st.set_job_source_session_id(&job.id, source_session_id)?;
                     }
@@ -14118,6 +14177,7 @@ impl Daemon {
         if let Some(n) = per_run {
             l.run_steps = Some(n.into());
         }
+        let step_waived = self.step_limit_waived.locked().contains(session_id);
         if l.daily_usd.is_none() && l.run_usd.is_none() && l.run_steps.is_none() {
             return Ok(());
         }
@@ -14126,7 +14186,7 @@ impl Daemon {
         }
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let mut checks: Vec<(String, f64, f64, String)> = Vec::new();
-        if let Some(max) = l.run_steps {
+        if let Some(max) = l.run_steps.filter(|_| !step_waived) {
             let steps = self.with_reader(|st| st.run_steps(run_id))?;
             checks.push((
                 "run_steps".into(),
@@ -14140,7 +14200,7 @@ impl Daemon {
             ));
         }
         if let Some(max) = l.run_usd.filter(|max| *max > 0.0) {
-            let (rows, _) = self.with_reader(|st| st.usage_rows(None, Some(run_id)))?;
+            let rows = self.with_reader(|st| st.run_usd_usage_rows(run_id))?;
             let spend: crate::budget::Spend = rows
                 .iter()
                 .map(|(provider, model, p, c, cached, cw, reported, unknown)| {
@@ -15100,8 +15160,11 @@ impl Daemon {
             .as_str()
             .filter(|p| !p.trim().is_empty())
             .context("prompt required")?;
-        let cron = args["cron"].as_str().filter(|c| !c.trim().is_empty());
+        let cron_text = args["cron"].as_str().filter(|c| !c.trim().is_empty());
         let at = args["at"].as_str().filter(|a| !a.trim().is_empty());
+        let schedule_text = cron_text.or(at);
+        let parsed_schedule = cron_text.map(crate::jobs::parse_schedule).transpose()?;
+        let cron = parsed_schedule.as_ref().map(|parsed| parsed.cron.as_str());
         let target = match args["session_id"].as_str() {
             Some("current") => Some(session_id.to_string()),
             Some(s) if !s.is_empty() => Some(s.to_string()),
@@ -15109,17 +15172,29 @@ impl Daemon {
         };
         self.with_store(|st| Self::validate_job_target(st, target.as_deref()))?;
         let next = crate::jobs::first_run(cron, at, chrono::Local::now())?;
-        let approved = match cron {
-            None => true,
-            Some(c) => {
+        let approved = match (cron_text, parsed_schedule.as_ref(), cron) {
+            (None, _, _) => true,
+            (Some(source), Some(parsed), Some(c)) => {
+                let mut details = vec![format!("schedule {source}"), format!("resolved cron {c}")];
+                details.extend(
+                    parsed
+                        .assumptions
+                        .iter()
+                        .map(|assumption| format!("assumption: {assumption}")),
+                );
+                let assumptions = if parsed.assumptions.is_empty() {
+                    String::new()
+                } else {
+                    format!("; assumptions: {}", parsed.assumptions.join("; "))
+                };
                 let (ok, _) = self
                     .ask_user_approval(
                         session_id,
                         run_id,
                         "schedule_run",
-                        vec![format!("cron {c}")],
+                        details,
                         format!(
-                            "Recurring job ({c}, first {}): {prompt}",
+                            "Recurring job ({source} → {c}{assumptions}, first {}): {prompt}",
                             next.format("%Y-%m-%d %H:%M")
                         ),
                         cancel,
@@ -15127,6 +15202,7 @@ impl Daemon {
                     .await;
                 ok
             }
+            (Some(_), _, _) => bail!("could not resolve recurring schedule"),
         };
         if cancel.is_cancelled() {
             bail!("interrupted");
@@ -15141,13 +15217,14 @@ impl Daemon {
         let job = self.with_store(|st| {
             st.transaction(|st| {
                 Self::validate_job_target(st, target.as_deref())?;
-                st.create_job(
+                st.create_job_with_schedule(
                     prompt,
                     target.as_deref(),
                     cron,
                     &next.to_rfc3339(),
                     approved,
                     "agent",
+                    schedule_text,
                 )
             })
         })?;
@@ -15156,6 +15233,12 @@ impl Daemon {
         Ok(json!({
             "id": job.id,
             "next_run": job.next_run,
+            "schedule_text": schedule_text,
+            "cron": cron,
+            "assumptions": parsed_schedule
+                .as_ref()
+                .map(|parsed| parsed.assumptions.clone())
+                .unwrap_or_default(),
             "status": if approved { "scheduled" } else { "awaiting the user's approval (formless jobs enable ID, or the Jobs view)" },
         })
         .to_string())
@@ -15212,11 +15295,32 @@ impl Daemon {
     }
 
     pub async fn run_due_jobs(self: &Arc<Self>) {
+        let daemon = Arc::clone(self);
+        self.run_due_jobs_with(move |job, missed| {
+            let daemon = Arc::clone(&daemon);
+            async move { daemon.fire_job(&job, "schedule", missed).await }
+        })
+        .await;
+    }
+
+    async fn run_due_jobs_with<F, Fut>(self: &Arc<Self>, mut dispatch: F)
+    where
+        F: FnMut(formless_protocol::JobInfo, usize) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<String>> + Send,
+    {
         let Ok(due) = self.with_store(|st| st.due_jobs(chrono::Utc::now())) else {
             return;
         };
         let now = chrono::Local::now();
         for job in due {
+            // A prior dispatch can await delivery while later snapshots wait;
+            // never fire one that has since been edited, disabled, or deleted.
+            let Ok(Some(current)) = self.with_store(|st| st.get_job(&job.id)) else {
+                continue;
+            };
+            if current != job {
+                continue;
+            }
             // Firings that fell while the daemon was down or asleep run
             // once, and say how many were coalesced (SPEC §9.7).
             let missed = match (job.cron.as_deref(), job.next_run.as_deref()) {
@@ -15245,8 +15349,8 @@ impl Daemon {
             };
             // Failed delivery already persisted a visible paused state. In
             // particular, never consume a one-shot that did not deliver.
-            if let Ok(status) = self.fire_job(&job, "schedule", missed).await {
-                let _ = self.with_store(|st| st.job_ran(&job.id, &status, next.as_deref()));
+            if let Ok(status) = dispatch(job.clone(), missed).await {
+                let _ = self.with_store(|st| st.job_ran(&job, &status, next.as_deref()));
                 self.broadcast(Event::JobsChanged);
             }
         }

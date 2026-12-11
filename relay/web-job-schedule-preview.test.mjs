@@ -10,11 +10,12 @@ assert.notEqual(start, -1);
 assert.notEqual(end, -1);
 const implementation = source.slice(start, end);
 
-async function openCustomJobDialog(response) {
+async function openCustomJobDialog(response, confirm = true) {
   const nodes = [];
   const requests = [];
   const submissions = [];
   const timers = new Map();
+  let confirmation;
   let timerId = 0;
   const h = (tag, attrs, ...children) => {
     attrs ||= {};
@@ -50,6 +51,11 @@ async function openCustomJobDialog(response) {
       return response;
     },
     ask: async options => {
+      if (options.title === 'Confirm job schedule') {
+        confirmation = options.text;
+        if (confirm) submissions.push(await options.saveRequest());
+        return null;
+      }
       const when = nodes.find(node => node.tag === 'select' && node.children.some(child => child.attrs.value === 'daily'));
       const cron = nodes.find(node => node.tag === 'input' && node.attrs.placeholder === 'every weekday at 9am, or 0 9 * * 1-5');
       const preview = nodes.find(node => node.tag === 'div' && node.attrs['aria-live'] === 'polite');
@@ -60,7 +66,7 @@ async function openCustomJobDialog(response) {
       const pending = [...timers.values()];
       await pending[pending.length - 1]();
       submissions.push(await options.saveRequest());
-      return null;
+      return response instanceof Error ? null : response;
     },
     recordValue: (input, message) => {
       if (!input.value.trim()) throw new Error(message);
@@ -77,7 +83,7 @@ async function openCustomJobDialog(response) {
   await context.newJob();
   return {
     requests: requests.map(({ type, schedule }) => ({ type, schedule })),
-    submission: submissions[0],
+    submissions, confirmation,
     preview: nodes.find(node => node.tag === 'div' && node.attrs['aria-live'] === 'polite'),
   };
 }
@@ -88,10 +94,18 @@ test('custom job schedule preview shows the daemon cron and projected times', as
     next: ['2026-11-01T01:30:00-04:00', '2026-11-01T01:30:00-05:00'],
   });
   assert.deepEqual(result.requests, [{ type: 'preview_schedule', schedule: 'whenever' }]);
-  assert.equal(result.submission.type, 'add_job');
+  assert.deepEqual(result.submissions.map(req => req.type), ['preview_schedule', 'add_job']);
+  assert.equal(result.submissions[1].cron, 'whenever');
+  assert.match(result.confirmation, /Original schedule: whenever/);
+  assert.match(result.confirmation, /Resolved cron: 0 9 \* \* 1-5/);
   assert.match(result.preview.textContent, /human:0 9 \* \* 1-5 \(0 9 \* \* 1-5\)/);
   assert.match(result.preview.textContent, /2026-11-01T01:30:00-04:00, 2026-11-01T01:30:00-05:00/);
   assert.equal(result.preview.className, 'muted');
+});
+
+test('canceling confirmation leaves the recurring job unscheduled', async () => {
+  const result = await openCustomJobDialog({ cron: '0 9 * * 1-5', next: [] }, false);
+  assert.deepEqual(result.submissions.map(req => req.type), ['preview_schedule']);
 });
 
 test('custom job schedule preview displays daemon errors inline', async () => {
