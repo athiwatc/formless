@@ -683,8 +683,29 @@ impl Connection {
         match &self.io {
             Io::Stdio { stdin, .. } => {
                 let mut stdin = stdin.lock().await;
+                if !self.is_alive() {
+                    return Err(anyhow!("MCP server is not running"));
+                }
+                // A dropped write_all can leave part of a JSON line in the pipe.
+                // Retire the stream before another writer acquires the lock.
+                struct StdioFrame<'a> {
+                    connection: &'a Connection,
+                    complete: bool,
+                }
+                impl Drop for StdioFrame<'_> {
+                    fn drop(&mut self) {
+                        if !self.complete {
+                            self.connection.stop();
+                        }
+                    }
+                }
+                let mut frame = StdioFrame {
+                    connection: self,
+                    complete: false,
+                };
                 stdin.write_all(format!("{msg}\n").as_bytes()).await?;
                 stdin.flush().await?;
+                frame.complete = true;
             }
             Io::LegacySse {
                 client,

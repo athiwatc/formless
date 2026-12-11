@@ -43,6 +43,11 @@ fn fake_mcp_server() {
             "initialize" => {
                 json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": true}}, "serverInfo": {"name": "fake"}})
             }
+            "test/pause_stdin" => {
+                send(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                continue;
+            }
             "tools/list" => {
                 let mut tools = vec![
                     json!({"name": "echo", "description": "Echo text back", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}),
@@ -470,6 +475,70 @@ async fn timed_out_mcp_call_is_classified_and_healthy_server_still_syncs() {
         .call_tool_direct(&session, "mcp__healthy__echo", json!({"text": "healthy"}))
         .await;
     assert!(healthy.contains("healthy"), "{healthy}");
+}
+
+#[tokio::test]
+async fn interrupted_stdio_write_retires_the_partial_frame() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcppartialwrite");
+    let (mut cfg, _) = fake_server(&paths);
+    cfg.request_timeout_secs = 1;
+    let manager = Manager::default();
+    let conn = manager.connection(&paths, &cfg, "fake").await.unwrap();
+    conn.request("test/pause_stdin", json!({})).await.unwrap();
+    let error = conn
+        .request("ping", json!({"padding": "x".repeat(2 * 1024 * 1024)}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    assert!(!conn.is_alive());
+    let next = manager.connection(&paths, &cfg, "fake").await.unwrap();
+    assert_eq!(next.list_tools().await.unwrap()[0].name, "echo");
+    manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn initialized_http_notification_timeout_is_classified() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcpnotifytimeout");
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|axum::Json(msg): axum::Json<Value>| async move {
+            if msg["method"] == "notifications/initialized" {
+                std::future::pending::<()>().await;
+            }
+            axum::Json(answer(&msg["id"], "initialize", &msg["params"]))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "stalled".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        request_timeout_secs: 1,
+        ..Default::default()
+    };
+    let result = Manager::default().connection(&paths, &cfg, "stalled").await;
+    let Err(error) = result else {
+        panic!("server completed a stalled notification");
+    };
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("notifications/initialized"));
+    server.abort();
 }
 
 #[tokio::test]
