@@ -207,7 +207,7 @@ impl Fixture {
 #[tokio::test]
 async fn promotion_approval_reports_next_stored_version_after_rollback() {
     let env = crate::credential_env::EnvGuard::isolated();
-    let fixture = Fixture::new(&env, 1);
+    let fixture = Fixture::new(&env, 2);
     fixture
         .daemon
         .with_store(|st| {
@@ -342,7 +342,7 @@ async fn replay_limited_nested_symlink_cannot_escape_parent_filesystem_ceiling()
     let inside_code = format!("function run(){{return {{text:fs.read({inside_path})}};}}");
     let nested_path = serde_json::to_string(&secret.to_string_lossy().to_string()).unwrap();
     let nested_code = format!("function run(){{return {{text:fs.read({nested_path})}};}}");
-    let f = Fixture::with_capabilities(&env, 1, parent_code, parent_code, &parent_caps, vec![]);
+    let f = Fixture::with_capabilities(&env, 2, parent_code, parent_code, &parent_caps, vec![]);
     f.daemon
         .with_store(|st| {
             st.create_tool_version(
@@ -433,7 +433,7 @@ async fn replay_limited_nested_dangling_fs_grant_fails_closed_when_unused() {
 
     let parent_code = "async function run(){return {value:await tools.call('nested_idle',{})};}";
     let nested_code = "function run(){return {ok:true};}";
-    let f = Fixture::with_capabilities(&env, 1, parent_code, parent_code, &parent_caps, vec![]);
+    let f = Fixture::with_capabilities(&env, 2, parent_code, parent_code, &parent_caps, vec![]);
     f.daemon
         .with_store(|st| {
             st.create_tool_version(
@@ -1309,7 +1309,7 @@ async fn replay_limited_nested_get_outside_parent_ceiling_never_connects() {
     let parent_code =
         "async function run(i) { return {response: await tools.call('nested_outside', i)}; }";
     let nested_code = "async function run(i) { await fetch(i.url); return {ok:true}; }";
-    let f = Fixture::with_capabilities(&env, 1, parent_code, parent_code, &parent_caps, vec![]);
+    let f = Fixture::with_capabilities(&env, 2, parent_code, parent_code, &parent_caps, vec![]);
     f.daemon
         .with_store(|st| {
             st.create_tool_version(
