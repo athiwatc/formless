@@ -16,7 +16,7 @@ function fixture() {
     act: async req => { calls.push(JSON.parse(JSON.stringify(req))); return { applies: req.key === 'tui.on_start' ? 'on_tui_start' : 'now' }; },
     note: text => notes.push(text), toast: text => errors.push(text), refreshSettings: () => {},
   });
-  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'editSetting', 'editMemory'].map(fn).join('\n'), c);
+  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'settingChoiceValues', 'editSetting', 'editMemory'].map(fn).join('\n'), c);
   return c;
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -77,11 +77,49 @@ test('Edit submits existing SetSetting requests with typed values and correct st
   c.ask = async () => '[22,26]'; await c.editSetting('tui.pane_widths', [20,20], 'list');
   c.ask = async () => '{"fixture":{"input":1,"output":2}}'; await c.editSetting('provider.prices', {}, 'json');
   c.h = (tag, attrs) => { const node = { value: '', tag }; if (tag === 'select') c.select = node; return node; };
-  c.ask = async () => { c.select.value = 'picker'; return true; };
+  c.ask = async () => { c.select.value = '3'; return true; };
   await c.editSetting('tui.on_start', 'last', 'choice', ['last','new','picker']);
   assert.deepEqual(c.calls.map(req => req.value), [false, 7, null, [22,26], { fixture: { input: 1, output: 2 } }, 'picker']);
   assert.ok(c.calls.every(req => req.type === 'set_setting'));
   assert.match(c.notes.at(-1), /when the TUI next starts/);
+});
+
+test('choice edits distinguish an explicit empty value from resetting to default', async () => {
+  const c = fixture();
+  c.h = (tag, attrs, ...kids) => {
+    const node = { tag, attrs, kids };
+    if (tag === 'select') c.select = node;
+    return node;
+  };
+  c.ask = async () => { c.select.value = '1'; return true; };
+  await c.editSetting('naming.model', 'qwen2.5-0.5b', 'choice', ['', 'qwen2.5-0.5b']);
+  assert.equal(c.calls[0].value, '');
+  assert.equal(plain(c.select).kids[1][0].kids[0], 'heuristic only');
+  c.ask = async () => { c.select.value = ''; return true; };
+  await c.editSetting('naming.model', '', 'choice', ['', 'qwen2.5-0.5b']);
+  assert.deepEqual(c.calls.map(req => req.value), ['', null]);
+});
+
+test('editing a regional language without changing it preserves the saved locale', async () => {
+  const c = fixture();
+  c.h = (tag, attrs, ...children) => {
+    if (tag === 'option') return { tag, value: attrs.value, children };
+    if (tag === 'select') {
+      const options = children.flat(Infinity).filter(child => child?.tag === 'option');
+      let value = '';
+      c.select = {
+        options,
+        get value() { return value; },
+        set value(next) { value = options.some(option => option.value === String(next)) ? String(next) : ''; },
+      };
+      return c.select;
+    }
+    return { tag, attrs, children };
+  };
+  c.ask = async () => true;
+  await c.editSetting('tui.language', 'th-TH', 'choice', ['auto', 'en', 'th']);
+  assert.ok(c.select.options.some(option => option.children[0] === 'th-TH'));
+  assert.equal(c.calls[0].value, 'th-TH');
 });
 
 test('cancelled or malformed edits never submit requests', async () => {
