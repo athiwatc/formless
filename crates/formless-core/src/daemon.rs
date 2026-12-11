@@ -15644,6 +15644,7 @@ impl Daemon {
     ) -> Result<String> {
         let text = args["text"].as_str().context("text required")?;
         let scope = args["scope"].as_str().unwrap_or("global");
+        crate::memory::validate(text, scope)?;
         // Never store Tool output verbatim (SPEC §7.11): it may carry data
         // the user never meant to keep, and it reaches every Session.
         let cleaned = crate::memory::clean(text);
