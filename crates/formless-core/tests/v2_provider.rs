@@ -38,6 +38,14 @@ async fn mock_server() -> String {
                 let stream = body["stream"].as_bool().unwrap_or(false);
                 let has_tools = body.get("tools").is_some();
                 if !stream {
+                    if body["model"] == "identity-request" {
+                        return Json(json!({
+                            "model": "identity-request",
+                            "meta": {"model": "nonstream-actual <QA> & Co"},
+                            "choices": [{"message": {"content": "identity-complete"}}]
+                        }))
+                        .into_response();
+                    }
                     if has_tools {
                         // Native probe: this model never emits native calls.
                         return Json(json!({
@@ -105,13 +113,13 @@ async fn mock_server() -> String {
                         json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "c1", "name": "writer", "arguments": ""}}),
                         json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "{\"x\":"}),
                         json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "1}"}),
-                        json!({"type": "response.completed", "response": {"output": []}}),
+                        json!({"type": "response.completed", "response": {"meta": {"model": "responses-actual <QA> & Co"}, "output": []}}),
                     ]
                 } else {
                     let _ = text;
                     vec![
                         json!({"type": "response.output_text.delta", "delta": "resp hi"}),
-                        json!({"type": "response.completed", "response": {"output": []}}),
+                        json!({"type": "response.completed", "response": {"meta": {"model": "responses-actual <QA> & Co"}, "output": []}}),
                     ]
                 };
                 let sse: String = events
@@ -197,7 +205,7 @@ async fn responses_stream_complete_and_probe() {
     assert_eq!(out.tool_calls.len(), 1);
     assert_eq!(out.tool_calls[0].name, "writer");
     assert_eq!(out.tool_calls[0].arguments, "{\"x\":1}");
-    assert_eq!(out.model_used, "resp");
+    assert_eq!(out.model_used, "responses-actual <QA> & Co");
     let text = p
         .complete(&[json!({"role": "user", "content": "hi"})], "resp", None)
         .await
@@ -205,6 +213,113 @@ async fn responses_stream_complete_and_probe() {
     assert_eq!(text, "resp-complete");
     let pr = probe(&c, "k", "resp").await.unwrap();
     assert!(pr.tool_calling && !pr.prompt_fallback);
+}
+
+#[tokio::test]
+async fn chat_stream_uses_reported_model_for_normal_and_fallback_requests() {
+    let event = |value: Value| format!("data: {value}\n\ndata: [DONE]\n\n");
+    let normal = scripted_sse(
+        "/chat/completions",
+        vec![event(json!({
+            "model": "requested-a",
+            "meta": {"model": "stable-a <QA> & Co"},
+            "choices": [{"delta": {"content": "normal"}}]
+        }))],
+    )
+    .await;
+    let mut normal_cfg = cfg(&normal);
+    normal_cfg.model = "requested-a".into();
+    normal_cfg.fallback_models.clear();
+    normal_cfg.max_retries = 0;
+    let normal_provider = Provider::new(normal_cfg, "k".into()).unwrap();
+    let normal_result = normal_provider
+        .chat_stream(
+            &[json!({"role": "user", "content": "normal"})],
+            &[],
+            "requested-a",
+            None,
+            &CancellationToken::new(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(normal_result.content, "normal");
+    assert_eq!(normal_result.model_used, "stable-a <QA> & Co");
+
+    let requested_models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = requested_models.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                observed.lock().unwrap().push(model.clone());
+                if model == "requested-b" {
+                    return (
+                        axum::http::StatusCode::NOT_FOUND,
+                        Json(json!({"error": {"code": "model_not_found", "message": "model not found"}})),
+                    )
+                        .into_response();
+                }
+                assert_eq!(model, "fallback-b");
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(event(json!({
+                        "model": "fallback-b <QA> & Co",
+                        "choices": [{"delta": {"content": "fallback"}}]
+                    }))))
+                    .unwrap()
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut fallback_cfg = cfg(&base);
+    fallback_cfg.model = "requested-b".into();
+    fallback_cfg.fallback_models = vec!["fallback-b".into()];
+    fallback_cfg.max_retries = 0;
+    let fallback_provider = Provider::new(fallback_cfg, "k".into()).unwrap();
+    let fallback_result = fallback_provider
+        .chat_stream(
+            &[json!({"role": "user", "content": "fallback"})],
+            &[],
+            "requested-b",
+            None,
+            &CancellationToken::new(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_result.content, "fallback");
+    assert_eq!(fallback_result.model_used, "fallback-b <QA> & Co");
+    assert!(fallback_result.used_fallback);
+    assert_eq!(
+        requested_models.lock().unwrap().as_slice(),
+        &["requested-b".to_string(), "fallback-b".to_string()]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn nonstream_chat_uses_reported_model_identity() {
+    let base = mock_server().await;
+    let mut c = cfg(&base);
+    c.fallback_models.clear();
+    c.max_retries = 0;
+    let p = Provider::new(c, "k".into()).unwrap();
+    let result = p
+        .complete_result(
+            &[json!({"role": "user", "content": "identity"})],
+            "identity-request",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.text, "identity-complete");
+    assert_eq!(result.model_used, "nonstream-actual <QA> & Co");
 }
 
 #[tokio::test]
@@ -1089,6 +1204,7 @@ async fn native_anthropic_messages_stream_and_complete() {
             assert_eq!(body["system"][0]["text"].as_str().unwrap().strip_prefix(&format!("{}\n\n",formless_core::provenance::HIERARCHY)),Some("sys"),"mandatory hierarchy precedes the exact trusted custom system prompt");
             if body["stream"] == false {
                 return Json(json!({
+                    "model": "anthropic-complete-actual <QA> & Co",
                     "content": [{"type": "text", "text": "summary"}],
                     "usage": {"input_tokens": 5, "output_tokens": 2}
                 }))
@@ -1098,7 +1214,7 @@ async fn native_anthropic_messages_stream_and_complete() {
             assert_eq!(body["tools"][0]["name"], "read");
             let ev = |v: Value| format!("event: {}\ndata: {}\n\n", v["type"].as_str().unwrap(), v);
             let sse = [
-                json!({"type": "message_start", "message": {"usage": {"input_tokens": 3, "cache_read_input_tokens": 100}}}),
+                json!({"type": "message_start", "message": {"model": "anthropic-stream-actual <QA> & Co", "usage": {"input_tokens": 3, "cache_read_input_tokens": 100}}}),
                 json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
                 json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "need the file"}}),
                 json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "s1"}}),
@@ -1153,15 +1269,15 @@ async fn native_anthropic_messages_stream_and_complete() {
     );
     assert_eq!(r.tool_calls[0].arguments, r#"{"path":"a"}"#);
     assert_eq!(r.thinking_blocks[0]["signature"], "s1");
+    assert_eq!(r.model_used, "anthropic-stream-actual <QA> & Co");
     let u = r.usage.unwrap();
     assert_eq!(
         (u.cached_tokens, u.completion_tokens, u.prompt_tokens),
         (100, 12, 103)
     );
-    assert_eq!(
-        p.complete(&msgs, "claude-x", None).await.unwrap(),
-        "summary"
-    );
+    let completion = p.complete_result(&msgs, "claude-x", None).await.unwrap();
+    assert_eq!(completion.text, "summary");
+    assert_eq!(completion.model_used, "anthropic-complete-actual <QA> & Co");
 }
 
 /// Serves each scripted (status, body) on POST /messages in turn (the

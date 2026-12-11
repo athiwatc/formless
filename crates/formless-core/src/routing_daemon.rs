@@ -72,11 +72,11 @@ impl Daemon {
     }
     pub(super) fn finish_chat_observation(
         call: &crate::routing_observation::Call,
-        provider: &Provider,
+        _provider: &Provider,
         result: &Result<crate::provider::ChatResult>,
         cancelled: bool,
     ) {
-        use crate::routing_observation::{Identity, Neutral, Outcome};
+        use crate::routing_observation::{Neutral, Outcome};
         let outcome = match result {
             Ok(r)
                 if !cancelled
@@ -93,11 +93,8 @@ impl Daemon {
                         )
                     ) =>
             {
-                Outcome::Success(Identity::new(
-                    provider.name(),
-                    provider.settings(),
-                    &r.model_used,
-                ))
+                call.returned_identity()
+                    .map_or(Outcome::Neutral(Neutral::Unknown), Outcome::Success)
             }
             Ok(_) => Outcome::Neutral(if cancelled {
                 Neutral::Cancelled

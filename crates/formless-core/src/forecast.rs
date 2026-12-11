@@ -214,7 +214,7 @@ pub(crate) fn model_selection(
     override_model: Option<&str>,
 ) -> Result<ModelSelection> {
     let backend = st.session_main_chat_backend(session.map(|s| s.id.as_str()))?;
-    let (wanted, selected_provider, main_effort) = match backend {
+    let (wanted, selected_provider, main_effort, main_provider) = match backend {
         formless_protocol::MainChatBackend::Provider {
             name,
             model,
@@ -226,9 +226,22 @@ pub(crate) fn model_selection(
                 !p.base_url.trim().is_empty() && !wanted.trim().is_empty(),
                 "Main Chat provider '{name}' is not configured with an endpoint and model"
             );
-            (wanted, Some(name), effort)
+            (wanted, Some(name), effort, true)
         }
-        _ => (
+        formless_protocol::MainChatBackend::Inherit => {
+            let selected_provider = session
+                .map(|session| st.session_model_provider(&session.id))
+                .transpose()?
+                .flatten();
+            let provider = cfg.provider_cfg_ref(selected_provider.as_deref())?;
+            let wanted = provider.resolve_alias(
+                override_model
+                    .or_else(|| session.and_then(|s| s.model.as_deref()))
+                    .unwrap_or(&provider.model),
+            );
+            (wanted, selected_provider, None, false)
+        }
+        formless_protocol::MainChatBackend::Harness { .. } => (
             cfg.provider.resolve_alias(
                 override_model
                     .or_else(|| session.and_then(|s| s.model.as_deref()))
@@ -236,6 +249,7 @@ pub(crate) fn model_selection(
             ),
             None,
             None,
+            false,
         ),
     };
     let role = wanted.strip_prefix("role:").map(str::to_owned);
@@ -243,14 +257,18 @@ pub(crate) fn model_selection(
     let role_provider = role_cfg
         .and_then(|r| r.provider.as_deref())
         .unwrap_or(crate::config::DEFAULT_PROVIDER);
-    if let Some(selected) = &selected_provider {
+    if main_provider {
+        let selected = selected_provider.as_deref().unwrap_or_default();
         anyhow::ensure!(
             role_cfg.is_none() || selected == role_provider,
             "model '{wanted}' does not use selected Main Chat provider '{selected}'"
         );
     }
-    let main_provider = selected_provider.is_some();
-    let provider = selected_provider.unwrap_or_else(|| role_provider.to_owned());
+    let provider = if role_cfg.is_some() {
+        role_provider.to_owned()
+    } else {
+        selected_provider.unwrap_or_else(|| role_provider.to_owned())
+    };
     let pcfg = cfg.provider_cfg_ref(Some(&provider))?;
     let model = role_cfg.map_or(wanted, |r| {
         pcfg.resolve_alias(if r.model.is_empty() {

@@ -1,3 +1,6 @@
+#[path = "../tests/support/schema_downgrade.rs"]
+mod schema_downgrade;
+
 use super::*;
 use formless_protocol::{
     HarnessKind, StepAccess, TopicArtifact, TopicAttemptStatus, TopicFeatureProposal,
@@ -279,14 +282,7 @@ fn topic_generated_marker_migrates_v73_and_survives_reopen() {
     let old = store
         .append_message(&session.id, "user", "User request")
         .unwrap();
-    store
-        .conn
-        .execute_batch(
-            "ALTER TABLE messages DROP COLUMN generated_by;
-             DROP TABLE messages_unicode_fts;
-             PRAGMA user_version=73;",
-        )
-        .unwrap();
+    schema_downgrade::recreate_at_version(&store.conn, 73).unwrap();
     drop(store);
     let store = Store::open(&path).unwrap();
     assert!(store

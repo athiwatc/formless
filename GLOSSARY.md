@@ -44,6 +44,18 @@ _Avoid_: Task, job, turn
 A single execution of one version of a Tool with one input. Invocations are recorded and measured for Tool Success Rate.
 _Avoid_: Call, execution, request
 
+**Serving Model Identity**:
+The Provider, role, and actual model that produced the answer which supplied a Tool's input. Older Invocations without this recorded identity belong to an explicit unknown/legacy slice.
+_Avoid_: Requested model, configured optimizer model, models called inside a Tool
+
+**Model-Blame Hold**:
+A time-bounded optimizer suppression for a Tool whose recent failures are explained by a changed Serving Model Identity while the unchanged Tool version remains healthy on its historically dominant identity.
+_Avoid_: Tool cooldown, environmental hold
+
+**Model-Change Signal**:
+A bounded cross-Tool correlation showing that several unchanged Tool versions regressed after one Session changed Serving Model Identity. It can be reverted or dismissed by the user.
+_Avoid_: Tool regression, model-health score
+
 **Steer**:
 A user message sent while a Run is active that is injected into the Run at the next step boundary. In Formless, pressing Enter during a Run steers by default; queueing a message for after the Run is the alternate action.
 _Avoid_: Interrupt, interjection

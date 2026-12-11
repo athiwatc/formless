@@ -394,7 +394,7 @@ impl Daemon {
             }
             // Politeness (§8.3): skip only Tools an active Run is using;
             // the queue is persisted, so nothing is lost meanwhile.
-            if let Some(tool_id) = self.next_idle_queued() {
+            if let Some(tool_id) = self.next_idle_queued(&cfg) {
                 let _ = self.with_store(|st| st.dequeue_optimise(&tool_id));
                 self.optimise_tool(&tool_id, &cfg).await;
             }
@@ -419,9 +419,28 @@ impl Daemon {
     }
 
     /// The oldest queued Tool no active Run is using.
-    pub fn next_idle_queued(&self) -> Option<String> {
+    pub fn next_idle_queued(&self, cfg: &Config) -> Option<String> {
         let queue = self.with_store(|st| st.optimise_queue()).ok()?;
-        queue.into_iter().find(|id| !self.tool_in_use(id))
+        queue
+            .into_iter()
+            .find(|id| !self.tool_in_use(id) && self.model_blame_hold(id, cfg).is_none())
+    }
+
+    fn model_blame_hold(
+        &self,
+        tool_id: &str,
+        cfg: &Config,
+    ) -> Option<formless_protocol::ModelBlameHoldInfo> {
+        self.with_store(|st| {
+            st.model_blame_hold_for_tool(
+                tool_id,
+                cfg.metrics.success_window,
+                cfg.metrics.trigger_min_invocations as i64,
+                cfg.metrics.trigger_success_below,
+            )
+        })
+        .ok()
+        .flatten()
     }
 
     fn scan_triggers(&self, cfg: &Config) -> Result<Vec<String>> {
@@ -437,10 +456,12 @@ impl Daemon {
                 continue;
             }
             let (sample, rate) = windowed.get(&tool.id).copied().unwrap_or((0, None));
+            let model_hold = self.model_blame_hold(&tool.id, cfg);
             if sample >= cfg.metrics.trigger_min_invocations as i64
                 && rate
                     .map(|r| r < cfg.metrics.trigger_success_below)
                     .unwrap_or(false)
+                && model_hold.is_none()
             {
                 out.push(tool.id);
             }
@@ -813,6 +834,10 @@ impl Daemon {
         let Ok(Some((info, ver))) = self.with_store(|st| st.get_tool_current(tool_id)) else {
             return;
         };
+        if let Some(hold) = self.model_blame_hold(tool_id, cfg) {
+            self.activity(&info.name, format!("optimizer held: {}", hold.reason));
+            return;
+        }
         // MCP tools run on their server: there is no code to rewrite.
         if info.name.starts_with(crate::mcp::PREFIX) || !self.guardrails_ok(&info, cfg) {
             return;

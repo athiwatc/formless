@@ -10298,6 +10298,30 @@ fn print_tool_detail(d: &formless_protocol::ToolDetail) {
     if !model_use.is_empty() {
         println!("model use:    {model_use}");
     }
+    let percent = |rate: Option<f64>| {
+        rate.map(|rate| format!("{:.1}%", rate * 100.0))
+            .unwrap_or_else(|| "-".into())
+    };
+    for slice in &d.model_metrics {
+        let identity = match slice.model_used.as_deref() {
+            Some(model) => format!(
+                "{} / {} / {model}",
+                slice.provider.as_deref().unwrap_or("unknown provider"),
+                slice.role.as_deref().unwrap_or("unknown role")
+            ),
+            None => "unknown / legacy serving identity".into(),
+        };
+        println!(
+            "model quality: {identity} · n={} · success {} · validation failures {} · retries {}",
+            slice.sample_count,
+            percent(slice.success_rate),
+            percent(slice.validation_failure_rate),
+            percent(slice.retry_rate)
+        );
+    }
+    if let Some(hold) = &d.model_blame_hold {
+        println!("optimizer hold: {}", hold.reason);
+    }
     for reason in &d.attention {
         println!("attention:    {reason}");
     }

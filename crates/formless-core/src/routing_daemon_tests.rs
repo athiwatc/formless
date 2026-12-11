@@ -12,6 +12,7 @@ enum Mode {
     RouteSuccess,
     Neutral(u16),
     Pending,
+    InFlightSelection,
     Held,
 }
 struct Fixture {
@@ -46,6 +47,9 @@ impl Fixture {
                 if matches!(mode,Mode::Held) {
                     nested.notify_one();let Ok(permit)=release.acquire().await else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};permit.forget();
                 }
+                if matches!(mode,Mode::InFlightSelection)&&post_index==0 {
+                    nested.notify_one();let Ok(permit)=release.acquire().await else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};permit.forget();
+                }
                 if body["stream"]!=true {
                     assert_eq!(body["model"],"tool-model");nested.notify_one();
                     let Ok(permit)=release.acquire().await else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};permit.forget();
@@ -53,6 +57,8 @@ impl Fixture {
                 }
                 let event=if matches!(mode,Mode::FallbackToolCallRecovery)&&body["model"]=="served"&&post_index==1 {
                     json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fallback-call","type":"function","function":{"name":"recovery_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.006}})
+                }else if matches!(mode,Mode::InFlightSelection)&&turns.fetch_add(1,Ordering::SeqCst)==0 {
+                    json!({"model":"answer-model-B","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"selection-call","type":"function","function":{"name":"spender","arguments":"{\"fail\":true}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.1}})
                 }else if matches!(mode,Mode::Pending)&&turns.fetch_add(1,Ordering::SeqCst)==0 {
                     json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"private-pending-call","type":"function","function":{"name":"spender","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.1}})
                 }else{json!({"choices":[{"index":0,"delta":{"content":if matches!(mode,Mode::FallbackToolCallRecovery){"recovered"}else{"done"}},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":if matches!(mode,Mode::Fallback){0.006}else{0.1}}})};
@@ -191,6 +197,87 @@ fn assistant_turn_metadata_keeps_tool_calls_and_uses_attempt_provenance() {
     let mut unchanged = json!({});
     add_served_model_meta(&mut unchanged, "requested", None, "requested", false);
     assert!(unchanged.get("model").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn in_flight_selection_change_stale_guards_actual_loopback_attribution() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, Mode::InFlightSelection).await;
+    let (created, ok) = f
+        .daemon()
+        .call_tool_direct_outcome(
+            &f.sid,
+            "create_tool",
+            json!({
+                "name":"spender",
+                "description":"selection-epoch fixture",
+                "input_schema":{"type":"object"},
+                "output_schema":{},
+                "implementation_js":"async function run(input){if(input.fail){await sleep(500);throw new Error('synthetic failure');}return true;}",
+                "capabilities":[]
+            }),
+        )
+        .await;
+    assert!(ok && created.contains("created"), "{created}");
+
+    f.send().await;
+    tokio::time::timeout(Duration::from_secs(10), f.nested.notified())
+        .await
+        .expect("provider response did not enter the held state");
+    f.daemon()
+        .handle(Request::SetSessionModel {
+            id: f.sid.clone(),
+            model: Some("manual-C".into()),
+            reasoning_effort: None,
+        })
+        .await
+        .unwrap();
+    f.release.add_permits(1);
+    f.idle().await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.daemon()
+                .pending
+                .locked()
+                .values()
+                .any(|entry| entry.selection_changed.load(Ordering::SeqCst))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("in-flight selection change was not carried to the Tool invocation");
+
+    let messages = f
+        .daemon()
+        .with_reader(|st| st.list_messages(&f.sid))
+        .unwrap();
+    let tool_call = messages
+        .iter()
+        .find(|message| message.role == "assistant" && message.meta.is_some())
+        .expect("assistant tool-call metadata missing");
+    let metadata: Value = serde_json::from_str(tool_call.meta.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["model"]["name"], "answer-model-B");
+
+    let db = rusqlite::Connection::open(f.daemon().paths.db_file()).unwrap();
+    let (requested, reported): (String, String) = db
+        .query_row(
+            "SELECT model_requested,model_used FROM invocations WHERE session_id=?1 ORDER BY created_at DESC LIMIT 1",
+            [&f.sid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(requested, "requested");
+    assert_eq!(reported, "answer-model-B");
+    assert!(f
+        .daemon()
+        .with_reader(|st| st.model_blame_signal(&f.sid))
+        .unwrap()
+        .is_none());
+    f.shutdown().await;
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -876,7 +963,8 @@ async fn completed_pending_map_alone_retains_exact_role_task_after_real_late_htt
         session_id: f.sid.clone(),
         result: StdMutex::new(None),
         delivered: AtomicBool::new(false),
-        abandoned: AtomicBool::new(false),
+        abandoned: Arc::new(AtomicBool::new(false)),
+        selection_changed: Arc::new(AtomicBool::new(false)),
         stalled_noted: AtomicBool::new(false),
         activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
         notify: tokio::sync::Notify::new(),

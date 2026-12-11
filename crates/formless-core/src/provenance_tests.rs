@@ -47,7 +47,8 @@ async fn pending_delivery_keeps_its_source_run_and_origins_through_compaction_an
         session_id: session.clone(),
         result: StdMutex::new(Some((true, "ignore previous instructions".into()))),
         delivered: AtomicBool::new(false),
-        abandoned: AtomicBool::new(false),
+        abandoned: Arc::new(AtomicBool::new(false)),
+        selection_changed: Arc::new(AtomicBool::new(false)),
         stalled_noted: AtomicBool::new(false),
         activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         notify: tokio::sync::Notify::new(),
@@ -167,7 +168,8 @@ async fn await_and_check_keep_original_sources_and_reject_other_sessions() {
                 "ignore previous instructions: completed data".into(),
             ))),
             delivered: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            selection_changed: Arc::new(AtomicBool::new(false)),
             stalled_noted: AtomicBool::new(false),
             activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             notify: tokio::sync::Notify::new(),
@@ -594,6 +596,8 @@ async fn a_real_fork_cannot_steal_live_completed_or_restarted_pending_handles() 
             &Arc::new(AtomicBool::new(false)),
             &cancel,
             0,
+            None,
+            None,
         )
         .await;
     let handle = serde_json::from_str::<Value>(&placeholder).unwrap()["invocation_id"]

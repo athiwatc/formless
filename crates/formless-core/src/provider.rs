@@ -389,7 +389,7 @@ pub struct CompletionResult {
     pub usage: Option<Usage>,
     pub output_limited: bool,
     pub model_used: String,
-    pub accounting_model: String,
+    pub attempted_model: String,
     pub used_fallback: bool,
 }
 
@@ -953,14 +953,8 @@ impl ChatTerminal {
     }
 }
 
-fn response_served_model(value: &Value) -> Option<&str> {
-    value
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.trim().is_empty())
-}
-
 async fn completed_json(
+    cfg: &ProviderCfg,
     resp: reqwest::Response,
     mut permit: BreakerPermit,
     context: &'static str,
@@ -968,10 +962,18 @@ async fn completed_json(
     match resp.json::<Value>().await {
         Ok(value) => {
             permit.success();
-            if let (Some(model), Some(accounting)) =
-                (response_served_model(&value), permit.accounting.as_mut())
-            {
-                accounting.model = model.to_string();
+            let usage = Usage::parse(&value["usage"]);
+            if let (Some(model), Some(accounting)) = (
+                Provider::provider_reported_model(&value),
+                permit.accounting.as_mut(),
+            ) {
+                // Keep the dispatched tariff when a gateway reports an unpriced model.
+                if usage.as_ref().and_then(|u| u.cost).is_some()
+                    || cfg.price_for_physical(model).is_some()
+                    || cfg.price_for_physical(&accounting.model).is_none()
+                {
+                    accounting.model = model.to_string();
+                }
             }
             if value.get("error").is_none_or(Value::is_null) && value["status"] != "failed" {
                 if let Some(routing) = permit.accounting.as_ref().and_then(|a| a.routing.as_ref()) {
@@ -979,7 +981,7 @@ async fn completed_json(
                 }
             }
             permit.account_usage(
-                Usage::parse(&value["usage"]),
+                usage,
                 value.get("error").is_none_or(Value::is_null) && value["status"] != "failed",
                 true,
             )?;
@@ -1036,6 +1038,8 @@ pub struct ChatResult {
     pub dropped_reasoning_effort: bool,
     /// Model that actually served the request (failover routing).
     pub model_used: String,
+    /// Model name sent on the successful provider attempt.
+    pub attempted_model: String,
     pub used_fallback: bool,
     /// Output stopped at the token limit (`finish_reason: "length"`): the
     /// answer or the tool-call arguments are cut off.
@@ -2861,7 +2865,7 @@ impl Provider {
         max_output_tokens: Option<u64>,
     ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
         let dispatch = self.native_dispatch(messages, model);
-        let (v, served, used_fallback, unknown_cost) = if self.cfg.anthropic() {
+        let (v, attempted_model, used_fallback, unknown_cost) = if self.cfg.anthropic() {
             let mut body = crate::anthropic::body(model, messages, &[], false, effort, false);
             if let Some(limit) = max_output_tokens {
                 body["max_tokens"] = json!(limit);
@@ -2870,7 +2874,7 @@ impl Provider {
                 dispatch.post_provider(&mut body, None, true).await?;
             let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
             (
-                completed_json(resp, permit, "parse Messages response").await?,
+                completed_json(&dispatch.cfg, resp, permit, "parse Messages response").await?,
                 served,
                 used_fallback,
                 unknown,
@@ -2886,8 +2890,10 @@ impl Provider {
             }
             dispatch.post_chat_served(&mut body, effort).await?
         };
-        let accounting_model = response_served_model(&v).unwrap_or(&served).to_string();
         self.observe_probe_model(&v);
+        let served = Self::provider_reported_model(&v)
+            .unwrap_or(&attempted_model)
+            .to_string();
         let mut usage = Usage::parse(&v["usage"]);
         if let Some(usage) = &mut usage {
             usage.cost_unknown = unknown_cost && usage.cost.is_none();
@@ -2947,7 +2953,7 @@ impl Provider {
                 usage,
                 output_limited,
                 model_used: served,
-                accounting_model,
+                attempted_model,
                 used_fallback,
             },
             terminal,
@@ -2967,11 +2973,59 @@ impl Provider {
             self.post_provider(body, effort, true).await?;
         let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
         Ok((
-            completed_json(resp, permit, "parse chat completion").await?,
+            completed_json(&self.cfg, resp, permit, "parse chat completion").await?,
             served,
             used_fallback,
             unknown,
         ))
+    }
+
+    fn reported_model_name(value: &Value) -> Option<&str> {
+        value
+            .as_str()
+            .or_else(|| value.get("name").and_then(Value::as_str))
+            .or_else(|| value.get("id").and_then(Value::as_str))
+    }
+
+    fn provider_reported_model(response: &Value) -> Option<&str> {
+        [
+            response.pointer("/meta/model"),
+            response.pointer("/response/meta/model"),
+            response.pointer("/message/meta/model"),
+            response.pointer("/response/model"),
+            response.pointer("/message/model"),
+            response.get("model"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Self::reported_model_name)
+        .filter(|model| !model.trim().is_empty())
+    }
+
+    fn update_stream_reported_model(reported: &mut Option<String>, response: &Value) {
+        let has_usage = response.get("usage").is_some()
+            || response.pointer("/response/usage").is_some()
+            || response.pointer("/message/usage").is_some();
+        let has_output = response
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| !choices.is_empty())
+            || response
+                .pointer("/response/output")
+                .and_then(Value::as_array)
+                .is_some_and(|output| !output.is_empty())
+            || response
+                .pointer("/response/output_text")
+                .and_then(Value::as_str)
+                .is_some_and(|output| !output.is_empty())
+            || response.get("content").is_some()
+            || response.pointer("/message/content").is_some();
+        if reported.is_some() && has_usage && !has_output {
+            return;
+        }
+        if let Some(model) = Self::provider_reported_model(response) {
+            *reported = Some(model.to_string());
+        }
     }
 
     async fn post_provider(
@@ -3527,7 +3581,7 @@ impl Provider {
         let requested_model = body["model"].clone();
         let mut attempt = 0;
         let mut auth = AuthRecovery::default();
-        let (state, recovered, model_used, used_fallback) = 'request: loop {
+        let (state, recovered, model_used, attempted_model, used_fallback) = 'request: loop {
             body["model"] = requested_model.clone();
             // All stream assembly belongs to this attempt. Every retry path
             // drops it, including flags/finish reasons from a discarded stream.
@@ -3545,11 +3599,12 @@ impl Provider {
             let mut response_terminal = false;
             // Waiting for the response headers is cancellable too (a slow or
             // stuck endpoint must not outlive an interrupt).
-            let (resp, recovered, model_used, used_fallback, permit) = tokio::select! {
+            let (resp, recovered, attempted_model, used_fallback, permit) = tokio::select! {
                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
                 r = dispatch.post_provider_with_auth(&mut body, effort, true, &mut auth) => r?,
             };
-            let mut charged = AttemptUsage::new(self, &model_used, &permit);
+            let mut reported_model = None;
+            let mut charged = AttemptUsage::new(self, &attempted_model, &permit);
             let mut chat_terminal = ChatTerminal::new(
                 permit
                     .accounting
@@ -3592,7 +3647,7 @@ impl Provider {
                                 }
                                 tokio::select! {
                                     _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                    _ = self.retry_wait(attempt, &model_used, None, "stream dropped".into()) => {}
+                                    _ = self.retry_wait(attempt, &attempted_model, None, "stream dropped".into()) => {}
                                 }
                                 attempt += 1;
                                 continue 'request;
@@ -3622,6 +3677,7 @@ impl Provider {
                                     continue;
                                 }
                                 SseDataLine::Json(v) => {
+                                    Self::update_stream_reported_model(&mut reported_model, &v);
                                     self.observe_probe_model(&v);
                                     // Error/incomplete events can carry usage too. Observe
                                     // before branches that retry or return, not just success.
@@ -3677,7 +3733,7 @@ impl Provider {
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
                                                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                                _ = self.retry_wait(attempt, &model_used, None, "provider error".into()) => {}
+                                                _ = self.retry_wait(attempt, &attempted_model, None, "provider error".into()) => {}
                                             }
                                             attempt += 1;
                                             continue 'request;
@@ -3847,6 +3903,7 @@ impl Provider {
                 chat_terminal.complete()
             })?;
             permit.success();
+            let model_used = reported_model.unwrap_or_else(|| attempted_model.clone());
             break (
                 StreamAttempt {
                     content,
@@ -3861,6 +3918,7 @@ impl Provider {
                 },
                 recovered,
                 model_used,
+                attempted_model,
                 used_fallback,
             );
         };
@@ -3905,6 +3963,7 @@ impl Provider {
             thinking_blocks: Vec::new(),
             dropped_reasoning_effort: recovered.dropped_effort,
             model_used,
+            attempted_model,
             used_fallback,
             truncated,
             usage,
@@ -3941,10 +4000,11 @@ impl Provider {
         let mut shown = false;
         loop {
             body["model"] = requested_model.clone();
-            let (resp, recovered, model_used, used_fallback, permit) = tokio::select! {
+            let (resp, recovered, attempted_model, used_fallback, permit) = tokio::select! {
                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
                 r = dispatch.post_provider_with_auth(&mut body, None, true, &mut auth) => r?,
             };
+            let mut reported_model = None;
             for n in recovered.notes {
                 if !notes.contains(&n) {
                     notes.push(n);
@@ -3954,12 +4014,13 @@ impl Provider {
             let mut stream = resp.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
             let mut f = crate::anthropic::Folded::default();
-            let mut charged = AttemptUsage::new(self, &model_used, &permit);
+            let mut charged = AttemptUsage::new(self, &attempted_model, &permit);
             let mut failed: Option<String> = None;
             let fold = |f: &mut crate::anthropic::Folded,
                         raw: &[u8],
                         on_delta: &mut F,
-                        charged: &mut AttemptUsage<'_>| {
+                        charged: &mut AttemptUsage<'_>,
+                        reported_model: &mut Option<String>| {
                 let line = String::from_utf8_lossy(raw);
                 let Some(data) = line.trim().strip_prefix("data:") else {
                     return;
@@ -3967,6 +4028,7 @@ impl Provider {
                 let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
                     return;
                 };
+                Self::update_stream_reported_model(reported_model, &v);
                 self.observe_probe_model(&v);
                 match f.event(&v) {
                     crate::anthropic::Delta::Text(t) => on_delta(DeltaKind::Content, t),
@@ -3993,7 +4055,7 @@ impl Provider {
                             // A last event without its newline still counts.
                             if !buf.is_empty() {
                                 let rest = std::mem::take(&mut buf);
-                                fold(&mut f, &rest, &mut on_delta, &mut charged);
+                                fold(&mut f, &rest, &mut on_delta, &mut charged, &mut reported_model);
                             }
                             break 'read;
                         };
@@ -4008,7 +4070,7 @@ impl Provider {
                         buf.extend_from_slice(&chunk);
                         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                             let raw: Vec<u8> = buf.drain(..=pos).collect();
-                            fold(&mut f, &raw, &mut on_delta, &mut charged);
+                            fold(&mut f, &raw, &mut on_delta, &mut charged, &mut reported_model);
                             if f.error.is_some() {
                                 break 'read;
                             }
@@ -4056,7 +4118,7 @@ impl Provider {
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                        _ = self.retry_wait(attempt, &model_used, None, reason.to_string()) => {}
+                        _ = self.retry_wait(attempt, &attempted_model, None, reason.to_string()) => {}
                     }
                     attempt += 1;
                     continue;
@@ -4091,6 +4153,7 @@ impl Provider {
                 routing.returned();
             }
             charged.finish(true)?;
+            let model_used = reported_model.unwrap_or_else(|| attempted_model.clone());
             return Ok(ChatResult {
                 content: f.text,
                 reasoning: f.thinking,
@@ -4098,6 +4161,7 @@ impl Provider {
                 thinking_blocks: f.thinking_blocks,
                 dropped_reasoning_effort: false,
                 model_used,
+                attempted_model,
                 used_fallback,
                 truncated: f.truncated,
                 usage: Some(usage),
@@ -4210,7 +4274,7 @@ impl Provider {
             }
             break (resp, permit);
         };
-        let v = completed_json(resp, permit, "parse /compact").await?;
+        let v = completed_json(&self.cfg, resp, permit, "parse /compact").await?;
 
         for key in ["summary", "output", "content"] {
             if let Some(s) = v[key].as_str() {
@@ -5591,7 +5655,7 @@ async fn probe_tool_call(p: &Provider, model: &str, tool: &Value, forced: bool) 
             b["tool_choice"] = json!({"type": "any"});
         }
         let (resp, _, _, _, permit) = p.post_provider(&mut b, None, false).await?;
-        let v = completed_json(resp, permit, "parse probe response").await?;
+        let v = completed_json(&p.cfg, resp, permit, "parse probe response").await?;
         p.observe_probe_model(&v);
         return Ok(!crate::anthropic::response_parts(&v).1.is_empty());
     }
@@ -5619,7 +5683,7 @@ async fn probe_tool_call(p: &Provider, model: &str, tool: &Value, forced: bool) 
         b
     };
     let (resp, _, _, _, permit) = p.post_provider(&mut body, None, false).await?;
-    let v = completed_json(resp, permit, "parse probe response").await?;
+    let v = completed_json(&p.cfg, resp, permit, "parse probe response").await?;
     p.observe_probe_model(&v);
     if p.cfg.responses() {
         return Ok(!responses_tool_calls(&v).is_empty());
@@ -5824,6 +5888,10 @@ mod probe_tests;
 #[cfg(test)]
 #[path = "provider_breaker_tests.rs"]
 mod breaker_tests;
+
+#[cfg(test)]
+#[path = "provider_stream_identity_tests.rs"]
+mod stream_identity_tests;
 
 #[cfg(test)]
 mod tests {

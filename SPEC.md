@@ -3320,6 +3320,15 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
    prompt-proposal generator (§7.7) as possibly over-specific (hardcoded
    paths/hosts/names); shown in the Tools view.
 
+6. **Serving-model quality:** per-Tool slices by Provider, role, and actual
+   answer model (§8.3.1). Only completed success/failure Invocations of the
+   current Tool version count; user-cancelled, resource-tagged, abandoned,
+   and in-flight Invocations are excluded. Success and validation-failure
+   rates use eligible completed Invocations as their denominator; retry rate
+   uses successful Invocations. Missing attribution stays in a separate
+   unknown/legacy slice. `invocations.served_models` describes models used
+   inside a Tool and is not the caller's Serving Model Identity.
+
 All tunable thresholds in this section are **configurable** (§13); fixed
 safety bounds are stated explicitly.
 
@@ -3388,6 +3397,32 @@ safety bounds are stated explicitly.
   UTF-8 boundaries and adds a marker; failure and success examples are added
   alternately until the total budget is reached. For excluded records the
   generation prompt includes only the aggregate exclusion count, not examples.
+
+### 8.3.1 Serving-model attribution and blame guard
+
+- Each Tool Invocation records the Provider, role, requested model, actual
+  model reported by the answer-producing Provider response, and the bounded
+  Session model-change identity. Fallback model responses therefore remain
+  attributed to the actual returned model, not the configured candidate or
+  primary model. Missing historical attribution is never inferred from
+  routing metadata or models used inside a Tool.
+- The optimizer holds a Tool only when recent eligible failures are isolated
+  to a distinct model identity, the unchanged current Tool version was
+  healthy on its historical dominant identity, and the normal configured
+  sample and trigger thresholds are met. The evidence is limited to a
+  15-minute freshness window and the configured rolling sample window; a new
+  successful outcome can release the hold, and stale evidence expires.
+- A Session model change can create a cross-Tool Model-Change Signal when at
+  least three unchanged current Tool versions each have at least three
+  before/after samples, baseline success is at least 80%, recent success is
+  at most 50%, and the drop is at least 30 percentage points. The signal
+  expires 15 minutes after the change and suppresses candidate generation
+  for its affected Tool versions during that window. These holds remain
+  separate from environmental cooldowns and explicit capability-narrowing
+  requests.
+- TUI, Web, and `formless metrics` show per-model sample counts, rates,
+  unknown/legacy evidence, active holds, and correlated signals. JSON metrics
+  retain the same fields.
 
 ### 8.4 Sandboxed replay (the promotion gate)
 
@@ -5076,6 +5111,9 @@ run_tool = "network_policy"     # a registry Tool, or…
   {since}`). Model outcomes in a range come from the `model_events` log
   (migration v38), so ranges only cover history from that version on;
   "all time" still uses the running totals.
+  Serving-model slices use the same range and current Tool version; the
+  unknown/legacy slice remains explicit. Active Model-Change Signals and
+  optimizer holds are shown with the selected Tool's model slices.
 - **Token and cost chart.** `UsageByDay {since, by, utc_offset_minutes}` sums
   provider token use (prompt, completion, cached, cache write) per UTC day when
   the offset is omitted, or shifted by the supplied caller UTC offset in minutes

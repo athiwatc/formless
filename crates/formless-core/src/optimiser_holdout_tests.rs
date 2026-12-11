@@ -204,6 +204,141 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn model_blame_guard_skips_only_non_dominant_model_and_keeps_same_model_candidate_eligible() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let fixture = Fixture::new(&env, 2);
+    let mut cfg = fixture.daemon.config().unwrap();
+    cfg.metrics.success_window = 3;
+    cfg.metrics.trigger_min_invocations = 3;
+    cfg.metrics.trigger_success_below = 0.9;
+    cfg.save(&fixture.paths).unwrap();
+    let cfg = fixture.daemon.config().unwrap();
+    let (same_model_tool, same_model_version) = fixture
+        .daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "same_model_failure",
+                "same model failure fixture",
+                "{}",
+                "{}",
+                "function run(){throw new Error('baseline fails');}",
+                &Capabilities::default(),
+                64,
+                "agent",
+            )
+        })
+        .unwrap();
+    fixture
+        .daemon
+        .with_store(|st| {
+            for (tool_id, version, model, status) in [
+                (&fixture.tool.id, 1, "model-a", "success"),
+                (&fixture.tool.id, 1, "model-a", "success"),
+                (&fixture.tool.id, 1, "model-a", "success"),
+                (
+                    &same_model_tool.id,
+                    same_model_version,
+                    "model-a",
+                    "success",
+                ),
+                (
+                    &same_model_tool.id,
+                    same_model_version,
+                    "model-a",
+                    "success",
+                ),
+                (
+                    &same_model_tool.id,
+                    same_model_version,
+                    "model-a",
+                    "success",
+                ),
+                (&fixture.tool.id, 1, "model-b", "failure"),
+                (&fixture.tool.id, 1, "model-b", "failure"),
+                (&fixture.tool.id, 1, "model-b", "failure"),
+                (
+                    &same_model_tool.id,
+                    same_model_version,
+                    "model-a",
+                    "failure",
+                ),
+                (
+                    &same_model_tool.id,
+                    same_model_version,
+                    "model-a",
+                    "failure",
+                ),
+                (
+                    &same_model_tool.id,
+                    same_model_version,
+                    "model-a",
+                    "failure",
+                ),
+            ] {
+                let attribution = crate::storage::InvocationAttribution {
+                    provider: Some("mock".into()),
+                    role: Some("primary".into()),
+                    requested_model: Some(model.into()),
+                    used_model: Some(model.into()),
+                    model_change_id: Some(if model == "model-a" { 0 } else { 1 }),
+                };
+                st.record_invocation_with_attribution(
+                    tool_id,
+                    version,
+                    None,
+                    None,
+                    None,
+                    status,
+                    if status == "failure" {
+                        "validation"
+                    } else {
+                        ""
+                    },
+                    "{}",
+                    "",
+                    "",
+                    1,
+                    100,
+                    Some(&attribution),
+                )?;
+            }
+            st.enqueue_optimise(&fixture.tool.id)?;
+            st.enqueue_optimise(&same_model_tool.id)?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(fixture
+        .daemon
+        .with_store(|st| st.model_blame_hold_for_tool(&fixture.tool.id, 3, 3, 0.9))
+        .unwrap()
+        .is_some());
+    assert!(fixture
+        .daemon
+        .with_store(|st| st.model_blame_hold_for_tool(&same_model_tool.id, 3, 3, 0.9))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        fixture.daemon.next_idle_queued(&cfg),
+        Some(same_model_tool.id.clone())
+    );
+    let before = fixture.version();
+    fixture
+        .daemon
+        .clone()
+        .run_optimiser_now(Some(fixture.tool.id.clone()))
+        .await;
+    assert_eq!(fixture.version(), before);
+    assert!(fixture
+        .daemon
+        .with_store(|st| st.tool_detail(&fixture.tool.id))
+        .unwrap()
+        .unwrap()
+        .optimiser_attempts
+        .is_empty());
+}
+
+#[tokio::test]
 async fn manual_edit_supersedes_an_awaiting_candidate_without_overwriting_it() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env, 2);

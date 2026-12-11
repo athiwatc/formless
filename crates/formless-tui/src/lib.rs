@@ -401,6 +401,12 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetModelBlameSignal {
+        session_id: String,
+    },
+    ModelBlameAction {
+        revert: bool,
+    },
     GetSessionMetadataOnly,
     TopicCapability {
         epoch: u64,
@@ -2084,6 +2090,7 @@ struct App {
     vim_help: bool,
     /// Configured model, shown in the status bar.
     model_label: String,
+    model_blame_signal: Option<formless_protocol::ModelBlameSignalInfo>,
     tick: u64,
     activity: Option<Activity>,
     live_tools: Vec<LiveToolCall>,
@@ -2134,7 +2141,14 @@ struct App {
     reviewing: Option<String>,
     metrics_range: usize,
     metrics_tools: std::cell::RefCell<metrics_tools::State>,
-    range_tools: HashMap<String, (i64, Option<f64>)>,
+    range_tools: HashMap<
+        String,
+        (
+            i64,
+            Option<f64>,
+            Vec<formless_protocol::ToolModelQualityInfo>,
+        ),
+    >,
     /// Token use in the range: breakdown (`USAGE_BY`) and its rows.
     usage_by: usize,
     usage_rows: Vec<UsageRow>,
@@ -2542,6 +2556,7 @@ impl App {
             animations: animations_enabled(cfg.tui.animations),
             hyperlinks: links::enabled(&cfg.tui.hyperlinks),
             model_label: cfg.provider.model.clone(),
+            model_blame_signal: None,
             tick: 0,
             activity: None,
             live_tools: Vec::new(),
@@ -4677,7 +4692,12 @@ impl App {
                                 .filter_map(|r| {
                                     Some((
                                         r["tool_id"].as_str()?.to_string(),
-                                        (r["invocations"].as_i64()?, r["success_rate"].as_f64()),
+                                        (
+                                            r["invocations"].as_i64()?,
+                                            r["success_rate"].as_f64(),
+                                            serde_json::from_value(r["model_metrics"].clone())
+                                                .unwrap_or_default(),
+                                        ),
                                     ))
                                 })
                                 .collect();
@@ -5994,6 +6014,20 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
+                        Pending::GetModelBlameSignal { session_id } => {
+                            if self.current.as_deref() == Some(session_id.as_str()) {
+                                self.model_blame_signal =
+                                    serde_json::from_value(result).ok().flatten();
+                            }
+                        }
+                        Pending::ModelBlameAction { revert } => {
+                            self.model_blame_signal = None;
+                            self.notes.push(if revert {
+                                "reverted the Session to its previous model".into()
+                            } else {
+                                "dismissed the model-change signal".into()
+                            });
+                        }
                         kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
                             let preserve_chat_position =
                                 matches!(&kind, Pending::GetSessionMetadataOnly);
@@ -6706,7 +6740,15 @@ impl App {
             self.attachments = draft.attachments;
             self.target_flash = Some(Instant::now() + Duration::from_millis(700));
         }
+        let session_id = id.clone();
         self.current = Some(id);
+        self.model_blame_signal = None;
+        self.request(
+            Pending::GetModelBlameSignal {
+                session_id: session_id.clone(),
+            },
+            Request::GetModelBlameSignal { session_id },
+        );
         self.streaming.clear();
         self.thinking.clear();
         self.live_tools.clear();
@@ -7298,6 +7340,11 @@ impl App {
                     }
                 }
                 self.notes.push(format!("compacted: {summary_preview}"));
+            }
+            Event::ModelBlameSignalUpdated { session_id, signal } => {
+                if self.current.as_deref() == Some(session_id.as_str()) {
+                    self.model_blame_signal = signal;
+                }
             }
             Event::Note { text, .. } => self.notes.push(text),
             Event::McpServersChanged
@@ -10164,6 +10211,26 @@ impl App {
         }
     }
 
+    fn model_blame_action(&mut self, revert: bool) {
+        let (Some(session_id), Some(signal)) =
+            (self.current.clone(), self.model_blame_signal.as_ref())
+        else {
+            return;
+        };
+        let request = if revert {
+            Request::RevertModelBlameSignal {
+                session_id,
+                signal_id: signal.signal_id.clone(),
+            }
+        } else {
+            Request::DismissModelBlameSignal {
+                session_id,
+                signal_id: signal.signal_id.clone(),
+            }
+        };
+        self.request(Pending::ModelBlameAction { revert }, request);
+    }
+
     fn model_key(&mut self, key: KeyEvent) {
         let Some(o) = &mut self.model_overlay else {
             return;
@@ -11040,6 +11107,29 @@ impl App {
         // event types) would otherwise act on every key twice (#792).
         if key.kind == KeyEventKind::Release {
             return;
+        }
+        if self.view == View::Chat
+            && self.model_overlay.is_none()
+            && self.wizard.is_none()
+            && self.editor.is_none()
+            && self.pager.is_none()
+            && !self.hunk_review_is_visible()
+            && self.model_blame_signal.is_some()
+            && key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('r') => {
+                    self.model_blame_action(true);
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    self.model_blame_action(false);
+                    return;
+                }
+                _ => {}
+            }
         }
         if key
             .modifiers
@@ -19827,6 +19917,29 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
     }
 }
 
+fn model_blame_notice_lines(
+    signal: &formless_protocol::ModelBlameSignalInfo,
+) -> Vec<Line<'static>> {
+    let tools = signal
+        .affected_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        Line::from(format!(
+            "Model switch {} → {}",
+            signal.previous.model, signal.current.model
+        )),
+        Line::from("Ctrl+Alt+R revert · Ctrl+Alt+D dismiss"),
+        Line::from(format!(
+            "Linked to failures in {} Tools: {}",
+            signal.affected_tools.len(),
+            tools
+        )),
+    ]
+}
+
 fn search_jump_line(
     message_id: &str,
     call_id: Option<&str>,
@@ -20590,6 +20703,23 @@ fn draw_chat_fast(
 }
 
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
+    let mut area = area;
+    if let Some(signal) = app
+        .model_blame_signal
+        .as_ref()
+        .filter(|signal| app.current.as_deref() == Some(signal.session_id.as_str()))
+    {
+        let banner = Paragraph::new(model_blame_notice_lines(signal))
+            .style(fg(app.color, Color::Yellow))
+            .wrap(Wrap { trim: true });
+        let height = banner
+            .line_count(area.width.max(1))
+            .min(usize::from(area.height.saturating_sub(4).max(1)))
+            .max(1) as u16;
+        f.render_widget(banner, Rect { height, ..area });
+        area.y = area.y.saturating_add(height);
+        area.height = area.height.saturating_sub(height);
+    }
     app.chat_area = Some(area.inner(Margin {
         vertical: 1,
         horizontal: 1,
@@ -21581,7 +21711,109 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         .tool_detail
         .as_ref()
         .filter(|detail| selected.is_some_and(|index| tools[index].id == detail.tool.id));
-    let detail_h = if tools.is_empty() { 0 } else { 5 };
+    let model_metrics = detail.map(|detail| {
+        if app.metrics_range.is_multiple_of(METRIC_RANGES.len()) {
+            detail.model_metrics.as_slice()
+        } else {
+            app.range_tools
+                .get(&detail.tool.id)
+                .map(|(_, _, metrics)| metrics.as_slice())
+                .unwrap_or(&[])
+        }
+    });
+    let range = METRIC_RANGES[app.metrics_range % METRIC_RANGES.len()].0;
+    let model_metrics = model_metrics.unwrap_or(&[]);
+    let pct = |r: Option<f64>| {
+        r.map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "-".into())
+    };
+    let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "-".into());
+    let detail_lines = detail.map(|detail| {
+        let m = &detail.metrics;
+        let mut lines = vec![
+            Line::from(vec![
+                ui::status_span(app.color, SemanticTone::Good, format!("ok {}", m.success)),
+                Span::raw("  "),
+                ui::status_span(
+                    app.color,
+                    SemanticTone::Bad,
+                    format!("failed {}", m.failure),
+                ),
+                Span::styled(
+                    format!(
+                        "  denied {}  cancelled {}  invalid {}  of {}",
+                        m.denied, m.cancelled, m.validation_failures, m.total
+                    ),
+                    ui::dim(app.color),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("rate ", ui::dim(app.color)),
+                Span::styled(
+                    m.success_rate.map_or_else(
+                        || "-".into(),
+                        |rate| ui::status_text(app.color, ui::rate_tone(rate), pct(Some(rate))),
+                    ),
+                    ui::rate_style(app.color, m.success_rate),
+                ),
+                Span::styled(
+                    format!(
+                        "  retry {}  p50 {}  p95 {}  sessions {}  per success {}",
+                        pct(m.retry_rate),
+                        ms(m.p50_ms),
+                        ms(m.p95_ms),
+                        m.sessions,
+                        cost_per_success(m)
+                    ),
+                    ui::dim(app.color),
+                ),
+            ]),
+        ];
+        if !model_metrics.is_empty() {
+            lines.push(Line::styled(
+                format!("Serving-model slices · {range}"),
+                ui::dim(app.color),
+            ));
+        }
+        for slice in model_metrics.iter().take(4) {
+            let identity = slice.model_used.as_deref().unwrap_or("unknown / legacy");
+            lines.push(Line::from(format!(
+                "{} / {} / {} · n={} · success {} · validation {} · retries {}",
+                slice.provider.as_deref().unwrap_or("unknown provider"),
+                slice.role.as_deref().unwrap_or("unknown role"),
+                identity,
+                slice.sample_count,
+                pct(slice.success_rate),
+                pct(slice.validation_failure_rate),
+                pct(slice.retry_rate),
+            )));
+        }
+        if model_metrics.len() > 4 {
+            lines.push(Line::from(format!(
+                "{} additional serving-model slices omitted",
+                model_metrics.len() - 4
+            )));
+        }
+        if let Some(hold) = &detail.model_blame_hold {
+            lines.push(Line::from(format!("optimizer held: {}", hold.reason)));
+        }
+        if let Some(signal) = app.model_blame_signal.as_ref().filter(|signal| {
+            selected.is_some_and(|index| {
+                signal
+                    .affected_tools
+                    .iter()
+                    .any(|tool| tool.id == tools[index].id)
+            })
+        }) {
+            lines.push(Line::from(format!(
+                "correlated model change {} → {} affected {} Tools",
+                signal.previous.model,
+                signal.current.model,
+                signal.affected_tools.len()
+            )));
+        }
+        lines
+    });
     let builtins_h = if app.builtin_stats.is_empty() {
         0
     } else {
@@ -21594,6 +21826,20 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         height: area.height.saturating_sub(hint_h),
         ..area
     };
+    let max_detail_h = content.height.saturating_sub(5 + usage_h + builtins_h);
+    let detail_h = detail_lines
+        .as_ref()
+        .map_or_else(
+            || if tools.is_empty() { 0 } else { 5 },
+            |lines| {
+                Paragraph::new(lines.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(content.width.saturating_sub(2).max(1))
+                    .saturating_add(2)
+                    .min(usize::from(u16::MAX)) as u16
+            },
+        )
+        .min(max_detail_h);
     let routing_h = model_preview_height(
         content.height,
         5 + detail_h + usage_h + builtins_h,
@@ -21692,7 +21938,6 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
             Row::new(row_cells)
         })
         .collect();
-    let range = METRIC_RANGES[app.metrics_range % METRIC_RANGES.len()].0;
     let forecast = format!(
         "forecast vs actual (f, {} records)",
         app.forecast.metrics.len()
@@ -21758,62 +22003,19 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
             );
         }
     }
-    if let Some(d) = detail {
-        let m = &d.metrics;
-        let pct = |r: Option<f64>| {
-            r.map(|r| format!("{:.1}%", r * 100.0))
-                .unwrap_or_else(|| "-".into())
-        };
-        let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "-".into());
-        let lines = vec![
-            Line::from(vec![
-                ui::status_span(app.color, SemanticTone::Good, format!("ok {}", m.success)),
-                Span::raw("  "),
-                ui::status_span(
-                    app.color,
-                    SemanticTone::Bad,
-                    format!("failed {}", m.failure),
-                ),
-                Span::styled(
-                    format!(
-                        "  denied {}  cancelled {}  invalid {}  of {}",
-                        m.denied, m.cancelled, m.validation_failures, m.total
-                    ),
-                    ui::dim(app.color),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("rate ", ui::dim(app.color)),
-                Span::styled(
-                    m.success_rate.map_or_else(
-                        || "-".into(),
-                        |rate| ui::status_text(app.color, ui::rate_tone(rate), pct(Some(rate))),
-                    ),
-                    ui::rate_style(app.color, m.success_rate),
-                ),
-                Span::styled(
-                    format!(
-                        "  retry {}  p50 {}  p95 {}  sessions {}  per success {}",
-                        pct(m.retry_rate),
-                        ms(m.p50_ms),
-                        ms(m.p95_ms),
-                        m.sessions,
-                        cost_per_success(m)
-                    ),
-                    ui::dim(app.color),
-                ),
-            ]),
-        ];
+    if let (Some(d), Some(lines)) = (detail, detail_lines) {
         f.render_widget(
-            Paragraph::new(lines).block(ui::panel(
-                if d.tool.title.is_empty() {
-                    format!(" {} · all time ", d.tool.name)
-                } else {
-                    format!(" {} · {} · all time ", d.tool.title, d.tool.name)
-                },
-                app.color,
-                Color::Yellow,
-            )),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(ui::panel(
+                    if d.tool.title.is_empty() {
+                        format!(" {} · all-time totals ", d.tool.name)
+                    } else {
+                        format!(" {} · {} · all-time totals ", d.tool.title, d.tool.name)
+                    },
+                    app.color,
+                    Color::Yellow,
+                )),
             parts[1],
         );
     } else if let Some(index) = selected {
@@ -22104,6 +22306,34 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                 lines.push(Line::from(vec![
                     label("model use"),
                     Span::styled(model_use_text(m), fg(app.color, Color::Magenta)),
+                ]));
+            }
+            for slice in &d.model_metrics {
+                let identity = slice.model_used.as_deref().map_or_else(
+                    || "unknown / legacy".to_string(),
+                    |model| {
+                        format!(
+                            "{} / {} / {model}",
+                            slice.provider.as_deref().unwrap_or("unknown provider"),
+                            slice.role.as_deref().unwrap_or("unknown role")
+                        )
+                    },
+                );
+                lines.push(Line::from(vec![
+                    label("quality"),
+                    Span::raw(format!(
+                        "{identity} · n={} · success {} · validation {} · retries {}",
+                        slice.sample_count,
+                        ui::rate_display(app.color, slice.success_rate),
+                        ui::rate_display(app.color, slice.validation_failure_rate),
+                        ui::rate_display(app.color, slice.retry_rate)
+                    )),
+                ]));
+            }
+            if let Some(hold) = &d.model_blame_hold {
+                lines.push(Line::from(vec![
+                    label("hold"),
+                    Span::styled(hold.reason.clone(), fg(app.color, Color::Yellow)),
                 ]));
             }
             if !d.attention.is_empty() {
@@ -24619,6 +24849,7 @@ mod tests {
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
             current: Some("s1".into()),
+            model_blame_signal: None,
             messages: Vec::new(),
             canvas_version: None,
             streaming: String::new(),
@@ -27235,6 +27466,72 @@ mod tests {
         app.scroll_chat_up(5);
         app.follow_chat_bottom();
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn model_blame_chat_banner_wraps_tools_and_shortcuts_at_standard_terminal_size() {
+        let mut app = test_app();
+        app.model_blame_signal = Some(formless_protocol::ModelBlameSignalInfo {
+            signal_id: "signal".into(),
+            session_id: "s1".into(),
+            change_id: 1,
+            changed_at_ms: 1,
+            previous: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "stable-a <QA> & Co".into(),
+            },
+            previous_selection_model: Some("stable-a".into()),
+            current: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "fallback-b <QA> & Co".into(),
+            },
+            affected_tools: ["invoice_check", "ledger_check", "receipt_check"]
+                .into_iter()
+                .map(|name| formless_protocol::ModelBlameAffectedTool {
+                    id: name.into(),
+                    name: name.into(),
+                    version: 1,
+                    baseline_samples: 3,
+                    recent_samples: 3,
+                    baseline_success_rate: 1.0,
+                    recent_success_rate: 0.0,
+                })
+                .collect(),
+        });
+
+        let screen = render(&mut app, 102, 40);
+        for expected in [
+            "stable-a <QA> & Co",
+            "fallback-b <QA> & Co",
+            "invoice_check",
+            "ledger_check",
+            "receipt_check",
+            "Ctrl+Alt+R revert",
+            "Ctrl+Alt+D dismiss",
+            "Ask Formless to do something",
+        ] {
+            assert!(screen.contains(expected), "missing {expected}:\n{screen}");
+        }
+        let banner_line = screen
+            .lines()
+            .position(|line| line.contains("Model switch"));
+        let controls_line = screen
+            .lines()
+            .position(|line| line.contains("Ctrl+Alt+R revert"));
+        let composer_line = screen
+            .lines()
+            .position(|line| line.contains("Ask Formless to do something"));
+        assert!(
+            banner_line
+                .zip(controls_line)
+                .zip(composer_line)
+                .is_some_and(
+                    |((banner, controls), composer)| banner < controls && controls < composer
+                ),
+            "banner controls and composer order changed:\n{screen}"
+        );
     }
 
     #[test]
@@ -36874,6 +37171,8 @@ mod tests {
                 code: String::new(),
             }],
             metrics: Default::default(),
+            model_metrics: Vec::new(),
+            model_blame_hold: None,
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
@@ -37185,11 +37484,62 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         assert!(app.metrics_since().is_some());
         // In the range the Tool made 4 calls, half of them good.
-        app.range_tools.insert("t".into(), (4, Some(0.5)));
+        app.range_tools
+            .insert("t".into(), (4, Some(0.5), Vec::new()));
         let screen = render(&mut app, 160, 30);
         assert!(screen.contains("24h (r)"), "{screen}");
         assert!(screen.contains("4 invocations"), "{screen}");
         assert!(screen.contains("50%"), "{screen}");
+    }
+
+    #[test]
+    fn metrics_view_displays_model_slices_for_the_selected_range() {
+        let mut app = test_app();
+        app.view = View::Metrics;
+        app.tools = vec![ToolInfo {
+            id: "t".into(),
+            name: "fetch_page".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: String::new(),
+            retired: false,
+            current_version: 1,
+            capabilities: vec![],
+            memory_mb: 64,
+            invocations: 500,
+            success_rate: Some(0.99),
+            needs_attention: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+            recent: String::new(),
+            author: "agent".into(),
+        }];
+        let mut detail = description_fixture_detail();
+        detail.tool.id = "t".into();
+        detail.model_metrics = vec![formless_protocol::ToolModelQualityInfo {
+            model_used: Some("all-time-model".into()),
+            ..Default::default()
+        }];
+        app.tool_detail = Some(detail);
+        app.metrics_range = 1;
+        app.range_tools.insert(
+            "t".into(),
+            (
+                4,
+                Some(0.5),
+                vec![formless_protocol::ToolModelQualityInfo {
+                    model_used: Some("ranged-model".into()),
+                    ..Default::default()
+                }],
+            ),
+        );
+
+        let screen = render(&mut app, 160, 30);
+        assert!(screen.contains("ranged-model"), "{screen}");
+        assert!(!screen.contains("all-time-model"), "{screen}");
     }
 
     #[test]
@@ -37435,6 +37785,8 @@ mod tests {
             tool,
             versions: vec![],
             metrics: Default::default(),
+            model_metrics: Vec::new(),
+            model_blame_hold: None,
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
@@ -38960,6 +39312,8 @@ mod tests {
             },
             versions: vec![],
             metrics: Default::default(),
+            model_metrics: Vec::new(),
+            model_blame_hold: None,
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
@@ -39880,7 +40234,7 @@ mod tests {
             .try_iter()
             .map(|line| serde_json::from_str(&line).unwrap())
             .collect();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         for request in requests {
             match request.request {
                 Request::Subscribe {
@@ -39892,6 +40246,7 @@ mod tests {
                     session_id: Some(id),
                     ..
                 } => assert_eq!(id, "source"),
+                Request::GetModelBlameSignal { session_id } => assert_eq!(session_id, "source"),
                 Request::PendingApprovals => {}
                 other => panic!("switching must not commit, send or generate: {other:?}"),
             }
