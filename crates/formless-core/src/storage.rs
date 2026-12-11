@@ -4110,6 +4110,75 @@ impl Store {
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
+    /// The opaque group ID contains the original ordered Run keys. It remains
+    /// usable after any subset of forks is removed without an orphaned index.
+    pub(crate) fn comparison_group(&self, id: &str) -> Result<Option<Value>> {
+        let Some(keys) = id.strip_prefix("cmp1:") else {
+            return Ok(None);
+        };
+        if keys.len() > 4 * 36 + 3 {
+            return Ok(None);
+        }
+        let runs: Vec<_> = keys.split('.').collect();
+        if !(2..=4).contains(&runs.len())
+            || runs
+                .iter()
+                .any(|key| key.len() != 36 || uuid::Uuid::parse_str(key).is_err())
+        {
+            return Ok(None);
+        }
+        self.read_transaction(|st| {
+            // Reserve room for the JSON envelope and tolerate worst-case string
+            // escaping before loading a group's answer bodies into memory.
+            let mut remaining = (formless_protocol::MAX_FRAME_BYTES - 4096) / 6;
+            let mut receipts = Vec::with_capacity(runs.len());
+            for run in &runs {
+                let raw: Option<i64> = st.ps(
+                    "SELECT COALESCE(length(CAST(m.meta AS BLOB)),0)+COALESCE(length(CAST(a.content AS BLOB)),0)
+                     FROM runs r JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+                     JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+                     LEFT JOIN messages a ON a.id=json_extract(m.meta,'$.comparison.answer_message_id')
+                        AND a.session_id=r.session_id AND a.role='assistant'
+                     WHERE r.id=?1 AND json_valid(m.meta) AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?.query_row(params![run,id], |row|row.get(0)).optional()?;
+                let Some(raw) = raw else {
+                    receipts.push(None);
+                    continue;
+                };
+                remaining = remaining.checked_sub(usize::try_from(raw)?)
+                    .context("comparison exceeds the group reply size limit; use sessions comparison-result for individual Runs")?;
+                receipts.push(st.comparison_fork(run)?);
+            }
+            let Some(survivor) = receipts.iter().flatten().next() else {
+                return Ok(None);
+            };
+            let origin = survivor["origin"].clone();
+            let mut members = survivor["forks"]
+                .as_array()
+                .context("missing comparison members")?
+                .clone();
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .map(|f| f["run_id"].as_str())
+                    .eq(runs.iter().map(|r| Some(*r))),
+                "inconsistent comparison membership"
+            );
+            for (member, receipt) in members.iter_mut().zip(receipts) {
+                if let Some(mut receipt) = receipt {
+                    member["run_status"] = receipt["run_status"].take();
+                    member["result"] = receipt["result"].take();
+                } else {
+                    member["run_status"] = json!("unavailable");
+                    member["result"] = Value::Null;
+                }
+            }
+            Ok(Some(
+                json!({"comparison_id":id,"origin":origin,"forks":members}),
+            ))
+        })
+    }
+
     /// A fork owns its receipt through the exact prompt its Run started from.
     /// Copies of the prompt in subsequent forks cannot become the Run's receipt.
     pub(crate) fn comparison_fork(&self, run_id: &str) -> Result<Option<Value>> {

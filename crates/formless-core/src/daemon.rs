@@ -6580,6 +6580,10 @@ impl Daemon {
                 models,
                 prompt,
             } => self.compare_models(&session_id, models, prompt).await,
+            Request::GetComparison { comparison_id } => self.with_reader(|st| {
+                st.comparison_group(&comparison_id)?
+                    .context(RequestFailure::not_found("comparison not found"))
+            }),
             Request::GetComparisonFork { run_id } => self.with_reader(|st| {
                 st.comparison_fork(&run_id)?
                     .context(RequestFailure::not_found("comparison fork not found"))
@@ -9928,7 +9932,6 @@ impl Daemon {
             .into());
         }
         let cfg = self.config()?;
-        let comparison_id = uuid::Uuid::new_v4().to_string();
         let refusal = |f: &RunForecast| {
             anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
         };
@@ -10034,7 +10037,7 @@ impl Daemon {
             )
             .into());
         }
-        let prepared = self.with_store(|st| {
+        let (comparison_id, prepared) = self.with_store(|st| {
             let (session, up_to, text) = context(st)?;
             st.transaction(|st| {
                 let mut prepared = Vec::new();
@@ -10067,6 +10070,11 @@ impl Daemon {
                     st.record_forecast(&run, &forecast)?;
                     prepared.push((fork, message, run, admission, model.clone()));
                 }
+                let runs = prepared
+                    .iter()
+                    .map(|(_, _, run, _, _)| run.as_str())
+                    .collect::<Vec<_>>();
+                let comparison_id = format!("cmp1:{}", runs.join("."));
                 let members: Vec<_> = prepared.iter().map(|(fork, _, run, _, model)| {
                     json!({"session_id":fork.id,"run_id":run,"model":model})
                 }).collect();
@@ -10075,7 +10083,7 @@ impl Daemon {
                         "run_id":run,"forks":members,"result":null});
                     st.record_comparison_prompt(message, &receipt)?;
                 }
-                Ok(prepared)
+                Ok((comparison_id, prepared))
             })
         })?;
         let forks = prepared

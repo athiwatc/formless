@@ -1999,6 +1999,9 @@ pasting paths.
   The TUI opens a pager with the figures and
   the answers in columns (stacked when narrow); the web a dialog with one
   column per model and "Continue in this Session".
+  `formless sessions comparison COMPARISON_ID` retrieves the group in model
+  order. Forks whose receipts were removed appear as unavailable while at least
+  one member survives. The group ID in the admission response is opaque.
   Each accepted fork's comparison prompt records the origin and sibling Run IDs.
   `formless sessions comparison-result RUN_ID` reads its current Run status and
   the result saved at completion. A surviving fork remains readable after

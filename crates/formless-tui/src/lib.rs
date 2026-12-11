@@ -5891,6 +5891,11 @@ impl App {
                                 "comparing {} in forked Sessions; the answers show here when both finish",
                                 models.join(" vs ")
                             ));
+                            if let Some(id) = result["comparison_id"].as_str() {
+                                self.notes.push(format!(
+                                    "Read these results with `formless sessions comparison {id}`"
+                                ));
+                            }
                             self.request(Pending::ListSessions, Request::ListSessions);
                         }
                         Pending::RunFiles => {
