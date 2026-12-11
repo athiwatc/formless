@@ -3568,6 +3568,8 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     use formless_protocol::{Event, Request, ServerMessage};
     _env.set("FORMLESS_API_KEY", "test-key");
     let paths = temp_paths("m4cmp");
+    let slow_model = Arc::new(tokio::sync::Notify::new());
+    let release_beta = slow_model.clone();
     let app = Router::new()
         .route(
             "/models",
@@ -3575,15 +3577,30 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         )
         .route(
             "/chat/completions",
-            post(|Json(body): Json<Value>| async move {
-                let m = body["model"].as_str().unwrap_or_default().to_string();
-                sse_text(&format!("answer from {m}"))
+            post(move |Json(body): Json<Value>| {
+                let release = release_beta.clone();
+                async move {
+                    let m = body["model"].as_str().unwrap_or_default();
+                    if m == "beta"
+                        && body["messages"].as_array().is_some_and(|messages| {
+                            messages
+                                .iter()
+                                .any(|message| message["content"] == "which is best?")
+                        })
+                    {
+                        release.notified().await;
+                    }
+                    sse_text(&format!("answer from {m}"))
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    let mut config = formless_core::Config::load_file_only(&paths).unwrap();
+    config.limits.run_usd = Some(2.0);
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c
@@ -3602,6 +3619,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         })
         .await;
     assert!(bad.is_err(), "needs two models");
+    let store = formless_core::Store::open(&paths.db_file()).unwrap();
+    let before = store.list_sessions().unwrap();
+    let unknown = c
+        .rpc_result(Request::CompareModels {
+            session_id: id.clone(),
+            models: vec!["alpha".into(), "unlisted".into()],
+            prompt: Some("compare".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.contains("unlisted") && unknown.contains("alpha") && unknown.contains("beta"),
+        "{unknown}"
+    );
+    assert_eq!(store.list_sessions().unwrap(), before);
     let compare = |prompt| Request::CompareModels {
         session_id: id.clone(),
         models: vec!["alpha".into(), "beta".into()],
@@ -3610,7 +3642,40 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     let missing = c.rpc_result(compare(None)).await.unwrap_err();
     assert!(missing.contains("nothing to compare"), "{missing}");
 
-    let store = formless_core::Store::open(&paths.db_file()).unwrap();
+    // Reject the last fork late in admission, after its sibling already has a
+    // Run and receipt. Neither the tentative rows nor the controls may escape.
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_second_comparison BEFORE UPDATE OF meta ON messages
+         WHEN json_valid(NEW.meta) AND json_extract(NEW.meta,'$.comparison.run_id') =
+              json_extract(NEW.meta,'$.comparison.forks[1].run_id')
+         BEGIN SELECT RAISE(ABORT,'test comparison start refused'); END;",
+    )
+    .unwrap();
+    let refused = c
+        .rpc_result(compare(Some("reject this batch".into())))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("test comparison start refused"),
+        "{refused}"
+    );
+    assert_eq!(store.list_sessions().unwrap(), before);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail_second_comparison")
+        .unwrap();
+    drop(db);
+
+    c.rpc(Request::SetStepLimit {
+        session_id: id.clone(),
+        max_steps: Some(7),
+    })
+    .await;
+    let mut saved_reports = Vec::new();
     for prompt in [Some("which is best?".to_owned()), None] {
         let expected = if let Some(text) = &prompt {
             text.clone()
@@ -3624,6 +3689,8 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         };
         let original = serde_json::to_value(store.list_messages(&id).unwrap()).unwrap();
         c.send(compare(prompt)).await;
+        let mut saw_limits = false;
+        let mut followed_up = false;
         let results = loop {
             let line =
                 tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
@@ -3631,6 +3698,65 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                     .expect("timed out")
                     .unwrap()
                     .unwrap();
+            if let Ok(ServerMessage::Event(Event::Note {
+                session_id: Some(ref origin),
+                ref text,
+            })) = serde_json::from_str::<ServerMessage>(&line)
+            {
+                if origin == &id && text.starts_with("Starting comparison") {
+                    assert!(
+                        text.contains("2 Runs")
+                            && text.contains("$4 across")
+                            && text.contains("7 steps per Run"),
+                        "{text}"
+                    );
+                    saw_limits = true;
+                }
+            }
+            if expected == "which is best?" && !followed_up {
+                if let Ok(ServerMessage::Event(Event::RunFinished { session_id, .. })) =
+                    serde_json::from_str::<ServerMessage>(&line)
+                {
+                    // The first fork can be used again before its sibling finishes.
+                    // Its later answer and Run metrics belong to the follow-up only.
+                    let prompt = store
+                        .list_messages(&session_id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|m| m.role == "user" && m.content == expected)
+                        .unwrap();
+                    let meta: Value =
+                        serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+                    let interrupted_paths = temp_paths("m4cmp-crash");
+                    store.backup_into(&interrupted_paths.db_file()).unwrap();
+                    let restarted =
+                        Arc::new(formless_core::daemon::Daemon::new(interrupted_paths).unwrap());
+                    let interrupted = restarted
+                        .handle(Request::GetComparison {
+                            comparison_id: meta["comparison"]["comparison_id"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(interrupted["forks"][1]["model"], "beta");
+                    assert_eq!(interrupted["forks"][1]["run_status"], "interrupted");
+                    assert_eq!(interrupted["forks"][1]["result"]["status"], "interrupted");
+                    assert_eq!(interrupted["forks"][1]["result"]["answer"], "");
+                    assert_eq!(
+                        interrupted["forks"][0]["result"]["answer"],
+                        "answer from alpha"
+                    );
+                    let later = store.create_run(&session_id).unwrap();
+                    store
+                        .append_message(&session_id, "assistant", "unrelated later answer")
+                        .unwrap();
+                    store.set_run_status(&later, "interrupted").unwrap();
+                    followed_up = true;
+                    slow_model.notify_one();
+                }
+            }
             if let Ok(ServerMessage::Event(Event::ComparisonReady {
                 session_id,
                 results,
@@ -3641,13 +3767,63 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                 break results;
             }
         };
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        for table in ["routing_tasks", "routing_calls"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "comparison Runs should not train the router");
+        }
+        assert!(saw_limits);
+        assert_eq!(followed_up, expected == "which is best?");
         assert_eq!(results.len(), 2);
         for model in ["alpha", "beta"] {
             let result = results.iter().find(|r| r.model == model).unwrap();
             assert_eq!(result.answer, format!("answer from {model}"));
+            assert_eq!(result.status, "completed");
             assert_ne!(result.session_id, id, "each in its own fork");
+            let fork = store.get_session(&result.session_id).unwrap().unwrap();
+            assert_eq!(fork.forked_from.as_ref(), Some(&id));
+            assert!(fork.tags.iter().any(|tag| tag.starts_with("comparison:")));
+            let retagged = store
+                .set_session_tags(&fork.id, &["review".into()])
+                .unwrap()
+                .unwrap();
+            assert!(retagged
+                .tags
+                .iter()
+                .any(|tag| tag.starts_with("comparison:")));
+            let search = |query| {
+                store
+                    .search_sessions(query, 50)
+                    .unwrap()
+                    .into_iter()
+                    .any(|hit| hit.session_id == fork.id)
+            };
+            assert!(!search("answer from"));
+            assert!(search("in:comparisons answer from"));
             let messages = store.list_messages(&result.session_id).unwrap();
             let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
+            let prompt = users.last().unwrap();
+            let metadata: Value = serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+            let receipt = c
+                .rpc_result(Request::GetComparisonFork {
+                    run_id: metadata["comparison"]["run_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(receipt["origin"], id);
+            let marker = format!("comparison:{}", receipt["comparison_id"].as_str().unwrap());
+            assert!(fork.tags.contains(&marker));
+            assert!(retagged.tags.contains(&marker));
+            assert_eq!(receipt["forks"].as_array().unwrap().len(), 2);
+            assert_eq!(receipt["result"], serde_json::to_value(result).unwrap());
+            saved_reports.push(receipt);
             assert_eq!(users.last().unwrap().content, expected);
             assert!(!messages.iter().any(|m| m.content == "after latest user"));
         }
@@ -3831,6 +4007,59 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             )
         }));
     }
+    // Reopen the durable snapshot in a new daemon after deleting the origin.
+    // The new process has neither the comparison map nor its broadcast history.
+    assert!(store.delete_session(&id).unwrap());
+    let restored = temp_paths("m4cmp-restart");
+    store.backup_into(&restored.db_file()).unwrap();
+    let reopened = Arc::new(formless_core::daemon::Daemon::new(restored).unwrap());
+    for reports in saved_reports.chunks_exact(2) {
+        let comparison_id = reports[0]["comparison_id"].as_str().unwrap().to_owned();
+        let group = reopened
+            .handle(Request::GetComparison {
+                comparison_id: comparison_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(group["origin"], id);
+        for (member, report) in group["forks"].as_array().unwrap().iter().zip(reports) {
+            assert_eq!(member["run_id"], report["run_id"]);
+            assert_eq!(member["result"], report["result"]);
+        }
+    }
+    for receipt in &saved_reports {
+        let run_id = receipt["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reopened
+                .handle(Request::GetComparisonFork { run_id })
+                .await
+                .unwrap(),
+            *receipt
+        );
+    }
+    let first = &saved_reports[0];
+    let first_run = first["forks"][0]["run_id"].as_str().unwrap();
+    let second_run = first["forks"][1]["run_id"].as_str().unwrap();
+    // Reordered or cross-group keys cannot join unrelated comparison members.
+    let other_run = saved_reports[2]["run_id"].as_str().unwrap();
+    for key in [
+        format!("cmp1:{second_run}.{first_run}"),
+        format!("cmp1:{first_run}.{other_run}"),
+    ] {
+        assert!(reopened
+            .handle(Request::GetComparison { comparison_id: key })
+            .await
+            .is_err());
+    }
+    let deleted = first["forks"][0]["session_id"].as_str().unwrap();
+    assert!(store.delete_session(deleted).unwrap());
+    let group = c
+        .rpc(Request::GetComparison {
+            comparison_id: first["comparison_id"].as_str().unwrap().into(),
+        })
+        .await;
+    assert_eq!(group["forks"][0]["run_status"], "unavailable");
+    assert_eq!(group["forks"][1]["run_status"], "completed");
     server.abort();
 }
 
@@ -3851,7 +4080,9 @@ async fn a_panicking_run_frees_its_session() {
     let app = Router::new()
         .route(
             "/models",
-            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+            get(|| async {
+                Json(json!({"data": [{"id": "mock-1"}, {"id":"alpha"}, {"id":"beta"}]}))
+            }),
         )
         .route("/chat/completions", post(|| async { sse_text("fine") }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

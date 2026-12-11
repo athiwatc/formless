@@ -463,7 +463,7 @@ fn run_id_prefix_end(prefix: &str) -> Option<String> {
 const SEARCH_RECENT_MESSAGES: usize = 10_000;
 const RECENT_SEARCH_SQL: &str =
     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at
-     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+     FROM messages m JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
      ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1";
 
 const SEARCH_READ_BYTES: usize = 16 * 1024;
@@ -2665,13 +2665,43 @@ impl Store {
         Ok(ids)
     }
 
+    pub(crate) fn mark_comparison_fork(&self, id: &str, group: &str) -> Result<SessionInfo> {
+        let changed = self.ex(
+            "UPDATE sessions SET tags=json_insert(tags,'$[#]',?2) WHERE id=?1 AND forked_from IS NOT NULL",
+            params![id, format!("comparison:{group}")],
+        )?;
+        anyhow::ensure!(changed == 1, "fork disappeared");
+        self.get_session(id)?.context("fork disappeared")
+    }
+
+    pub(crate) fn is_comparison_fork(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.forked_from IS NOT NULL
+             AND EXISTS(SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:cmp1:*'))",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Normalised tags: trimmed, lowercase, without `#`, unique, sorted.
     pub fn set_session_tags(&self, id: &str, tags: &[String]) -> Result<Option<SessionInfo>> {
         let mut clean: Vec<String> = tags
             .iter()
             .map(|t| t.trim().trim_start_matches('#').to_lowercase())
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.starts_with("comparison:cmp1:"))
             .collect();
+        // Only admission creates comparison provenance. Ordinary tag edits
+        // must neither remove the marker nor turn other forks into comparisons.
+        if let Some(session) = self.get_session(id)? {
+            if session.forked_from.is_some() {
+                clean.extend(
+                    session
+                        .tags
+                        .into_iter()
+                        .filter(|tag| tag.starts_with("comparison:cmp1:")),
+                );
+            }
+        }
         clean.sort();
         clean.dedup();
         self.ex(
@@ -3811,6 +3841,8 @@ impl Store {
         limit: usize,
     ) -> Result<formless_protocol::SearchResults> {
         let query = query.trim();
+        let comparisons = query.strip_prefix("in:comparisons ");
+        let query = comparisons.unwrap_or(query).trim();
         if query.is_empty() {
             return Ok(formless_protocol::SearchResults {
                 hits: Vec::new(),
@@ -3831,7 +3863,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY CASE WHEN m.rowid IN \
                            (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?3) \
@@ -3845,7 +3877,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                             .to_owned(),
@@ -3906,7 +3938,7 @@ impl Store {
                 }
                 let sql = format!(
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
-                     FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     FROM messages m JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE {}",
                     conditions.join(" AND ")
                 );
@@ -3926,7 +3958,7 @@ impl Store {
                 (
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                      FROM messages_fts f JOIN messages m ON m.rowid=f.rowid \
-                     JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE messages_fts MATCH ?1 \
                      ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                         .to_owned(),
@@ -3938,6 +3970,14 @@ impl Store {
                 (RECENT_SEARCH_SQL.to_owned(), None)
             }
         };
+        // Apply the scope before ranking or limiting FTS and fallback results.
+        let sql = format!(
+            "WITH search_sessions AS (SELECT id,name,deleted_at FROM sessions s
+             WHERE (s.forked_from IS NOT NULL AND EXISTS
+                 (SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:cmp1:*')) = {})
+             {sql}",
+            i32::from(comparisons.is_some())
+        );
         let mut stmt = self.ps(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         let needle = search_words(query).next().unwrap_or(query).to_lowercase();
@@ -4114,6 +4154,280 @@ impl Store {
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
+    /// Only inspect the original Runs on tagged forks, not copied prompts.
+    /// A crash can leave a terminal Run without its comparison snapshot. Rebuild
+    /// that snapshot using the Run's own message boundaries and no model calls.
+    pub(crate) fn recover_comparison_notices(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self.ps(
+            "SELECT json_extract(m.meta,'$.comparison.comparison_id'), s.forked_from, r.id,
+                    json_extract(m.meta,'$.comparison.result') IS NULL
+             FROM sessions s CROSS JOIN runs r ON r.session_id=s.id
+             CROSS JOIN messages m ON m.id=r.start_message_id AND m.session_id=s.id
+             WHERE s.forked_from IS NOT NULL AND s.deleted_at IS NULL
+               AND instr(s.tags,'comparison:cmp1:')>0 AND json_valid(m.meta)
+               AND json_extract(m.meta,'$.comparison.run_id')=r.id
+               AND json_extract(m.meta,'$.comparison.notice_pending')=1",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut pending = BTreeMap::new();
+        for (group, origin, run, missing) in rows {
+            if missing {
+                let Some(receipt) = self.comparison_fork(&run)? else {
+                    continue;
+                };
+                let Some(metric) = self.run_metric(&run)? else {
+                    continue;
+                };
+                let Some(model) = receipt["forks"]
+                    .as_array()
+                    .and_then(|forks| forks.iter().find(|f| f["run_id"] == run))
+                    .and_then(|f| f["model"].as_str())
+                else {
+                    continue;
+                };
+                // Only a finalized boundary can attribute an answer. An
+                // interrupted Run must never borrow a later turn's response.
+                let answer = self.ps(
+                    "SELECT a.id, a.meta FROM runs r JOIN messages a ON a.session_id=r.session_id
+                     WHERE r.id=?1 AND a.seq>r.start_message_seq AND a.seq<=r.end_message_seq
+                       AND a.role='assistant' AND a.content<>''
+                     ORDER BY a.seq DESC LIMIT 1"
+                )?.query_row([&run], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?))).optional()?;
+                let served_model = answer
+                    .as_ref()
+                    .and_then(|(_, meta)| serde_json::from_str::<Value>(meta.as_deref()?).ok())
+                    .and_then(|meta| serde_json::from_value(meta["model"].clone()).ok());
+                self.record_comparison_result(
+                    &run,
+                    &formless_protocol::ComparisonResult {
+                        model: model.to_owned(),
+                        session_id: metric.session_id,
+                        status: metric.status,
+                        served_model,
+                        answer: String::new(),
+                        duration_ms: metric.duration_ms,
+                        tokens: metric.prompt_tokens + metric.completion_tokens,
+                        steps: metric.steps,
+                        // Do not re-price historical usage with today's configuration.
+                        cost: None,
+                    },
+                    answer.as_ref().map(|(id, _)| id.as_str()),
+                )?;
+            }
+            if !pending.contains_key(&group) {
+                if let Some(target) = self.comparison_notice_target(&origin, &group)? {
+                    pending.insert(group, target);
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    /// An origin can disappear while its comparisons are still running. Elect
+    /// the first visible surviving member in the original model order instead.
+    pub(crate) fn comparison_notice_target(
+        &self,
+        origin: &str,
+        group: &str,
+    ) -> Result<Option<String>> {
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at IS NULL)",
+            [origin],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(Some(origin.to_owned()));
+        }
+        for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+            let target = self
+                .ps(
+                    "SELECT s.id FROM runs r JOIN sessions s ON r.session_id=s.id
+                 JOIN messages m ON m.id=r.start_message_id AND m.session_id=s.id
+                 WHERE r.id=?1 AND s.deleted_at IS NULL AND json_valid(m.meta)
+                   AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?
+                .query_row(params![run, group], |r| r.get::<_, String>(0))
+                .optional()?;
+            if target.is_some() {
+                return Ok(target);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Consume all surviving copies of the one group notice in a single
+    /// transaction. A second subscription or restart cannot claim it again.
+    pub(crate) fn claim_comparison_notice(&self, group: &str) -> Result<bool> {
+        self.transaction(|st| {
+            let mut claimed = false;
+            for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+                claimed |= st.ex(
+                    "UPDATE messages SET meta=json_remove(meta,'$.comparison.notice_pending')
+                     WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+                       AND json_extract(meta,'$.comparison.run_id')=?1
+                       AND json_extract(meta,'$.comparison.comparison_id')=?2
+                       AND json_extract(meta,'$.comparison.notice_pending')=1",
+                    params![run, group],
+                )? > 0;
+            }
+            Ok(claimed)
+        })
+    }
+
+    /// The opaque group ID contains the original ordered Run keys. It remains
+    /// usable after any subset of forks is removed without an orphaned index.
+    pub(crate) fn comparison_group(&self, id: &str) -> Result<Option<Value>> {
+        let Some(keys) = id.strip_prefix("cmp1:") else {
+            return Ok(None);
+        };
+        if keys.len() > 4 * 36 + 3 {
+            return Ok(None);
+        }
+        let runs: Vec<_> = keys.split('.').collect();
+        if !(2..=4).contains(&runs.len())
+            || runs
+                .iter()
+                .any(|key| key.len() != 36 || uuid::Uuid::parse_str(key).is_err())
+        {
+            return Ok(None);
+        }
+        self.read_transaction(|st| {
+            // Reserve room for the JSON envelope and tolerate worst-case string
+            // escaping before loading a group's answer bodies into memory.
+            let mut remaining = (formless_protocol::MAX_FRAME_BYTES - 4096) / 6;
+            let mut receipts = Vec::with_capacity(runs.len());
+            for run in &runs {
+                let raw: Option<i64> = st.ps(
+                    "SELECT COALESCE(length(CAST(m.meta AS BLOB)),0)+COALESCE(length(CAST(a.content AS BLOB)),0)
+                     FROM runs r JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+                     JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+                     LEFT JOIN messages a ON a.id=json_extract(m.meta,'$.comparison.answer_message_id')
+                        AND a.session_id=r.session_id AND a.role='assistant'
+                     WHERE r.id=?1 AND json_valid(m.meta) AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?.query_row(params![run,id], |row|row.get(0)).optional()?;
+                let Some(raw) = raw else {
+                    receipts.push(None);
+                    continue;
+                };
+                remaining = remaining.checked_sub(usize::try_from(raw)?)
+                    .context("comparison exceeds the group reply size limit; use sessions comparison-result for individual Runs")?;
+                receipts.push(st.comparison_fork(run)?);
+            }
+            let Some(survivor) = receipts.iter().flatten().next() else {
+                return Ok(None);
+            };
+            let origin = survivor["origin"].clone();
+            let mut members = survivor["forks"]
+                .as_array()
+                .context("missing comparison members")?
+                .clone();
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .map(|f| f["run_id"].as_str())
+                    .eq(runs.iter().map(|r| Some(*r))),
+                "inconsistent comparison membership"
+            );
+            for (member, receipt) in members.iter_mut().zip(receipts) {
+                if let Some(mut receipt) = receipt {
+                    member["run_status"] = receipt["run_status"].take();
+                    member["result"] = receipt["result"].take();
+                } else {
+                    member["run_status"] = json!("unavailable");
+                    member["result"] = Value::Null;
+                }
+            }
+            Ok(Some(
+                json!({"comparison_id":id,"origin":origin,"forks":members}),
+            ))
+        })
+    }
+
+    /// A fork owns its receipt through the exact prompt its Run started from.
+    /// Copies of the prompt in subsequent forks cannot become the Run's receipt.
+    pub(crate) fn comparison_fork(&self, run_id: &str) -> Result<Option<Value>> {
+        let row = self
+            .ps("SELECT r.status, json_extract(m.meta, '$.comparison')
+             FROM runs r JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+             JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+             WHERE r.id=?1 AND json_valid(m.meta)")?
+            .query_row([run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?;
+        let Some((status, Some(receipt))) = row else {
+            return Ok(None);
+        };
+        let mut receipt: Value = serde_json::from_str(&receipt)?;
+        if receipt["run_id"].as_str() != Some(run_id) {
+            return Ok(None);
+        }
+        if receipt["result"].is_object() {
+            // The report owns metrics, while the transcript owns answer text. Editing
+            // or deleting the answer must not leave an extra copy in the prompt.
+            let answer = match receipt["answer_message_id"].as_str() {
+                Some(id) => self
+                    .ps(
+                        "SELECT m.content FROM messages m JOIN runs r ON r.session_id=m.session_id
+                                     WHERE r.id=?1 AND m.id=?2 AND m.role='assistant'",
+                    )?
+                    .query_row(params![run_id, id], |r| r.get::<_, String>(0))
+                    .optional()?,
+                None => Some(String::new()),
+            };
+            receipt["result"]["answer"] = json!(answer);
+        }
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("notice_pending");
+        }
+        receipt["run_status"] = json!(status);
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn record_comparison_prompt(
+        &self,
+        message: &mut MessageInfo,
+        receipt: &Value,
+    ) -> Result<()> {
+        let metadata: String = self
+            .ps(
+                "UPDATE messages SET meta=json_set(COALESCE(meta,'{}'),'$.comparison',json(?2))
+             WHERE id=?1 RETURNING meta",
+            )?
+            .query_row(params![message.id, receipt.to_string()], |r| r.get(0))?;
+        message.meta = Some(metadata);
+        Ok(())
+    }
+
+    pub(crate) fn record_comparison_result(
+        &self,
+        run_id: &str,
+        result: &formless_protocol::ComparisonResult,
+        answer_id: Option<&str>,
+    ) -> Result<()> {
+        let mut summary = serde_json::to_value(result)?;
+        summary
+            .as_object_mut()
+            .context("comparison result is not an object")?
+            .remove("answer");
+        self.ex(
+            "UPDATE messages SET meta=json_set(meta,'$.comparison.result',json(?2),'$.comparison.answer_message_id',?3)
+             WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+             AND json_extract(meta,'$.comparison.run_id')=?1
+             AND json_extract(meta,'$.comparison.result') IS NULL",
+            params![run_id, summary.to_string(), answer_id],
+        )?;
+        Ok(())
+    }
+
     pub fn run_status(&self, run_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn

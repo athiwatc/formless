@@ -1467,6 +1467,23 @@ pub(crate) struct RunCtl {
     retry: Arc<provider_retry_daemon::ProviderRetry>,
 }
 
+impl RunCtl {
+    fn reserve(run_id: String) -> (Self, mpsc::UnboundedReceiver<i64>) {
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                run_id,
+                cancel: CancellationToken::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                steer_tx,
+                steering: Arc::new(Default::default()),
+                retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+            },
+            steer_rx,
+        )
+    }
+}
+
 /// A client's reply to an `ask_user` call: free text, structured answers.
 type QuestionReply = (String, Vec<QuestionAnswer>);
 
@@ -1599,6 +1616,19 @@ impl MessageSearchMaintenance {
     }
 }
 
+struct ComparedRun {
+    run_id: String,
+    session_id: String,
+    model: String,
+    prompt_seq: i64,
+    settled: bool,
+}
+
+struct PendingComparison {
+    origin: String,
+    forks: Vec<ComparedRun>,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1663,8 +1693,10 @@ pub struct Daemon {
     routing_recorder: Arc<crate::routing_recorder::Recorder>,
     /// Persistent evidence for configured model listings (SPEC §4.2).
     model_listing_health: StdMutex<model_listing_health::State>,
-    /// Comparisons in flight: id → (origin Session, [(fork, model)]).
-    comparisons: StdMutex<HashMap<String, (String, Vec<(String, String, i64)>)>>,
+    /// Only the exact Runs admitted by a comparison can complete its slots.
+    comparisons: StdMutex<HashMap<String, PendingComparison>>,
+    /// Unannounced groups retain only their ID and target, never answer text.
+    comparison_notices: StdMutex<BTreeMap<String, String>>,
     branch_summary_state: Arc<StdMutex<branch_summary::BranchSummaryState>>,
     hunk_reviews: StdMutex<review_daemon::ReviewState>,
     run_file_post_images: StdMutex<HashMap<(String, String), String>>,
@@ -1883,6 +1915,14 @@ impl Daemon {
             }
         }
         store.mark_orphan_runs_interrupted()?;
+        let comparison_notices = if offline {
+            BTreeMap::new()
+        } else {
+            store.recover_comparison_notices().unwrap_or_else(|error| {
+                startup_warnings.push(format!("Comparison recovery unavailable: {error}"));
+                BTreeMap::new()
+            })
+        };
         store.recover_topic_workflows()?;
         // Pending handles do not survive a restart; tell each Session's
         // agent instead of leaving a handle that later reads "unknown".
@@ -1956,6 +1996,7 @@ impl Daemon {
             step_limits: StdMutex::new(Default::default()),
             next_run_model: StdMutex::new(Default::default()),
             comparisons: StdMutex::new(Default::default()),
+            comparison_notices: StdMutex::new(comparison_notices),
             branch_summary_state: Arc::new(StdMutex::new(Default::default())),
             hunk_reviews: StdMutex::new(Default::default()),
             run_file_post_images: StdMutex::new(Default::default()),
@@ -6565,7 +6606,15 @@ impl Daemon {
                 session_id,
                 models,
                 prompt,
-            } => self.compare_models(&session_id, models, prompt),
+            } => self.compare_models(&session_id, models, prompt).await,
+            Request::GetComparison { comparison_id } => self.with_reader(|st| {
+                st.comparison_group(&comparison_id)?
+                    .context(RequestFailure::not_found("comparison not found"))
+            }),
+            Request::GetComparisonFork { run_id } => self.with_reader(|st| {
+                st.comparison_fork(&run_id)?
+                    .context(RequestFailure::not_found("comparison fork not found"))
+            }),
             Request::SetStepMode { session_id, on } => {
                 let mut set = self.step_sessions.locked();
                 if on {
@@ -7986,9 +8035,7 @@ impl Daemon {
         admission: Arc<RunAdmission>,
     ) -> Result<()> {
         self.with_store(|st| st.resume_topic_orchestrator(&session_id))?;
-        let cancel = CancellationToken::new();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel::<i64>();
+        let (control, steer_rx) = RunCtl::reserve(run_id.clone());
         {
             let mut runs = self.runs.locked();
             if let Some(ctl) = runs.get(&session_id) {
@@ -8003,18 +8050,27 @@ impl Daemon {
                     "already running: run {winner}"
                 ))));
             }
-            runs.insert(
-                session_id.clone(),
-                RunCtl {
-                    run_id: run_id.clone(),
-                    cancel: cancel.clone(),
-                    cancel_flag: cancel_flag.clone(),
-                    steer_tx,
-                    steering: Arc::new(Default::default()),
-                    retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
-                },
-            );
+            runs.insert(session_id.clone(), control.clone());
         }
+        self.spawn_reserved_run(session_id, admission, control, steer_rx);
+        Ok(())
+    }
+
+    /// Registration and every fallible start operation precede publication.
+    /// Comparisons can therefore reserve the entire batch before any fork runs.
+    fn spawn_reserved_run(
+        self: &Arc<Self>,
+        session_id: String,
+        admission: Arc<RunAdmission>,
+        control: RunCtl,
+        steer_rx: mpsc::UnboundedReceiver<i64>,
+    ) {
+        let RunCtl {
+            run_id,
+            cancel,
+            cancel_flag,
+            ..
+        } = control;
         self.topic_wait_seen.locked().remove(&session_id);
         self.run_admissions
             .locked()
@@ -8045,7 +8101,6 @@ impl Daemon {
                     .await;
             }
         });
-        Ok(())
     }
 
     /// A Run that panicked (SPEC §9.5): the Session is freed and the Run
@@ -8332,6 +8387,11 @@ impl Daemon {
                 None
             }
         };
+        // Capture the comparison's answer before releasing this Session to
+        // another Run. The comparison can still have slower siblings.
+        self.finish_tail_step(&session_id, "comparison completion", || {
+            self.comparison_run_ended(&run_id, final_status);
+        });
         // Locks a panicking Run may have poisoned are still taken. Only this
         // Run's own entry goes: a newer Run of the Session keeps its
         // controls (#726).
@@ -8353,11 +8413,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
-        // Resolve these independently before optional effects, so a naming or
-        // hook panic cannot leave comparisons/jobs waiting on a finished Run.
-        self.finish_tail_step(&session_id, "comparison completion", || {
-            self.comparison_run_ended(&session_id);
-        });
+        // Resolve jobs before optional effects such as naming and hooks.
         self.finish_tail_step(&session_id, "job completion", || {
             self.job_run_ended(&session_id, &run_id, final_status);
         });
@@ -9885,9 +9941,38 @@ impl Daemon {
         send("ended".into(), None, None, true, None);
     }
 
+    fn comparison_selections(
+        st: &Store,
+        cfg: &Config,
+        models: &[String],
+    ) -> Result<Vec<crate::forecast::ModelSelection>> {
+        let resolve = |id: &str| crate::forecast::model_selection(st, cfg, None, Some(id));
+        models.iter().map(|model| {
+            resolve(model).map_err(|error| {
+                let mut alternatives = models.iter().cloned()
+                    .chain(std::iter::once(cfg.provider.model.clone()))
+                    .chain(cfg.provider.routing_candidates())
+                    .chain(cfg.provider.aliases.keys().cloned())
+                    .chain(cfg.roles.keys().map(|name| format!("role:{name}")))
+                    .filter(|id| !id.is_empty() && resolve(id).is_ok())
+                    .collect::<Vec<_>>();
+                alternatives.sort();
+                alternatives.dedup();
+                let available = if alternatives.is_empty() {
+                    "none configured".to_owned()
+                } else {
+                    alternatives.join(", ")
+                };
+                anyhow::Error::new(RequestFailure::invalid(format!(
+                    "cannot resolve comparison model '{model}': {error}. Locally resolvable models: {available}"
+                )))
+            })
+        }).collect()
+    }
+
     /// `CompareModels` (SPEC §5.10): one fork per model, each asked the
     /// same thing on its own model.
-    fn compare_models(
+    async fn compare_models(
         self: &Arc<Self>,
         session_id: &str,
         models: Vec<String>,
@@ -9900,11 +9985,9 @@ impl Daemon {
             .collect();
         if models.len() < 2 || models.len() > 4 {
             return Err(anyhow!(
-                "compare 2 to 4 models: /compare MODEL_A MODEL_B [prompt]"
+                "compare 2 to 4 models: /compare-models MODEL_A MODEL_B [prompt]"
             ));
         }
-        let _admission = self.forecast_admission.locked();
-        let _settings = self.config_guard();
         if self.runs.locked().contains_key(session_id) {
             return Err(RequestFailure::busy(
                 "cannot compare while the Session has an active Run; wait for it to finish",
@@ -9912,29 +9995,36 @@ impl Daemon {
             .into());
         }
         let cfg = self.config()?;
-        let comparison_id = uuid::Uuid::new_v4().to_string();
-        let prepared = self.with_store(|st| {
+        let refusal = |f: &RunForecast| {
+            anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
+        };
+        let context = |st: &Store| {
             Self::ensure_session_description_trust(st, session_id)?;
             let session = st
                 .get_session(session_id)?
                 .context(RequestFailure::not_found("session not found"))?;
-            let (snapshot_up_to, last_standalone_user) =
-                st.model_comparison_context(session_id)?;
-            let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+            let (snapshot_up_to, last_standalone_user) = st.model_comparison_context(session_id)?;
+            let (up_to, text) = match prompt
+                .as_ref()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
             {
                 Some(prompt) => (Some(snapshot_up_to), prompt),
                 None => {
-                    let (seq, text) = last_standalone_user.context(
-                        "nothing to compare: give a prompt, or send a message first",
-                    )?;
+                    let (seq, text) = last_standalone_user
+                        .context("nothing to compare: give a prompt, or send a message first")?;
                     (Some(seq.saturating_sub(1).min(snapshot_up_to)), text)
                 }
             };
-            let refusal = |f: &RunForecast| {
-                anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
-            };
-            // Build prospective forks solely in memory BEFORE any source write.
-            // Keep the source mutex/config guard until the real atomic admission.
+            Ok::<_, anyhow::Error>((session, up_to, text))
+        };
+        let selections = self.with_reader(|st| {
+            let (_, up_to, text) = context(st)?;
+            // Resolve roles and provider aliases before even the local forecast:
+            // invalid roles should identify the requested ID and alternatives
+            // without contacting providers or fabricating a live catalog.
+            let selections = Self::comparison_selections(st, &cfg, &models)?;
+            // Forecast refusal must precede any provider contact.
             if cfg.limits.forecast_confirm_usd.is_some() {
                 let copy = st.preview_copy()?;
                 for model in &models {
@@ -9948,15 +10038,71 @@ impl Daemon {
                         ..Default::default()
                     };
                     let selected = self.action_model(&copy, &cfg, &input)?;
-                    let f = self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
+                    let f =
+                        self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
                     if f.confirmation_required {
                         return Err(refusal(&f));
                     }
                 }
             }
-            st.transaction(|st| {
+            Ok(selections)
+        })?;
+        // A listing is shared by every fork using the same provider. Do not hold
+        // an admission lock or a database connection across network I/O.
+        let mut catalogs = HashMap::new();
+        for selection in &selections {
+            if !catalogs.contains_key(&selection.provider) {
+                let listed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    self.provider_named(&cfg, Some(&selection.provider))
+                        .await?
+                        .list_models()
+                        .await
+                })
+                .await
+                .context("comparison model listing timed out")?
+                .with_context(|| {
+                    format!(
+                        "cannot list comparison models on provider '{}'",
+                        selection.provider
+                    )
+                })?;
+                catalogs.insert(selection.provider.clone(), listed);
+            }
+        }
+        let validate = |requested: &str, provider: &str, selected: &str| -> Result<()> {
+            let available = &catalogs[provider];
+            if !available.iter().any(|id| id == selected) {
+                return Err(RequestFailure::invalid(format!(
+                    "comparison model '{requested}' resolves to '{selected}', which is unavailable on provider '{provider}'. Available models: {}",
+                    available.join(", ")
+                )).into());
+            }
+            Ok(())
+        };
+        for (requested, selection) in models.iter().zip(&selections) {
+            if !ProviderCfg::is_auto_model(&selection.model) {
+                validate(requested, &selection.provider, &selection.model)?;
+            }
+        }
+        let _admission = self.forecast_admission.locked();
+        let _settings = self.config_guard();
+        if self.runs.locked().contains_key(session_id) {
+            return Err(RequestFailure::busy(
+                "cannot compare while the Session has an active Run; wait for it to finish",
+            )
+            .into());
+        }
+        if serde_json::to_value(&cfg)? != serde_json::to_value(self.config()?)? {
+            return Err(RequestFailure::busy(
+                "settings changed during comparison model discovery; retry the comparison",
+            )
+            .into());
+        }
+        let (comparison_id, prepared) = self.with_store(|st| {
+            let (session, up_to, text) = context(st)?;
+            let (comparison_id, prepared, mut active) = st.transaction(|st| {
                 let mut prepared = Vec::new();
-                for model in &models {
+                for (model, selection) in models.iter().zip(&selections) {
                     let fork = st
                         .fork_session(
                             session_id,
@@ -9973,28 +10119,104 @@ impl Daemon {
                         ..Default::default()
                     };
                     let selected = self.action_model(st, &cfg, &input)?;
+                    validate(model, &selection.provider, &selected)?;
                     let forecast =
                         self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
                     if forecast.confirmation_required {
                         return Err(refusal(&forecast));
                     }
-                    let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
+                    let admission =
+                        self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
                     let run = st.create_run(&fork.id)?;
                     st.record_forecast(&run, &forecast)?;
                     prepared.push((fork, message, run, admission, model.clone()));
                 }
-                Ok(prepared)
-            })
+                let runs = prepared
+                    .iter()
+                    .map(|(_, _, run, _, _)| run.as_str())
+                    .collect::<Vec<_>>();
+                let comparison_id = format!("cmp1:{}", runs.join("."));
+                let members: Vec<_> = prepared.iter().map(|(fork, _, run, _, model)| {
+                    json!({"session_id":fork.id,"run_id":run,"model":model})
+                }).collect();
+                for (fork, message, run, _, _) in &mut prepared {
+                    // A fork's provenance and the retrievable report share one
+                    // ID, which is only known after every Run has been admitted.
+                    *fork = st.mark_comparison_fork(&fork.id, &comparison_id)?;
+                    let receipt = json!({"comparison_id":comparison_id,"origin":session_id,
+                        "run_id":run,"forks":members,"result":null,"notice_pending":true});
+                    st.record_comparison_prompt(message, &receipt)?;
+                    st.resume_topic_orchestrator(&fork.id).with_context(|| {
+                        format!(
+                            "could not start comparison model {}",
+                            fork.model.as_deref().unwrap_or("unknown")
+                        )
+                    })?;
+                }
+                // Keep the control lock across COMMIT and install no controls
+                // until it succeeds. A rejected batch publishes nothing.
+                let active = self.runs.locked();
+                for (fork, _, _, _, model) in &prepared {
+                    if active.contains_key(&fork.id) {
+                        return Err(RequestFailure::busy(format!(
+                            "could not start comparison model {model}: fork already running"
+                        ))
+                        .into());
+                    }
+                }
+                Ok((comparison_id, prepared, active))
+            })?;
+            let reserved = prepared
+                .into_iter()
+                .map(|(fork, message, run, admission, model)| {
+                    let (control, steer_rx) = RunCtl::reserve(run);
+                    active.insert(fork.id.clone(), control.clone());
+                    (fork, message, control, admission, model, steer_rx)
+                })
+                .collect::<Vec<_>>();
+            Ok((comparison_id, reserved))
         })?;
-        let forks: Vec<_> = prepared
+        let forks = prepared
             .iter()
-            .map(|(fork, message, _, _, model)| (fork.id.clone(), model.clone(), message.seq))
+            .map(|(fork, message, control, _, model, _)| ComparedRun {
+                session_id: fork.id.clone(),
+                model: model.clone(),
+                run_id: control.run_id.clone(),
+                prompt_seq: message.seq,
+                settled: false,
+            })
             .collect();
         self.comparisons.locked().insert(
             comparison_id.clone(),
-            (session_id.to_string(), forks.clone()),
+            PendingComparison {
+                origin: session_id.to_owned(),
+                forks,
+            },
         );
-        for (fork, message, run, admission, _) in prepared {
+        let step_cap = {
+            let mut limits = self.step_limits.locked();
+            if let Some(limit) = limits.get(session_id).copied() {
+                for (fork, ..) in &prepared {
+                    limits.insert(fork.id.clone(), limit);
+                }
+                Some(u64::from(limit))
+            } else {
+                cfg.limits.run_steps
+            }
+        };
+        let count = prepared.len();
+        let spend = cfg.limits.run_usd.map_or_else(|| "no per-Run dollar limit".to_owned(), |limit|
+            format!("${limit} per Run (${} across {count} Runs at the configured thresholds; unpriced usage is excluded)", limit * count as f64));
+        let steps = step_cap.map_or_else(
+            || "no step limit".to_owned(),
+            |n| format!("{n} steps per Run"),
+        );
+        self.broadcast(Event::Note {
+            session_id: Some(session_id.to_owned()),
+            text: format!("Starting comparison: {count} Runs, {spend}, {steps}."),
+        });
+        let mut response_forks = Vec::with_capacity(count);
+        for (fork, message, control, admission, model, steer_rx) in prepared {
             self.broadcast(Event::SessionUpdated {
                 session: fork.clone(),
             });
@@ -10002,13 +10224,11 @@ impl Daemon {
                 session_id: fork.id.clone(),
                 message,
             });
-            if let Err(e) = self.launch_prepared_run(fork.id.clone(), run, admission) {
-                tracing::warn!("compare: could not start a Run in {}: {e:#}", fork.id);
-            }
+            let response = json!({"session_id":fork.id,"model": model,"run_id":control.run_id});
+            self.spawn_reserved_run(fork.id, admission, control, steer_rx);
+            response_forks.push(response);
         }
-        Ok(
-            json!({"comparison_id":comparison_id,"forks":forks.iter().map(|(s,m,_)|json!({"session_id":s,"model":m})).collect::<Vec<_>>()}),
-        )
+        Ok(json!({"comparison_id":comparison_id,"forks":response_forks}))
     }
 
     /// A compared fork finished: once every fork has, report the answers
@@ -10016,7 +10236,11 @@ impl Daemon {
     fn comparison_answer(
         messages: &[formless_protocol::MessageInfo],
         prompt_seq: i64,
-    ) -> (String, Option<formless_protocol::ServedModelInfo>) {
+    ) -> (
+        String,
+        Option<formless_protocol::ServedModelInfo>,
+        Option<String>,
+    ) {
         let answer = messages.iter().rev().find(|message| {
             message.seq > prompt_seq && message.role == "assistant" && !message.content.is_empty()
         });
@@ -10027,73 +10251,169 @@ impl Daemon {
         (
             answer.map_or_else(String::new, |message| message.content.clone()),
             served_model,
+            answer.map(|message| message.id.clone()),
         )
     }
 
-    fn comparison_run_ended(&self, session_id: &str) {
-        let done = {
-            let mut all = self.comparisons.locked();
-            let Some(id) = all
-                .iter()
-                .find(|(_, (_, forks))| forks.iter().any(|(f, _, _)| f == session_id))
-                .map(|(id, _)| id.clone())
-            else {
-                return;
-            };
-            let busy = {
-                let runs = self.runs.locked();
-                all[&id]
-                    .1
+    fn comparison_run_ended(&self, run_id: &str, status: &str) {
+        let slot = self
+            .comparisons
+            .locked()
+            .iter()
+            .find_map(|(id, comparison)| {
+                let (index, fork) = comparison
+                    .forks
                     .iter()
-                    .any(|(f, _, _)| f != session_id && runs.contains_key(f))
-            };
-            if busy {
-                return;
-            }
-            all.remove(&id).map(|c| (id, c))
-        };
-        let Some((comparison_id, (origin, forks))) = done else {
+                    .enumerate()
+                    .find(|(_, fork)| fork.run_id == run_id && !fork.settled)?;
+                Some((
+                    id.clone(),
+                    index,
+                    fork.session_id.clone(),
+                    fork.model.clone(),
+                    fork.prompt_seq,
+                ))
+            });
+        let Some((comparison_id, index, session_id, model, prompt_seq)) = slot else {
             return;
         };
-        let cfg = self.config().unwrap_or_default();
-        let results = forks
-            .into_iter()
-            .map(|(fork, model, prompt_seq)| {
-                let messages = self
-                    .with_reader(|st| st.list_messages(&fork))
-                    .unwrap_or_default();
-                let (answer, served_model) = Self::comparison_answer(&messages, prompt_seq);
-                let run = self
-                    .with_reader(|st| st.run_metrics_for(Some(&fork), 1, None))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .next();
-                let cost = self
-                    .usage_info(Some(&fork), run.as_ref().map(|r| r.run_id.as_str()), &cfg)
-                    .ok()
-                    .and_then(|u| u.cost);
-                ComparisonResult {
-                    model,
-                    served_model,
-                    session_id: fork,
-                    status: run
-                        .as_ref()
-                        .map_or("completed".into(), |r| r.status.clone()),
-                    answer,
-                    duration_ms: run.as_ref().map_or(0, |r| r.duration_ms),
-                    tokens: run
-                        .as_ref()
-                        .map_or(0, |r| r.prompt_tokens + r.completion_tokens),
-                    cost,
-                    steps: run.as_ref().map_or(0, |r| r.steps),
+        // Capture the answer and metrics at this fork's finish. While slower
+        // siblings are running, the user may already be chatting in this fork.
+        let (answer, served_model, answer_id) = if status == "not_started" {
+            (String::new(), None, None)
+        } else {
+            let messages = self
+                .with_reader(|st| st.list_messages_after(&session_id, prompt_seq))
+                .unwrap_or_default();
+            Self::comparison_answer(&messages, prompt_seq)
+        };
+        let metrics = self.with_reader(|st| st.run_metric(run_id)).ok().flatten();
+        let cost = self
+            .config()
+            .ok()
+            .and_then(|cfg| self.usage_info(Some(&session_id), Some(run_id), &cfg).ok())
+            .and_then(|u| u.cost);
+        let result = ComparisonResult {
+            model,
+            served_model,
+            session_id,
+            status: status.to_owned(),
+            answer,
+            duration_ms: metrics.as_ref().map_or(0, |r| r.duration_ms),
+            tokens: metrics
+                .as_ref()
+                .map_or(0, |r| r.prompt_tokens + r.completion_tokens),
+            cost,
+            steps: metrics.as_ref().map_or(0, |r| r.steps),
+        };
+        if let Err(error) =
+            self.with_store(|st| st.record_comparison_result(run_id, &result, answer_id.as_deref()))
+        {
+            tracing::warn!(%run_id, "could not persist comparison result: {error:#}");
+        }
+        let completed = {
+            let mut all = self.comparisons.locked();
+            let Some(comparison) = all.get_mut(&comparison_id) else {
+                return;
+            };
+            comparison.forks[index].settled = true;
+            if comparison.forks.iter().any(|fork| !fork.settled) {
+                return;
+            }
+            all.remove(&comparison_id).expect("comparison is locked")
+        };
+        self.comparison_notices
+            .locked()
+            .insert(comparison_id, completed.origin);
+        self.deliver_comparison_notices();
+    }
+
+    /// Dispatch each durable group once to an interested subscriber, including
+    /// after a reconnect. Do not hold the subscription lock during database I/O.
+    fn deliver_comparison_notices(&self) {
+        let pending = self.comparison_notices.locked().clone();
+        for (id, origin) in pending {
+            let target = match self.with_reader(|st| st.comparison_notice_target(&origin, &id)) {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    self.comparison_notices.locked().remove(&id);
+                    continue;
                 }
-            })
-            .collect();
-        self.broadcast(Event::ComparisonReady {
-            session_id: origin,
-            comparison_id,
+                Err(error) => {
+                    tracing::warn!("could not resolve comparison destination: {error:#}");
+                    continue;
+                }
+            };
+            if !self.subs.locked().iter().any(|sub| {
+                !sub.tx.is_closed()
+                    && sub
+                        .filter
+                        .locked()
+                        .sessions
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&target))
+            }) {
+                continue;
+            }
+            // The live map is only a hint. The durable claim below arbitrates
+            // concurrent subscribers and survives another daemon restart.
+            let event = match self.with_reader(|st| st.comparison_group(&id)) {
+                Ok(Some(group)) => Self::comparison_event(&target, &id, group),
+                Ok(None) => {
+                    self.comparison_notices.locked().remove(&id);
+                    continue;
+                }
+                Err(error) => Err(error),
+            }.unwrap_or_else(|error| Event::Note {
+                session_id: Some(target),
+                text: format!("Comparison {id} could not be displayed: {error}. Reopen with formless sessions comparison {id}."),
+            });
+            match self.with_store(|st| st.claim_comparison_notice(&id)) {
+                Ok(claimed) => {
+                    self.comparison_notices.locked().remove(&id);
+                    if claimed {
+                        self.broadcast(event);
+                    }
+                }
+                Err(error) => tracing::warn!("could not claim comparison notification: {error:#}"),
+            }
+        }
+    }
+
+    fn comparison_event(target: &str, id: &str, mut group: Value) -> Result<Event> {
+        let mut results = Vec::new();
+        for member in group["forks"]
+            .as_array_mut()
+            .context("missing comparison members")?
+        {
+            if member["result"].is_null() {
+                results.push(ComparisonResult {
+                    model: member["model"].as_str().unwrap_or_default().to_owned(),
+                    session_id: member["session_id"].as_str().unwrap_or_default().to_owned(),
+                    status: member["run_status"]
+                        .as_str()
+                        .unwrap_or("unavailable")
+                        .to_owned(),
+                    served_model: None,
+                    answer: String::new(),
+                    duration_ms: 0,
+                    tokens: 0,
+                    cost: None,
+                    steps: 0,
+                });
+            } else {
+                let mut result = member["result"].take();
+                if result["answer"].is_null() {
+                    result["answer"] = json!("");
+                }
+                results.push(serde_json::from_value(result)?);
+            }
+        }
+        Ok(Event::ComparisonReady {
+            session_id: target.to_owned(),
+            comparison_id: id.to_owned(),
             results,
-        });
+        })
     }
 
     /// Step mode (SPEC §5.9): before a step's calls run, ask about each
@@ -18550,6 +18870,7 @@ impl Daemon {
                         // Both the Sessions it left and the ones it joined.
                         let now = filter.locked().sessions.clone().unwrap_or_default();
                         self.broadcast_clients(before.union(&now));
+                        self.deliver_comparison_notices();
                         ServerMessage::ok(env.id, json!({"subscribed": true, "conn": conn}))
                     } else if is_control(&env.request) {
                         if let Request::InterruptRun { session_id } = &env.request {

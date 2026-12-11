@@ -2202,7 +2202,7 @@ pub struct ComparisonResult {
     pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
-    /// completed, paused or interrupted.
+    /// The admitted Run’s terminal status, or unavailable if the fork was removed.
     pub status: String,
     pub answer: String,
     pub duration_ms: i64,
@@ -3325,6 +3325,15 @@ pub enum Request {
         models: Vec<String>,
         #[serde(default)]
         prompt: Option<String>,
+    },
+    /// Retrieve an accepted model comparison by its opaque group ID.
+    GetComparison {
+        comparison_id: String,
+    },
+    /// Read a comparison member by its original Run, including sibling Run IDs,
+    /// current Run status and the frozen result when completion was recorded.
+    GetComparisonFork {
+        run_id: String,
     },
     /// Step mode (`/step`): pause before each Tool call of this Session's
     /// Runs until the user decides (SPEC §5.9).

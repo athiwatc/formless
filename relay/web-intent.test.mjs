@@ -3192,12 +3192,16 @@ test('invocation served-model details use the actual mechanism label', () => {
   assert.equal(context.servedModelText({ name: 'picked-model', via: 'routing:picked-model' }), 'via picked-model (routing:picked-model)');
 });
 
-test('model comparison event labels a fork with its served model', () => {
-  const shown = [];
+test('model comparison labels served models and confirms deletion of sibling forks', async () => {
+  const shown = [], deleted = [];
+  let confirmed = false;
   const c = setup(['onEvent'], {
     h: (tag, attrs, ...children) => ({ tag, attrs, children }),
     modal: (title, body) => shown.push({ title, body }),
     markdown: content => content,
+    ask: async () => confirmed,
+    act: async req => { deleted.push(req.id); return true; },
+    refreshSessions() {},
     branchSummaryEvent() {},
     notifyFor() {},
   });
@@ -3210,6 +3214,22 @@ test('model comparison event labels a fork with its served model', () => {
   assert.equal(shown[0].title, 'Compare: requested → served (via fallback) vs unchanged');
   assert.ok(plainText(shown[0].body.children[0][0]).includes('requested → served (via fallback)'));
   assert.ok(plainText(shown[0].body.children[0][1]).includes('unchanged'));
+  const keep = shown[0].body.children[0][0].children.at(-1).attrs.onclick;
+  const event = {currentTarget: {closest: () => ({})}};
+  await keep(event);
+  assert.deepEqual(deleted, []);
+  confirmed = true;
+  await keep(event);
+  assert.deepEqual(deleted, ['other']);
+
+  c.onEvent({type: 'comparison_ready', session_id: 'A', results: [
+    {model: 'alpha', session_id: 'A', status: 'completed', duration_ms: 1},
+    {model: 'beta', session_id: 'B', status: 'unavailable', duration_ms: 0},
+  ]});
+  const [adopted, missing] = shown[1].body.children[0];
+  assert.equal(adopted.children.at(-1), null, 'cannot delete the adopted report destination');
+  assert.equal(missing.children.at(-2), null, 'cannot continue in a removed fork');
+  assert.equal(missing.children.at(-1), null, 'cannot keep a removed fork');
 });
 
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
@@ -3231,12 +3251,13 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true, comparison_id:"cmp1:example"};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
   assert.equal(prompts.length,1);
   assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
   assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(notes.some(text => text.includes('formless sessions comparison cmp1:example')));
   assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
   assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
