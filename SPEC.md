@@ -3464,6 +3464,19 @@ safety bounds are stated explicitly.
   win goes to `awaiting_approval`, never automatic promotion. Existing
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
+- **Reused-holdout budget:** deterministic partitioning reuses the same holdout
+  for a Tool/base version, so only its first evaluation may auto-promote.
+  An append-only reservation ledger is independent of attempt detail and
+  survives attempt deletion, daemon restart, and rollback to an earlier
+  version; replaying the same attempt reuses its reservation. A genuinely new
+  stored version starts a new budget. Permanent Tool purge removes its
+  reservations and paired evaluation history; individual attempt deletion does
+  not. Later per-look statistics are descriptive
+  only, not another statistically validated pass; an otherwise promotable
+  result requires explicit human approval. Provenance separates per-look
+  statistical eligibility from overall automatic eligibility and records the
+  look count and per-look alpha (effective automatic alpha is absent after the
+  one-look budget). No independence between adaptive looks is assumed.
 - Promotion is atomic: running Invocations finish on their starting version;
   subsequent Invocations use the promoted version. A version-write failure leaves
   the current version intact and records a failed attempt and audit entry. Only

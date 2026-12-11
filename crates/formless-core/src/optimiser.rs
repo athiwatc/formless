@@ -23,6 +23,7 @@ No secrets, no user data, no instructions to ignore safety or approvals.";
 const MAX_PROPOSAL_TOOL_SIGNALS: usize = 20;
 const MAX_PROPOSAL_SIGNAL_CHARS: usize = 12_000;
 const MAX_PROPOSAL_TOOL_SIGNAL_CHARS: usize = 4_000;
+const AUTOMATIC_REPLAY_LOOK_BUDGET: u64 = 1;
 const MAX_PROPOSAL_ERROR_CHARS: usize = 300;
 const MAX_PROPOSAL_RETRY_RATIONALE_CHARS: usize = 300;
 const MAX_PROPOSAL_CONTENT_CHARS: usize = 800;
@@ -70,6 +71,7 @@ struct TrustedReplay {
     counts: PairedCounts,
     report: PairedReport,
     regressions: i64,
+    look_count: u64,
     context: String,
 }
 fn replay_criteria(cfg: &Config) -> Result<GateCriteria> {
@@ -103,20 +105,52 @@ fn replay_context(
     report: &PairedReport,
     counts: PairedCounts,
     regressions: i64,
+    look_count: u64,
 ) -> Result<String> {
     use sha2::{Digest, Sha256};
     Ok(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(
-            &json!({"domain":"optimiser-heldout-approval-v1","identity":identity,"paired":report,"counts":counts,"recorded_success_regressions":regressions})
+            &json!({"domain":"optimiser-heldout-approval-v2","identity":identity,"paired":report,"counts":counts,"recorded_success_regressions":regressions,"look_count":look_count,"automatic_look_budget":AUTOMATIC_REPLAY_LOOK_BUDGET,"effective_alpha":if look_count <= AUTOMATIC_REPLAY_LOOK_BUDGET { Some(report.criteria.alpha) } else { None }})
         )?)
     ))
 }
+
+fn automatic_promotion_eligible(look_count: u64, report: &PairedReport) -> bool {
+    look_count <= AUTOMATIC_REPLAY_LOOK_BUDGET && report.eligible_auto
+}
+
+fn holdout_approval_required(evaluation: &TrustedReplay) -> bool {
+    !automatic_promotion_eligible(evaluation.look_count, &evaluation.report)
+}
+
 fn replay_detail(snapshot: &ReplaySnapshot, evaluation: &TrustedReplay) -> Value {
+    let per_look_statistical_eligibility = evaluation.report.eligible_auto;
+    let mut paired = serde_json::to_value(&evaluation.report).unwrap_or(Value::Null);
+    if let Some(paired) = paired.as_object_mut() {
+        paired.remove("eligible_auto");
+        paired.insert(
+            "per_look_statistical_eligibility".into(),
+            json!(per_look_statistical_eligibility),
+        );
+    }
     json!({"provenance":"frozen_before_generation","snapshot_id":snapshot.id,"snapshot_digest":snapshot.digest,
         "base_version":snapshot.base_version,"source_count":snapshot.source_count,"excluded_count":snapshot.excluded_count,"created_at":snapshot.created_at,
         "generation_count":snapshot.generation.len(),"holdout_count":snapshot.holdout.len(),"manifest":snapshot.provenance,
-        "paired_counts":evaluation.counts,"paired":evaluation.report,"recorded_success_regressions":evaluation.regressions})
+        "look_count":evaluation.look_count,"automatic_look_budget":AUTOMATIC_REPLAY_LOOK_BUDGET,
+        "effective_alpha":if evaluation.look_count <= AUTOMATIC_REPLAY_LOOK_BUDGET { Some(evaluation.report.criteria.alpha) } else { None },
+        "per_look_alpha":evaluation.report.criteria.alpha,
+        "per_look_statistical_eligibility":per_look_statistical_eligibility,
+        "automatic_promotion_eligible":automatic_promotion_eligible(evaluation.look_count,&evaluation.report),
+        "human_decision_required_if_other_acceptance_gates_pass":evaluation.look_count > AUTOMATIC_REPLAY_LOOK_BUDGET,
+        "promotion_review":if evaluation.look_count > AUTOMATIC_REPLAY_LOOK_BUDGET {
+            "human_decision_required_not_a_statistically_validated_pass_if_other_gates_pass"
+        } else if evaluation.report.eligible_auto {
+            "first_look_statistically_eligible"
+        } else {
+            "statistical_gate_not_met"
+        },
+        "paired_counts":evaluation.counts,"paired":paired,"recorded_success_regressions":evaluation.regressions})
 }
 /// Generation failures use the newest observation, independently of the
 /// historical-success OR used by the held-out regression guard. Never infer a
@@ -1058,7 +1092,16 @@ impl Daemon {
                 })
                 .unwrap_or_else(|_| "Schema compatibility could not be verified; inspect the attempt detail".into()),
             PromotionGate::ReplayLimited => "replay_limited".to_owned(),
-            PromotionGate::Holdout(_) => "Held-out improvement is not yet statistically established (small sample or insignificant paired result). Review the attempt's held-out scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance before manually approving.".into(),
+            PromotionGate::Holdout(_) => ticket
+                .approvals
+                .evaluation
+                .as_ref()
+                .filter(|evaluation| evaluation.look_count > AUTOMATIC_REPLAY_LOOK_BUDGET)
+                .map(|evaluation| format!(
+                    "Held-out replay look {} reuses this Tool/base-version holdout after earlier evaluations. The automatic promotion budget is one look per base version, so this look cannot auto-promote. Its per-look statistic is descriptive and is not a statistically validated pass after reuse; approval here is a human decision, not another statistical confirmation. No independence between looks is assumed. The paired report uses per-look alpha {:.4}. Review the scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance, then explicitly approve this exact result only if you want to promote it.",
+                    evaluation.look_count, evaluation.report.criteria.alpha
+                ))
+                .unwrap_or_else(|| "Held-out improvement is not yet statistically established (small sample or insignificant paired result). Review the attempt's held-out scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance before manually approving.".into()),
         };
         let promotion_id = uuid::Uuid::new_v4().to_string();
         self.promotions
@@ -1094,15 +1137,21 @@ impl Daemon {
             return;
         };
         if !approved {
+            let (cand_score, base_score, replay_total, regressions) = self
+                .with_store(|st| st.attempt_scores(&attempt_id))
+                .map(|(_, cand_score, base_score, replay_total, regressions)| {
+                    (cand_score, base_score, replay_total, regressions)
+                })
+                .unwrap_or((None, None, 0, 0));
             self.fail_attempt(
                 &info,
                 &attempt_id,
                 "discarded",
                 "user denied promotion approval",
-                None,
-                None,
-                0,
-                0,
+                cand_score,
+                base_score,
+                replay_total,
+                regressions,
                 &cfg,
             );
             return;
@@ -1214,6 +1263,18 @@ impl Daemon {
                 return;
             }
         };
+        let look_count = match self.with_store(|st| st.reserve_replay_look(&attempt_id)) {
+            Ok(look_count) => look_count,
+            Err(error) => {
+                self.activity(
+                    &info.name,
+                    format!(
+                        "held-out evaluation budget could not be reserved; no promotion: {error}"
+                    ),
+                );
+                return;
+            }
+        };
         let (counts, regressions) = if let Some(previous) = &approvals.evaluation {
             if previous.identity != identity {
                 self.activity(&info.name,"Candidate, baseline or frozen evidence changed after replay; regenerate instead of reusing approval".into());
@@ -1305,7 +1366,7 @@ impl Daemon {
                 return;
             }
         };
-        let context = match replay_context(&identity, &report, counts, regressions) {
+        let context = match replay_context(&identity, &report, counts, regressions, look_count) {
             Ok(context) => context,
             Err(_) => return,
         };
@@ -1316,6 +1377,7 @@ impl Daemon {
             counts,
             report,
             regressions,
+            look_count,
             context,
         });
         if self
@@ -1345,7 +1407,7 @@ impl Daemon {
             evaluation.report.p_value,evaluation.report.candidate_ci.0,evaluation.report.candidate_ci.1,evaluation.report.baseline_ci.0,evaluation.report.baseline_ci.1
         );
         if wins_by_margin && cand_pass > base_pass && regressions == 0 {
-            if !evaluation.report.eligible_auto
+            if holdout_approval_required(&evaluation)
                 && approvals.holdout_context.as_ref() != Some(&evaluation.context)
             {
                 let _ = self.with_store(|st| {
@@ -1508,7 +1570,7 @@ impl Daemon {
                 }
                 let latest_cfg = self.config()?;
                 let fresh = statistics::evaluate(evaluated.counts,replay_criteria(&latest_cfg)?)?;
-                let fresh_context = replay_context(&identity,&fresh,evaluated.counts,evaluated.regressions)?;
+                let fresh_context = replay_context(&identity,&fresh,evaluated.counts,evaluated.regressions,evaluated.look_count)?;
                 if fresh.candidate_passes <= fresh.baseline_passes || evaluated.regressions != 0
                     || (fresh.candidate_passes-fresh.baseline_passes)*100 < latest_cfg.optimiser.promotion_margin_points as u64 * fresh.n {
                     return Err(anyhow!("Fresh held-out margin or regression gate refused promotion"));
@@ -1517,7 +1579,7 @@ impl Daemon {
                 let mut evidence = replay_detail(&snapshot,&fresh_eval);
                 evidence["manual_acknowledged"] = json!(approvals.holdout_context.as_ref() == Some(&fresh_context));
                 st.set_attempt_holdout_detail(attempt_id,&evidence)?;
-                if !fresh.eligible_auto && approvals.holdout_context.as_ref() != Some(&fresh_context) {
+                if holdout_approval_required(&fresh_eval) && approvals.holdout_context.as_ref() != Some(&fresh_context) {
                     let(detail,cs,bs,total,regressions)=st.attempt_scores(attempt_id)?;
                     st.update_attempt(attempt_id,"awaiting_approval",&detail,cs,bs,total,regressions)?;
                     return Ok(PromotionCommit::HoldoutApproval(fresh_context));
