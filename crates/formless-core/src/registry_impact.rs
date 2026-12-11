@@ -8,12 +8,43 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::storage::Store;
 
+/// Include literal references in all modules a Tool can load. A module may
+/// load itself or be shared by multiple parents.
+fn tool_references(
+    code: &str,
+    modules: &HashMap<String, &str>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut calls = BTreeSet::new();
+    let mut namespaces = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![code];
+    while let Some(source) = pending.pop() {
+        let (targets, loads) = crate::tools::code_dependencies(source);
+        calls.extend(targets);
+        namespaces.extend(crate::tools::store_namespace_dependencies(source));
+        for load in loads {
+            let key = load.to_ascii_lowercase();
+            if let Some(&child) = modules.get(&key) {
+                if seen.insert(key) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    (calls, namespaces)
+}
+
 pub(crate) fn preview(
     store: &Store,
     id: &str,
     target: RegistryImpactTarget,
     action: RegistryImpactAction,
 ) -> Result<RegistryImpactPreview> {
+    let module_code = store.list_module_code()?;
+    let modules = module_code
+        .iter()
+        .map(|(name, code)| (name.to_ascii_lowercase(), code.as_str()))
+        .collect();
     let active = store.current_tools()?;
     let current_versions = active
         .iter()
@@ -37,8 +68,8 @@ pub(crate) fn preview(
         RegistryImpactTarget::Module => {
             let module = store.find_module(id)?.context("module not found")?;
             let mut reverse_modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (name, code) in store.list_module_code()? {
-                for required in crate::tools::code_dependencies(&code).1 {
+            for (name, code) in &module_code {
+                for required in crate::tools::code_dependencies(code).1 {
                     reverse_modules
                         .entry(required.to_lowercase())
                         .or_default()
@@ -100,8 +131,11 @@ pub(crate) fn preview(
         .map(|(tool, version)| (tool.id.clone(), (tool, version)))
         .collect::<HashMap<_, _>>();
     let mut edges: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut current_namespaces = HashMap::new();
     for (caller, version) in &active {
-        for called in crate::tools::code_dependencies(&version.code).0 {
+        let (calls, namespaces) = tool_references(&version.code, &modules);
+        current_namespaces.insert(caller.id.as_str(), namespaces);
+        for called in calls {
             if let Some(called_id) = active_by_name.get(&called.to_lowercase()).or_else(|| {
                 target_tool
                     .as_ref()
@@ -303,8 +337,15 @@ pub(crate) fn preview(
         if namespace_stats.contains_key(&own) {
             relevant_namespaces.insert(own);
         }
-        for (_, code) in store.lifecycle_tool_version_code(tool_id)? {
-            for namespace in crate::tools::store_namespace_dependencies(&code) {
+        for (version, code) in store.lifecycle_tool_version_code(tool_id)? {
+            let historical;
+            let namespaces = if current_versions.get(tool_id.as_str()) == Some(&version) {
+                &current_namespaces[tool_id.as_str()]
+            } else {
+                historical = tool_references(&code, &modules).1;
+                &historical
+            };
+            for namespace in namespaces {
                 let key = format!("shared:{namespace}");
                 if namespace_stats.contains_key(&key) {
                     relevant_namespaces.insert(key.clone());
@@ -316,8 +357,8 @@ pub(crate) fn preview(
             }
         }
     }
-    for (tool, version) in store.current_tools()? {
-        for namespace in crate::tools::store_namespace_dependencies(&version.code) {
+    for (tool, _) in &active {
+        for namespace in &current_namespaces[tool.id.as_str()] {
             let key = format!("shared:{namespace}");
             if relevant_namespaces.contains(&key) {
                 namespace_users

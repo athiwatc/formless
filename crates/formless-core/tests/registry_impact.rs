@@ -36,10 +36,30 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
     let (root, paths) = fixture_paths("tool");
     let store = Store::open(&paths.db_file()).unwrap();
     let a = tool(&store, "a", "function run() { return 'a'; }");
+    for (name, code) in [
+        ("outer", "module.exports = requireModule('INNER');"),
+        (
+            "inner",
+            "const outer = modules.load('outer'); module.exports = () => tools.call('a', {});",
+        ),
+        (
+            "shared_data",
+            "module.exports = () => store.get('k', {ns: 'team' /*literal*/});",
+        ),
+    ] {
+        store
+            .create_module_version(name, "fixture", code, "fixture")
+            .unwrap();
+    }
+    tool(
+        &store,
+        "other_user",
+        "function run() { return modules.load('shared_data')(); }",
+    );
     let b = tool(
         &store,
         "b",
-        r#"function run() { tools.call('a', {}); return store.get('k', {"ns": "team"}); }"#,
+        r#"function run() { requireModule('outer')(); store.get('k', {ns: 'computed' /*dynamic*/ + '_suffix'}); return requireModule('shared_data')(); }"#,
     );
     tool(
         &store,
@@ -70,6 +90,10 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
             "shared-key",
             &serde_json::json!("opaque-fixture-value"),
         )
+        .unwrap();
+
+    store
+        .kv_set("shared:computed", "k", &serde_json::json!(1))
         .unwrap();
 
     let parent = store
@@ -162,7 +186,8 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
         .iter()
         .find(|namespace| namespace["name"] == "shared:team")
         .unwrap();
-    assert_eq!(shared["used_by"], serde_json::json!(["b"]));
+    assert_eq!(shared["used_by"], serde_json::json!(["b", "other_user"]));
+    assert!(namespaces.iter().all(|ns| ns["name"] != "shared:computed"));
     assert_eq!(shared["bytes"], 32);
     assert_eq!(shared["deleted"], false);
     let serialized = result.to_string();

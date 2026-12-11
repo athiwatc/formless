@@ -1050,26 +1050,26 @@ fn word_match(a: &str, b: &str) -> bool {
             && (a.starts_with(b) || b.starts_with(a)))
 }
 
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(comment) = text.strip_prefix("/*") {
+            text = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = text.strip_prefix("//") {
+            text = comment
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |end| &comment[end..]);
+        } else {
+            return text;
+        }
+    }
+}
+
 /// What a Tool's code depends on: the Tools it calls (`tools.call("x")`,
 /// or a saved script's `uses` list) and the modules it loads
 /// (`requireModule("y")` or `modules.load("y")`), each sorted and deduplicated.
 /// Only literal names count; a name built at run time can't be known.
 pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
-    fn skip_trivia(mut text: &str) -> &str {
-        loop {
-            text = text.trim_start();
-            if let Some(comment) = text.strip_prefix("/*") {
-                text = comment.split_once("*/").map_or("", |(_, rest)| rest);
-            } else if let Some(comment) = text.strip_prefix("//") {
-                text = comment
-                    .find(['\n', '\r', '\u{2028}', '\u{2029}'])
-                    .map_or("", |end| &comment[end..]);
-            } else {
-                return text;
-            }
-        }
-    }
-
     fn literal_args(code: &str, callee: &str) -> Vec<String> {
         let mut out = Vec::new();
         for (i, _) in code.match_indices(callee) {
@@ -1154,7 +1154,8 @@ pub fn store_namespace_dependencies(code: &str) -> Vec<String> {
             continue;
         };
         let name = &rest[1..1 + end];
-        if !name.is_empty() && !name.contains("${") {
+        let suffix = skip_trivia(&rest[2 + end..]);
+        if !name.is_empty() && !name.contains("${") && suffix.starts_with([',', '}']) {
             namespaces.push(name.to_string());
         }
     }
