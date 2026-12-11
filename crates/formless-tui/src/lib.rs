@@ -4558,6 +4558,9 @@ impl App {
                                     result["bytes"].as_u64().unwrap_or(0) / 1024
                                 )
                             });
+                            if result["metadata_notice"] == "photo metadata stripped" {
+                                self.notes.push(format!("{name}: photo metadata stripped"));
+                            }
                             if let Some(warning) = result["inline_warning"].as_str() {
                                 self.notes.push(format!("{name}: {warning}"));
                             }
@@ -8441,9 +8444,10 @@ impl App {
                     .ok_or_else(|| "daemon did not return pending attachments".to_string())?;
                 current_count = current_count.saturating_add(attachments.len());
                 for attachment in attachments {
-                    let bytes = attachment["bytes"].as_u64().ok_or_else(|| {
-                        "could not determine a pending attachment size".to_string()
-                    })?;
+                    let bytes = formless_core::daemon::attachment_source_bytes(attachment)
+                        .ok_or_else(|| {
+                            "could not determine a pending attachment size".to_string()
+                        })?;
                     current_bytes = current_bytes.checked_add(bytes).ok_or_else(|| {
                         "pending attachment sizes exceed the supported range".to_string()
                     })?;
@@ -26445,6 +26449,37 @@ mod tests {
                 .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
                 .all(|request| !matches!(request.request, Request::SendMessage { .. })));
         }
+    }
+
+    #[test]
+    fn pasted_photo_metadata_notice_is_visible_after_daemon_acceptance() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(8, 4)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        app.attachments = vec![("pasted-image-1.png".into(), png)];
+        app.input.set("look at this");
+        app.submit_chat(false);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::AttachFile {name, mime: None, ..} if name=="pasted-image-1.png")
+        );
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::json!({"name":"pasted-image-1.png","bytes":70,"metadata_notice":"photo metadata stripped"})),
+            error: None,
+        }).unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .iter()
+            .any(|text| text == "pasted-image-1.png: photo metadata stripped"));
     }
 
     #[test]

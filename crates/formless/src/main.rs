@@ -5381,7 +5381,7 @@ fn attachment_budget_state(
     let pending_bytes = pending
         .iter()
         .try_fold(0u64, |total, attachment| {
-            total.checked_add(attachment["bytes"].as_u64()?)
+            total.checked_add(formless_core::daemon::attachment_source_bytes(attachment)?)
         })
         .ok_or_else(|| anyhow::anyhow!("could not determine pending attachment sizes"))?;
     Ok((limits, pending.len(), pending_bytes))
@@ -6179,6 +6179,9 @@ fn run_headless(
                 result: Some(result),
                 ..
             }) if critical.contains(&id) => {
+                if result["metadata_notice"] == "photo metadata stripped" {
+                    eprintln!("photo metadata stripped");
+                }
                 if id == send_request {
                     if target.acknowledge(&result)? == cli_run_identity::Acknowledged::Queued {
                         queued_delivery = true;

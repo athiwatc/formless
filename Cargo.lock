@@ -1438,6 +1438,7 @@ dependencies = [
  "candle-core",
  "candle-transformers",
  "chrono",
+ "crc32fast",
  "criterion",
  "directories",
  "formless-protocol",

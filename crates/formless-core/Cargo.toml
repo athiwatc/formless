@@ -24,6 +24,7 @@ unicode-segmentation.workspace = true
 unicode-width = "0.2"
 unicode-normalization.workspace = true
 regex.workspace = true
+crc32fast = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 zip.workspace = true
 sha2.workspace = true

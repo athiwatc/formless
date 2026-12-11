@@ -1322,6 +1322,20 @@ pasting paths.
   files retain credential classification. This convention does not certify their contents;
   credential ancestors, resolved secret targets, protected profile/key sources
   and configured sensitive-path rules still take precedence.
+- **Photo privacy.** By default, before registering any new JPEG, PNG or
+  WebP attachment, the daemon strips JPEG application/comment metadata,
+  PNG text/time/EXIF chunks and WebP EXIF/XMP. Only JPEG's Adobe colour
+  transform hint is rebuilt when needed for decoding. A fresh orientation
+  tag preserves rotation and mirroring without copying other EXIF fields.
+  An image that cannot be safely parsed is refused. When the copy changes,
+  the reply and held attachment include `metadata_notice: "photo metadata stripped"`
+  and `source_bytes` for the original size; `bytes` is the stored size.
+  This includes CLI `--attach`, clipboard, inline `@path` and finished web
+  uploads. It does not change originals, temporary upload staging, existing
+  artifacts, references, other formats, filenames or visible pixel content.
+  Web "Keep original" skips browser conversion only. To retain metadata in
+  new attachments, explicitly set `strip_photo_metadata = false` under
+  `[daemon]` in config.toml; providers may then receive location and device data.
 - **Message budgets and references.** The daemon advertises its attachment
   limits in Status, pending-attachment inventories, and upload replies. Defaults
   are 10 attachments per message, 50 MiB combined source bytes, 20 MiB per file,
@@ -6760,6 +6774,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `daemon.delete_undo_secs` | 30 | Undo window for Session deletes (§5.1) |
 | `daemon.backups_keep` | 7 | Daily database backups kept in `<data>/backups` (`formless backup` / `restore`); 0 = no automatic backups (§9.6) |
 | `daemon.backup_restore_drill` | false | After a daily backup, rehearse restoration in a private throwaway profile and read its Sessions with an offline daemon; never start providers, MCP, hooks or jobs (§9.6) |
+| `daemon.strip_photo_metadata` | true | Strip camera metadata from new JPEG, PNG and WebP attachments before storage (§5.6) |
 | `daemon.context_cache_entries` / `file_index_cache_entries` | 32 / 8 | LRU caps for cached Session provider contexts and @-mention file indexes; 0 disables that cache |
 | `artifacts.max_total_mb` / `max_age_days` | 1024 / 30 | Artifact retention (§9.6); 0 disables a limit. Attachments count too: a removed one shows as expired in its message (§5.6) |
 | `run_files.max_files_per_run` / `max_bytes_per_run` | 128 / 16777216 | Recovery admission caps per Run, counting original bytes plus descriptor metadata; overflow keeps paths with a reason; 0 keeps no new recovery payload (§5.7) |
