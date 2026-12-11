@@ -6556,7 +6556,8 @@ platform APIs leave the feature inactive and do not retry automatically.
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
   **Message links and Find:** the message menu copies `#s=<session-id>&m=<seq>`
-  without a pairing key. In a connected browser, the link or a Session search
+  without a pairing key, including for persisted system notes. In a
+  connected browser, the link or a Session search
   result opens the destination, expands its Tool details and briefly highlights
   the message. Find in Session (Ctrl/Cmd+F or the Find control) searches the
   loaded messages and Tool inputs/results, including unmounted rows.
@@ -6566,8 +6567,10 @@ platform APIs leave the feature inactive and do not retry automatically.
   for Sessions with at least 64 messages. Scroll or use the earlier/later
   controls to move the window. When viewport observation is available,
   message bodies are built near the visible area, across animation frames.
-  Without it, the same window is rendered eagerly. Collapsed historical
-  Tool calls and results build their full payload the first time they open.
+  Without it, the same window is rendered eagerly. Print and PDF output
+  temporarily render all loaded messages, including unvisited rows, then
+  restore the screen window. Collapsed historical Tool calls and results
+  build their full payload the first time they open.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest

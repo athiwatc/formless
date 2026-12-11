@@ -1986,8 +1986,25 @@
   document.addEventListener("focusin", scheduleViewportSync);
   document.addEventListener("focusout", scheduleViewportSync);
   document.addEventListener("visibilitychange", scheduleViewportSync);
-  window.addEventListener("beforeprint", () => { viewportPrinting = true; });
-  window.addEventListener("afterprint", () => { viewportPrinting = false; scheduleViewportSync(); });
+  // Print snapshots synchronously: neither a spacer nor an observer callback
+  // can supply an unvisited message once the browser starts paginating.
+  window.addEventListener("beforeprint", () => {
+    viewportPrinting = true;
+    if (historyRender.window) {
+      historyRender.window.printTop = $("transcript").scrollTop;
+      renderHistory();
+    }
+  });
+  window.addEventListener("afterprint", () => {
+    viewportPrinting = false;
+    const view = historyRender.window;
+    if (view && view.printTop != null) {
+      renderHistory();
+      if (!S.follow) writeReadingTop(view.printTop);
+      view.printTop = null;
+    }
+    scheduleViewportSync();
+  });
   $("view-chat").addEventListener("scroll", scheduleViewportSync, { passive: true });
   const viewportResize = new ResizeObserver(scheduleViewportSync);
   for (const node of [$("composer"), $("input"), $("app"), document.querySelector(".topbar"), document.querySelector(".statusbar")]) viewportResize.observe(node);
@@ -5627,7 +5644,7 @@
       build(node);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
-      if (m.role !== "system-note") {
+      if (m.role !== "system-note" || Number.isSafeInteger(m.seq)) {
         node.append(h("button", { class: "msg-menu", type: "button", title: "Message actions", "aria-label": "Message actions", "aria-haspopup": "menu",
           onkeydown: (e) => menuTriggerKey(e, (last) => messageMenu(e.currentTarget, node.currentMessage, node, last)),
           onclick: (e) => { e.stopPropagation(); messageMenu(e.currentTarget, node.currentMessage, node); } }, "⋯"));
@@ -5635,7 +5652,7 @@
       node.messageSignature = signature;
       refreshDiagrams(node);
     };
-    const lazy = S.messages.length >= 64 && typeof IntersectionObserver === "function";
+    const lazy = S.messages.length >= 64 && !viewportPrinting && typeof IntersectionObserver === "function";
     if (lazy && !node.observedMessage) {
       node.observedMessage = true;
       if (!node.messageSignature) {
@@ -5694,7 +5711,7 @@
       const last = S.messages[S.messages.length - 1]?.id === m.id;
       items.push(item(last ? "Edit & re-run" : "Edit & re-run (drops the later turns)", () => beginEdit(m)));
     }
-    if (!currentTopicAttempt()) items.push(item("Fork from here", async () => {
+    if (m.role !== "system-note" && !currentTopicAttempt()) items.push(item("Fork from here", async () => {
       const s = await act({ type: "fork_session", id: S.current, name: null, up_to_seq: m.seq }, "Forked from this message");
       if (s && s.id) { S.sessions = [s, ...S.sessions.filter((x) => x.id !== s.id)]; await openSession(s.id); }
     }));
@@ -5744,7 +5761,7 @@
   // Retain an overlapping portion so the reading anchor survives a shift.
   function historyWindow(box) {
     const count = S.messages.length, size = 16;
-    if (count < 64) return { rows: S.messages };
+    if (count < 64 || viewportPrinting) return { rows: S.messages };
     let view = historyRender.window;
     if (!view || view.session !== S.current) {
       const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;
@@ -5772,7 +5789,7 @@
         if (view !== historyRender.window || view.frame) return;
         view.frame = requestAnimationFrame(() => {
           view.frame = 0;
-          if (view !== historyRender.window || S.follow || view.jump) return;
+          if (view !== historyRender.window || S.follow || viewportPrinting || view.jump) return;
           if (reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && performance.now() < reading.writeUntil) return;
           const viewport = box.getBoundingClientRect();
           const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();

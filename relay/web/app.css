@@ -1044,7 +1044,7 @@ body:has(.notice-stack > :not(.hidden)) .pair { padding-top: 1rem; }
   #app > .topbar, #app > .statusbar,
   #sidebar, #notes-panel,
   .main > .view:not(#view-chat),
-  #view-chat .chat-head-actions, #composer, #jump, #drop-zone,
+  #view-chat .chat-head-actions, #view-chat #message-find, #composer, #jump, #drop-zone,
   #transcript button, #transcript .rate, #transcript .spinner,
   #transcript .welcome, #transcript .banner { display: none !important; }
   #app:not(.hidden), #app > .body, #app .main, #view-chat {

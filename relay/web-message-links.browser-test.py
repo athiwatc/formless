@@ -29,7 +29,7 @@ try:
             S.storageScope="fixture"; S.daemonOnline=true; S.channel={}; S.local=true; S.view="chat";
             S.sessions=[{id:"A",name:"First"},{id:"B",name:"Second"}];
             const data = Object.fromEntries(S.sessions.map(s=>[s.id,Array.from({length:200},(_,seq)=>({
-              id:s.id+"-"+seq,seq,role:seq===5 ? "tool" : "assistant",
+              id:s.id+"-"+seq,seq,role:seq===5 ? "tool" : seq===6 ? "system-note" : "assistant",
               content:seq===5 ? "one searchable payload" : seq===150 ? "a second searchable message" :
                 seq===85 ? "ข่าว" : seq===86 ? "ข้าว" : "Message "+seq,
               meta:seq===5 ? JSON.stringify({name:"fixture"}) : null
@@ -55,6 +55,10 @@ try:
         query.fill("ข้าว")
         assert page.locator("#message-find-count").inner_text() == "1 of 1", page.locator("#message-find-count").inner_text()
         page.wait_for_selector('[data-message-id="A-86"] mark.message-find-match')
+        page.emulate_media(media="print")
+        assert not page.locator("#message-find").is_visible(), "Find controls should not print"
+        page.emulate_media(media="screen")
+        assert page.locator("#message-find").is_visible()
         query.press("Escape")
         assert not page.locator("#message-find").is_visible()
         page.evaluate("location.hash='s=A&m=5'")
@@ -63,6 +67,14 @@ try:
         row.locator(".msg-menu").evaluate("el=>el.click()")
         page.get_by_role("menuitem", name="Copy link", exact=True).click()
         assert page.evaluate("navigator.clipboard.readText()").endswith("/#s=A&m=5")
+        # Persisted system notes have a sequence, but no edit or fork action.
+        page.evaluate("location.hash='s=A&m=6'")
+        note = page.locator('[data-message-id="A-6"].message-target')
+        note.wait_for(state="attached", timeout=5000)
+        note.locator(".msg-menu").evaluate("el=>el.click()", timeout=2500)
+        assert page.get_by_role("menuitem", name="Fork from here").count() == 0
+        page.get_by_role("menuitem", name="Copy link", exact=True).click()
+        assert page.evaluate("navigator.clipboard.readText()").endswith("/#s=A&m=6")
         page.get_by_role("button",name="Sessions",exact=True).click()
         page.evaluate("showHits('A')")
         page.locator("#search-results .hit").click()
