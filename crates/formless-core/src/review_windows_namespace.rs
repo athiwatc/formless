@@ -3,6 +3,10 @@
 //!
 //! https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_link_information
 //! https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile
+//!
+//! Native boundaries build rooted open/link requests, wait for completion,
+//! transfer or close returned handles, and unlink an opened name. Tests also
+//! set reparse data and enumerate directory records through pinned handles.
 use std::{
     ffi::OsStr,
     fs::File,
@@ -82,6 +86,7 @@ fn status_error(status: i32, operation: &str) -> io::Error {
     if status < 0 {
         // Negative NTSTATUS is a completed error. Keep OS error classes such
         // as name collision/absence for the rooted caller's reconciliation.
+        // SAFETY: Status conversion takes a scalar NTSTATUS and requires no borrowed memory.
         let error = unsafe { RtlNtStatusToDosError(status) };
         if error != 0 && error != 317 {
             return io::Error::from_raw_os_error(error as i32);
@@ -123,6 +128,8 @@ fn volume(file: &File) -> io::Result<u64> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: The successful FileIdInfo query wrote the complete native structure before this
+    // read.
     Ok(unsafe { info.assume_init() }.VolumeSerialNumber)
 }
 
@@ -217,6 +224,8 @@ pub(super) unsafe fn link_existing(
         // Synchronous sources normally complete before returning. Retain the
         // request even on this unexpected path; never timeout/drop kernel-owned
         // IOSB/input memory while the operation can still be pending.
+        // SAFETY: The request owns a SYNCHRONIZE-capable source until completion; the caller
+        // guarantees no competing I/O on that object.
         let waited = unsafe { WaitForSingleObject(request.source.as_raw_handle(), INFINITE) };
         if waited != WAIT_OBJECT_0 {
             NATIVE_GATE.poison();
@@ -225,6 +234,8 @@ pub(super) unsafe fn link_existing(
                 "native link completion unknown; pending request storage and handles retained",
             ));
         }
+        // SAFETY: The signaled, exclusively used synchronous object completed this request and
+        // the kernel populated the Status union arm.
         status = unsafe { request.status.Anonymous.Status };
         if status == STATUS_PENDING {
             NATIVE_GATE.poison();
@@ -295,6 +306,8 @@ struct OpenRequest {
 impl Drop for OpenRequest {
     fn drop(&mut self) {
         if !self.output.is_null() && self.output != INVALID_HANDLE_VALUE {
+            // SAFETY: The request owns the returned native handle until it is transferred to
+            // File and the output slot cleared.
             unsafe {
                 CloseHandle(self.output);
             }
@@ -370,6 +383,8 @@ fn open_relative(
     if let Some(security) = &request.security {
         // OwnerOnly owns the descriptor throughout pending completion. No
         // caller-borrowed SECURITY_ATTRIBUTES or descriptor enters the kernel.
+        // SAFETY: OwnerOnly lends its aligned SECURITY_ATTRIBUTES and owns its descriptor for
+        // the full lifetime of the boxed request.
         request.attributes.SecurityDescriptor = unsafe {
             (*(security
                 .as_raw()
@@ -403,6 +418,8 @@ fn open_relative(
         let waited = if request.output.is_null() || request.output == INVALID_HANDLE_VALUE {
             None
         } else {
+            // SAFETY: The request retains this validated output handle, opened with
+            // SYNCHRONIZE, until the kernel completes.
             Some(unsafe { WaitForSingleObject(request.output, INFINITE) })
         };
         if waited != Some(WAIT_OBJECT_0) {
@@ -412,6 +429,8 @@ fn open_relative(
                 "native open completion unknown; one request retained and namespace gate poisoned",
             ));
         }
+        // SAFETY: The signaled synchronous handle belongs to this open; its status block
+        // remains allocated and the Status arm holds the completion code.
         status = unsafe { request.status.Anonymous.Status };
         if status == STATUS_PENDING {
             NATIVE_GATE.poison();
@@ -429,6 +448,8 @@ fn open_relative(
     }
     let output = request.output;
     request.output = std::ptr::null_mut();
+    // SAFETY: The successful open produced this valid handle; clearing the request slot
+    // transferred its sole ownership to File.
     let file = unsafe { File::from_raw_handle(output) };
     let metadata = file.metadata()?;
     if (if is_directory {
@@ -655,6 +676,8 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         let mut storage = vec![0u64; 8192];
         assert_ne!(
+            // SAFETY: The pinned directory lends its handle and the initialized u64 array
+            // supplies aligned storage of the passed byte length.
             unsafe {
                 GetFileInformationByHandleEx(
                     parent.as_raw_handle(),
@@ -669,6 +692,8 @@ mod tests {
         let mut names = Vec::new();
         loop {
             assert!(offset + size_of::<FILE_ID_BOTH_DIR_INFO>() <= storage.len() * 8);
+            // SAFETY: The first offset is zero and subsequent offsets are eight-byte aligned.
+            // The full header fits in initialized u64 storage.
             let record = unsafe {
                 &*(storage
                     .as_ptr()
@@ -680,6 +705,8 @@ mod tests {
             let length = record.FileNameLength as usize;
             assert_eq!(length % 2, 0);
             assert!(name_offset + length <= storage.len() * 8);
+            // SAFETY: The native filename offset is UTF-16 aligned and the even byte length
+            // fits in the live storage.
             let name = unsafe {
                 std::slice::from_raw_parts(
                     storage.as_ptr().cast::<u8>().add(name_offset).cast::<u16>(),
@@ -720,6 +747,8 @@ mod tests {
         let from = fixture.0.join("source");
         std::fs::write(&from, b"original source").unwrap();
         let file = source(&from);
+        // SAFETY: source() opened this synchronously with SYNCHRONIZE; the test issues no
+        // competing I/O and holds both files through the call.
         unsafe {
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
         }
@@ -859,12 +888,16 @@ mod tests {
             FILE_READ_DATA | FILE_WRITE_DATA | DELETE,
         )
         .unwrap();
+        // SAFETY: The private synchronous source and pinned directory handles are live; no
+        // other code issues I/O on this source.
         unsafe {
             link_existing(&source, &parent, OsStr::new("secret")).unwrap();
         }
         let witness = open_existing(&parent, OsStr::new("public"), FILE_READ_ATTRIBUTES).unwrap();
         let secret_pin =
             open_existing(&parent, OsStr::new("secret"), FILE_READ_ATTRIBUTES).unwrap();
+        // SAFETY: The exclusively operated synchronous source was opened with DELETE; the test
+        // drops it before checking name removal.
         unsafe {
             unlink_existing(&source).unwrap();
         }
@@ -915,6 +948,8 @@ mod tests {
         let file = source(&from);
         std::fs::rename(&old, &moved).unwrap();
         std::fs::create_dir(&old).unwrap();
+        // SAFETY: source() supplies a synchronous SYNCHRONIZE handle used only here, and parent
+        // still pins the original directory.
         unsafe {
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
         }
