@@ -861,6 +861,52 @@ pub struct SessionInfo {
     pub instructions: Option<String>,
 }
 
+/// The fixed, session-local sections shown when resuming a conversation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ResumeBriefSections {
+    pub goal: String,
+    pub done: String,
+    pub in_progress: String,
+    pub blocked_on: String,
+    pub next_step: String,
+    pub open_questions: String,
+    pub key_decisions: String,
+    pub pending_handles: String,
+    pub artifacts: String,
+    pub last_verified_state: String,
+}
+
+impl ResumeBriefSections {
+    pub fn render(&self) -> String {
+        [
+            ("Goal", &self.goal),
+            ("Done", &self.done),
+            ("In progress", &self.in_progress),
+            ("Blocked on", &self.blocked_on),
+            ("Next step", &self.next_step),
+            ("Open questions", &self.open_questions),
+            ("Key decisions", &self.key_decisions),
+            ("Live pending handles", &self.pending_handles),
+            ("Artifacts", &self.artifacts),
+            ("Last verified state", &self.last_verified_state),
+        ]
+        .into_iter()
+        .map(|(title, value)| {
+            format!(
+                "## {title}\n{}",
+                if value.trim().is_empty() {
+                    "None recorded."
+                } else {
+                    value.as_str()
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    }
+}
+
 /// Stored transcript comparison. This never creates a Run or calls a model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionComparison {
@@ -2920,6 +2966,18 @@ pub enum Request {
     },
     GetSession {
         id: String,
+    },
+    /// Read a session for the visible UI and record that it was viewed.
+    GetSessionAndMarkViewed {
+        id: String,
+    },
+    /// Save or clear a user's session-local resume brief correction.
+    UpdateResumeBrief {
+        session_id: String,
+        #[serde(default)]
+        sections: Option<ResumeBriefSections>,
+        #[serde(default)]
+        pinned: bool,
     },
     /// Persistent singleton identity for the user's primary chat conversation.
     GetMainChat,

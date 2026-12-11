@@ -131,7 +131,10 @@ mod tests {
         let mut request = None;
         while let Ok(line) = sent.try_recv() {
             let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
-            if matches!(envelope.request, Request::GetSession { .. }) {
+            if matches!(
+                envelope.request,
+                Request::GetSession { .. } | Request::GetSessionAndMarkViewed { .. }
+            ) {
                 request = Some(envelope.id);
             }
         }

@@ -330,7 +330,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.prefs = { set() {} };
   c.request = () => Promise.resolve({ used_tokens: 0, context_tokens: 1, runs: 0, total: {} });
   c.act = request => {
-    if (request.type !== "get_session") return Promise.resolve({});
+    if (!['get_session', 'get_session_and_mark_viewed'].includes(request.type)) return Promise.resolve({});
     record(`get_session:${request.id}`);
     return new Promise(resolve => pending.set(request.id, resolve));
   };

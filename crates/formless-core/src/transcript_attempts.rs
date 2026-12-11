@@ -200,38 +200,66 @@ impl Drop for Attempt {
 // Shared synchronous read: do not recursively construct the large async
 // request handler just to obtain the existing canonical snapshot.
 impl Daemon {
-    pub(super) fn transcript_snapshot(&self, id: String) -> Result<Value> {
-        let (session, messages, queued, last, latest_run, last_recap, running, steerable_run_id) =
-            self.with_store(|st| {
-                st.read_transaction(|st| {
-                    let s = st
-                        .get_session(&id)?
-                        .filter(|_| !st.session_deleted(&id).unwrap_or(false))
-                        .context(RequestFailure::not_found("session not found"))?;
-                    let m = st.list_messages(&id)?;
-                    let q = (st.queued_items(&id)?, st.session_plan_snapshot(&id)?);
-                    let l = st.unfinished_last_run(&id)?;
-                    let latest = st
-                        .last_run(&id)?
-                        .map(|(rid, _)| st.inspect_run(&rid))
-                        .transpose()?
-                        .flatten();
-                    let last_recap = st.latest_recorded_run_recap(&id)?;
-                    // Hold the writer mutex through this sample: terminal
-                    // capture commits its recap before releasing controls.
-                    #[cfg(test)]
-                    if let Some(hook) = self.session_snapshot_test.locked().clone() {
-                        hook();
-                    }
-                    let runs = self.runs.locked();
-                    let control = runs.get(&id);
-                    let running = control.is_some() || self.session_is_publishing(&id);
-                    let steerable_run_id = control
-                        .and_then(reviewed_send::steerable_run_id)
-                        .map(str::to_string);
-                    Ok((s, m, q, l, latest, last_recap, running, steerable_run_id))
-                })
-            })?;
+    pub(super) fn transcript_snapshot(&self, id: String, mark_viewed: bool) -> Result<Value> {
+        self.ensure_resume_brief(&id)?;
+        let idle_hours = self
+            .config()
+            .map(|config| config.resume_brief.idle_hours)
+            .unwrap_or(24);
+        let (
+            session,
+            messages,
+            queued,
+            last,
+            latest_run,
+            last_recap,
+            running,
+            steerable_run_id,
+            resume_state,
+            checkpoint_at,
+        ) = self.with_store(|st| {
+            st.read_transaction(|st| {
+                let s = st
+                    .get_session(&id)?
+                    .filter(|_| !st.session_deleted(&id).unwrap_or(false))
+                    .context(RequestFailure::not_found("session not found"))?;
+                let m = st.list_messages(&id)?;
+                let q = (st.queued_items(&id)?, st.session_plan_snapshot(&id)?);
+                let l = st.unfinished_last_run(&id)?;
+                let latest = st
+                    .last_run(&id)?
+                    .map(|(rid, _)| st.inspect_run(&rid))
+                    .transpose()?
+                    .flatten();
+                let last_recap = st.latest_recorded_run_recap(&id)?;
+                let resume_state = st.resume_brief(&id)?.context("resume brief missing")?;
+                let checkpoint_at = st.latest_checkpoint_created_at(&id)?;
+                // Hold the writer mutex through this sample: terminal
+                // capture commits its recap before releasing controls.
+                #[cfg(test)]
+                if let Some(hook) = self.session_snapshot_test.locked().clone() {
+                    hook();
+                }
+                let runs = self.runs.locked();
+                let control = runs.get(&id);
+                let running = control.is_some() || self.session_is_publishing(&id);
+                let steerable_run_id = control
+                    .and_then(reviewed_send::steerable_run_id)
+                    .map(str::to_string);
+                Ok((
+                    s,
+                    m,
+                    q,
+                    l,
+                    latest,
+                    last_recap,
+                    running,
+                    steerable_run_id,
+                    resume_state,
+                    checkpoint_at,
+                ))
+            })
+        })?;
         // An unfinished last Run (interrupted/paused) gets a banner
         // with Resume / Abandon in clients (SPEC §5.4).
         let last_run = last.filter(|_| !running).map(
@@ -250,9 +278,25 @@ impl Daemon {
         } else {
             None
         };
+        let pending_events = self.pending_attention.locked().clone();
+        let pending_steps = self.pending_steps_snapshot(&id);
+        let resume_brief = self.resume_brief_view(
+            &resume_state,
+            latest_run.as_ref(),
+            checkpoint_at.as_deref(),
+            &pending_events,
+            &pending_steps,
+            &id,
+            idle_hours,
+        );
+        if mark_viewed {
+            self.with_store(|st| {
+                st.mark_resume_brief_viewed(&id, &chrono::Utc::now().to_rfc3339())
+            })?;
+        }
         Ok(
             json!({"session": session, "messages": messages, "queued": texts, "queued_items": queued, "plan": plan, "plan_state": plan_state, "last_recap": last_recap, "step_mode": self.step_sessions.locked().contains(&id), "unfinished_run": last_run, "running": running, "steerable_run_id": steerable_run_id, "provider_retrying": provider_retrying,
-                "latest_run": latest_run, "pending_events": self.pending_attention.locked().clone(), "pending_steps": self.pending_steps_snapshot(&id) }),
+                "latest_run": latest_run, "pending_events": pending_events, "pending_steps": pending_steps, "resume_brief": resume_brief }),
         )
     }
 }

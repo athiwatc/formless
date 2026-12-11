@@ -31,6 +31,9 @@ pub(crate) mod main_chat_backend;
 #[path = "transcript_attempts.rs"]
 mod transcript_attempts;
 
+#[path = "resume_brief.rs"]
+mod resume_brief;
+
 // A std mutex (never held across .await) so broadcast() sends synchronously
 // and every subscriber sees events in emission order.
 type Subs = Arc<StdMutex<Vec<Subscriber>>>;
@@ -3352,11 +3355,17 @@ impl Daemon {
             Request::GetTranscriptBarrier { id } => {
                 // No store lock is held while taking the producer clock. A
                 // start after this sample cannot precede the completed read.
-                let snapshot = self.transcript_snapshot(id)?;
+                let snapshot = self.transcript_snapshot(id, false)?;
                 let barrier = self.transcript_attempts.barrier();
                 Ok(json!({"snapshot":snapshot,"barrier":barrier,"mode":"future_attempts_only_v1"}))
             }
-            Request::GetSession { id } => self.transcript_snapshot(id),
+            Request::GetSession { id } => self.transcript_snapshot(id, false),
+            Request::GetSessionAndMarkViewed { id } => self.transcript_snapshot(id, true),
+            Request::UpdateResumeBrief {
+                session_id,
+                sections,
+                pinned,
+            } => self.update_resume_brief(&session_id, sections, pinned),
             Request::ForkSession {
                 id,
                 name,
@@ -8332,6 +8341,11 @@ impl Daemon {
                 None
             }
         };
+        if let Err(error) =
+            self.refresh_resume_brief(&session_id, Some(&run_id), Some(final_status), &files)
+        {
+            tracing::warn!("resume brief unavailable for Run {run_id}: {error:#}");
+        }
         // Locks a panicking Run may have poisoned are still taken. Only this
         // Run's own entry goes: a newer Run of the Session keeps its
         // controls (#726).
@@ -18074,6 +18088,23 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
+        self.ensure_resume_brief(session_id)?;
+        let files = if run_id.is_empty() {
+            Vec::new()
+        } else {
+            self.run_file_infos(session_id, run_id, false).unwrap_or_else(|error| {
+                tracing::warn!(%error, session_id, "could not refresh resume-brief artifacts before compaction");
+                Vec::new()
+            })
+        };
+        if let Err(error) = self.refresh_resume_brief(
+            session_id,
+            (!run_id.is_empty()).then_some(run_id),
+            (!run_id.is_empty()).then_some("running"),
+            &files,
+        ) {
+            tracing::warn!(%error, session_id, "could not refresh generated resume brief before compaction");
+        }
         let text = self.with_store(|st| {
             let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
             let msgs = st.list_messages(session_id)?;

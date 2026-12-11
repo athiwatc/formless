@@ -16,6 +16,7 @@ pub struct Config {
     pub tools: ToolsCfg,
     pub scripts: ScriptsCfg,
     pub compaction: CompactionCfg,
+    pub resume_brief: ResumeBriefCfg,
     pub tui: TuiCfg,
     pub naming: NamingCfg,
     pub artifacts: ArtifactsCfg,
@@ -299,6 +300,7 @@ pub fn documented_shape() -> Config {
     p.auth.revocation_url = s("https://oauth.example.com/revoke");
     cfg.compaction.model = Some(s("m"));
     cfg.compaction.trigger_fraction = Some(0.8);
+    cfg.resume_brief.idle_hours = 24;
     cfg.limits.daily_usd = Some(1.0);
     cfg.limits.run_usd = Some(1.0);
     cfg.limits.forecast_confirm_usd = Some(1.0);
@@ -1300,6 +1302,7 @@ pub const SETTABLE: &[&str] = &[
     "metrics.",
     "optimiser.",
     "compaction.",
+    "resume_brief.",
     "naming.enabled",
     "naming.model",
     "naming.auto_download",
@@ -2465,6 +2468,20 @@ pub struct CompactionCfg {
     /// Fraction of context_tokens at which compaction triggers.
     pub trigger_fraction: Option<f64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResumeBriefCfg {
+    /// Idle time before an ended Session shows its resume brief on reopen.
+    pub idle_hours: u64,
+}
+
+impl Default for ResumeBriefCfg {
+    fn default() -> Self {
+        Self { idle_hours: 24 }
+    }
+}
+
 impl CompactionCfg {
     pub fn fraction(&self) -> f64 {
         self.trigger_fraction.unwrap_or(0.8)

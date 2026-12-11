@@ -384,7 +384,7 @@ async fn compacts_a_session_and_continues_with_the_checkpoint() {
         json!({
             "steps":2,
             "tool_calls":0,
-            "tokens":{"prompt":7159,"completion":28}
+            "tokens":{"prompt":7328,"completion":28}
         }),
     );
 }
