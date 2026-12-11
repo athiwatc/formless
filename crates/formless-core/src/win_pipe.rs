@@ -65,7 +65,7 @@ impl OwnerOnly {
     }
 
     /// For `ServerOptions::create_with_security_attributes_raw`.
-    /// The caller may only read the attributes and descriptor while borrowing this owner.
+    /// The attributes are read-only. Both they and the descriptor borrow this owner.
     pub fn as_raw(&self) -> *mut c_void {
         &self.attrs as *const SECURITY_ATTRIBUTES as *mut c_void
     }
