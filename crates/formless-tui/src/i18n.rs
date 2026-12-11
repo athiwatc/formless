@@ -553,7 +553,11 @@ pub fn money(value: f64, context: Money) -> String {
     let Ok(mut amount) = Decimal::try_from_f64(value.abs(), FloatPrecision::RoundTrip) else {
         return "—".into();
     };
-    amount.round(-max);
+    // Intl.NumberFormat rounds decimal ties away from zero, unlike
+    // Decimal::round's half-even default. Apply the sign after rounding.
+    amount
+        .absolute
+        .round_with_mode(-max, fixed_decimal::UnsignedRoundingMode::HalfExpand);
     amount.absolute.trim_end();
     amount.absolute.pad_end(-min);
     let locale = current_locale();
@@ -674,6 +678,11 @@ mod tests {
             with_system_locale(tag, || {
                 let tokens = fixture["tokens"].as_i64().unwrap();
                 assert_eq!(number(tokens), entry["number"].as_str().unwrap(), "{tag}");
+                assert_eq!(
+                    fixture["amounts"].as_array().unwrap().len(),
+                    entry["money"].as_array().unwrap().len(),
+                    "{tag}"
+                );
                 for (example, expected) in fixture["amounts"]
                     .as_array()
                     .unwrap()

@@ -4707,6 +4707,13 @@ impl App {
                             if matches!(kind, Pending::ContextReport) {
                                 let b = &result["breakdown"];
                                 let pct = (used * 100).checked_div(size).unwrap_or(0);
+                                let (used, size) = (i18n::number(used), i18n::number(size));
+                                let tokens = |key: &str| {
+                                    b[key]
+                                        .as_i64()
+                                        .map(i18n::number)
+                                        .unwrap_or_else(|| "—".into())
+                                };
                                 self.notes.push(format!(
                                     "context: {used} of {size} tokens ({pct}%{}) on {}",
                                     if result["measured"] == true {
@@ -4718,7 +4725,7 @@ impl App {
                                 ));
                                 self.notes.push(format!(
                                     "  ≈ system prompt {} · Tool schemas {} · history {} tokens · {} attachment(s)",
-                                    b["system_prompt"], b["tool_schemas"], b["history"], b["attachments"]
+                                    tokens("system_prompt"), tokens("tool_schemas"), tokens("history"), b["attachments"]
                                 ));
                                 // Where the window size came from (#770).
                                 if let Some(source) = result["context_source"].as_str() {
@@ -9226,7 +9233,7 @@ impl App {
                             .tool_detail
                             .as_ref()
                             .filter(|d| d.tool.id == id)
-                            .map(|d| format!(", ~{} tokens per request", d.listing_tokens))
+                            .map(|d| format!(", ~{} tokens per request", i18n::number(d.listing_tokens)))
                             .unwrap_or_default();
                         self.notes.push(if pinned {
                             format!("Pinned {name}: listed to the agent from each Session's next listing{cost}.")
@@ -17506,7 +17513,7 @@ impl App {
                 pct(p.candidate_score),
                 pct(p.baseline_score),
                 p.eval_total,
-                p.est_tokens
+                i18n::number(p.est_tokens)
             )),
             Line::raw(""),
             Line::styled(
@@ -22063,9 +22070,9 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                             ),
                             Span::styled(
                                 if d.tool.pinned {
-                                    format!("  ⚲ pinned (~{} tokens/request; /toolpin {} unpins)", d.listing_tokens, d.tool.name)
+                                    format!("  ⚲ pinned (~{} tokens/request; /toolpin {} unpins)", i18n::number(d.listing_tokens), d.tool.name)
                                 } else {
-                                    format!("  /toolpin {} always lists it (~{} tokens/request)", d.tool.name, d.listing_tokens)
+                                    format!("  /toolpin {} always lists it (~{} tokens/request)", d.tool.name, i18n::number(d.listing_tokens))
                                 },
                                 ui::dim(app.color),
                             ),
@@ -31909,6 +31916,43 @@ mod tests {
         assert_eq!(app.view, View::Tools);
         app.slash("tool nope");
         assert!(app.notes.last().unwrap().starts_with("No Tool named nope"));
+    }
+
+    #[test]
+    fn context_report_groups_tokens_without_rewriting_context_fill() {
+        let mut app = test_app();
+        app.current = Some("s".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        i18n::with_system_locale("de_DE.UTF-8", || {
+            app.slash("context");
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(matches!(request.request, Request::ContextUsage { .. }));
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "used_tokens": 1234567, "context_tokens": 2000000, "model": "test",
+                    "measured": true, "breakdown": {"system_prompt":1234, "tool_schemas":2222, "history":1231111, "attachments":1}
+                })),
+                error: None,
+            }).unwrap();
+            app.drain_daemon();
+            let notes = app.notes.join("\n");
+            assert!(
+                notes.contains("context: 1.234.567 of 2.000.000 tokens"),
+                "{notes}"
+            );
+            assert!(
+                notes.contains(
+                    "system prompt 1.234 · Tool schemas 2.222 · history 1.231.111 tokens"
+                ),
+                "{notes}"
+            );
+            assert_eq!(app.context_fill.get("s"), Some(&(1_234_567, 2_000_000)));
+        });
     }
 
     #[test]

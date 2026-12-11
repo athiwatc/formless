@@ -2188,8 +2188,8 @@
     for (const [label, side] of [["LEFT", comparison.left], ["RIGHT", comparison.right]]) {
       const usage = side.usage;
       lines.push(label + ": " + side.session.name + " (" + side.session.id + ")", "  " + usage.scope,
-        "  Recorded: " + usage.recorded_prompt_tokens + " input / " + usage.recorded_completion_tokens + " output tokens · " + usage.recorded_cached_tokens + " cached / " + usage.recorded_cache_write_tokens + " cache-write · " + usage.requests + " requests",
-        "  Usage coverage: " + (usage.usage_complete ? "complete" : "incomplete; missing usage is not zero") + " · " + usage.unallocated_requests + " unallocated requests (" + usage.unallocated_prompt_tokens + " input / " + usage.unallocated_completion_tokens + " output) · " + usage.unknown_runs + " unknown Runs",
+        "  Recorded: " + uiFormat(usage.recorded_prompt_tokens) + " input / " + uiFormat(usage.recorded_completion_tokens) + " output tokens · " + uiFormat(usage.recorded_cached_tokens) + " cached / " + uiFormat(usage.recorded_cache_write_tokens) + " cache-write · " + usage.requests + " requests",
+        "  Usage coverage: " + (usage.usage_complete ? "complete" : "incomplete; missing usage is not zero") + " · " + usage.unallocated_requests + " unallocated requests (" + uiFormat(usage.unallocated_prompt_tokens) + " input / " + uiFormat(usage.unallocated_completion_tokens) + " output) · " + usage.unknown_runs + " unknown Runs",
         usage.cost != null ? "  Recorded branch cost: " + uiMoney(usage.cost, "report") : "  Total cost: unknown · priced allocated subtotal only: " + uiMoney(usage.priced_cost_subtotal, "report"));
       if (usage.known_records_cost_range) lines.push("  Observed priced rows allocation range only: " + usage.known_records_cost_range.map(value => uiMoney(value, "report")).join("–") + "; excludes missing usage and unpriced rows");
       if (usage.unallocated_requests) lines.push("  Unallocated priced subtotal only: " + uiMoney(usage.unallocated_priced_cost_subtotal, "report"));
@@ -2278,7 +2278,7 @@
     const lines = [approvalText("Source: " + basis.source_name + " (" + preview.source_id + ")"),
       approvalText("Target: " + basis.target_name + " (" + preview.target_id + ")"),
       approvalText("Provider: " + (preview.provider || "unknown") + " · requested model: " + (preview.requested_model || "unknown") + " · served model: " + (preview.served_model || "unknown")),
-      "Reported usage: " + usage.reported_prompt_tokens + " input / " + usage.reported_completion_tokens + " output tokens · " + usage.reported_cached_tokens + " cached / " + usage.reported_cache_write_tokens + " cache-write · " + usage.reported_requests + "/" + usage.requests + " requests reported",
+      "Reported usage: " + uiFormat(usage.reported_prompt_tokens) + " input / " + uiFormat(usage.reported_completion_tokens) + " output tokens · " + uiFormat(usage.reported_cached_tokens) + " cached / " + uiFormat(usage.reported_cache_write_tokens) + " cache-write · " + usage.reported_requests + "/" + usage.requests + " requests reported",
       usage.usage_complete ? "Usage coverage: complete" : "Usage coverage: incomplete or unknown; missing usage is not zero",
       usage.cost != null ? "Recorded cost: " + uiMoney(usage.cost, "report") : "Total cost: unknown · priced subtotal only: " + uiMoney(usage.priced_cost_subtotal, "report"),
       "Source projection: " + projection.included_messages + "/" + projection.total_messages + " messages and " + projection.included_bytes + "/" + projection.total_bytes + " bytes; " + projection.omitted_messages + " messages and " + projection.omitted_bytes + " bytes omitted; " + projection.truncated_messages + " messages truncated"];
@@ -8086,7 +8086,7 @@
       t.current_version > 1 ? h("button", { class: "btn small", type: "button", onclick: () => rollbackTool(t, t.current_version - 1) }, "Roll back") : null,
       t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => act({ type: "set_tool_disabled", id: t.id, disabled: !t.disabled }, (t.disabled ? "Switched on " : "Switched off ") + t.name) }, t.disabled ? "Switch on" : "Switch off"),
       h("button", { class: "btn small", type: "button", title: "Pinned Tools are listed to the agent in every Session (from its next listing)", onclick: () => act({ type: "set_tool_pinned", id: t.id, pinned: !t.pinned }, (t.pinned ? "Unpinned " : "Pinned ") + t.name) },
-        t.pinned ? "Unpin" : "Pin (~" + (d.listing_tokens || 0) + " tokens/request)"),
+        t.pinned ? "Unpin" : "Pin (~" + uiFormat(d.listing_tokens ?? 0) + " tokens/request)"),
       h("button", { class: "btn small", type: "button", onclick: () => exportTool(t) }, "Export"),
       h("button", { class: "btn small danger", type: "button", onclick: () => purgeTool(t) }, "Purge")));
     if (d.optimiser_attempts && d.optimiser_attempts.length) {
@@ -8323,7 +8323,7 @@
             h("span", { class: p.candidate_score > p.baseline_score ? "rate-good" : "rate-bad" }, pct(p.candidate_score)),
             h("span", { class: "muted" }, " vs " + pct(p.baseline_score) + " baseline · " + p.eval_total + " evals")) : h("span", { class: "muted score" }, "unmeasured"),
           h("span", { class: "spacer" }),
-          h("span", { class: "muted score" }, "~" + p.est_tokens + " tokens · " + relTime(p.created_at))),
+          h("span", { class: "muted score" }, "~" + uiFormat(p.est_tokens) + " tokens · " + relTime(p.created_at))),
         h("div", { class: "content" }, p.content),
         p.rationale ? h("p", { class: "muted", style: "margin:0.5rem 0 0" }, p.rationale) : null,
         actions.length ? h("div", { class: "actions" }, actions) : null));
@@ -10777,8 +10777,8 @@
     const pct = r.context_tokens ? Math.floor(r.used_tokens * 100 / r.context_tokens) : 0;
     // Where the window size came from (#770).
     const source = { configured: "from provider.model_context_tokens", endpoint: "reported by the endpoint" }[r.context_source] || "provider.context_tokens (not reported by the endpoint)";
-    note("context: " + r.used_tokens + " of " + r.context_tokens + " tokens (" + pct + "%" + (r.measured ? "" : ", estimated") + ") on " + r.model + " · window " + source);
-    note("≈ system prompt " + b.system_prompt + " · Tool schemas " + b.tool_schemas + " · history " + b.history + " tokens · " + b.attachments + " attachment(s)");
+    note("context: " + uiFormat(r.used_tokens) + " of " + uiFormat(r.context_tokens) + " tokens (" + pct + "%" + (r.measured ? "" : ", estimated") + ") on " + r.model + " · window " + source);
+    note("≈ system prompt " + uiFormat(b.system_prompt) + " · Tool schemas " + uiFormat(b.tool_schemas) + " · history " + uiFormat(b.history) + " tokens · " + b.attachments + " attachment(s)");
   }
   async function slash(cmd) {
     // `/mcp:SERVER:PROMPT [ARGS]`: send the rendered MCP prompt (SPEC §7.9).

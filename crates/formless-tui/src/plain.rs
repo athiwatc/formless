@@ -1210,7 +1210,12 @@ fn forecast_confirmation_prompt(forecast: &serde_json::Value) -> String {
         forecast["cost_usd"]["p50"].as_f64(),
         forecast["cost_usd"]["p90"].as_f64(),
     ) {
-        details.push(format!("estimated cost p50 ${p50:.4}, p90 ${p90:.4}"));
+        use crate::i18n::{money, Money};
+        details.push(format!(
+            "estimated cost p50 {}, p90 {}",
+            money(p50, Money::Estimate),
+            money(p90, Money::Estimate)
+        ));
     } else if forecast["unpriced"] == true {
         details.push("cost estimate unavailable".into());
     }
@@ -1937,6 +1942,19 @@ mod tests {
         let envelope: formless_protocol::RequestEnvelope =
             serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(envelope.request, Request::RetryRun { .. }));
+    }
+
+    #[test]
+    fn plain_forecast_uses_the_shared_estimate_precision() {
+        crate::i18n::with_system_locale("de-DE", || {
+            let prompt = forecast_confirmation_prompt(&serde_json::json!({
+                "cost_usd": {"p50": 0.00005, "p90": 1234.5}
+            }));
+            assert!(
+                prompt.contains("p50 0,0001\u{a0}$, p90 1.234,5000\u{a0}$"),
+                "{prompt}"
+            );
+        });
     }
 
     #[test]

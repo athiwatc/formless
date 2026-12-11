@@ -102,6 +102,33 @@ test('numbers, fixed decimals, USD and small published prices share the UI forma
   }
 });
 
+test('full context and branch token counts group without localizing raw values', async () => {
+  const c = fixture('auto', 'de-DE');
+  const notes = [];
+  c.S.current = 'local';
+  c.note = text => notes.push(text);
+  c.act = async () => ({ used_tokens: 1234567, context_tokens: 2000000, measured: true, model: 'test',
+    breakdown: { system_prompt: 1234, tool_schemas: 2222, history: 1231111, attachments: 1 } });
+  c.renderStatus = () => {};
+  c.approvalText = text => text;
+  vm.runInContext(['showContext', 'sessionComparisonText', 'branchSummaryReviewText'].map(fn).join('\n'), c);
+  await c.showContext();
+  assert.ok(notes[0].includes('context: 1.234.567 of 2.000.000 tokens'));
+  assert.ok(notes[1].includes('system prompt 1.234 · Tool schemas 2.222 · history 1.231.111 tokens'));
+  assert.equal(c.S.contextFill.local.used, 1234567);
+  const side = { session: { id: '1234567', name: 'test' }, usage: {
+    recorded_prompt_tokens: 1234567, recorded_completion_tokens: 8, unallocated_prompt_tokens: 9,
+    unallocated_completion_tokens: 2345, cost: 0.0000005 } };
+  const comparison = c.sessionComparisonText({ left: side, right: side, messages: [] });
+  assert.ok(comparison.includes('1.234.567 input / 8 output tokens'));
+  assert.ok(comparison.includes('9 input / 2.345 output'));
+  assert.ok(comparison.includes('test (1234567)'));
+  const review = c.branchSummaryReviewText({}, { usage: { reported_prompt_tokens: 1234567,
+    reported_completion_tokens: 3, cost: 0 }, projection: {}, candidate: 'Keep 1234567 unchanged' });
+  assert.ok(review.includes('1.234.567 input / 3 output tokens'));
+  assert.ok(review.includes('Keep 1234567 unchanged'));
+});
+
 test('Tools and Sessions use the shared fixture name order and deterministic ties', () => {
   for (const [tag, expected] of Object.entries(shared.locales)) {
     const c = fixture('auto', tag);

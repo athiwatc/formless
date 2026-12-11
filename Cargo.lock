@@ -1527,6 +1527,7 @@ dependencies = [
  "criterion",
  "crossterm",
  "directories",
+ "fixed_decimal",
  "formless-core",
  "formless-protocol",
  "formless-runtime",

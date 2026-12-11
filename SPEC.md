@@ -5692,7 +5692,8 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   calendar and Latin digits. Full token counts use locale-specific digit
   grouping; narrow summaries can abbreviate them. Currency remains USD and
   uses locale-specific symbols and separators with precision shared across
-  clients. Tools and Sessions use locale-aware collation when sorted by name;
+  clients. Displayed USD amounts round decimal ties away from zero, without
+  changing stored values. Tools and Sessions use locale-aware collation when sorted by name;
   recent Sessions still come first by default. In the TUI, changing the
   language preserves the selected Tool and Session as their lists reorder.
   Web Session shortcuts follow the visible sidebar rows when name sorting

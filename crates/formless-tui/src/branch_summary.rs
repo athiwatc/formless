@@ -73,7 +73,7 @@ pub fn affects(event: &Event, source: &str, target: &str) -> bool {
 }
 
 pub fn review_lines(basis: &BranchSummaryBasis, preview: &BranchSummaryPreview) -> Vec<String> {
-    use crate::i18n::{money, Money};
+    use crate::i18n::{money, number, Money};
     use crate::text::escape_approval_controls as approval_text;
 
     let u = &preview.usage;
@@ -82,7 +82,7 @@ pub fn review_lines(basis: &BranchSummaryBasis, preview: &BranchSummaryPreview) 
         format!("Source: {} ({})", approval_text(&basis.source_name), approval_text(&preview.source_id)),
         format!("Target: {} ({})", approval_text(&basis.target_name), approval_text(&preview.target_id)),
         approval_text(&format!("Provider: {} · requested model: {} · served model: {}", if preview.provider.is_empty() { "unknown" } else { &preview.provider }, if preview.requested_model.is_empty() { "unknown" } else { &preview.requested_model }, if preview.served_model.is_empty() { "unknown" } else { &preview.served_model })).into_owned(),
-        format!("Reported usage: {} input / {} output tokens · {} cached / {} cache-write · {}/{} requests reported", u.reported_prompt_tokens, u.reported_completion_tokens, u.reported_cached_tokens, u.reported_cache_write_tokens, u.reported_requests, u.requests),
+        format!("Reported usage: {} input / {} output tokens · {} cached / {} cache-write · {}/{} requests reported", number(u.reported_prompt_tokens), number(u.reported_completion_tokens), number(u.reported_cached_tokens), number(u.reported_cache_write_tokens), u.reported_requests, u.requests),
         if u.usage_complete { "Usage coverage: complete".into() } else { "Usage coverage: incomplete or unknown; missing usage is not zero".into() },
         match u.cost { Some(cost) => format!("Recorded cost: {}", money(cost, Money::Report)), None => format!("Total cost: unknown · priced subtotal only: {}", money(u.priced_cost_subtotal, Money::Report)) },
         format!("Source projection: {}/{} messages and {}/{} bytes; {} messages and {} bytes omitted; {} messages truncated", p.included_messages, p.total_messages, p.included_bytes, p.total_bytes, p.omitted_messages, p.omitted_bytes, p.truncated_messages),
@@ -173,6 +173,17 @@ mod tests {
         let mut bad = preview.clone();
         bad.expires_at = "2000-01-01T00:00:00Z".into();
         assert!(!preview_matches(&basis, &bad));
+    }
+    #[test]
+    fn review_groups_reported_tokens_without_changing_the_candidate() {
+        let (basis, mut preview) = fixture();
+        preview.usage.reported_prompt_tokens = 1_234_567;
+        preview.candidate = "Keep 1234567 unchanged".into();
+        crate::i18n::with_system_locale("de-DE", || {
+            let lines = review_lines(&basis, &preview).join("\n");
+            assert!(lines.contains("1.234.567 input / 3 output tokens"));
+            assert!(lines.contains("Keep 1234567 unchanged"));
+        });
     }
     #[test]
     fn review_keeps_exact_candidate_and_honest_served_usage_labels() {

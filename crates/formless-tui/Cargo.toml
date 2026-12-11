@@ -10,6 +10,8 @@ base64.workspace = true
 chrono.workspace = true
 directories.workspace = true
 crossterm = "0.28"
+# Already locked via icu_decimal. Use the same half-expand rounding as Intl.
+fixed_decimal = { version = "~0.7.3", default-features = false }
 icu_collator = "~2.3.0"
 icu_decimal = { version = "~2.3.0", features = ["alloc", "ryu"] }
 icu_locale_core = "~2.3.0"
