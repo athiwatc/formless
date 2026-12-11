@@ -459,7 +459,7 @@ fn run_id_prefix_end(prefix: &str) -> Option<String> {
 const SEARCH_RECENT_MESSAGES: usize = 10_000;
 const RECENT_SEARCH_SQL: &str =
     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at
-     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+     FROM messages m JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
      ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1";
 
 const SEARCH_READ_BYTES: usize = 16 * 1024;
@@ -2661,6 +2661,15 @@ impl Store {
         Ok(ids)
     }
 
+    pub(crate) fn is_comparison_fork(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.forked_from IS NOT NULL
+             AND EXISTS(SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:*'))",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Normalised tags: trimmed, lowercase, without `#`, unique, sorted.
     pub fn set_session_tags(&self, id: &str, tags: &[String]) -> Result<Option<SessionInfo>> {
         let mut clean: Vec<String> = tags
@@ -2668,6 +2677,17 @@ impl Store {
             .map(|t| t.trim().trim_start_matches('#').to_lowercase())
             .filter(|t| !t.is_empty())
             .collect();
+        // A comparison's provenance survives ordinary tag edits.
+        if let Some(session) = self.get_session(id)? {
+            if session.forked_from.is_some() {
+                clean.extend(
+                    session
+                        .tags
+                        .into_iter()
+                        .filter(|tag| tag.starts_with("comparison:")),
+                );
+            }
+        }
         clean.sort();
         clean.dedup();
         self.ex(
@@ -3807,6 +3827,8 @@ impl Store {
         limit: usize,
     ) -> Result<formless_protocol::SearchResults> {
         let query = query.trim();
+        let comparisons = query.strip_prefix("in:comparisons ");
+        let query = comparisons.unwrap_or(query).trim();
         if query.is_empty() {
             return Ok(formless_protocol::SearchResults {
                 hits: Vec::new(),
@@ -3827,7 +3849,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY CASE WHEN m.rowid IN \
                            (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?3) \
@@ -3841,7 +3863,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                             .to_owned(),
@@ -3902,7 +3924,7 @@ impl Store {
                 }
                 let sql = format!(
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
-                     FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     FROM messages m JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE {}",
                     conditions.join(" AND ")
                 );
@@ -3922,7 +3944,7 @@ impl Store {
                 (
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                      FROM messages_fts f JOIN messages m ON m.rowid=f.rowid \
-                     JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE messages_fts MATCH ?1 \
                      ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                         .to_owned(),
@@ -3934,6 +3956,14 @@ impl Store {
                 (RECENT_SEARCH_SQL.to_owned(), None)
             }
         };
+        // Apply the scope before ranking or limiting FTS and fallback results.
+        let sql = format!(
+            "WITH search_sessions AS (SELECT id,name,deleted_at FROM sessions s
+             WHERE (s.forked_from IS NOT NULL AND EXISTS
+                 (SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:*')) = {})
+             {sql}",
+            i32::from(comparisons.is_some())
+        );
         let mut stmt = self.ps(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         let needle = search_words(query).next().unwrap_or(query).to_lowercase();

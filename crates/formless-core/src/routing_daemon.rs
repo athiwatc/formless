@@ -113,6 +113,12 @@ impl Daemon {
         session_id: &str,
         run_id: &str,
     ) -> Option<Arc<crate::routing_task_observation::Task>> {
+        if self
+            .with_reader(|st| st.is_comparison_fork(session_id))
+            .unwrap_or(true)
+        {
+            return crate::routing_task_observation::Task::comparison();
+        }
         let admitted = { self.run_admissions.locked().get(run_id).cloned() };
         let cfg = admitted
             .as_ref()

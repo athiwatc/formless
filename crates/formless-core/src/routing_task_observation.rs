@@ -51,6 +51,7 @@ pub(crate) struct Task {
     role: Option<String>,
     parent: Option<Arc<Task>>,
     depth: usize,
+    pub(crate) comparison: bool,
     started: Instant,
     started_at_ms: i64,
     state: Mutex<State>,
@@ -59,18 +60,27 @@ pub(crate) struct Task {
 }
 impl Task {
     pub fn new(role: &str, parent: Option<Arc<Task>>, sink: Sink) -> Option<Arc<Self>> {
-        Self::create(role, parent, sink, None)
+        Self::create(role, parent, sink, None, false)
+    }
+    /// Propagated with the Run to child tasks and Tool-side completions.
+    /// Billing is independent of routing receipts.
+    pub fn comparison() -> Option<Arc<Self>> {
+        Self::create("", None, Arc::new(|_| {}), None, true)
     }
     pub fn with_recorder(
         role: &str,
         parent: Option<Arc<Task>>,
         recorder: Arc<crate::routing_recorder::Recorder>,
     ) -> Option<Arc<Self>> {
+        if parent.as_ref().is_some_and(|task| task.comparison) {
+            return parent;
+        }
         Self::create(
             role,
             parent,
             recorder.task_sink(),
             Some(recorder.call_sink()),
+            false,
         )
     }
     pub fn resource_sink(
@@ -83,6 +93,7 @@ impl Task {
         parent: Option<Arc<Task>>,
         sink: Sink,
         resource_sink: Option<Arc<dyn Fn(crate::routing_observation::Record) + Send + Sync>>,
+        comparison: bool,
     ) -> Option<Arc<Self>> {
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
         if depth >= MAX_DEPTH {
@@ -97,6 +108,7 @@ impl Task {
             role: bounded.then(|| role.to_string()).filter(|r| !r.is_empty()),
             parent,
             depth,
+            comparison,
             started: Instant::now(),
             started_at_ms: chrono::Utc::now().timestamp_millis(),
             state: Mutex::new(State {

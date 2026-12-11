@@ -6993,7 +6993,7 @@ impl App {
                     lines: compare_lines(&results, width),
                     top: 0,
                     left: 0,
-                    viewport: Default::default(),
+                    viewport: pager_view::View::comparison(&results, &session_id),
                     styled: Vec::new(),
                 });
             }
@@ -11154,6 +11154,24 @@ impl App {
                 }
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                     self.reviewing = None;
+                }
+            }
+        }
+        if let KeyCode::Char(choice @ '1'..='4') = key.code {
+            if let Some(pager) = &self.pager {
+                let forks = &pager.viewport.comparison_forks;
+                if let Some((keep, model)) = forks.get(choice as usize - '1' as usize) {
+                    let ids = forks
+                        .iter()
+                        .filter(|(id, _)| id != keep)
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    self.notes.push(format!(
+                        "Keep {model} and delete the other comparison forks."
+                    ));
+                    self.pager = None;
+                    self.bulk_key(KeyCode::Char('d'), ids);
+                    return;
                 }
             }
         }
@@ -16258,7 +16276,11 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
             r.cost.map(|c| format!(" · ${c:.4}")).unwrap_or_default()
         )
     };
-    let mut out: Vec<String> = results.iter().map(|r| format!("▍{}", head(r))).collect();
+    let mut out: Vec<String> = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("▍{} · {}", i + 1, head(r)))
+        .collect();
     out.push(String::new());
     let n = results.len().max(1);
     let col = (width.saturating_sub(3 * (n - 1)) / n).max(1);
@@ -16291,6 +16313,10 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
         }
     }
     out.push(String::new());
+    out.push(format!(
+        "Press 1–{} to choose a fork to keep and confirm deletion of the others.",
+        results.len()
+    ));
     out.push(
         "Each answer is in its own Session (\"… · compare MODEL\" in /sessions) to continue there."
             .into(),
@@ -20921,6 +20947,11 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                 }
                 if let Some(d) = &s.cwd {
                     meta.push_str(&format!(" · {}", short_dir(d)));
+                }
+                if s.forked_from.is_some()
+                    && s.tags.iter().any(|tag| tag.starts_with("comparison:"))
+                {
+                    meta.push_str(" · Comparison");
                 }
                 if !s.tags.is_empty() {
                     meta.push_str(&format!(" · #{}", s.tags.join(" #")));
@@ -26951,6 +26982,15 @@ mod tests {
             .iter()
             .any(|l| l == "── alpha → alpha-fallback (via fallback) ──"));
         assert!(!narrow.iter().any(|l| l.contains('│')));
+        let mut app = test_app();
+        app.current = Some("origin".into());
+        app.on_event(Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "comparison-id".into(),
+            results,
+        });
+        app.key(key(KeyCode::Char('2')));
+        assert!(matches!(&app.bulk, Some((BulkAction::Delete, ids)) if ids == &["s-alpha"]));
     }
 
     #[test]

@@ -1994,7 +1994,13 @@ pasting paths.
   answer, status, duration, tokens, steps and cost (when priced), and the
   fork's id to continue there. The TUI opens a pager with the figures and
   the answers in columns (stacked when narrow); the web a dialog with one
-  column per model and "Continue in this Session".
+  column per model and "Continue in this Session". Both clients let the user
+  keep one fork and confirm soft deletion of the others.
+- Comparison forks record the originating Session and a shared
+  `comparison:<id>` tag. The Sessions list marks these forks, and normal
+  searches omit them. Use `in:comparisons QUERY` to search just these forks.
+  Their Runs retain ordinary usage accounting and are excluded from routing
+  observations and task statistics.
 
 ## 6. Invocations: async by design
 
