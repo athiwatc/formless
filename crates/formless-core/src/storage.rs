@@ -2009,13 +2009,13 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
          );
          CREATE INDEX IF NOT EXISTS idx_session_revocations_session
            ON session_revocations(session_id, item_key);
-         CREATE TABLE session_skill_context (
+         CREATE TABLE IF NOT EXISTS session_skill_context (
            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
            skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
            first_seq INTEGER NOT NULL,
            PRIMARY KEY(session_id, skill_id)
          );
-         CREATE INDEX idx_session_skill_context_by_skill ON session_skill_context(skill_id, session_id);
+         CREATE INDEX IF NOT EXISTS idx_session_skill_context_by_skill ON session_skill_context(skill_id, session_id);
          WITH RECURSIVE direct(session_id,skill_id,loaded_at) AS (
            SELECT l.session_id,l.skill_id,MIN(l.created_at) FROM skill_loads l
            JOIN sessions s ON s.id=l.session_id GROUP BY l.session_id,l.skill_id
@@ -2029,7 +2029,9 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
              WHERE s.fork_point_seq>=i.first_seq AND s.created_at>=i.loaded_at
          )
          INSERT INTO session_skill_context SELECT session_id,skill_id,MIN(first_seq)
-           FROM inherited GROUP BY session_id,skill_id;",
+           FROM inherited GROUP BY session_id,skill_id
+           ON CONFLICT(session_id,skill_id) DO UPDATE SET
+             first_seq=MIN(session_skill_context.first_seq,excluded.first_seq);",
         )?)
     }),
 ];
