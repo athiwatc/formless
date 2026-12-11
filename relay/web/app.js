@@ -6848,7 +6848,7 @@
         groups.set(key,group);
       }
       for (const [key,g] of groups) box.append(h("p",null,key+": "+g.n+" completed comparisons · mean token error "+(g.n ? uiFormat(Math.round(g.error/g.n)) : "unknown")+" · p50–p90 coverage "+(g.n ? uiFormat(g.covered/g.n,{style:"percent",maximumFractionDigits:0}) : "unknown")+" · "+g.unknown+" excluded/interrupted/unknown/no-history"));
-      for (const row of rows) box.append(h("details",null,h("summary",null,row.model+" · "+row.status+" · "+row.comparable_runs+" comparable Runs · actual "+(row.actual.tokens == null ? "unknown" : row.actual.tokens)+" tokens · error "+(row.token_error == null ? "unknown" : uiFormat(Math.round(row.token_error)))),h("pre",null,JSON.stringify({forecast:row.forecast,actual:row.actual},null,2))));
+      for (const row of rows) box.append(h("details",null,h("summary",null,row.model+" · "+row.status+" · "+row.comparable_runs+" comparable Runs · actual "+(row.actual.tokens == null ? "unknown" : uiFormat(row.actual.tokens))+" tokens · error "+(row.token_error == null ? "unknown" : uiFormat(Math.round(row.token_error)))),h("pre",null,JSON.stringify({forecast:row.forecast,actual:row.actual},null,2))));
     } catch (_) { /* Metrics are read-only and optional on older daemons. */ }
   }
 
@@ -9381,8 +9381,8 @@
   }
   function mcpToolCostSummary(listing) {
     if (!mcpToolListingReported(listing)) return "MCP prefix and find_tools token totals: not reported by this daemon.";
-    return "Fresh Session MCP prefix: ~" + listing.enabled_tokens
-      + " tokens; ~" + listing.find_tools_tokens
+    return "Fresh Session MCP prefix: ~" + uiFormat(listing.enabled_tokens)
+      + " tokens; ~" + uiFormat(listing.find_tools_tokens)
       + " tokens are reachable via find_tools but not listed in that prefix.";
   }
   function mcpToolCostBasis(listing) {
@@ -9401,7 +9401,7 @@
     return sessions.map((session) => {
       const name = session.name || "unnamed";
       const id = session.id || "unknown";
-      const tokens = Number.isFinite(session.tokens) ? session.tokens : 0;
+      const tokens = uiFormat(Number.isFinite(session.tokens) ? session.tokens : 0);
       return result.sync_pending
         ? "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
         : "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change.";
@@ -9464,7 +9464,7 @@
           h("td", null, box),
           h("td", null, h("code", null, t.name), h("div", { class: "muted" }, t.description || ""), descriptionReviewCard(t.description_review, t.description_reviews)),
           h("td", { class: "muted" }, mcpToolAccessLabel(t)),
-          h("td", { class: "num" }, "~" + t.tokens));
+          h("td", { class: "num" }, "~" + uiFormat(t.tokens)));
       });
       const table = h("table", { class: "table" },
         h("thead", null, h("tr", null,

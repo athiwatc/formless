@@ -5456,7 +5456,10 @@ impl App {
                                         if t["enabled"] == true { "●" } else { "○" },
                                         t["name"].as_str().unwrap_or_default(),
                                         mcp_tool_access_label(t),
-                                        t["tokens"],
+                                        t["tokens"]
+                                            .as_u64()
+                                            .map(i18n::number)
+                                            .unwrap_or_else(|| "—".into()),
                                         t["description"]
                                             .as_str()
                                             .unwrap_or_default()
@@ -16039,7 +16042,8 @@ fn mcp_tool_cost_summary(listing: &serde_json::Value, server: &str) -> String {
     }
     format!(
         "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool {server} TOOL on|off",
-        listing["enabled_tokens"], listing["find_tools_tokens"]
+        i18n::number(listing["enabled_tokens"].as_u64().unwrap_or_default()),
+        i18n::number(listing["find_tools_tokens"].as_u64().unwrap_or_default())
     )
 }
 
@@ -16063,7 +16067,7 @@ fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
         .map(|session| {
             let name = session["name"].as_str().unwrap_or("unnamed");
             let id = session["id"].as_str().unwrap_or("unknown");
-            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            let tokens = i18n::number(session["tokens"].as_u64().unwrap_or(0));
             if sync_pending {
                 format!(
                     "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
@@ -23925,18 +23929,13 @@ fn usage_text(u: &formless_protocol::UsageInfo) -> String {
     s
 }
 
-/// Cost per Success (SPEC §8.1): "1.2s, 3400 tok", or "-".
-/// A Tool's own model use per call: "1.2k tok, $0.0031 per call", or
+/// A Tool's own model use per call: "1,200 tok, $0.0031 per call", or
 /// "" when it uses no model (SPEC §10.4).
 pub fn model_use_text(m: &formless_protocol::ToolMetricsInfo) -> String {
     let Some(tokens) = m.model_tokens_per_call else {
         return String::new();
     };
-    let tokens = if tokens >= 1000.0 {
-        format!("{:.1}k", tokens / 1000.0)
-    } else {
-        format!("{tokens:.0}")
-    };
+    let tokens = i18n::number(tokens.round() as i64);
     match m.model_cost_per_call {
         Some(cost) => format!(
             "{tokens} tok, {} per call",
@@ -23946,9 +23945,14 @@ pub fn model_use_text(m: &formless_protocol::ToolMetricsInfo) -> String {
     }
 }
 
+/// Cost per Success (SPEC §8.1): "1.2s, 3,400 tok", or "-".
 fn cost_per_success(m: &formless_protocol::ToolMetricsInfo) -> String {
     match (m.ms_per_success, m.tokens_per_success) {
-        (Some(ms), Some(tok)) => format!("{:.1}s, {tok:.0} tok", ms / 1000.0),
+        (Some(ms), Some(tok)) => format!(
+            "{:.1}s, {} tok",
+            ms / 1000.0,
+            i18n::number(tok.round() as i64)
+        ),
         _ => "-".into(),
     }
 }
@@ -31822,9 +31826,9 @@ mod tests {
         assert_eq!(model_use_text(&m), "");
         m.model_tokens_per_call = Some(1234.0);
         m.model_cost_per_call = Some(0.00315);
-        assert_eq!(model_use_text(&m), "1.2k tok, $0.0032 per call");
+        assert_eq!(model_use_text(&m), "1,234 tok, $0.0032 per call");
         m.model_cost_per_call = None;
-        assert_eq!(model_use_text(&m), "1.2k tok per call (unpriced)");
+        assert_eq!(model_use_text(&m), "1,234 tok per call (unpriced)");
         m.model_tokens_per_call = Some(400.0);
         assert_eq!(model_use_text(&m), "400 tok per call (unpriced)");
     }

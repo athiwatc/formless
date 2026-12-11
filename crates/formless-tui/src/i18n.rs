@@ -513,11 +513,11 @@ pub enum Stamp {
 }
 
 /// A whole number with the locale's digit grouping.
-pub fn number(n: i64) -> String {
+pub fn number(n: impl Into<Decimal>) -> String {
     FORMATTERS.with(|f| {
         f[current_locale() as usize]
             .number
-            .format_to_string(&Decimal::from(n))
+            .format_to_string(&n.into())
     })
 }
 
