@@ -14,6 +14,18 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
+def keyboard_paging(page):
+    for direction in ("earlier", "earlier", "later"):
+        page.get_by_role("button", name=f"Show {direction} messages").press("Enter")
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert page.evaluate("""() => {
+          const row = document.activeElement, viewport = document.querySelector("#transcript").getBoundingClientRect();
+          const rect = row.getBoundingClientRect();
+          return row.matches(".msg") && rect.bottom > viewport.top && rect.top < viewport.bottom;
+        }"""), f"Keyboard paging {direction} left the focus outside the visible transcript"
+        assert 1 < page.locator(".msg").count() <= 16
+
+
 root = Path(__file__).resolve().parent / "web"
 server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(root)))
 thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -111,6 +123,9 @@ try:
         after_rows = page.locator(".msg").evaluate_all("els => els.map(e => e.dataset.messageId)")
         assert after_rows == rows, (top, rows, after_top, after_rows)
         assert abs(after_top - top) <= 1, (top, after_top)
+        page.evaluate("fixtureFollow()")
+        page.wait_for_selector('[data-message-id="print-79"] .md', state="attached")
+        keyboard_paging(page)
         # An embedded browser without IntersectionObserver still bounds the
         # transcript. The mounted window builds eagerly and remains navigable.
         page.add_init_script("window.IntersectionObserver = undefined")
@@ -118,7 +133,7 @@ try:
         page.evaluate("prepareFixture(); openFixtureHistory()")
         page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
         assert 1 < page.locator(".msg").count() <= 16
-        page.get_by_role("button", name="Show earlier messages").evaluate("button=>button.click()")
+        keyboard_paging(page)
         assert page.locator('[data-message-id="fixture-499"]').count() == 0
         assert 1 < page.locator(".msg").count() <= 16
         browser.close()
