@@ -12462,6 +12462,8 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
                 "--git",
                 "https://github.com/athiwatc/formless",
                 "--locked",
+                "--features",
+                "embedded-llm",
                 "formless-bin",
             ]
         );
