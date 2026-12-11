@@ -756,9 +756,12 @@ async fn hook_command_once_asks_again_and_live_grants_can_be_revoked() {
     let program = {
         use std::os::unix::fs::PermissionsExt;
         let program = f.root.join("fixture-hook");
-        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&program, "#!/bin/sh\ntest -f \"${0%/*}/policy\"\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = f.root.join("selected-hook");
+        let link_dir = f.root.join("invocation");
+        std::fs::create_dir(&link_dir).unwrap();
+        std::fs::write(link_dir.join("policy"), "").unwrap();
+        let link = link_dir.join("selected-hook");
         std::os::unix::fs::symlink(program, &link).unwrap();
         link
     };

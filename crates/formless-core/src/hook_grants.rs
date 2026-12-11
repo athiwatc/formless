@@ -10,22 +10,26 @@ pub(crate) async fn identify(hook: &HookCfg) -> Result<(String, PathBuf), String
     let program = hook.command.first().ok_or("empty hook command")?.clone();
     let definition = serde_json::to_vec(hook).expect("serializable hook configuration");
     tokio::task::spawn_blocking(move || {
-        let path = formless_runtime::resolve_host_program(&program)?;
+        let (invocation, path) = formless_runtime::resolve_host_program(&program)?;
         let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("hook executable is not a regular file".into());
         }
         let mut hash = Sha256::new();
         std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
-        Ok((id(&definition, &path, &hash.finalize()), path))
+        Ok((
+            id(&definition, &invocation, &path, &hash.finalize()),
+            invocation,
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn id(definition: &[u8], path: &Path, content_hash: &[u8]) -> String {
+fn id(definition: &[u8], invocation: &Path, path: &Path, content_hash: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(Sha256::digest(definition));
+    hash.update(Sha256::digest(invocation.as_os_str().as_encoded_bytes()));
     hash.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
     hash.update(content_hash);
     format!("hook:{:x}", hash.finalize())
@@ -119,8 +123,18 @@ mod tests {
         };
         let definition = serde_json::to_vec(&hook).unwrap();
         assert_ne!(
-            id(&definition, Path::new("/a/tool"), &[0; 32]),
-            id(&definition, Path::new("/b/tool"), &[0; 32])
+            id(
+                &definition,
+                Path::new("/hook"),
+                Path::new("/a/tool"),
+                &[0; 32]
+            ),
+            id(
+                &definition,
+                Path::new("/hook"),
+                Path::new("/b/tool"),
+                &[0; 32]
+            )
         );
         for other in [
             HookCfg {
@@ -139,6 +153,7 @@ mod tests {
             let identity = |hook| {
                 id(
                     &serde_json::to_vec(hook).unwrap(),
+                    Path::new("/hook"),
                     Path::new("/hook"),
                     &[0; 32],
                 )
