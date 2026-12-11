@@ -23,6 +23,16 @@ impl Fixture {
         baseline_code: &str,
         candidate_code: &str,
     ) -> Self {
+        Self::with_capabilities(env, minimum, baseline_code, candidate_code, vec![])
+    }
+
+    fn with_capabilities(
+        env: &crate::credential_env::EnvGuard,
+        minimum: usize,
+        baseline_code: &str,
+        candidate_code: &str,
+        capabilities: Vec<String>,
+    ) -> Self {
         env.remove("FORMLESS_BASE_URL");
         env.remove("FORMLESS_MODEL");
         let root =
@@ -43,7 +53,7 @@ impl Fixture {
                     input,
                     r#"{"type":"object"}"#,
                     baseline_code,
-                    &Capabilities::default(),
+                    &Capabilities::parse(&capabilities).unwrap(),
                     64,
                     "agent",
                 )
@@ -55,7 +65,7 @@ impl Fixture {
             description: "candidate".into(),
             input_schema: input.into(),
             output_schema: r#"{"type":"object"}"#.into(),
-            capabilities: vec![],
+            capabilities,
             memory_mb: 64,
         };
         Self {
@@ -191,6 +201,78 @@ impl Drop for Fixture {
         self.daemon.shutdown.cancel();
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn manual_edit_supersedes_an_awaiting_candidate_without_overwriting_it() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(10);
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    let ticket = f.ticket();
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                &f.tool.name,
+                "manual edit",
+                "{}",
+                "{}",
+                "function run(){return {manual:true};}",
+                &Capabilities::default(),
+                64,
+                "user",
+            )
+        })
+        .unwrap();
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    assert_eq!(f.status(&id), "discarded");
+    assert!(f.detail(&id).to_string().contains("stale"));
+    let (tool, version) = f
+        .daemon
+        .with_store(|st| st.get_tool_current(&f.tool.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool.current_version, 2);
+    assert!(version.code.contains("manual:true"));
+}
+
+#[tokio::test]
+async fn failed_version_insert_is_terminal_and_audited() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    let connection = rusqlite::Connection::open(f.paths.db_file()).unwrap();
+    connection.execute_batch("CREATE TRIGGER refuse_fixture_version BEFORE INSERT ON tool_versions BEGIN SELECT RAISE(ABORT, 'fixture refuses version'); END;").unwrap();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "failed");
+    assert!(f
+        .detail(&id)
+        .to_string()
+        .contains("fixture refuses version"));
+    let audit = f
+        .daemon
+        .with_store(|st| st.list_audit(Some("tool.promotion_failed"), None, 10))
+        .unwrap();
+    assert!(audit
+        .iter()
+        .any(|row| row.detail.contains(&id) && row.detail.contains("fixture refuses version")));
+}
+
+#[tokio::test]
+async fn a_promotion_decision_only_applies_to_a_waiting_attempt() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.daemon
+        .clone()
+        .resume_promotion(PromotionTicket::widening(id.clone()), true)
+        .await;
+    assert_eq!(f.status(&id), "generated");
+    assert_eq!(f.version(), 1);
 }
 
 #[tokio::test]
@@ -403,6 +485,9 @@ async fn weak_holdout_ack_composes_with_capability_network_and_schema_gates_with
         .with_store(|st| st.set_consecutive_failures(&f.tool.id, 2))
         .unwrap();
     f.daemon
+        .with_store(|st| st.update_attempt(&id, "awaiting_approval", "widening", None, None, 0, 0))
+        .unwrap();
+    f.daemon
         .request_promotion_ticket(&f.tool, PromotionTicket::widening(id.clone()), &f.candidate);
     let widening = f.ticket();
     f.daemon.clone().resume_promotion(widening, true).await;
@@ -458,6 +543,102 @@ async fn malformed_candidate_output_schema_never_becomes_an_any_schema_replay_su
     assert_eq!(report["holdout"]["paired"]["candidate_passes"], 0);
     assert_eq!(report["holdout"]["paired_counts"]["both_fail"], 5);
     assert_eq!(report["holdout"]["paired"]["eligible_auto"], false);
+}
+
+#[tokio::test]
+async fn shared_network_denials_leave_real_improvements_awaiting_replay_limited_approval() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::with_capabilities(&env, 2,
+        "function run(i){if(i.live)return fetch('http://127.0.0.1:9/'); throw new Error('old failure');}",
+        "function run(i){if(i.live)return fetch('http://127.0.0.1:9/'); return {ok:true};}",
+        vec!["net:127.0.0.1".into()]);
+    let id = f
+        .daemon
+        .with_store(|st| {
+            for live in [false, true] {
+                for index in 0..20 {
+                    st.record_invocation(
+                        &f.tool.id,
+                        1,
+                        None,
+                        None,
+                        None,
+                        if live { "success" } else { "failure" },
+                        if live { "" } else { "js" },
+                        &json!({"live":live,"index":index}).to_string(),
+                        "{}",
+                        "",
+                        1,
+                        1000,
+                    )?;
+                }
+            }
+            // Each half exceeds the four generation slots, guaranteeing both kinds
+            // appear in the holdout regardless of the randomly assigned Tool ID.
+            let snapshot = st.create_replay_snapshot(&f.tool.id, 1, 200, 90)?;
+            st.create_attempt_with_replay_snapshot(&f.tool.id, 1, &f.candidate, 0, &snapshot.id)
+        })
+        .unwrap();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "awaiting_approval");
+    assert!(matches!(f.ticket().gate, PromotionGate::ReplayLimited));
+    let report = f.detail(&id);
+    assert!(
+        report["holdout"]["paired_counts"]["both_fail"]
+            .as_u64()
+            .unwrap()
+            >= 16
+    );
+    assert_eq!(report["holdout"]["recorded_success_regressions"], 0);
+    assert_eq!(
+        f.daemon
+            .with_store(|st| st.get_opt_state(&f.tool.id))
+            .unwrap()
+            .1,
+        0
+    );
+}
+
+#[tokio::test]
+async fn removing_a_live_capability_does_not_establish_an_offline_improvement() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut f = Fixture::with_capabilities(
+        &env,
+        2,
+        "function run(){return fetch('http://127.0.0.1:9/');}",
+        "function run(){return {ok:true};}",
+        vec!["net:127.0.0.1".into()],
+    );
+    f.candidate.capabilities.clear();
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "awaiting_approval");
+    assert!(matches!(f.ticket().gate, PromotionGate::ReplayLimited));
+}
+
+#[test]
+fn offline_or_emulated_capabilities_require_replay_limited_approval() {
+    for raw in [
+        "net",
+        "process",
+        "llm",
+        "agent",
+        "env:TEST_FLAG",
+        "clipboard:read",
+        "clipboard:write",
+        "notify",
+        "mcp:example",
+        "harness:read",
+    ] {
+        assert!(
+            replay_limited(&Capabilities::parse(&[raw.to_string()]).unwrap()),
+            "{raw}"
+        );
+    }
+    assert!(!replay_limited(&Capabilities::default()));
 }
 
 #[tokio::test]
