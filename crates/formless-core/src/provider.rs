@@ -3645,7 +3645,7 @@ impl Provider {
                                 }
                                 tokio::select! {
                                     _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                    _ = self.retry_wait(attempt, &model_used, None, "stream dropped".into()) => {}
+                                    _ = self.retry_wait(attempt, &attempted_model, None, "stream dropped".into()) => {}
                                 }
                                 attempt += 1;
                                 continue 'request;
@@ -3731,7 +3731,7 @@ impl Provider {
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
                                                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                                _ = self.retry_wait(attempt, &model_used, None, "provider error".into()) => {}
+                                                _ = self.retry_wait(attempt, &attempted_model, None, "provider error".into()) => {}
                                             }
                                             attempt += 1;
                                             continue 'request;
@@ -4116,7 +4116,7 @@ impl Provider {
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                        _ = self.retry_wait(attempt, &model_used, None, reason.to_string()) => {}
+                        _ = self.retry_wait(attempt, &attempted_model, None, reason.to_string()) => {}
                     }
                     attempt += 1;
                     continue;
