@@ -2465,7 +2465,8 @@ impl Store {
     /// An extra connection for reads only (the database must already be
     /// migrated). WAL lets it read while the main connection writes.
     pub fn open_reader(file: &Path) -> Result<Self> {
-        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
@@ -4403,6 +4404,9 @@ impl Store {
         overlap: Option<&str>,
         deliver: Option<&serde_json::Value>,
     ) -> Result<()> {
+        if let Some(targets) = deliver {
+            crate::jobs::validate_delivery(targets)?;
+        }
         if let Some(o) = overlap {
             self.ex("UPDATE jobs SET overlap=?2 WHERE id=?1", params![id, o])?;
         }
@@ -4455,6 +4459,15 @@ impl Store {
         Ok(())
     }
 
+    /// Delivery can finish after the Run. Preserve its duration and scheduling notes.
+    pub(crate) fn append_job_delivery_detail(&self, id: &str, detail: &str) -> Result<()> {
+        self.ex(
+            "UPDATE job_runs SET detail=CASE WHEN detail='' THEN ?2 ELSE detail || '; ' || ?2 END WHERE id=?1",
+            params![id, detail],
+        )?;
+        Ok(())
+    }
+
     /// A job's latest runs, newest first.
     pub fn job_runs(
         &self,
@@ -4473,7 +4486,7 @@ impl Store {
                     session_id: r.get(2)?,
                     trigger: r.get(3)?,
                     status: r.get(4)?,
-                    detail: r.get(5)?,
+                    detail: crate::jobs::receipt_detail(r.get(5)?),
                     cost: r.get(6)?,
                     started_at: r.get(7)?,
                     finished_at: r.get(8)?,
@@ -9428,7 +9441,14 @@ impl Store {
              ORDER BY created_at DESC, rowid DESC LIMIT ?2")?;
         let rows = stmt
             .query_map(params![action_prefix, limit as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                let action: String = r.get(1)?;
+                let detail = r.get(2)?;
+                let detail = if action == "job.deliver" {
+                    crate::jobs::receipt_detail(detail)
+                } else {
+                    detail
+                };
+                Ok((r.get(0)?, action, detail, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
@@ -9474,7 +9494,10 @@ impl Store {
         let filter_enabled = include.is_some() || exclude.is_some();
         let mut entries = Vec::new();
         for row in rows {
-            let entry = row?;
+            let mut entry = row?;
+            if entry.action == "job.deliver" {
+                entry.detail = crate::jobs::receipt_detail(entry.detail);
+            }
             if filter_enabled {
                 let searchable = search_normalize(&format!(
                     "{} {} {}",

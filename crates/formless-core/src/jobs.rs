@@ -418,71 +418,10 @@ pub fn missed_since(cron: &str, due: DateTime<Local>, now: DateTime<Local>) -> u
     n
 }
 
-/// Deliver a finished firing's answer (SPEC §9.7): a desktop
-/// notification, an appended file, and/or a webhook POST. Returns one
-/// line per target saying how it went.
-pub async fn deliver(
-    target: &serde_json::Value,
-    http: &reqwest::Client,
-    job: &formless_protocol::JobInfo,
-    status: &str,
-    answer: &str,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let title = format!("Job {}: {status}", job.id);
-    if target["notify"] == true {
-        let body: String = answer.chars().take(200).collect();
-        let result =
-            tokio::task::spawn_blocking(move || formless_runtime::desktop_notify(&title, &body))
-                .await;
-        out.push(match result {
-            Ok(Ok(())) => "notified".into(),
-            Ok(Err(error)) => format!("notify failed: {error}"),
-            Err(error) => format!("notify failed: {error}"),
-        });
-    }
-    if let Some(path) = target["file"].as_str() {
-        let entry = format!(
-            "\n## {} — {} ({status})\n\n{}\n",
-            Local::now().format("%Y-%m-%d %H:%M"),
-            job.prompt,
-            answer.trim()
-        );
-        let wrote = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            if let Some(dir) = std::path::Path::new(path).parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?
-                .write_all(entry.as_bytes())
-        })();
-        out.push(match wrote {
-            Ok(()) => format!("appended to {path}"),
-            Err(e) => format!("writing {path} failed: {e}"),
-        });
-    }
-    if let Some(url) = target["webhook"].as_str() {
-        let body = serde_json::json!({
-            "job_id": job.id, "prompt": job.prompt, "status": status,
-            "answer": answer, "session_id": job.session_id,
-        });
-        let sent = http
-            .post(url)
-            .json(&body)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await;
-        out.push(match sent {
-            Ok(r) if r.status().is_success() => format!("posted to {url}"),
-            Ok(r) => format!("webhook {url} answered {}", r.status()),
-            Err(e) => format!("webhook {url} failed: {e}"),
-        });
-    }
-    out
-}
+#[path = "job_delivery.rs"]
+mod delivery;
+pub use delivery::deliver;
+pub(crate) use delivery::{deliver_for_session, receipt_detail, validate_delivery};
 
 #[cfg(test)]
 mod schedule_tests {

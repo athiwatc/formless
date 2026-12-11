@@ -4211,6 +4211,8 @@ refresh a cache, nightly cleanup.
     SCHEDULE [--json]` requests the same read-only preview without creating or
     updating a Job. A successful preview does not guarantee that `jobs add`
     will accept the prompt or target, or that a Job will fire.
+    With `--json`, `jobs add` prints the created Job object, including any
+    keep-alive warning.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -4250,6 +4252,15 @@ refresh a cache, nightly cleanup.
   Either way a Session never holds more than 5 queued messages: further
   firings are skipped. Skips are recorded in the history and audit-logged
   `job.skip`.
+  `SetJobOptions {id, overlap, deliver}` changes supplied options without
+  changing omitted ones; a supplied delivery object replaces the target set,
+  and an empty object clears it. `PatchJobOptions {id, overlap, deliver}`
+  atomically patches named delivery targets against the latest saved set:
+  null target values remove them, and an empty object clears all targets.
+  `formless jobs options ID` reads the current
+  overlap and delivery settings and can change either setting or individual
+  delivery targets after creation. Its `--json` output contains the complete
+  Job, including exact delivery targets.
 - **History:** every firing is a `job_runs` row: trigger (`schedule` or
   `manual`), outcome (the Run's final status, or `skipped`), duration,
   cost, Session and details. `JobRuns {id}`, `formless jobs history ID`,
@@ -4262,10 +4273,20 @@ refresh a cache, nightly cleanup.
   web "Run now") fires a job at once under the same overlap rules; its
   schedule is unchanged. A successful manual retry records its outcome in
   history; it does not resume a paused schedule or clear its pause reason.
-- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`; `jobs add --notify
+  `formless jobs run ID --json` prints one `{id, status}` object. A manual
+  firing exits 0 when its Run starts or its message is accepted into the
+  Session queue; skipped, paused and error results exit 1 in both human and
+  JSON modes.
+- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`, `PatchJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
   and/or a JSON POST (`job_id, prompt, status, answer, session_id`).
+  A webhook receives the actual firing Session ID. Webhook requests require
+  HTTPS and public addresses, connect only to the validated addresses, use
+  no proxies or redirects, and cap serialized JSON at 64 KiB. Delivery
+  history and audit entries record the webhook host. File destinations must
+  be absolute regular-file paths. File and notification deliveries execute
+  on bounded blocking workers with a 15-second deadline.
   Desktop delivery runs off the daemon executor and gives the notifier
   five seconds to submit the message. On Windows, Jobs and Tool notifications
   use the BurntToast module in Windows PowerShell under an interactive login.
@@ -4280,10 +4301,12 @@ refresh a cache, nightly cleanup.
   prints; `GetSettings.jobs_warning`, `/jobs`, the web Jobs section and
   `formless doctor` say it too.
 - **Clients:**
-  - CLI: `formless jobs list|add|run|history|enable|disable|rm`
+  - CLI: `formless jobs list|add|run|options|history|enable|disable|rm`;
+    `list --json` and `options ID --json` include overlap and delivery.
   - TUI: `/jobs`, `/jobs enable|disable|run|history|rm ID`
   - web: the Settings "Jobs" section (approve, enable, run now, history,
-    delete).
+    delete). Its New Job form accepts the prompt, Session and schedule, but
+    does not set overlap or delivery; use the CLI to edit those options.
 
 ### 9.8 Hooks
 
@@ -5865,7 +5888,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
-| `formless jobs` | `list`, `add`, `run`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts and inspect their history. |
+| `formless jobs` | `list`, `add`, `run`, `options`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts, overlap/delivery options and history; `add`/`run` accept `--json`. |
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless mcp` | `add`, `remove`, `list`, `test`, `login`, `logout`, `catalog`, `import`, `log`, `tools`, `tool`, `prompts`, `prompt` | Manage external MCP servers and inspect their tools/logs. |
 | `formless metrics` | `--since DURATION`, `--json` | Read recorded model, Tool and built-in statistics through independent reports at one cutoff. |
@@ -6079,6 +6102,9 @@ previous headless Run's Session.
 
   Then it checks again, re-running the provider probe. A daemon that
   simply isn't running isn't flagged, since it starts on demand.
+- Doctor opens its local database with query-only access and never applies
+  schema migrations. Missing or incompatible diagnostic data is unavailable;
+  a diagnostic never repairs the database as a side effect.
 - `formless doctor --json` prints the report as one JSON object: version,
   OS and arch, profile and dirs, provider (base URL, model, API style, tool
   mode, auth mode, whether a credential is present), relay, naming, whether

@@ -368,6 +368,14 @@ async fn checked_client(
         .build()?)
 }
 
+/// Build a direct HTTPS client pinned to this destination's public addresses.
+pub(crate) async fn public_https_client(
+    url: &reqwest::Url,
+    deadline: Instant,
+) -> Result<reqwest::Client> {
+    checked_client(url, false, deadline, formless_runtime::resolve_host_until).await
+}
+
 /// Fetch a bundle for preview: `{source, file?, bundle}`.
 pub async fn fetch(url: &str) -> Result<Value> {
     fetch_from(url, false).await
