@@ -5540,7 +5540,7 @@
   // Retain an overlapping portion so the reading anchor survives a shift.
   function historyWindow(box) {
     const count = S.messages.length, size = 16;
-    if (count < 64 || typeof IntersectionObserver !== "function") return { rows: S.messages };
+    if (count < 64) return { rows: S.messages };
     let view = historyRender.window;
     if (!view || view.session !== S.current) {
       const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;
