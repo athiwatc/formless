@@ -155,15 +155,23 @@ def run_engine(p, engine, url, artifacts, payload):
     edit_text(page,'provider.fallback_models','["first,comma","second"]',['first,comma','second'])
     edit_text(page,'tui.pane_widths','[20,30]',[20,30])
     edit_text(page,'provider.prices','{"fixture":{"input":0.001,"output":0.002}}',{'fixture':{'input':0.001,'output':0.002}})
-    edit_text(page,'naming.model','fixture-title','fixture-title')
+    before = len(calls(page))
+    button(page,'naming.model').click()
+    options = page.locator('#setting-choice option').all_text_contents()
+    check('heuristic only' in options, engine+' explicit empty naming-model choice')
+    page.locator('#setting-choice').select_option('1')
+    page.get_by_role('button',name='Save',exact=True).click()
+    page.wait_for_function('(before)=>__settings822.calls.filter(r=>r.type==="set_setting").length>before',arg=before)
+    page.wait_for_function('__settings822.S.settings.values["naming.model"]===""')
+    check(calls(page)[-1] == {'type':'set_setting','key':'naming.model','value':''},engine+' heuristic-only choice submits empty string')
     before = len(calls(page))
     button(page,'tui.on_start').click()
     check(page.evaluate('document.activeElement.id')=='setting-choice', engine+' choice initially focused')
     native_select_key(page,'#setting-choice','End')
     check(page.evaluate('document.activeElement.id')=='setting-choice', engine+' native choice keyboard navigation retains focus')
     # Select a known typed value separately from OS-specific End behavior.
-    page.locator('#setting-choice').select_option('picker')
-    check(page.locator('#setting-choice').input_value()=='picker', engine+' typed choice selected for Save')
+    page.locator('#setting-choice').select_option('3')
+    check(page.locator('#setting-choice').input_value()=='3', engine+' typed choice selected for Save')
     # Safari on macOS uses Option+Tab to include every native control without
     # changing the user's system keyboard-navigation preference.
     tab_key = 'Alt+Tab' if sys.platform == 'darwin' and engine == 'webkit' else 'Tab'
@@ -177,7 +185,7 @@ def run_engine(p, engine, url, artifacts, payload):
     check(page.locator('#notes').inner_text().find('when the TUI next starts')>=0, engine+' startup-only setting notice')
     # Cancellation and invalid local syntax never reach the daemon boundary.
     before = len(calls(page))
-    button(page,'naming.model').click();page.locator('#ask-input').fill('cancelled draft');page.keyboard.press('Escape')
+    button(page,'naming.model').click();page.locator('#setting-choice').select_option('2');page.keyboard.press('Escape')
     check(len(calls(page))==before,engine+' Escape cancels without submit')
     check(page.evaluate('document.activeElement.getAttribute("aria-label")')=='Edit naming.model',engine+' Escape restores invoking Edit')
     for key,text in [('provider.max_retries','Infinity'),('provider.prices','{broken')]:

@@ -284,8 +284,17 @@ impl Daemon {
         // for editing.
         let (queued, (plan, plan_state)) = queued;
         let texts: Vec<&str> = queued.iter().map(|q| q.content.as_str()).collect();
+        let provider_retrying = if running {
+            self.active_provider_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned()
+        } else {
+            None
+        };
         Ok(
-            json!({"session": session, "messages": messages, "history_has_older": history_has_older, "history_revision": history_revision, "history_reset": history_reset, "queued": texts, "queued_items": queued, "plan": plan, "plan_state": plan_state, "last_recap": last_recap, "step_mode": self.step_sessions.locked().contains(&id), "unfinished_run": last_run, "running": running, "steerable_run_id": steerable_run_id,
+            json!({"session": session, "messages": messages, "history_has_older": history_has_older, "history_revision": history_revision, "history_reset": history_reset, "queued": texts, "queued_items": queued, "plan": plan, "plan_state": plan_state, "last_recap": last_recap, "step_mode": self.step_sessions.locked().contains(&id), "unfinished_run": last_run, "running": running, "steerable_run_id": steerable_run_id, "provider_retrying": provider_retrying,
                 "latest_run": latest_run, "pending_events": self.pending_attention.locked().clone(), "pending_steps": self.pending_steps_snapshot(&id) }),
         )
     }

@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::Paths;
@@ -223,20 +223,8 @@ pub struct LimitsCfg {
     /// Model steps of one Run.
     pub run_steps: Option<u64>,
     /// Ask before sending when a priced historical p90 forecast exceeds this.
-    #[serde(default, deserialize_with = "forecast_threshold")]
+    #[serde(default)]
     pub forecast_confirm_usd: Option<f64>,
-}
-
-fn forecast_threshold<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Option<f64>, D::Error> {
-    let value = Option::<f64>::deserialize(d)?;
-    if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
-        return Err(serde::de::Error::custom(
-            "forecast_confirm_usd must be finite and nonnegative",
-        ));
-    }
-    Ok(value)
 }
 
 /// One Role (SPEC §4.5).
@@ -291,9 +279,11 @@ pub fn documented_shape() -> Config {
         },
     );
     p.fallback_models.push(s("m"));
+    p.utility_model = Some(s("utility"));
     p.routing_models.push(s("m"));
     p.routing_fast_models.push(s("m"));
     p.routing_strong_models.push(s("m"));
+    p.routing_retention_days = Some(30);
     p.prices.insert(
         s("*"),
         ModelPrice {
@@ -580,8 +570,150 @@ impl Config {
         })
     }
 
+    pub(crate) fn cost_of_known_physical(
+        &self,
+        provider: &str,
+        model: &str,
+        prompt: i64,
+        completion: i64,
+        cached: i64,
+        cache_write: i64,
+        reported: Option<f64>,
+        unknown: bool,
+    ) -> Option<f64> {
+        reported.or_else(|| {
+            (!unknown)
+                .then(|| {
+                    self.cost_of_physical(provider, model, prompt, completion, cached, cache_write)
+                })
+                .flatten()
+        })
+    }
+
+    fn cost_of_physical(
+        &self,
+        provider: &str,
+        model: &str,
+        prompt: i64,
+        completion: i64,
+        cached: i64,
+        cache_write: i64,
+    ) -> Option<f64> {
+        let p = match provider {
+            "" | DEFAULT_PROVIDER => &self.provider,
+            name => self.providers.get(name).unwrap_or(&self.provider),
+        };
+        p.price_for_physical(model)
+            .map(|price| price.cost(prompt, completion, cached, cache_write))
+    }
+
     pub fn provider_cfg(&self, name: Option<&str>) -> Result<ProviderCfg> {
         self.provider_cfg_ref(name).cloned()
+    }
+
+    /// Save-time validation uses the built-in catalog; callers with a provider
+    /// listing pass its IDs to `ProviderCfg::validate_aliases`.
+    pub fn validate_model_aliases(&self) -> Result<()> {
+        self.provider
+            .validate_aliases(&[])
+            .context("invalid aliases for provider default")?;
+        for (name, provider) in &self.providers {
+            provider
+                .validate_aliases(&[])
+                .with_context(|| format!("invalid aliases for provider {name:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Validate and canonicalize configuration values before they reach consumers.
+    pub fn validate(&mut self) -> Result<()> {
+        self.validate_routing_retention()?;
+        validate_provider_config(&mut self.provider, "provider")?;
+        for (name, provider) in &mut self.providers {
+            validate_provider_config(provider, &format!("providers.{name}"))?;
+        }
+
+        normalize_choice(
+            "memory.confirm_writes",
+            "memory.confirm_writes",
+            &mut self.memory.confirm_writes,
+        )?;
+        normalize_choice("tools.search", "tools.search", &mut self.tools.search)?;
+        normalize_choice("tui.notify", "tui.notify", &mut self.tui.notify)?;
+        normalize_choice("tui.hyperlinks", "tui.hyperlinks", &mut self.tui.hyperlinks)?;
+        normalize_choice("tui.theme", "tui.theme", &mut self.tui.theme)?;
+        normalize_choice(
+            "tui.inline_images",
+            "tui.inline_images",
+            &mut self.tui.inline_images,
+        )?;
+        normalize_choice("tui.on_start", "tui.on_start", &mut self.tui.on_start)?;
+        normalize_choice("tui.language", "tui.language", &mut self.tui.language)?;
+        normalize_choice("naming.model", "naming.model", &mut self.naming.model)?;
+
+        for (index, hook) in self.hooks.iter_mut().enumerate() {
+            normalize_choice(
+                "hooks[].event",
+                &format!("hooks[{index}].event"),
+                &mut hook.event,
+            )?;
+        }
+        for (name, server) in &mut self.mcp.servers {
+            if server.transport.is_empty() {
+                server.transport = "stdio".into();
+            }
+            normalize_choice(
+                "mcp.servers.*.transport",
+                &format!("mcp.servers.{name}.transport"),
+                &mut server.transport,
+            )?;
+        }
+
+        validate_optional_nonnegative_finite("limits.daily_usd", self.limits.daily_usd)?;
+        validate_optional_nonnegative_finite("limits.run_usd", self.limits.run_usd)?;
+        validate_optional_nonnegative_finite(
+            "limits.forecast_confirm_usd",
+            self.limits.forecast_confirm_usd,
+        )?;
+        validate_fraction(
+            "metrics.trigger_success_below",
+            self.metrics.trigger_success_below,
+        )?;
+        validate_fraction("tools.task_quality_bar", self.tools.task_quality_bar)?;
+        validate_fraction("tools.task_explore_rate", self.tools.task_explore_rate)?;
+        validate_fraction("skills.min_success_rate", self.skills.min_success_rate)?;
+        if let Some(value) = self.compaction.trigger_fraction {
+            validate_positive_fraction("compaction.trigger_fraction", value)?;
+        }
+        if self.optimiser.promotion_margin_points > 100 {
+            anyhow::bail!(
+                "optimiser.promotion_margin_points must be <= 100; found {}",
+                self.optimiser.promotion_margin_points
+            );
+        }
+        if self.tools.default_memory_mb > self.tools.max_memory_mb {
+            anyhow::bail!(
+                "tools.default_memory_mb must be <= tools.max_memory_mb ({}); found {}",
+                self.tools.max_memory_mb,
+                self.tools.default_memory_mb
+            );
+        }
+        self.optimiser.validate_replay()?;
+        Ok(())
+    }
+
+    fn validate_routing_retention(&self) -> Result<()> {
+        let validate = |key: &str, provider: &ProviderCfg| -> Result<()> {
+            if provider.routing_retention_days == Some(0) {
+                anyhow::bail!("{key}.routing_retention_days must be positive when set");
+            }
+            Ok(())
+        };
+        validate("provider", &self.provider)?;
+        for (name, provider) in &self.providers {
+            validate(&format!("providers.{name}"), provider)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn provider_cfg_ref(&self, name: Option<&str>) -> Result<&ProviderCfg> {
@@ -607,7 +739,7 @@ impl Config {
         if !ProviderCfg::is_auto_model(&self.provider.model) {
             return None;
         }
-        let candidates = self.provider.routing_candidates();
+        let candidates = self.provider.routing_candidate_inputs();
         self.roles
             .entry(PRIMARY_ROLE.to_string())
             .or_insert_with(|| RoleCfg {
@@ -850,13 +982,15 @@ pub fn is_model_setting(key: &str) -> bool {
 /// Settings clients may change through the daemon (`SetSetting`): exact
 /// keys, or whole sections ending in '.'. Credentials, the endpoint, extra
 /// headers, the relay, MCP servers and hooks stay file-only.
-/// Settable keys whose value must be one of a few strings (null always
-/// resets to the default).
+/// Configuration keys whose value must be one of a few strings.
 pub const CHOICES: &[(&str, &[&str])] = &[
     ("provider.api_style", &["chat", "responses", "anthropic"]),
     ("provider.tool_mode", &["native", "prompt"]),
+    ("provider.auth.mode", &["api_key", "oauth"]),
+    ("provider.image_detail", &["auto", "low", "high"]),
     ("provider.cache_key", &["session", "off"]),
     ("provider.cache_control", &["auto", "on", "off"]),
+    ("tools.search", &["bm25", "keyword"]),
     ("memory.confirm_writes", &["never", "sensitive", "always"]),
     ("tui.notify", &["off", "bell", "desktop"]),
     ("tui.hyperlinks", &["auto", "on", "off"]),
@@ -867,7 +1001,177 @@ pub const CHOICES: &[(&str, &[&str])] = &[
     ("tui.inline_images", &["auto", "off"]),
     ("tui.on_start", &["last", "new", "picker"]),
     ("tui.language", &["auto", "en", "th"]),
+    ("hooks[].event", &["pre_tool", "post_tool", "run_end"]),
+    ("mcp.servers.*.transport", &["stdio", "http"]),
 ];
+
+fn choice_values(key: &str) -> Option<Vec<&'static str>> {
+    if key == "naming.model" {
+        return Some(
+            std::iter::once("")
+                .chain(crate::namer::MODELS.iter().map(|model| model.id))
+                .collect(),
+        );
+    }
+    CHOICES
+        .iter()
+        .find(|(setting, _)| *setting == key)
+        .map(|(_, choices)| choices.to_vec())
+}
+
+fn normalize_choice(key: &str, display_key: &str, value: &mut String) -> Result<()> {
+    // Retain the persisted spelling of supported regional locales.
+    if key == "tui.language" && is_regional_ui_language(value) {
+        return Ok(());
+    }
+    let raw = value.clone();
+    let normalized = raw.trim().to_ascii_lowercase();
+    let choices = choice_values(key).context("unknown configuration choice")?;
+    if let Some(choice) = choices
+        .iter()
+        .find(|choice| choice.eq_ignore_ascii_case(&normalized))
+    {
+        *value = (*choice).to_string();
+        return Ok(());
+    }
+    let accepted = if key == "naming.model" {
+        format!("empty or one of: {}", choices[1..].join(", "))
+    } else if key == "tui.language" {
+        format!(
+            "one of: {}, or an English or Thai regional locale",
+            choices.join(", ")
+        )
+    } else {
+        format!("one of: {}", choices.join(", "))
+    };
+    anyhow::bail!("{display_key} must be {accepted}; found {raw:?}");
+}
+
+fn validate_fraction(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        anyhow::bail!("{key} must be finite and in [0, 1]; found {value}");
+    }
+    Ok(())
+}
+
+fn validate_positive_fraction(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 || value > 1.0 {
+        anyhow::bail!("{key} must be finite and in (0, 1]; found {value}");
+    }
+    Ok(())
+}
+
+fn validate_nonnegative_finite(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        anyhow::bail!("{key} must be finite and >= 0; found {value}");
+    }
+    Ok(())
+}
+
+fn validate_optional_nonnegative_finite(key: &str, value: Option<f64>) -> Result<()> {
+    if let Some(value) = value {
+        validate_nonnegative_finite(key, value)?;
+    }
+    Ok(())
+}
+
+fn validate_provider_config(provider: &mut ProviderCfg, prefix: &str) -> Result<()> {
+    for (setting, key, value) in [
+        ("provider.api_style", "api_style", &mut provider.api_style),
+        ("provider.tool_mode", "tool_mode", &mut provider.tool_mode),
+        ("provider.auth.mode", "auth.mode", &mut provider.auth.mode),
+        (
+            "provider.image_detail",
+            "image_detail",
+            &mut provider.image_detail,
+        ),
+        ("provider.cache_key", "cache_key", &mut provider.cache_key),
+        (
+            "provider.cache_control",
+            "cache_control",
+            &mut provider.cache_control,
+        ),
+    ] {
+        normalize_choice(setting, &format!("{prefix}.{key}"), value)?;
+    }
+
+    validate_fraction(
+        &format!("{prefix}.routing_quality_bar"),
+        provider.routing_quality_bar,
+    )?;
+    if provider.context_tokens == 0 {
+        anyhow::bail!("{prefix}.context_tokens must be >= 1; found 0");
+    }
+    for (model, tokens) in &provider.model_context_tokens {
+        if *tokens == 0 {
+            anyhow::bail!("{prefix}.model_context_tokens.{model} must be >= 1; found {tokens}");
+        }
+    }
+    for (model, price) in &provider.prices {
+        for (field, value) in [("input", price.input), ("output", price.output)] {
+            validate_nonnegative_finite(&format!("{prefix}.prices.{model}.{field}"), value)?;
+        }
+        validate_optional_nonnegative_finite(
+            &format!("{prefix}.prices.{model}.cached_input"),
+            price.cached_input,
+        )?;
+        validate_optional_nonnegative_finite(
+            &format!("{prefix}.prices.{model}.cache_write_input"),
+            price.cache_write_input,
+        )?;
+    }
+    Ok(())
+}
+
+fn is_regional_ui_language(value: &str) -> bool {
+    let valid_suffix = |suffix: &str| {
+        !suffix.is_empty()
+            && suffix.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric())
+            })
+    };
+    let value = value.trim();
+    let (locale, modifier) = match value.split_once('@') {
+        Some((locale, modifier)) if !modifier.is_empty() && !modifier.contains('@') => {
+            (locale, Some(modifier))
+        }
+        Some(_) => return false,
+        None => (value, None),
+    };
+    if modifier.is_some_and(|modifier| !valid_suffix(modifier)) {
+        return false;
+    }
+    let (locale, codeset) = match locale.split_once('.') {
+        Some((locale, codeset)) if !codeset.is_empty() => (locale, Some(codeset)),
+        Some(_) => return false,
+        None => (locale, None),
+    };
+    if codeset.is_some_and(|codeset| !valid_suffix(codeset)) {
+        return false;
+    }
+    let parts: Vec<_> = locale
+        .split(|character| character == '-' || character == '_')
+        .collect();
+    let has_locale_suffix = parts.len() > 1;
+    let locale_suffix_valid = !has_locale_suffix
+        || parts[1..].iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        });
+    let language = parts
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (has_locale_suffix || codeset.is_some() || modifier.is_some())
+        && locale_suffix_valid
+        && matches!(language.as_str(), "en" | "th")
+}
 
 /// SPEC §13's settings table is the one description of every key; the
 /// daemon serves it to clients (`GetSettings.docs`).
@@ -954,6 +1258,7 @@ pub const ON_TUI_START: &[&str] = &["tui.on_start", "tui.screen_reader"];
 
 pub const SETTABLE: &[&str] = &[
     "provider.model",
+    "provider.utility_model",
     "provider.reasoning_effort",
     "provider.context_tokens",
     "provider.model_context_tokens",
@@ -966,6 +1271,7 @@ pub const SETTABLE: &[&str] = &[
     "provider.routing_strong_models",
     "provider.routing_complex_chars",
     "provider.routing_window_days",
+    "provider.routing_retention_days",
     "provider.routing_min_samples",
     "provider.routing_quality_bar",
     "provider.stall_notice_secs",
@@ -1169,6 +1475,10 @@ pub struct DaemonCfg {
     pub backups_keep: usize,
     /// Offline restore rehearsal after each daily backup (opt-in).
     pub backup_restore_drill: bool,
+    /// LRU capacity for cached provider contexts; 0 disables context caching.
+    pub context_cache_entries: usize,
+    /// LRU capacity for cached @-mention file indexes; 0 disables index caching.
+    pub file_index_cache_entries: usize,
 }
 fn deserialize_log_keep<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -1194,6 +1504,8 @@ impl Default for DaemonCfg {
             delete_undo_secs: 30,
             backups_keep: 7,
             backup_restore_drill: false,
+            context_cache_entries: 32,
+            file_index_cache_entries: 8,
         }
     }
 }
@@ -1299,6 +1611,8 @@ pub struct ProviderCfg {
     /// `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from the environment.
     pub proxy: String,
     pub model: String,
+    /// Model for daemon background tasks when their task-specific model is unset.
+    pub utility_model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub context_tokens: u32,
     pub model_context_tokens: HashMap<String, u32>,
@@ -1333,6 +1647,9 @@ pub struct ProviderCfg {
     /// Recent observation window shared by call and role routing.
     #[serde(default = "default_routing_window_days")]
     pub routing_window_days: u32,
+    /// Optional receipt retention for `formless gc`; unset keeps all receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_retention_days: Option<u32>,
     /// Completed eligible calls required by main-model routing's quality gate.
     #[serde(default = "default_task_min_samples")]
     pub routing_min_samples: i64,
@@ -1456,6 +1773,7 @@ impl Default for ProviderCfg {
             api_key_header: None,
             proxy: String::new(),
             model: String::new(),
+            utility_model: None,
             reasoning_effort: None,
             context_tokens: 128_000,
             model_context_tokens: HashMap::new(),
@@ -1469,6 +1787,7 @@ impl Default for ProviderCfg {
             routing_strong_models: Vec::new(),
             routing_complex_chars: default_routing_complex_chars(),
             routing_window_days: default_routing_window_days(),
+            routing_retention_days: None,
             routing_min_samples: default_task_min_samples(),
             routing_quality_bar: default_task_quality_bar(),
             auth: AuthCfg::default(),
@@ -1488,6 +1807,54 @@ impl Default for ProviderCfg {
     }
 }
 impl ProviderCfg {
+    /// Task-specific choices take precedence over the shared background model.
+    pub fn background_model<'a>(
+        &'a self,
+        task_model: Option<&'a str>,
+        main_model: &'a str,
+    ) -> &'a str {
+        task_model
+            .or(self.utility_model.as_deref())
+            .unwrap_or(main_model)
+    }
+
+    /// Choose a listed model whose imported endpoint price is at most half
+    /// the main model's price for both input and output tokens.
+    pub fn utility_model_suggestion(
+        &self,
+        main_model: &str,
+        listed_models: &[String],
+        prices: &HashMap<String, ModelPrice>,
+    ) -> Option<String> {
+        let main_id = self.resolve_alias(main_model);
+        let main = prices
+            .get(&main_id)
+            .filter(|price| price.retrieved_at.is_some())?;
+        if !main.input.is_finite() || !main.output.is_finite() {
+            return None;
+        }
+        listed_models
+            .iter()
+            .filter_map(|listed| {
+                let model_id = self.resolve_alias(listed);
+                if model_id == main_id {
+                    return None;
+                }
+                let price = prices
+                    .get(&model_id)
+                    .filter(|price| price.retrieved_at.is_some())?;
+                (price.input.is_finite()
+                    && price.output.is_finite()
+                    && price.input <= main.input * 0.5
+                    && price.output <= main.output * 0.5)
+                    .then(|| (listed.clone(), price.input + price.output))
+            })
+            .min_by(|(a_id, a_cost), (b_id, b_cost)| {
+                a_cost.total_cmp(b_cost).then_with(|| a_id.cmp(b_id))
+            })
+            .map(|(model, _)| model)
+    }
+
     /// No capability probe is performed. Defaults are deliberately exact and
     /// transport-specific; custom gateways require an explicit override.
     pub fn accepts_audio_input(&self, model: &str) -> bool {
@@ -1495,8 +1862,7 @@ impl ProviderCfg {
             return false;
         }
         let model = self.resolve_alias(model);
-        self.model_audio_input
-            .get(&model)
+        self.model_setting(&self.model_audio_input, &model)
             .copied()
             .or(self.audio_input)
             .unwrap_or_else(|| self.documented_media_default(&model, true))
@@ -1510,8 +1876,7 @@ impl ProviderCfg {
             return false;
         }
         let model = self.resolve_alias(model);
-        self.model_pdf_input
-            .get(&model)
+        self.model_setting(&self.model_pdf_input, &model)
             .copied()
             .or(self.pdf_input)
             .unwrap_or_else(|| self.documented_media_default(&model, false))
@@ -1528,8 +1893,7 @@ impl ProviderCfg {
         }
         let model = self.resolve_alias(model);
         if self
-            .model_audio_input
-            .get(&model)
+            .model_setting(&self.model_audio_input, &model)
             .copied()
             .or(self.audio_input)
             == Some(true)
@@ -1608,7 +1972,7 @@ impl ProviderCfg {
     pub fn oauth(&self) -> bool {
         self.auth.mode.eq_ignore_ascii_case("oauth")
     }
-    pub fn routing_candidates(&self) -> Vec<String> {
+    pub fn routing_candidate_inputs(&self) -> Vec<String> {
         let source = if self.routing_models.is_empty() {
             &self.fallback_models
         } else {
@@ -1616,21 +1980,81 @@ impl ProviderCfg {
         };
         let mut out: Vec<String> = Vec::new();
         for m in source {
-            let m = m.trim().to_string();
-            if !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !out.contains(&m) {
-                out.push(m);
+            let model = m.trim();
+            if !model.is_empty()
+                && !ProviderCfg::is_auto_model(model)
+                && !out.iter().any(|existing| existing == model)
+            {
+                out.push(model.to_string());
             }
         }
         out
     }
-    /// The model id an alias stands for (one level; case-insensitive), or
-    /// `model` itself.
+
+    pub fn routing_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for candidate in self.routing_candidate_inputs() {
+            let model = self.resolve_alias(&candidate);
+            if !model.is_empty() && !ProviderCfg::is_auto_model(&model) && !out.contains(&model) {
+                out.push(model);
+            }
+        }
+        out
+    }
+    /// The final model id an alias chain stands for, or `model` itself.
     pub fn resolve_alias(&self, model: &str) -> String {
-        let m = model.trim();
-        self.aliases
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(m))
-            .map_or_else(|| m.to_string(), |(_, v)| v.trim().to_string())
+        self.resolve_alias_checked(model)
+            .unwrap_or_else(|_| model.trim().to_string())
+    }
+
+    pub fn resolve_alias_checked(&self, model: &str) -> Result<String> {
+        let mut current = model.trim().to_string();
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(current.to_ascii_lowercase()) {
+                bail!("provider.aliases contains a cycle involving {current:?}");
+            }
+            let Some((_, target)) = self
+                .aliases
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(&current))
+            else {
+                return Ok(current);
+            };
+            current = target.trim().to_string();
+        }
+    }
+
+    pub fn validate_aliases(&self, listed_models: &[String]) -> Result<()> {
+        for alias in self.aliases.keys() {
+            if Self::is_auto_model(alias) {
+                bail!("provider.aliases key {alias:?} is reserved for the literal \"auto\"");
+            }
+            if listed_models
+                .iter()
+                .any(|model| model.eq_ignore_ascii_case(alias))
+                || crate::provider::is_known_builtin_model_id(alias)
+            {
+                bail!("provider.aliases key {alias:?} shadows a real model id");
+            }
+            self.resolve_alias_checked(alias)?;
+        }
+        Ok(())
+    }
+
+    pub fn model_setting<'a, T>(
+        &self,
+        settings: &'a HashMap<String, T>,
+        model: &str,
+    ) -> Option<&'a T> {
+        let resolved = self.resolve_alias(model);
+        settings.get(&resolved).or_else(|| {
+            settings
+                .iter()
+                .filter(|(key, _)| self.resolve_alias(key) == resolved)
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, value)| value)
+        })
     }
 
     pub fn is_auto_model(model: &str) -> bool {
@@ -1660,22 +2084,84 @@ impl ProviderCfg {
         self.price_entry_for(model).map(|(_, price)| price)
     }
 
-    /// The stored key and price selected by the same fallback lookup.
-    pub fn price_entry_for(&self, model: &str) -> Option<(&str, &ModelPrice)> {
+    pub(crate) fn price_for_physical(&self, model: &str) -> Option<&ModelPrice> {
+        let model = model.trim();
+        let target = |key: &str| self.resolve_alias(key);
         self.prices
-            .get_key_value(model)
+            .get(model)
             .or_else(|| {
                 let want = bare_model(model);
                 self.prices
                     .iter()
-                    .filter(|(key, _)| bare_model(key) == want)
+                    .filter_map(|(key, price)| {
+                        (target(key) == key.as_str() && bare_model(key) == want)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
+            .or_else(|| {
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && target(key) == model)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
+            .or_else(|| {
+                let want = bare_model(model);
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && bare_model(&target(key)) == want)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
+    }
+
+    /// The stored key and price selected by the same fallback lookup.
+    pub fn price_entry_for(&self, model: &str) -> Option<(&str, &ModelPrice)> {
+        let resolved = self.resolve_alias(model);
+        let target = |key: &str| self.resolve_alias(key);
+        self.prices
+            .get_key_value(&resolved)
+            .map(|(key, price)| (key.as_str(), price))
+            .or_else(|| {
+                let want = bare_model(&resolved);
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) == key.as_str() && bare_model(key) == want)
+                            .then_some((key.as_str(), price))
+                    })
                     .min_by_key(|(key, _)| *key)
             })
-            .map(|(key, price)| (key.as_str(), price))
+            .or_else(|| {
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && target(key) == resolved)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+            })
+            .or_else(|| {
+                let want = bare_model(&resolved);
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && bare_model(&target(key)) == want)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+            })
     }
     pub fn context_for(&self, model: &str) -> u32 {
-        self.model_context_tokens
-            .get(model)
+        self.model_setting(&self.model_context_tokens, model)
             .copied()
             .unwrap_or(self.context_tokens)
     }
@@ -1716,19 +2202,31 @@ impl OptimiserCfg {
     /// Invalid statistical settings never make the automatic gate easier.
     pub fn validate_replay(&self) -> Result<()> {
         if !(2..=512).contains(&self.replay_pool_limit) {
-            anyhow::bail!("optimiser.replay_pool_limit must be 2..=512");
+            anyhow::bail!(
+                "optimiser.replay_pool_limit must be 2..=512; found {}",
+                self.replay_pool_limit
+            );
         }
         if !(10..=90).contains(&self.replay_holdout_percent) {
-            anyhow::bail!("optimiser.replay_holdout_percent must be 10..=90");
+            anyhow::bail!(
+                "optimiser.replay_holdout_percent must be 10..=90; found {}",
+                self.replay_holdout_percent
+            );
         }
         if !(2..=512).contains(&self.replay_min_holdout) {
-            anyhow::bail!("optimiser.replay_min_holdout must be 2..=512");
+            anyhow::bail!(
+                "optimiser.replay_min_holdout must be 2..=512; found {}",
+                self.replay_min_holdout
+            );
         }
         if !self.replay_significance.is_finite()
             || self.replay_significance <= 0.0
             || self.replay_significance > 0.05
         {
-            anyhow::bail!("optimiser.replay_significance must be finite and in (0, 0.05]");
+            anyhow::bail!(
+                "optimiser.replay_significance must be finite and in (0, 0.05]; found {}",
+                self.replay_significance
+            );
         }
         Ok(())
     }
@@ -2013,7 +2511,8 @@ pub struct TuiCfg {
     /// What the TUI opens on launch: "last" (the most recently active
     /// Session), "new" (a fresh one) or "picker" (the Sessions view).
     pub on_start: String,
-    /// UI language: "auto" (the system locale), "en" or "th".
+    /// UI language: "auto" (the system locale), "en" or "th"; locale
+    /// variants such as "th-TH" and "th_TH.UTF-8" are accepted too.
     pub language: String,
     /// Spinners and other moving indicators; false (or the
     /// `REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION` env var) shows static
@@ -2215,10 +2714,11 @@ impl Config {
                 )
             })
             .collect();
-        let choices: serde_json::Map<String, serde_json::Value> = CHOICES
-            .iter()
-            .filter(|(key, _)| values.contains_key(*key))
-            .map(|(key, choices)| ((*key).into(), serde_json::json!(choices)))
+        let choices: serde_json::Map<String, serde_json::Value> = values
+            .keys()
+            .filter_map(|key| {
+                choice_values(key).map(|choices| (key.clone(), serde_json::json!(choices)))
+            })
             .collect();
         let naming_spec = self.naming.spec();
         let naming_installed = naming_spec.is_some_and(|spec| spec.installed(paths));
@@ -2281,6 +2781,7 @@ impl Config {
             "provider": {
                 "base_url": self.provider.base_url,
                 "model": self.provider.model,
+                "utility_model": self.provider.utility_model,
                 "auto_test_models": self.provider.auto_test_models,
                 "reasoning_effort": self.provider.reasoning_effort,
                 "api_style": self.provider.api_style,
@@ -2336,8 +2837,9 @@ impl Config {
     }
 
     pub fn load(paths: &Paths) -> Result<Self> {
-        let mut cfg = Self::load_file_only(paths)?;
+        let mut cfg = Self::load_file_only_with_migration(paths)?.0;
         cfg.apply_env()?;
+        cfg.validate()?;
         Ok(cfg)
     }
     pub fn load_from(file: &Path) -> Result<Self> {
@@ -2348,6 +2850,7 @@ impl Config {
         }
         let mut cfg = Self::default();
         cfg.apply_env()?;
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -2364,19 +2867,23 @@ impl Config {
             cfg.naming.auto_download && !cfg.naming.auto_download_migration_done;
         cfg.naming.migrate_auto_download();
         cfg.apply_env()?;
+        cfg.validate()?;
         Ok((cfg, unmarked_auto_download))
     }
     /// The config file alone, without `FORMLESS_*` environment overrides.
     /// This read-only load never persists the in-memory naming migration.
     pub fn load_file_only(paths: &Paths) -> Result<Self> {
-        Self::load_file_only_with_migration(paths).map(|(cfg, _)| cfg)
+        let (mut cfg, _) = Self::load_file_only_with_migration(paths)?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Persist the naming consent migration for an active-profile startup or
     /// explicit config edit. Diagnostics and profile scans should use the
     /// read-only `load` methods instead.
     pub fn persist_naming_download_migration(paths: &Paths) -> Result<bool> {
-        let (cfg, migrated) = Self::load_file_only_with_migration(paths)?;
+        let (mut cfg, migrated) = Self::load_file_only_with_migration(paths)?;
+        cfg.validate()?;
         if migrated {
             if let Err(error) = cfg.save_inner(paths, false) {
                 tracing::warn!("could not persist naming download-consent migration: {error:#}");
@@ -2396,6 +2903,7 @@ impl Config {
         let mut cfg: Self =
             toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
         let migrated = cfg.naming.migrate_auto_download();
+        cfg.validate_routing_retention()?;
         Ok((cfg, migrated))
     }
 
@@ -2418,10 +2926,15 @@ impl Config {
                 "'{key}' cannot be changed this way; edit config.toml on the daemon's machine"
             );
         }
-        if let Some((_, allowed)) = CHOICES.iter().find(|(k, _)| *k == key) {
-            let ok = value.is_null() || value.as_str().is_some_and(|v| allowed.contains(&v));
-            if !ok {
-                anyhow::bail!("'{key}' must be one of: {}", allowed.join(", "));
+        if value.is_null()
+            && !SETTING_MAPS.iter().any(|root| {
+                key.strip_prefix(root)
+                    .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+            })
+        {
+            let schema = serde_json::to_value(documented_shape())?;
+            if documented_value(&schema, key).is_none() {
+                anyhow::bail!("unknown setting '{key}'");
             }
         }
         let mut doc = toml::Value::try_from(&*self)?;
@@ -2456,6 +2969,7 @@ impl Config {
                     .with_context(|| format!("unknown setting '{key}'"))?;
             }
         }
+        next.validate()?;
         *self = next;
         Ok(())
     }
@@ -2510,10 +3024,14 @@ impl Config {
         if self.daemon.log_keep > crate::logs::MAX_LOG_KEEP {
             anyhow::bail!("daemon.log_keep must be between 0 and 64");
         }
-        self.save_inner(paths, true)
+        let mut validated = self.clone();
+        validated.validate()?;
+        validated.save_inner(paths, true)
     }
 
     fn save_inner(&self, paths: &Paths, discard_setup_draft: bool) -> Result<()> {
+        self.validate_routing_retention()?;
+        self.validate_model_aliases()?;
         let file = paths.config_file();
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
@@ -2794,6 +3312,22 @@ pub fn load_api_key(paths: &Paths) -> Option<String> {
     None
 }
 
+/// Read only credentials stored for this profile, without consulting process
+/// environment variables. Profile transfer operations must not copy an
+/// unrelated environment-provided key.
+pub fn stored_api_key(paths: &Paths) -> Option<String> {
+    read_secret_file(&paths.key_fallback_file())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            keyring::Entry::new(KEYRING_SERVICE, &keyring_user(paths))
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty())
+        })
+}
+
 /// The API key of a named provider (SPEC §4.5): `FORMLESS_API_KEY_<NAME>`
 /// (upper-case, non-alphanumerics as `_`), else the file that
 /// `FORMLESS_API_KEY_<NAME>_FILE` names, else the keychain/0600 secret.
@@ -2820,6 +3354,41 @@ pub fn provider_key(paths: &Paths, name: &str) -> Option<String> {
     }
     crate::auth::load_named_secret(paths, &format!("provider-key-{name}"))
         .and_then(|v| v.as_str().map(str::to_string))
+}
+
+/// Read a named provider's persisted key without consulting environment
+/// overrides. Profile transfer must not promote a process-wide override into
+/// a profile credential.
+pub fn stored_provider_key(paths: &Paths, name: &str) -> Option<String> {
+    if !provider_secret_name_is_safe(name) {
+        return None;
+    }
+    crate::auth::load_named_secret(paths, &format!("provider-key-{name}"))
+        .and_then(|value| value.as_str().map(str::to_string))
+}
+
+/// Stored named-provider keys declared by this profile's config, excluding
+/// environment and file-path overrides.
+pub fn stored_provider_keys(paths: &Paths) -> Result<Vec<(String, String)>> {
+    let config = Config::load_file_only(paths)?;
+    let mut keys = Vec::new();
+    for name in config.providers.keys() {
+        anyhow::ensure!(
+            provider_secret_name_is_safe(name),
+            "provider name cannot be safely transferred as a stored credential: {name:?}"
+        );
+        if let Some(key) = stored_provider_key(paths, name) {
+            keys.push((name.clone(), key));
+        }
+    }
+    Ok(keys)
+}
+
+fn provider_secret_name_is_safe(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|character| character.is_control() || "/\\:*?\"<>|".contains(character))
 }
 
 pub fn save_provider_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
@@ -3212,6 +3781,21 @@ pub fn load_relay_secret(paths: &Paths) -> Option<String> {
     None
 }
 
+/// Read only this profile's persisted relay secret, without using the
+/// process-wide override.
+pub fn stored_relay_secret(paths: &Paths) -> Option<String> {
+    read_secret_file(&paths.relay_secret_file())
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty())
+        .or_else(|| {
+            keyring::Entry::new(KEYRING_SERVICE, &relay_keyring_user(paths))
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty())
+        })
+}
+
 /// Load the pairing secret, generating and saving one on first use.
 pub fn ensure_relay_secret(paths: &Paths) -> Result<String> {
     if let Some(s) = load_relay_secret(paths) {
@@ -3524,5 +4108,268 @@ mod native_media_capability_tests {
         assert!(c.accepts_pdf_input("claude-opus-5-5"));
         assert!(!c.accepts_pdf_input("claude-mythos-5-1"));
         assert!(!c.accepts_audio_input("claude-opus-5-5"));
+    }
+}
+
+#[cfg(test)]
+mod model_alias_tests {
+    use super::*;
+
+    fn chained_provider() -> ProviderCfg {
+        ProviderCfg {
+            aliases: BTreeMap::from([
+                ("fast".into(), "middle".into()),
+                ("middle".into(), "model-x".into()),
+            ]),
+            routing_models: vec!["fast".into(), "model-x".into(), "middle".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn alias_chains_share_routing_price_and_context_lookups() {
+        let mut provider = chained_provider();
+        provider.prices.insert(
+            "fast".into(),
+            ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        provider.model_context_tokens.insert("fast".into(), 32_000);
+
+        assert_eq!(provider.resolve_alias(" FAST "), "model-x");
+        assert_eq!(provider.routing_candidates(), ["model-x"]);
+        assert_eq!(provider.context_for("model-x"), 32_000);
+        assert_eq!(
+            provider.cost_of("model-x", 1_000_000, 0, 0, 0, None),
+            Some(2.0)
+        );
+        assert_eq!(provider.price_entry_for("fast").unwrap().0, "fast");
+    }
+
+    #[test]
+    fn utility_model_precedence_and_price_suggestion_use_listed_endpoint_prices() {
+        let mut provider = ProviderCfg::default();
+        assert_eq!(provider.background_model(None, "main"), "main");
+        provider.utility_model = Some("utility".into());
+        assert_eq!(provider.background_model(None, "main"), "utility");
+        assert_eq!(
+            provider.background_model(Some("specific"), "main"),
+            "specific"
+        );
+
+        let retrieved_at = chrono::Utc::now().to_rfc3339();
+        let price = |input, output| ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at.clone()),
+        };
+        let prices = HashMap::from([
+            ("main".into(), price(10.0, 20.0)),
+            ("cheap".into(), price(2.0, 4.0)),
+            ("input-only".into(), price(2.0, 15.0)),
+            ("not-listed".into(), price(0.1, 0.1)),
+        ]);
+        let listed = vec!["main".into(), "cheap".into(), "input-only".into()];
+        assert_eq!(
+            provider.utility_model_suggestion("main", &listed, &prices),
+            Some("cheap".into())
+        );
+
+        let mut unreported = prices.clone();
+        unreported.get_mut("cheap").unwrap().retrieved_at = None;
+        assert_eq!(
+            provider.utility_model_suggestion("main", &listed, &unreported),
+            None
+        );
+    }
+
+    #[test]
+    fn migrating_global_auto_preserves_editable_alias_candidates() {
+        let mut cfg = Config::default();
+        cfg.provider.model = "auto".into();
+        cfg.provider.routing_models = vec!["fast".into(), "slow".into()];
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "real-fast-model".into());
+
+        assert!(cfg.migrate_global_auto().is_some());
+        assert_eq!(cfg.roles[PRIMARY_ROLE].candidates, ["fast", "slow"]);
+        assert_eq!(
+            cfg.provider.routing_candidates(),
+            ["real-fast-model", "slow"]
+        );
+    }
+
+    #[test]
+    fn routing_candidates_keep_case_distinct_physical_ids() {
+        let mut provider = ProviderCfg::default();
+        provider.routing_models = vec!["Model-X".into(), "model-x".into()];
+        assert_eq!(provider.routing_candidate_inputs(), ["Model-X", "model-x"]);
+        assert_eq!(provider.routing_candidates(), ["Model-X", "model-x"]);
+    }
+
+    #[test]
+    fn physical_and_configured_price_lookups_prioritize_canonical_matches() {
+        let cases = [
+            (
+                "exact physical price beats alias price",
+                "physical-model",
+                vec![("price-alias", "physical-model")],
+                vec![("physical-model", 1.0), ("price-alias", 99.0)],
+                1.0,
+                1.0,
+            ),
+            (
+                "prefixed canonical price beats earlier alias",
+                "shared-model",
+                vec![("aaa-price-alias", "shared-model")],
+                vec![("aaa-price-alias", 99.0), ("anthropic/shared-model", 2.0)],
+                2.0,
+                2.0,
+            ),
+            (
+                "alias-only price remains available",
+                "legacy-model",
+                vec![("price-alias", "legacy-model")],
+                vec![("price-alias", 2.0)],
+                2.0,
+                2.0,
+            ),
+            (
+                "unrelated alias spelling does not match its suffix",
+                "shared-model",
+                vec![("openrouter/shared-model", "other-model")],
+                vec![
+                    ("openrouter/shared-model", 99.0),
+                    ("anthropic/shared-model", 2.0),
+                ],
+                2.0,
+                2.0,
+            ),
+            (
+                "retired physical exact key beats its current alias target",
+                "retired-model",
+                vec![("retired-model", "current-model")],
+                vec![("retired-model", 1.0), ("current-model", 10.0)],
+                1.0,
+                10.0,
+            ),
+            (
+                "alias target ties choose the first key",
+                "legacy-model",
+                vec![
+                    ("z-price-alias", "legacy-model"),
+                    ("a-price-alias", "legacy-model"),
+                ],
+                vec![("z-price-alias", 99.0), ("a-price-alias", 2.0)],
+                2.0,
+                2.0,
+            ),
+        ];
+
+        for (case, model, aliases, prices, physical, configured) in cases {
+            let mut provider = ProviderCfg::default();
+            for (alias, target) in aliases {
+                provider.aliases.insert(alias.into(), target.into());
+            }
+            for (key, input) in prices {
+                provider.prices.insert(
+                    key.into(),
+                    ModelPrice {
+                        input,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                provider.price_for_physical(model).unwrap().input,
+                physical,
+                "physical: {case}"
+            );
+            assert_eq!(
+                provider.price_for(model).unwrap().input,
+                configured,
+                "configured: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_cycles_and_reserved_model_ids_are_configuration_errors() {
+        let mut provider = chained_provider();
+        provider.aliases.insert("model-x".into(), "fast".into());
+        assert!(provider.resolve_alias_checked("fast").is_err());
+        assert!(provider.validate_aliases(&[]).is_err());
+
+        provider.aliases.clear();
+        provider.aliases.insert("auto".into(), "model-x".into());
+        assert!(provider.validate_aliases(&[]).is_err());
+
+        provider.aliases.clear();
+        provider.aliases.insert("gpt-4o".into(), "model-x".into());
+        assert!(provider.validate_aliases(&[]).is_err());
+
+        provider.aliases.clear();
+        provider
+            .aliases
+            .insert("custom-real".into(), "model-x".into());
+        assert!(provider.validate_aliases(&["CUSTOM-REAL".into()]).is_err());
+    }
+
+    #[test]
+    fn inferred_builtin_metadata_does_not_make_a_family_guess_a_real_id() {
+        let mut provider = chained_provider();
+        provider
+            .aliases
+            .insert("gpt-5-custom-alias".into(), "model-x".into());
+
+        assert_eq!(
+            crate::provider::known_model_meta("gpt-5-custom-alias")["source"],
+            "builtin"
+        );
+        assert!(provider.validate_aliases(&[]).is_ok());
+        assert!(crate::provider::is_known_builtin_model_id("openai/gpt-4o"));
+    }
+
+    #[test]
+    fn saving_rejects_invalid_alias_config_before_writing() {
+        let root = std::env::temp_dir().join(format!("fl-model-alias-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("auto".into(), "model-x".into());
+
+        let result = cfg.save(&paths);
+        let config_was_written = paths.config_file().exists();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(result.is_err());
+        assert!(!config_was_written);
+    }
+}
+
+#[cfg(test)]
+mod routing_retention_config_tests {
+    use super::*;
+
+    #[test]
+    fn retention_days_must_be_positive_when_loaded_or_set() {
+        let mut cfg = Config::default();
+        assert!(cfg
+            .set_key("provider.routing_retention_days", serde_json::json!(0))
+            .is_err());
+        assert_eq!(cfg.provider.routing_retention_days, None);
+        cfg.set_key("provider.routing_retention_days", serde_json::json!(7))
+            .unwrap();
+        assert_eq!(cfg.provider.routing_retention_days, Some(7));
+
+        for text in [
+            "provider.routing_retention_days = 0",
+            "[providers.worker]\nrouting_retention_days = 0",
+        ] {
+            assert!(Config::load_from_text(text, std::path::Path::new("config.toml")).is_err());
+        }
     }
 }

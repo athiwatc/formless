@@ -368,7 +368,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.flushOutbox = () => Promise.resolve();
   c.isRunning = () => false;
   c.sessionSeq = 0;
-  vm.runInContext([fn("sessionLoadNotice"), fn("renderHistory"), fn("renderAll"), asyncFn("openSession"), fn("onEvent")].join("\n"), c);
+  vm.runInContext([fn("sessionLoadNotice"), fn("releaseAttachmentObjectUrls"), fn("renderHistory"), fn("renderAll"), fn("snapshotRetryActivity"), asyncFn("openSession"), fn("onEvent")].join("\n"), c);
   let eventCount = 0;
   const onEvent = c.onEvent;
   c.onEvent = (...args) => { eventCount++; return onEvent(...args); };
