@@ -1,6 +1,7 @@
 /target
 .wrangler/
 relay/.wrangler/
+/relay/node_modules/
 
 # Local agent scratch state and automation screenshots
 .opencode/
