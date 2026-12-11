@@ -56,5 +56,5 @@ export function installHistoryFixture(context, fn) {
   context.renderModelBlameNotice ??= () => {};
   context.tr ??= text => text;
   vm.runInContext('const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };\n'
-    + ['reconcileChildren', 'updateText', 'sessionLoadNotice', 'turnTimestamp'].map(fn).join('\n'), context);
+    + ['releaseAttachmentObjectUrls', 'reconcileChildren', 'updateText', 'sessionLoadNotice', 'turnTimestamp'].map(fn).join('\n'), context);
 }

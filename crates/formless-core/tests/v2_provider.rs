@@ -453,6 +453,85 @@ async fn stream_retry_retains_fallback_provenance_after_request_repair() {
     server.abort();
 }
 
+#[tokio::test]
+async fn fallback_stream_retry_notice_names_the_failed_model() {
+    let _env = credential_env::EnvGuard::isolated();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let models = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/chat/completions",
+        post({
+            let calls = calls.clone();
+            let models = models.clone();
+            move |Json(body): Json<Value>| {
+                let calls = calls.clone();
+                let models = models.clone();
+                async move {
+                    let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let model = body["model"].as_str().unwrap().to_string();
+                    models.lock().unwrap().push(model.clone());
+                    if model == "primary" {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":{"message":"temporarily unavailable"}})),
+                        )
+                            .into_response();
+                    }
+                    let event = if index == 2 {
+                        json!({"error":{"code":"rate_limit_exceeded","message":"retry"}})
+                    } else {
+                        json!({"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]})
+                    };
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+                        .unwrap()
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut config = cfg(&base);
+    config.model = "primary".into();
+    config.fallback_models = vec!["fallback".into()];
+    config.max_retries = 1;
+    config.max_backoff_secs = 0;
+    let captured = notices.clone();
+    let provider = Provider::new(config, "key".into())
+        .unwrap()
+        .with_retry_hook(std::sync::Arc::new(move |notice| {
+            captured.lock().unwrap().push((notice.reason, notice.model));
+        }));
+    let result = provider
+        .chat_stream(
+            &[json!({"role":"user","content":"hi"})],
+            &[],
+            "primary",
+            None,
+            &CancellationToken::new(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.content, "recovered");
+    assert_eq!(result.model_used, "fallback");
+    assert_eq!(
+        *models.lock().unwrap(),
+        ["primary", "primary", "fallback", "primary", "fallback"]
+    );
+    assert!(notices
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(reason, model)| reason == "provider error" && model == "fallback"));
+    server.abort();
+}
+
 /// A multibyte character split across network chunks must survive intact
 /// (not become two U+FFFD), in both content and tool-call arguments.
 #[tokio::test]
