@@ -10905,10 +10905,12 @@ impl Daemon {
                 Ok(text) => text,
                 Err(e) => call_failed(format!("error: forget failed: {e}")),
             },
-            toolreg::READ_SKILL_FILE => match self.read_skill_file_impl(&args) {
-                Ok(text) => self.model_text(session_id, &json!(text), cfg),
-                Err(e) => call_failed(format!("error: read_skill_file failed: {e}")),
-            },
+            toolreg::READ_SKILL_FILE => {
+                match self.read_skill_file_impl(&args, cfg.tools.artifact_preview_chars) {
+                    Ok(text) => self.model_text(session_id, &json!(text), cfg),
+                    Err(e) => call_failed(format!("error: read_skill_file failed: {e}")),
+                }
+            }
             toolreg::LIST_MCP_RESOURCES => {
                 match self
                     .list_mcp_resources(session_id, run_id, &args, cancel)
@@ -15894,11 +15896,35 @@ impl Daemon {
         Ok(out)
     }
 
-    fn read_skill_file_impl(&self, args: &Value) -> Result<String> {
+    fn read_skill_file_impl(&self, args: &Value, preview_chars: usize) -> Result<String> {
         let name = args["name"].as_str().context("name required")?;
         let path = args["path"].as_str().context("path required")?;
         self.enabled_skill(name)?;
-        self.with_store(|st| crate::skills::read_file(st, name, path))
+        let page_arg = |key: &str| -> Result<Option<usize>> {
+            args.get(key)
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .with_context(|| format!("{key} must be a nonnegative character count"))
+                })
+                .transpose()
+        };
+        let offset = page_arg("offset")?;
+        let length = page_arg("length")?;
+        let text = self.with_reader(|st| crate::skills::read_file(st, name, path))?;
+        if offset.is_none() && length.is_none() {
+            return Ok(text);
+        }
+        // Use the same representation as the full artifact so offsets stay
+        // stable and a page boundary cannot split a credential before masking.
+        let redacted = crate::secrets::redact(&text).0;
+        let page = crate::artifact_text::page(
+            &redacted,
+            offset.unwrap_or(0),
+            length.unwrap_or(preview_chars).min(preview_chars),
+        );
+        Ok(page.text.to_string())
     }
 
     /// Server-level MCP approval for reading resources (tools have the

@@ -650,10 +650,15 @@ fn read_skill_file_definition() -> Value {
         "type": "function",
         "function": {
             "name": READ_SKILL_FILE,
-            "description": "Read one of a loaded skill's extra files (reference docs, templates) by its relative path.",
+            "description": "Read SKILL.md or an extra file by relative path. For a page of the redacted text, pass a zero-based character offset and optional length (at most the configured preview size).",
             "parameters": {
                 "type": "object",
-                "properties": {"name": {"type": "string"}, "path": {"type": "string"}},
+                "properties": {
+                    "name": {"type": "string"},
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "length": {"type": "integer", "minimum": 0}
+                },
                 "required": ["name", "path"]
             }
         }

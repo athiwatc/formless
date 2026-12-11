@@ -2998,7 +2998,11 @@ Tools fill capability gaps; skills say how to use them well.
   are accepted at install time with a warning. `load_skill` applies the same
   artifact preview as `read_skill_file`: only the configured character
   preview enters the context and the full result can be paged with
-  `read_artifact`. The first-load JSON puts `name`, `version` and
+  `read_artifact`. To read `SKILL.md` or a supporting file directly, pass
+  `offset` and optionally `length` to `read_skill_file`. Offsets count Unicode
+  scalar values in the redacted file, including any frontmatter. Each page
+  returns at most the configured preview size. An offset at or beyond the
+  end returns an empty string. The first-load JSON puts `name`, `version` and
   `instructions` before file metadata. `files` and `scripts` lists are limited
   to 32 paths and 1,024 serialized characters each; omitted entries set
   `files_truncated` or `scripts_truncated`. Loading a skill more than once in

@@ -880,7 +880,7 @@ async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run
     let source = paths.data_dir.join("src/large-skill");
     let tail = "OVERSIZED_SKILL_BODY_END";
     let body = format!(
-        "START-OF-SKILL\n{}\n{tail}",
+        "START-OF-SKILL 文\n{}\n{tail}",
         "synthetic instruction ".repeat(40)
     );
     let file = format!(
@@ -1031,6 +1031,25 @@ async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run
             "---\nname: large-skill\ndescription: >\n  Turn spreadsheets into\n  tidy reports.\n---\n\n{body}\n"
         )
     );
+
+    let file_text = skill_file_page["text"].as_str().unwrap();
+    let tail_offset = file_text[..file_text.find(tail).unwrap()].chars().count();
+    for (offset, length, expected) in [
+        (tail_offset, 200, format!("{tail}\n")),
+        (file_text.chars().count(), 1, String::new()),
+        (0, 1000, file_text.chars().take(112).collect()),
+    ] {
+        let page = daemon
+            .call_tool_direct(
+                &session,
+                "read_skill_file",
+                serde_json::json!({
+                    "name": "large-skill", "path": "SKILL.md", "offset": offset, "length": length
+                }),
+            )
+            .await;
+        assert_eq!(page, expected);
+    }
 
     let file_preview = daemon
         .call_tool_direct(
