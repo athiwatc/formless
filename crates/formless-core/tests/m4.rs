@@ -3568,6 +3568,8 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     use formless_protocol::{Event, Request, ServerMessage};
     _env.set("FORMLESS_API_KEY", "test-key");
     let paths = temp_paths("m4cmp");
+    let slow_model = Arc::new(tokio::sync::Notify::new());
+    let release_beta = slow_model.clone();
     let app = Router::new()
         .route(
             "/models",
@@ -3575,9 +3577,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         )
         .route(
             "/chat/completions",
-            post(|Json(body): Json<Value>| async move {
-                let m = body["model"].as_str().unwrap_or_default().to_string();
-                sse_text(&format!("answer from {m}"))
+            post(move |Json(body): Json<Value>| {
+                let release = release_beta.clone();
+                async move {
+                    let m = body["model"].as_str().unwrap_or_default();
+                    if m == "beta"
+                        && body["messages"].as_array().is_some_and(|messages| {
+                            messages
+                                .iter()
+                                .any(|message| message["content"] == "which is best?")
+                        })
+                    {
+                        release.notified().await;
+                    }
+                    sse_text(&format!("answer from {m}"))
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3647,6 +3661,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         let original = serde_json::to_value(store.list_messages(&id).unwrap()).unwrap();
         c.send(compare(prompt)).await;
         let mut saw_limits = false;
+        let mut followed_up = false;
         let results = loop {
             let line =
                 tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
@@ -3669,6 +3684,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                     saw_limits = true;
                 }
             }
+            if expected == "which is best?" && !followed_up {
+                if let Ok(ServerMessage::Event(Event::RunFinished { session_id, .. })) =
+                    serde_json::from_str::<ServerMessage>(&line)
+                {
+                    // The first fork can be used again before its sibling finishes.
+                    // Its later answer and Run metrics belong to the follow-up only.
+                    let later = store.create_run(&session_id).unwrap();
+                    store
+                        .append_message(&session_id, "assistant", "unrelated later answer")
+                        .unwrap();
+                    store.set_run_status(&later, "interrupted").unwrap();
+                    followed_up = true;
+                    slow_model.notify_one();
+                }
+            }
             if let Ok(ServerMessage::Event(Event::ComparisonReady {
                 session_id,
                 results,
@@ -3680,10 +3710,12 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             }
         };
         assert!(saw_limits);
+        assert_eq!(followed_up, expected == "which is best?");
         assert_eq!(results.len(), 2);
         for model in ["alpha", "beta"] {
             let result = results.iter().find(|r| r.model == model).unwrap();
             assert_eq!(result.answer, format!("answer from {model}"));
+            assert_eq!(result.status, "completed");
             assert_ne!(result.session_id, id, "each in its own fork");
             let messages = store.list_messages(&result.session_id).unwrap();
             let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();

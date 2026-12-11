@@ -1599,6 +1599,19 @@ impl MessageSearchMaintenance {
     }
 }
 
+struct ComparedRun {
+    run_id: String,
+    session_id: String,
+    model: String,
+    prompt_seq: i64,
+    result: Option<ComparisonResult>,
+}
+
+struct PendingComparison {
+    origin: String,
+    forks: Vec<ComparedRun>,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1663,8 +1676,8 @@ pub struct Daemon {
     routing_recorder: Arc<crate::routing_recorder::Recorder>,
     /// Persistent evidence for configured model listings (SPEC §4.2).
     model_listing_health: StdMutex<model_listing_health::State>,
-    /// Comparisons in flight: id → (origin Session, [(fork, model)]).
-    comparisons: StdMutex<HashMap<String, (String, Vec<(String, String, i64)>)>>,
+    /// Only the exact Runs admitted by a comparison can complete its slots.
+    comparisons: StdMutex<HashMap<String, PendingComparison>>,
     branch_summary_state: Arc<StdMutex<branch_summary::BranchSummaryState>>,
     hunk_reviews: StdMutex<review_daemon::ReviewState>,
     run_file_post_images: StdMutex<HashMap<(String, String), String>>,
@@ -8357,7 +8370,7 @@ impl Daemon {
         // Resolve these independently before optional effects, so a naming or
         // hook panic cannot leave comparisons/jobs waiting on a finished Run.
         self.finish_tail_step(&session_id, "comparison completion", || {
-            self.comparison_run_ended(&session_id);
+            self.comparison_run_ended(&run_id, final_status);
         });
         self.finish_tail_step(&session_id, "job completion", || {
             self.job_run_ended(&session_id, &run_id, final_status);
@@ -10053,26 +10066,35 @@ impl Daemon {
                 Ok(prepared)
             })
         })?;
-        let forks: Vec<_> = prepared
+        let forks = prepared
             .iter()
-            .map(|(fork, message, _, _, model)| (fork.id.clone(), model.clone(), message.seq))
+            .map(|(fork, message, run, _, model)| ComparedRun {
+                session_id: fork.id.clone(),
+                model: model.clone(),
+                run_id: run.clone(),
+                prompt_seq: message.seq,
+                result: None,
+            })
             .collect();
         self.comparisons.locked().insert(
             comparison_id.clone(),
-            (session_id.to_string(), forks.clone()),
+            PendingComparison {
+                origin: session_id.to_owned(),
+                forks,
+            },
         );
         let step_cap = {
             let mut limits = self.step_limits.locked();
             if let Some(limit) = limits.get(session_id).copied() {
-                for (fork, _, _) in &forks {
-                    limits.insert(fork.clone(), limit);
+                for (fork, ..) in &prepared {
+                    limits.insert(fork.id.clone(), limit);
                 }
                 Some(u64::from(limit))
             } else {
                 cfg.limits.run_steps
             }
         };
-        let count = forks.len();
+        let count = prepared.len();
         let spend = cfg.limits.run_usd.map_or_else(|| "no per-Run dollar limit".to_owned(), |limit|
             format!("${limit} per Run (${} across {count} Runs at the configured thresholds; unpriced usage is excluded)", limit * count as f64));
         let steps = step_cap.map_or_else(
@@ -10083,7 +10105,8 @@ impl Daemon {
             session_id: Some(session_id.to_owned()),
             text: format!("Starting comparison: {count} Runs, {spend}, {steps}."),
         });
-        for (fork, message, run, admission, _) in prepared {
+        let mut response_forks = Vec::with_capacity(count);
+        for (fork, message, run, admission, model) in prepared {
             self.broadcast(Event::SessionUpdated {
                 session: fork.clone(),
             });
@@ -10091,13 +10114,30 @@ impl Daemon {
                 session_id: fork.id.clone(),
                 message,
             });
-            if let Err(e) = self.launch_prepared_run(fork.id.clone(), run, admission) {
-                tracing::warn!("compare: could not start a Run in {}: {e:#}", fork.id);
+            let mut response = json!({"session_id":fork.id,"model": model,"run_id":run});
+            if let Err(error) = self.launch_prepared_run(fork.id.clone(), run.clone(), admission) {
+                let detail = format!("Failed to start comparison model {model}: {error}");
+                response["error"] = json!(detail);
+                if !self.runs.locked().contains_key(&fork.id) {
+                    self.step_limits.locked().remove(&fork.id);
+                }
+                if let Err(e) = self.with_store(|st| {
+                    st.transaction(|st| {
+                        st.set_run_error(&run, &detail)?;
+                        st.set_run_status(&run, "failed")
+                    })
+                }) {
+                    tracing::warn!("could not record comparison launch failure: {e:#}");
+                }
+                self.broadcast(Event::Note {
+                    session_id: Some(session_id.to_owned()),
+                    text: detail,
+                });
+                self.comparison_run_ended(&run, "not_started");
             }
+            response_forks.push(response);
         }
-        Ok(
-            json!({"comparison_id":comparison_id,"forks":forks.iter().map(|(s,m,_)|json!({"session_id":s,"model":m})).collect::<Vec<_>>()}),
-        )
+        Ok(json!({"comparison_id":comparison_id,"forks":response_forks}))
     }
 
     /// A compared fork finished: once every fork has, report the answers
@@ -10119,69 +10159,76 @@ impl Daemon {
         )
     }
 
-    fn comparison_run_ended(&self, session_id: &str) {
-        let done = {
-            let mut all = self.comparisons.locked();
-            let Some(id) = all
-                .iter()
-                .find(|(_, (_, forks))| forks.iter().any(|(f, _, _)| f == session_id))
-                .map(|(id, _)| id.clone())
-            else {
-                return;
-            };
-            let busy = {
-                let runs = self.runs.locked();
-                all[&id]
-                    .1
+    fn comparison_run_ended(&self, run_id: &str, status: &str) {
+        let slot = self
+            .comparisons
+            .locked()
+            .iter()
+            .find_map(|(id, comparison)| {
+                let (index, fork) = comparison
+                    .forks
                     .iter()
-                    .any(|(f, _, _)| f != session_id && runs.contains_key(f))
-            };
-            if busy {
-                return;
-            }
-            all.remove(&id).map(|c| (id, c))
-        };
-        let Some((comparison_id, (origin, forks))) = done else {
+                    .enumerate()
+                    .find(|(_, fork)| fork.run_id == run_id && fork.result.is_none())?;
+                Some((
+                    id.clone(),
+                    index,
+                    fork.session_id.clone(),
+                    fork.model.clone(),
+                    fork.prompt_seq,
+                ))
+            });
+        let Some((comparison_id, index, session_id, model, prompt_seq)) = slot else {
             return;
         };
-        let cfg = self.config().unwrap_or_default();
-        let results = forks
-            .into_iter()
-            .map(|(fork, model, prompt_seq)| {
-                let messages = self
-                    .with_reader(|st| st.list_messages(&fork))
-                    .unwrap_or_default();
-                let (answer, served_model) = Self::comparison_answer(&messages, prompt_seq);
-                let run = self
-                    .with_reader(|st| st.run_metrics_for(Some(&fork), 1, None))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .next();
-                let cost = self
-                    .usage_info(Some(&fork), run.as_ref().map(|r| r.run_id.as_str()), &cfg)
-                    .ok()
-                    .and_then(|u| u.cost);
-                ComparisonResult {
-                    model,
-                    served_model,
-                    session_id: fork,
-                    status: run
-                        .as_ref()
-                        .map_or("completed".into(), |r| r.status.clone()),
-                    answer,
-                    duration_ms: run.as_ref().map_or(0, |r| r.duration_ms),
-                    tokens: run
-                        .as_ref()
-                        .map_or(0, |r| r.prompt_tokens + r.completion_tokens),
-                    cost,
-                    steps: run.as_ref().map_or(0, |r| r.steps),
-                }
-            })
-            .collect();
+        // Capture the answer and metrics at this fork's finish. While slower
+        // siblings are running, the user may already be chatting in this fork.
+        let (answer, served_model) = if status == "not_started" {
+            (String::new(), None)
+        } else {
+            let messages = self
+                .with_reader(|st| st.list_messages_after(&session_id, prompt_seq))
+                .unwrap_or_default();
+            Self::comparison_answer(&messages, prompt_seq)
+        };
+        let metrics = self.with_reader(|st| st.run_metric(run_id)).ok().flatten();
+        let cost = self
+            .config()
+            .ok()
+            .and_then(|cfg| self.usage_info(Some(&session_id), Some(run_id), &cfg).ok())
+            .and_then(|u| u.cost);
+        let result = ComparisonResult {
+            model,
+            served_model,
+            session_id,
+            status: status.to_owned(),
+            answer,
+            duration_ms: metrics.as_ref().map_or(0, |r| r.duration_ms),
+            tokens: metrics
+                .as_ref()
+                .map_or(0, |r| r.prompt_tokens + r.completion_tokens),
+            cost,
+            steps: metrics.as_ref().map_or(0, |r| r.steps),
+        };
+        let completed = {
+            let mut all = self.comparisons.locked();
+            let Some(comparison) = all.get_mut(&comparison_id) else {
+                return;
+            };
+            comparison.forks[index].result.get_or_insert(result);
+            if comparison.forks.iter().any(|fork| fork.result.is_none()) {
+                return;
+            }
+            all.remove(&comparison_id).expect("comparison is locked")
+        };
         self.broadcast(Event::ComparisonReady {
-            session_id: origin,
+            session_id: completed.origin,
             comparison_id,
-            results,
+            results: completed
+                .forks
+                .into_iter()
+                .map(|fork| fork.result.expect("every fork finished"))
+                .collect(),
         });
     }
 
