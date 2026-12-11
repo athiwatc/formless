@@ -35,8 +35,6 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
-          # Match crates/formless-desktop/notices/TOOLCHAIN.json.
-          toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: actions/setup-python@v7
         with:
