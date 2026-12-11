@@ -352,6 +352,9 @@ async fn schema_acknowledgement_composes_with_widening_and_replay_limited_approv
         .with_store(|st| st.set_consecutive_failures(&f.tool.id, 2))
         .unwrap();
     f.daemon
+        .with_store(|st| st.update_attempt(&id, "awaiting_approval", "widening", None, None, 0, 0))
+        .unwrap();
+    f.daemon
         .request_promotion_ticket(&f.tool, PromotionTicket::widening(id.clone()), &f.candidate);
     let widening = f.take_ticket();
     assert!(matches!(widening.gate, PromotionGate::Widening));

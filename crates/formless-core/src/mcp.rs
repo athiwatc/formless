@@ -297,6 +297,32 @@ async fn bound_http_session_delete(future: impl std::future::Future<Output = ()>
     let _ = tokio::time::timeout(HTTP_SESSION_DELETE_TIMEOUT, future).await;
 }
 
+fn replayable_http_request(msg: &Value) -> bool {
+    msg.get("id").is_some()
+        && matches!(
+            msg["method"].as_str(),
+            Some(
+                "initialize"
+                    | "tools/list"
+                    | "resources/list"
+                    | "resources/templates/list"
+                    | "resources/read"
+                    | "prompts/list"
+                    | "prompts/get"
+                    | "ping"
+            )
+        )
+}
+
+fn mcp_http_client() -> Result<reqwest::Client> {
+    // Protocol methods determine replay safety. A redirect or library retry
+    // must not issue a second POST outside that decision.
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?)
+}
+
 impl Connection {
     /// Connect to a configured server and complete the MCP handshake.
     pub async fn start(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
@@ -416,7 +442,7 @@ impl Connection {
         }
         Ok(Self::new(
             Io::Http {
-                client: reqwest::Client::new(),
+                client: mcp_http_client()?,
                 url: cfg.url.clone(),
                 headers: cfg.headers.clone().into_iter().collect(),
                 session: StdMutex::new(HttpSession::default()),
@@ -433,7 +459,7 @@ impl Connection {
     /// Legacy HTTP+SSE: open the event stream, wait for the `endpoint`
     /// event, then read answers from the stream in the background.
     async fn legacy_sse(cfg: &McpServerCfg) -> Result<Arc<Self>> {
-        let client = reqwest::Client::new();
+        let client = mcp_http_client()?;
         let headers: Vec<(String, String)> = cfg.headers.clone().into_iter().collect();
         let resp = with_headers(client.get(&cfg.url), &headers)
             .header("accept", "text/event-stream")
@@ -549,11 +575,14 @@ impl Connection {
                 headers,
                 ..
             } => {
-                with_headers(client.post(post_url), headers)
+                let response = with_headers(client.post(post_url), headers)
                     .json(msg)
                     .send()
                     .await?
                     .error_for_status()?;
+                if response.status().is_redirection() {
+                    return Err(anyhow!("MCP POST redirect refused ({})", response.status()));
+                }
             }
             Io::Http { .. } => {
                 self.http_post(msg, None).await?;
@@ -563,7 +592,7 @@ impl Connection {
     }
 
     /// Streamable HTTP: POST one message; with `want`, read its answer
-    /// from the JSON or SSE body. 429/5xx are retried with jittered backoff.
+    /// from the JSON or SSE body. Only idempotent requests are eligible for retry.
     async fn http_post(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
         let Io::Http { session_gate, .. } = &self.io else {
             return Err(anyhow!("not an HTTP connection"));
@@ -615,6 +644,7 @@ impl Connection {
             *cached_bearer.locked() = bearer.clone();
         }
         let mut refreshed = false;
+        let replayable = replayable_http_request(msg);
         let mut attempt = 0u32;
         let request_session = session_override.unwrap_or_else(|| {
             let session = session.locked();
@@ -636,22 +666,39 @@ impl Connection {
             }
             let resp = req.send().await?;
             let status = resp.status().as_u16();
+            if resp.status().is_redirection() {
+                return Err(anyhow!("MCP POST redirect refused ({status})"));
+            }
             if status == 401 && !fixed_auth {
                 if bearer.is_some() && !refreshed {
                     refreshed = true;
                     bearer = Some(crate::mcp_auth::refresh(paths, server).await?);
                     *cached_bearer.locked() = bearer.clone();
+                    if !replayable {
+                        return Err(anyhow!("MCP server returned 401; credentials refreshed, request was not repeated"));
+                    }
                     continue;
                 }
                 return Err(anyhow!(
                     "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
                 ));
             }
-            if (status == 429 || resp.status().is_server_error()) && attempt < 3 {
+            if replayable && (status == 429 || resp.status().is_server_error()) && attempt < 3 {
                 let wait = 250u64 << attempt;
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    wait / 2 + rand::random::<u64>() % (wait / 2 + 1),
-                ))
+                let delay = if matches!(status, 429 | 503) {
+                    crate::provider::retry_after_header(resp.headers(), chrono::Utc::now())
+                } else {
+                    None
+                };
+                tokio::time::sleep(
+                    delay
+                        .unwrap_or_else(|| {
+                            std::time::Duration::from_millis(
+                                wait / 2 + rand::random::<u64>() % (wait / 2 + 1),
+                            )
+                        })
+                        .min(std::time::Duration::from_secs(30)),
+                )
                 .await;
                 attempt += 1;
                 continue;
@@ -830,6 +877,11 @@ impl Connection {
                     return Err(error);
                 };
                 self.recover_http_session(expired.generation).await?;
+                if !replayable_http_request(msg) {
+                    return Err(
+                        error.context("MCP session reinitialized; request was not repeated")
+                    );
+                }
                 match self.http_post(msg, Some(id)).await {
                     Err(error) => {
                         if let Some(expired) = error.downcast_ref::<HttpSessionExpired>() {
