@@ -149,6 +149,17 @@ class AutomationTests(unittest.TestCase):
         automation.merge(REPO, self.run)
         self.gh.assert_not_called()
 
+    def test_relay_build_must_exist_and_succeed(self):
+        name = "Relay push tests and Worker build"
+        others = [job for job in self.jobs[17] if job["name"] != name]
+        for conclusion in (None, "skipped", "failure"):
+            with self.subTest(conclusion=conclusion):
+                self.jobs[17] = others.copy()
+                if conclusion is not None:
+                    self.jobs[17].append({"name": name, "conclusion": conclusion})
+                automation.merge(REPO, self.run)
+                self.gh.assert_not_called()
+
     def test_behind_pr_is_updated_instead_of_merged(self):
         self.payloads[f"compare/main...{SHA}"]["behind_by"] = 1
         with patch.dict(os.environ, {"CI_AUTOMERGE_TOKEN": ""}):

@@ -16,6 +16,7 @@ RETRYABLE = {CI, DESKTOP}
 REQUIRED_JOBS = {
     CI: {
         "Windows daemon and console smoke",
+        "Relay push tests and Worker build",
         "Build and test (Linux X64)",
         "Build and test (macOS ARM64)",
     },
