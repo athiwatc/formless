@@ -3,6 +3,7 @@ import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 
 from playwright.sync_api import sync_playwright
@@ -113,8 +114,12 @@ try:
         top = page.locator("#transcript").evaluate("e => e.scrollTop")
         rows = page.locator(".msg").evaluate_all("els => els.map(e => e.dataset.messageId)")
         assert 1 < len(rows) <= 16
-        pdf = page.pdf(format="A4", print_background=True)
-        text = subprocess.run(["pdftotext", "-", "-"], input=pdf, capture_output=True, check=True).stdout.decode()
+        with tempfile.TemporaryDirectory(prefix="formless-print-history-") as directory:
+            output = Path(directory)
+            pdf, extracted = output / "transcript.pdf", output / "transcript.txt"
+            page.pdf(path=str(pdf), format="A4", print_background=True)
+            subprocess.run(["pdftotext", "-enc", "UTF-8", str(pdf), str(extracted)], check=True)
+            text = extracted.read_text(encoding="utf-8")
         missing = [index for index in range(80) if f"PrintableRow{index}End" not in text]
         assert not missing, (missing, text[-350:])
         assert "Show earlier messages" not in text
