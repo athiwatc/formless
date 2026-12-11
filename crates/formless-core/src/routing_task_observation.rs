@@ -50,6 +50,8 @@ pub(crate) struct Task {
     id: String,
     role: Option<String>,
     parent: Option<Arc<Task>>,
+    session_id: Option<String>,
+    run_id: Option<String>,
     depth: usize,
     started: Instant,
     started_at_ms: i64,
@@ -59,7 +61,7 @@ pub(crate) struct Task {
 }
 impl Task {
     pub fn new(role: &str, parent: Option<Arc<Task>>, sink: Sink) -> Option<Arc<Self>> {
-        Self::create(role, parent, sink, None)
+        Self::create(role, parent, sink, None, None)
     }
     pub fn with_recorder(
         role: &str,
@@ -71,6 +73,21 @@ impl Task {
             parent,
             recorder.task_sink(),
             Some(recorder.call_sink()),
+            None,
+        )
+    }
+    pub fn with_run_context(
+        role: &str,
+        session_id: &str,
+        run_id: &str,
+        recorder: Arc<crate::routing_recorder::Recorder>,
+    ) -> Option<Arc<Self>> {
+        Self::create(
+            role,
+            None,
+            recorder.task_sink(),
+            Some(recorder.call_sink()),
+            Some((session_id.to_owned(), run_id.to_owned())),
         )
     }
     pub fn resource_sink(
@@ -83,6 +100,7 @@ impl Task {
         parent: Option<Arc<Task>>,
         sink: Sink,
         resource_sink: Option<Arc<dyn Fn(crate::routing_observation::Record) + Send + Sync>>,
+        run_context: Option<(String, String)>,
     ) -> Option<Arc<Self>> {
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
         if depth >= MAX_DEPTH {
@@ -92,10 +110,20 @@ impl Task {
             return None;
         }
         let bounded = role.len() <= MAX_ROLE_BYTES;
+        let (session_id, run_id) = run_context
+            .or_else(|| {
+                parent
+                    .as_ref()
+                    .and_then(|task| task.run_context())
+                    .map(|(session, run)| (session.to_owned(), run.to_owned()))
+            })
+            .map_or((None, None), |(session, run)| (Some(session), Some(run)));
         Some(Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
             role: bounded.then(|| role.to_string()).filter(|r| !r.is_empty()),
             parent,
+            session_id,
+            run_id,
             depth,
             started: Instant::now(),
             started_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -114,6 +142,9 @@ impl Task {
     }
     pub fn role(&self) -> Option<&str> {
         self.role.as_deref()
+    }
+    pub fn run_context(&self) -> Option<(&str, &str)> {
+        Some((self.session_id.as_deref()?, self.run_id.as_deref()?))
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -255,6 +286,18 @@ tokio::task_local! {static ACTIVE_TASK:Option<Arc<Task>>;}
 pub(crate) fn current() -> Option<Arc<Task>> {
     ACTIVE_TASK.try_with(Clone::clone).ok().flatten()
 }
+
+pub(crate) fn run_context() -> Option<(String, String)> {
+    ACTIVE_TASK
+        .try_with(|task| {
+            task.as_ref().and_then(|task| {
+                task.run_context()
+                    .map(|(session, run)| (session.to_owned(), run.to_owned()))
+            })
+        })
+        .ok()
+        .flatten()
+}
 /// Explicit None clears inherited context when a nested scope exceeds capture
 /// limits. It must not relabel child work as a parent's responsible steps.
 pub(crate) async fn scope<F: std::future::Future>(task: Option<Arc<Task>>, work: F) -> F::Output {
@@ -364,6 +407,14 @@ mod tests {
         assert!(
             matches!(&events.locked()[1],Event::Final(record) if record.mixed&&record.responsible.is_none())
         );
+    }
+
+    #[test]
+    fn child_tasks_inherit_session_and_run_identity() {
+        let recorder = Arc::new(crate::routing_recorder::Recorder::default());
+        let parent = Task::with_run_context("main", "session", "run", recorder.clone()).unwrap();
+        let child = Task::with_recorder("worker", Some(parent.clone()), recorder).unwrap();
+        assert_eq!(child.run_context(), Some(("session", "run")));
     }
 }
 

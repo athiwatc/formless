@@ -1195,12 +1195,14 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
     } else {
         v
     };
-    let code = err["code"]
-        .as_str()
-        .or_else(|| err["type"].as_str())
-        .unwrap_or("unknown");
+    let code = provider_error_code(err).unwrap_or_else(|| "unknown".into());
     let message = err["message"].as_str().unwrap_or("no message");
-    let retryable = [
+    let retryable = matches!(
+        stream_routing_neutral(&code),
+        crate::routing_observation::Neutral::RateLimit
+            | crate::routing_observation::Neutral::Server
+            | crate::routing_observation::Neutral::Network
+    ) || [
         "server",
         "rate_limit",
         "overloaded",
@@ -1210,6 +1212,34 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
     .iter()
     .any(|k| code.contains(k));
     (retryable, format!("{kind} ({code}): {message}"))
+}
+
+fn provider_error_code(error: &Value) -> Option<String> {
+    if let Some(code) = error["code"].as_str() {
+        return Some(code.to_owned());
+    }
+    let error_type = error["type"].as_str();
+    if let Some(status) = error["code"].as_i64() {
+        if let Some(error_type) = error_type
+            .filter(|kind| !matches!(*kind, "error" | "response.failed" | "response.incomplete"))
+        {
+            return Some(error_type.to_owned());
+        }
+        return Some(
+            match status {
+                400 => "invalid_request_error",
+                401 => "authentication_error",
+                403 => "permission_error",
+                408 => "timeout",
+                429 => "rate_limit_exceeded",
+                504 => "server_error",
+                500..=599 => "server_error",
+                _ => return Some(status.to_string()),
+            }
+            .to_owned(),
+        );
+    }
+    error_type.map(str::to_owned)
 }
 
 pub fn responses_input(messages: &[Value]) -> Vec<Value> {
@@ -1635,6 +1665,38 @@ fn http_routing_neutral(status: u16, detail: &str) -> crate::routing_observation
         }
         400..=499 => Neutral::CallerInput,
         500..=599 => Neutral::Server,
+        _ => Neutral::Unknown,
+    }
+}
+
+fn stream_routing_neutral(code: &str) -> crate::routing_observation::Neutral {
+    use crate::routing_observation::Neutral;
+    match code.to_ascii_lowercase().as_str() {
+        "429" | "rate_limit" | "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" => {
+            Neutral::RateLimit
+        }
+        "authentication_error"
+        | "authorization_error"
+        | "permission_error"
+        | "invalid_api_key"
+        | "unauthorized"
+        | "forbidden" => Neutral::Auth,
+        "context_length_exceeded" | "model_context_window_exceeded" | "context_window_exceeded" => {
+            Neutral::Context
+        }
+        "model_not_found" | "model_unavailable" | "not_found_error" => Neutral::Unavailable,
+        "invalid_request_error" | "bad_request" | "invalid_argument" | "unknown_parameter" => {
+            Neutral::CallerInput
+        }
+        "server_error"
+        | "api_error"
+        | "overloaded"
+        | "overloaded_error"
+        | "internal_error"
+        | "internal_server_error" => Neutral::Server,
+        "timeout" | "timeout_error" | "request_timeout" | "network" | "connection_error" => {
+            Neutral::Network
+        }
         _ => Neutral::Unknown,
     }
 }
@@ -3020,6 +3082,14 @@ impl Provider {
                 .await
                 .map_err(|error| auth.annotate(error))?;
             let Some(mut permit) = self.breaker_permit(model, &credential) else {
+                if let Some(attempt) = crate::routing_observation::begin_attempt(
+                    crate::routing_observation::Identity::new(&self.name, &self.cfg, model),
+                ) {
+                    if fallback_attempt > 0 {
+                        attempt.mark_fallback();
+                    }
+                    attempt.neutral(crate::routing_observation::Neutral::Unavailable);
+                }
                 last_err =
                     format!("model {model}: circuit breaker is open, probing, or at active-identity capacity");
                 continue;
@@ -3067,6 +3137,11 @@ impl Provider {
                 let routing = crate::routing_observation::begin_attempt(
                     crate::routing_observation::Identity::new(&self.name, &self.cfg, model),
                 );
+                if fallback_attempt > 0 {
+                    if let Some(routing) = &routing {
+                        routing.mark_fallback();
+                    }
+                }
                 if let Some(policy) = &self.request_policy {
                     policy(&b).map_err(|error| auth.annotate(error))?;
                 }
@@ -3659,6 +3734,13 @@ impl Provider {
                                         v["error"].is_object()
                                     };
                                     if failed {
+                                        let error = if v["response"]["error"].is_object() { &v["response"]["error"] }
+                                            else if v["error"].is_object() { &v["error"] } else { &v };
+                                        let code = provider_error_code(error).unwrap_or_default();
+                                        let error_message = error["message"].as_str().unwrap_or_default();
+                                        if let Some(routing) = &charged.routing {
+                                            routing.neutral(stream_routing_neutral(&code));
+                                        }
                                         // A typed full failed response can report final cost
                                         // without being a successful model-quality result.
                                         if self.cfg.responses() && v["type"] == "response.failed"
@@ -3669,10 +3751,7 @@ impl Provider {
                                         let (retryable, message) = responses_failure(&v);
                                         let nothing_streamed =
                                             content.is_empty() && reasoning.is_empty() && tool_calls.is_empty();
-                                        let error = if v["response"]["error"].is_object() { &v["response"]["error"] }
-                                            else if v["error"].is_object() { &v["error"] } else { &v };
-                                        let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or_default();
-                                        let (counts, missing) = stream_failure_counts(code, error["message"].as_str().unwrap_or_default());
+                                        let (counts, missing) = stream_failure_counts(&code, error_message);
                                         if counts { permit.failure("provider stream error", missing); }
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
@@ -4018,6 +4097,9 @@ impl Provider {
             }
             shown |= !f.nothing_streamed();
             if let Some((kind, msg)) = &f.error {
+                if let Some(routing) = &charged.routing {
+                    routing.neutral(stream_routing_neutral(kind));
+                }
                 failed = Some(format!("{kind}: {msg}"));
             } else if failed.is_none() {
                 // An answer is finished only at `message_stop`: anything

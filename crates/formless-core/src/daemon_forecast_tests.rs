@@ -915,6 +915,52 @@ async fn priced_comparison_refuses_before_real_forks_messages_runs_or_provider_c
     assert!(matches!(endpoint.accept(),Err(e)if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 
+#[tokio::test]
+async fn comparison_auto_role_persists_its_routing_decision_with_the_fork_run() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (_root, paths, daemon, session_id, mut cfg) = setup(&env);
+    cfg.limits.forecast_confirm_usd = None;
+    cfg.roles.insert(
+        "writer".into(),
+        crate::config::RoleCfg {
+            model: "auto".into(),
+            candidates: vec!["routed-a".into(), "routed-b".into()],
+            ..Default::default()
+        },
+    );
+    cfg.provider
+        .model_context_tokens
+        .insert("routed-a".into(), 100_000);
+    cfg.provider
+        .model_context_tokens
+        .insert("routed-b".into(), 100_000);
+    cfg.save(&paths).unwrap();
+
+    let result = daemon
+        .handle(Request::CompareModels {
+            session_id,
+            models: vec!["role:writer".into(), "fixed-model".into()],
+            prompt: Some("compare the routing explanation".into()),
+        })
+        .await
+        .unwrap();
+    let fork_id = result["forks"][0]["session_id"].as_str().unwrap();
+    let st = Store::open(&paths.db_file()).unwrap();
+    let (run_id, _) = st.last_run(fork_id).unwrap().unwrap();
+    let decision = st
+        .routing_decisions(100)
+        .unwrap()
+        .into_iter()
+        .find(|decision| decision["run_id"] == run_id)
+        .unwrap();
+    assert_eq!(decision["kind"], "role:writer");
+    assert!(matches!(
+        decision["picked"].as_str(),
+        Some("routed-a" | "routed-b")
+    ));
+    assert!(decision["reason"].as_str().is_some());
+}
+
 #[test]
 fn production_request_future_is_bounded_for_default_worker_stacks() {
     let env = crate::credential_env::EnvGuard::isolated();

@@ -332,6 +332,7 @@ enum Pending {
     TestModel,
     /// `/routing`: the latest routing decisions.
     Routing,
+    RoutingRun,
     /// `/usage` adds the endpoint's rate limits.
     RateLimits,
     /// `/compare-models A B [prompt]`: the forks were started.
@@ -5733,6 +5734,19 @@ impl App {
                                 styled: Vec::new(),
                             });
                         }
+                        Pending::RoutingRun => {
+                            self.pager = Some(Pager {
+                                title: format!(
+                                    "Run {}",
+                                    result["run_id"].as_str().unwrap_or_default()
+                                ),
+                                lines: routing_run_lines(&result),
+                                top: 0,
+                                left: 0,
+                                viewport: Default::default(),
+                                styled: Vec::new(),
+                            });
+                        }
                         Pending::RateLimits => {
                             for entry in result
                                 .as_object()
@@ -9867,6 +9881,27 @@ impl App {
             }
             "tour" => self.open_tour(),
             "routing" => self.request(Pending::Routing, Request::RoutingDecisions),
+            cmd if cmd.starts_with("session ") => {
+                let id = cmd["session ".len()..].trim().to_string();
+                if id.is_empty() {
+                    self.notes.push("usage: /session SESSION-ID".into());
+                } else {
+                    self.switch_session(id.clone());
+                    self.view = View::Chat;
+                    self.request(Pending::GetSession, Request::GetSession { id });
+                }
+            }
+            cmd if cmd == "run" || cmd.starts_with("run ") => {
+                let run_id = cmd["run".len()..].trim().to_string();
+                if run_id.is_empty() {
+                    self.notes.push("usage: /run RUN-ID".into());
+                } else {
+                    self.request(
+                        Pending::RoutingRun,
+                        Request::GetRun { run_id },
+                    );
+                }
+            }
             cmd if cmd == "test" || cmd.starts_with("test ") => {
                 let model = cmd["test".len()..].trim().to_string();
                 let model = if model.is_empty() {
@@ -16179,6 +16214,39 @@ fn routing_lines(v: &serde_json::Value) -> Vec<String> {
             "  why: {}",
             d["reason"].as_str().unwrap_or_default()
         ));
+        if let Some(session_id) = d["session_id"].as_str() {
+            out.push(format!(
+                "  Session: {session_id} (open with /session {session_id})"
+            ));
+        }
+        if let Some(run_id) = d["run_id"].as_str() {
+            out.push(format!("  Run: {run_id} (inspect with /run {run_id})"));
+        }
+        if let Some(requested) = d["requested"].as_str() {
+            out.push(format!(
+                "  requested: {requested} → {}",
+                d["picked"].as_str().unwrap_or_default()
+            ));
+        }
+        if let Some(served) = d["served_model"].as_str() {
+            out.push(format!(
+                "  served: {served}{}",
+                if d["failover"] == true {
+                    " (failover)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if let Some(error_class) = d["error_class"].as_str() {
+            out.push(format!("  provider error: {error_class}"));
+        }
+        if let Some(outcome) = d["run_status"].as_str() {
+            out.push(format!("  outcome: {outcome}"));
+        }
+        if let Some(rating) = d["rating"].as_str().filter(|rating| !rating.is_empty()) {
+            out.push(format!("  rating: {rating}"));
+        }
         for c in d["candidates"].as_array().into_iter().flatten() {
             let mut fig = vec![format!("{} samples", c["samples"])];
             if let Some(r) = c["good_rate"].as_f64() {
@@ -16213,6 +16281,30 @@ fn routing_lines(v: &serde_json::Value) -> Vec<String> {
         out.push("No routing decisions yet: they come from provider.model = \"auto\" and Roles with candidates.".into());
     }
     out
+}
+
+fn routing_run_lines(run: &serde_json::Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(run_id) = run["run_id"].as_str() {
+        lines.push(format!("Run: {run_id}"));
+    }
+    if let Some(session_id) = run["session_id"].as_str() {
+        lines.push(format!(
+            "Session: {session_id} (open with /session {session_id})"
+        ));
+    }
+    for (label, key) in [
+        ("Status", "status"),
+        ("Started", "created_at"),
+        ("Steps", "steps"),
+        ("Prompt tokens", "prompt_tokens"),
+        ("Completion tokens", "completion_tokens"),
+    ] {
+        if !run[key].is_null() {
+            lines.push(format!("{label}: {}", run[key]));
+        }
+    }
+    lines
 }
 
 /// Text wrapped to `width` columns (display width), line by line.
@@ -23948,6 +24040,56 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_lines_show_run_identity_and_outcomes() {
+        let lines = routing_lines(&serde_json::json!([{
+            "kind":"auto",
+            "requested":"auto",
+            "picked":"primary",
+            "session_id":"session-id",
+            "run_id":"run-id",
+            "served_model":"fallback",
+            "failover":true,
+            "error_class":"network",
+            "run_status":"completed",
+            "rating":"good",
+            "reason":"provider unavailable",
+            "candidates":[]
+        }]));
+        let rendered = lines.join("\n");
+        for expected in [
+            "Session: session-id (open with /session session-id)",
+            "Run: run-id (inspect with /run run-id)",
+            "requested: auto → primary",
+            "served: fallback (failover)",
+            "provider error: network",
+            "outcome: completed",
+            "rating: good",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_run_details_link_back_to_the_session() {
+        let lines = routing_run_lines(&serde_json::json!({
+            "run_id":"run-id",
+            "session_id":"session-id",
+            "status":"completed",
+            "created_at":"2025-01-01T00:00:00Z",
+            "steps":3,
+            "prompt_tokens":10,
+            "completion_tokens":20
+        }));
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("/session session-id"));
+        assert!(rendered.contains("Status: \"completed\""));
+        assert!(rendered.contains("Prompt tokens: 10"));
+    }
 
     #[test]
     fn mcp_import_parser_rejects_unknown_flags_and_preserves_known_flags() {

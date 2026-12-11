@@ -2,11 +2,12 @@
 //! fabricated identity/cost backfill for historical model_events/task_stats.
 use super::*;
 use crate::{
-    routing_observation::{Identity, Outcome, Record},
+    routing_observation::{AttemptRecord, Identity, Neutral, Outcome, Record},
     routing_policy::{usage_usd, Stat},
     routing_recorder::Receipt,
     routing_task_observation::{Event, TaskOutcome, TaskRecord},
 };
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -155,6 +156,29 @@ fn eligible(record: &Record) -> Option<(&Identity, bool)> {
     }
 }
 const ROUTING_TASK_BATCH: usize = 64;
+const ROUTING_DECISION_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+fn provider_error_class(attempt: &AttemptRecord) -> String {
+    let class = match attempt.neutral {
+        Some(Neutral::RateLimit) => "rate_limit",
+        Some(Neutral::Auth) => "authentication",
+        Some(Neutral::Network) => "network",
+        Some(Neutral::Server) => "server_error",
+        Some(Neutral::Unavailable) => "model_unavailable",
+        Some(Neutral::Context) => "context_limit",
+        Some(Neutral::Budget) => "budget",
+        Some(Neutral::Accounting) => "accounting",
+        Some(Neutral::CallerInput) => "caller_input",
+        Some(Neutral::Configuration) => "configuration",
+        Some(Neutral::Cancelled) => "cancelled",
+        Some(Neutral::CaptureLimit) => "capture_limit",
+        Some(Neutral::Unknown) | None => "provider_error",
+    };
+    attempt.status.map_or_else(
+        || class.to_owned(),
+        |status| format!("{class}_http_{status}"),
+    )
+}
 
 struct Repricing<'a> {
     cfg: &'a crate::Config,
@@ -459,6 +483,360 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn record_routing_decision(
+        &self,
+        session_id: Option<&str>,
+        run_id: Option<&str>,
+        decision: serde_json::Value,
+    ) -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.record_routing_decision_with_id(&id, session_id, run_id, decision)
+    }
+
+    fn record_routing_decision_with_id(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+        run_id: Option<&str>,
+        mut decision: serde_json::Value,
+    ) -> Result<()> {
+        let session_id = session_id.filter(|id| !id.is_empty());
+        let run_id = run_id.filter(|id| !id.is_empty());
+        let created_at_ms = chrono::Utc::now().timestamp_millis();
+        decision["id"] = serde_json::json!(id);
+        decision
+            .as_object_mut()
+            .context("routing decision must be an object")?
+            .entry("at")
+            .or_insert_with(|| serde_json::json!(chrono::Utc::now().to_rfc3339()));
+        if let Some(session_id) = session_id {
+            decision["session_id"] = serde_json::json!(session_id);
+        }
+        if let Some(run_id) = run_id {
+            decision["run_id"] = serde_json::json!(run_id);
+        }
+        let kind = decision["kind"].as_str().unwrap_or("routing").to_owned();
+        let requested = decision["requested"]
+            .as_str()
+            .or_else(|| decision["requested_model"].as_str())
+            .map(str::to_owned);
+        let picked = decision["picked"]
+            .as_str()
+            .context("routing decision is missing its picked model")?
+            .to_owned();
+        self.ex(
+            "INSERT OR IGNORE INTO routing_decisions
+             (id,created_at_ms,session_id,run_id,kind,requested_model,picked,run_status,success,rating,payload)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,
+               (SELECT status FROM runs WHERE id=?4),
+               (SELECT CASE WHEN status='completed' THEN 1
+                            WHEN status IN ('paused','interrupted','failed','error','abandoned','resumed') THEN 0
+                       END FROM runs WHERE id=?4),
+               COALESCE((SELECT rating FROM runs WHERE id=?4),''),
+               ?8)",
+            params![
+                id,
+                created_at_ms,
+                session_id,
+                run_id,
+                kind,
+                requested,
+                picked,
+                serde_json::to_string(&decision)?
+            ],
+        )?;
+        self.ex(
+            "DELETE FROM routing_decisions WHERE created_at_ms < ?1",
+            params![created_at_ms.saturating_sub(ROUTING_DECISION_RETENTION_MS)],
+        )?;
+        self.ex(
+            "DELETE FROM routing_decisions WHERE id NOT IN
+             (SELECT id FROM routing_decisions ORDER BY created_at_ms DESC,rowid DESC LIMIT 2000)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn routing_decisions(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
+        let cutoff = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(ROUTING_DECISION_RETENTION_MS);
+        let mut stmt = self.ps(
+            "SELECT id,created_at_ms,payload,session_id,run_id,requested_model,picked,
+                    served_model,failover,run_status,success,rating,error_class
+             FROM routing_decisions WHERE created_at_ms >= ?1
+             ORDER BY created_at_ms DESC,rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cutoff, limit.min(2000) as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(12)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (
+                id,
+                payload,
+                session_id,
+                run_id,
+                requested,
+                picked,
+                served,
+                failover,
+                status,
+                success,
+                rating,
+                error_class,
+            ) = row?;
+            let mut decision: serde_json::Value = serde_json::from_str(&payload)?;
+            decision["id"] = serde_json::json!(id);
+            if let Some(session_id) = session_id {
+                decision["session_id"] = serde_json::json!(session_id);
+            }
+            if let Some(run_id) = run_id {
+                decision["run_id"] = serde_json::json!(run_id);
+            }
+            if let Some(requested) = requested {
+                decision["requested"] = serde_json::json!(requested);
+            }
+            decision["picked"] = serde_json::json!(picked);
+            if let Some(served) = served {
+                decision["served_model"] = serde_json::json!(served);
+            }
+            if let Some(failover) = failover {
+                decision["failover"] = serde_json::json!(failover != 0);
+            }
+            if let Some(status) = status {
+                decision["run_status"] = serde_json::json!(status);
+                decision["outcome"] = serde_json::json!(status);
+            }
+            if let Some(success) = success {
+                decision["success"] = serde_json::json!(success != 0);
+            }
+            decision["rating"] = serde_json::json!(rating);
+            if let Some(error_class) = error_class {
+                decision["error_class"] = serde_json::json!(error_class);
+            }
+            Ok(decision)
+        })
+        .collect()
+    }
+
+    pub(crate) fn record_routing_run_outcome(&self, run_id: &str, status: &str) -> Result<()> {
+        let success = match status {
+            "completed" => Some(1),
+            "paused" | "interrupted" | "failed" | "error" | "abandoned" | "resumed" => Some(0),
+            _ => None,
+        };
+        if let Some(success) = success {
+            self.ex(
+                "UPDATE routing_decisions SET run_status=?2,success=?3 WHERE run_id=?1",
+                params![run_id, status, success],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_routing_rating(&self, run_id: &str, rating: &str) -> Result<()> {
+        self.ex(
+            "UPDATE routing_decisions SET rating=?2 WHERE run_id=?1",
+            params![run_id, rating],
+        )?;
+        Ok(())
+    }
+
+    fn record_routing_call_outcome(&self, record: &Record) -> Result<()> {
+        let (Some(session_id), Some(run_id)) =
+            (record.session_id.as_deref(), record.run_id.as_deref())
+        else {
+            return Ok(());
+        };
+        let run_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND session_id=?2)",
+            params![run_id, session_id],
+            |row| row.get(0),
+        )?;
+        if !run_exists {
+            return Ok(());
+        }
+        let served = match &record.outcome {
+            Outcome::Success(identity) | Outcome::ContractFailure(identity) => {
+                Some(identity.model.as_str())
+            }
+            Outcome::Neutral(_) => None,
+        };
+        let requested = record
+            .attempts
+            .first()
+            .map(|attempt| attempt.identity.model.as_str());
+        let task_id = record.task_ids.first().map(String::as_str);
+        let decision_id = if let Some(requested) = requested {
+            let mut stmt = self.ps("SELECT id,payload FROM routing_decisions
+                 WHERE run_id=?1 AND picked=?2 AND served_model IS NULL
+                   AND kind!='fallback'
+                 ORDER BY created_at_ms DESC,rowid DESC")?;
+            let rows = stmt.query_map(params![run_id, requested], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut decision_id = None;
+            for (id, payload) in rows {
+                let mut decision: serde_json::Value = serde_json::from_str(&payload)?;
+                let matches_task = if record.resource_only {
+                    false
+                } else {
+                    match decision["task_id"].as_str() {
+                        Some(decision_task_id) => Some(decision_task_id) == task_id,
+                        None => match record.task_ids.as_slice() {
+                            [] => task_id.is_none(),
+                            [primary_task_id] => {
+                                decision["task_id"] = serde_json::json!(primary_task_id);
+                                self.ex(
+                                    "UPDATE routing_decisions SET payload=?2 WHERE id=?1",
+                                    params![id, serde_json::to_string(&decision)?],
+                                )?;
+                                true
+                            }
+                            _ => false,
+                        },
+                    }
+                };
+                if matches_task {
+                    decision_id = Some(id);
+                    break;
+                }
+            }
+            decision_id
+        } else {
+            None
+        };
+        let fallback_switches: Vec<_> = record
+            .attempts
+            .windows(2)
+            .filter_map(|pair| {
+                let (failed, next) = (&pair[0], &pair[1]);
+                let failed_provider_attempt = (failed.sent
+                    || failed.neutral == Some(Neutral::Unavailable))
+                    && (failed
+                        .status
+                        .is_some_and(|status| !(200..300).contains(&status))
+                        || failed.neutral.is_some());
+                let next_was_attempted = next.sent || next.neutral == Some(Neutral::Unavailable);
+                (next.fallback
+                    && failed.identity.model != next.identity.model
+                    && failed_provider_attempt
+                    && next_was_attempted)
+                    .then_some((failed, next))
+            })
+            .collect();
+        let failed_attempt = fallback_switches
+            .first()
+            .map(|(failed, _)| *failed)
+            .or_else(|| {
+                record.attempts.iter().find(|attempt| {
+                    (attempt.sent || attempt.neutral == Some(Neutral::Unavailable))
+                        && served.is_none_or(|served| attempt.identity.model != served)
+                        && (attempt
+                            .status
+                            .is_some_and(|status| !(200..300).contains(&status))
+                            || attempt.neutral.is_some())
+                })
+            });
+        let error_class = failed_attempt
+            .as_ref()
+            .map(|attempt| provider_error_class(attempt))
+            .or_else(|| {
+                matches!(&record.outcome, Outcome::Neutral(Neutral::Budget))
+                    .then(|| "budget".to_owned())
+            });
+        match (decision_id.as_deref(), requested, served) {
+            (Some(id), Some(_), Some(served)) if failed_attempt.is_some() => {
+                self.ex(
+                    "UPDATE routing_decisions SET served_model=?2,failover=1,error_class=?3
+                     WHERE id=?1 AND served_model IS NULL",
+                    params![id, served, error_class.as_deref()],
+                )?;
+            }
+            (Some(id), Some(_), Some(served)) => {
+                self.ex(
+                    "UPDATE routing_decisions SET served_model=?2,failover=0
+                     WHERE id=?1 AND served_model IS NULL",
+                    params![id, served],
+                )?;
+            }
+            (Some(id), Some(_), None) => {
+                self.ex(
+                    "UPDATE routing_decisions SET failover=?2,error_class=?3
+                     WHERE id=?1 AND served_model IS NULL",
+                    params![
+                        id,
+                        (!fallback_switches.is_empty()) as i64,
+                        error_class.as_deref()
+                    ],
+                )?;
+            }
+            _ => {}
+        };
+        if fallback_switches.is_empty() {
+            if let (Some(requested), Some(served)) = (requested, served) {
+                if requested == served {
+                    return Ok(());
+                }
+                let event = serde_json::json!({
+                    "at": chrono::Utc::now().to_rfc3339(),
+                    "kind": "fallback",
+                    "requested": requested,
+                    "picked": served,
+                    "served_model": served,
+                    "failover": true,
+                    "error_class": error_class.as_deref().unwrap_or("provider_unavailable"),
+                    "reason": error_class.as_deref().unwrap_or("provider_unavailable"),
+                    "candidates": []
+                });
+                self.record_routing_decision_with_id(
+                    &format!("fallback:{}:0", record.id),
+                    Some(session_id),
+                    Some(run_id),
+                    event,
+                )?;
+            }
+        } else {
+            for (index, (failed, next)) in fallback_switches.into_iter().enumerate() {
+                let error_class = provider_error_class(failed);
+                let served_model = (served == Some(next.identity.model.as_str()))
+                    .then_some(next.identity.model.as_str());
+                let event = serde_json::json!({
+                    "at": chrono::Utc::now().to_rfc3339(),
+                    "kind": "fallback",
+                    "requested": failed.identity.model,
+                    "picked": next.identity.model,
+                    "served_model": served_model,
+                    "failover": true,
+                    "error_class": error_class,
+                    "reason": error_class,
+                    "candidates": []
+                });
+                self.record_routing_decision_with_id(
+                    &format!("fallback:{}:{index}", record.id),
+                    Some(session_id),
+                    Some(run_id),
+                    event,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Called with a detached serialized batch. Callbacks never hold this Store
     /// or execute SQL; an error leaves the caller's exact receipts retryable.
     pub(crate) fn record_routing(&self, receipts: &[Receipt]) -> Result<()> {
@@ -468,7 +846,10 @@ impl Store {
                 match receipt {
                     Receipt::Call(record)=> {
                         let identity=eligible(record).map(|(id,_)|id);
-                        st.ex("INSERT OR IGNORE INTO routing_calls(id,finished_at_ms,provider,endpoint,model,payload) VALUES(?1,?2,?3,?4,?5,?6)",params![record.id,record.finished_at_ms,identity.map(|i|&i.provider),identity.map(|i|&i.endpoint),identity.map(|i|&i.model),routing_payload(record, recorded_at_ms)?])?;
+                        let inserted = st.ex("INSERT OR IGNORE INTO routing_calls(id,finished_at_ms,provider,endpoint,model,payload) VALUES(?1,?2,?3,?4,?5,?6)",params![record.id,record.finished_at_ms,identity.map(|i|&i.provider),identity.map(|i|&i.endpoint),identity.map(|i|&i.model),routing_payload(record, recorded_at_ms)?])?;
+                        if inserted > 0 {
+                            st.record_routing_call_outcome(record)?;
+                        }
                         for task_id in &record.task_ids {
                             st.ex("INSERT OR IGNORE INTO routing_call_tasks(call_id,task_id) VALUES(?1,?2)",params![record.id,task_id])?;
                         }
@@ -650,10 +1031,13 @@ mod tests {
         let id = identity(cfg, model);
         Record {
             id: uuid::Uuid::new_v4().to_string(),
+            session_id: None,
+            run_id: None,
             outcome: Outcome::Success(id.clone()),
             attempts: vec![AttemptRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 identity: id,
+                fallback: false,
                 sent: true,
                 status: Some(200),
                 neutral: None,
@@ -715,6 +1099,1100 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn successful_call_does_not_claim_another_task_routing_decision() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(Some("routing-correlation".into()))
+            .unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"auto","picked":"primary"}),
+            )
+            .unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({
+                    "kind":"role:subagent",
+                    "task_id":"subagent-task",
+                    "picked":"subagent"
+                }),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "primary-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Success(primary.clone()),
+                attempts: vec![AttemptRecord {
+                    id: "primary-attempt".into(),
+                    identity: primary,
+                    fallback: false,
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: Vec::new(),
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+        let subagent = identity(&cfg, "subagent");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "subagent-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Success(subagent.clone()),
+                attempts: vec![AttemptRecord {
+                    id: "subagent-attempt".into(),
+                    identity: subagent,
+                    fallback: false,
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: vec!["subagent-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 3,
+                finished_at_ms: 4,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let primary = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "auto")
+            .unwrap();
+        assert_eq!(primary["served_model"], "primary");
+        assert_eq!(primary["failover"], false);
+        let subagent = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "role:subagent")
+            .unwrap();
+        assert_eq!(subagent["served_model"], "subagent");
+        assert_eq!(subagent["failover"], false);
+        assert!(!decisions
+            .iter()
+            .any(|decision| decision["kind"] == "fallback"));
+    }
+    #[test]
+    fn late_fallback_after_session_purge_does_not_poison_receipt_batch() {
+        let store = Store::open_in_memory().unwrap();
+        let stale = store.create_session(Some("purged".into())).unwrap();
+        let stale_run = store.create_run(&stale.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&stale.id),
+                Some(&stale_run),
+                serde_json::json!({"kind":"auto","picked":"primary"}),
+            )
+            .unwrap();
+        assert!(store.delete_session(&stale.id).unwrap());
+
+        let current = store.create_session(Some("current".into())).unwrap();
+        let current_run = store.create_run(&current.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&current.id),
+                Some(&current_run),
+                serde_json::json!({"kind":"auto","picked":"primary"}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let make_record = |id: &str, session_id: &str, run_id: &str| {
+            let primary = identity(&cfg, "primary");
+            let fallback = identity(&cfg, "fallback");
+            Record {
+                id: id.into(),
+                session_id: Some(session_id.into()),
+                run_id: Some(run_id.into()),
+                outcome: Outcome::Success(fallback.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: format!("{id}-primary"),
+                        identity: primary,
+                        fallback: false,
+                        sent: true,
+                        status: Some(503),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: format!("{id}-fallback"),
+                        identity: fallback,
+                        fallback: true,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: Vec::new(),
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            }
+        };
+        let late = make_record("late-fallback", &stale.id, &stale_run);
+        let current = make_record("current-fallback", &current.id, &current_run);
+
+        store
+            .record_routing(&[Receipt::Call(late), Receipt::Call(current)])
+            .unwrap();
+        let saved: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM routing_calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, 2);
+        let decisions = store.routing_decisions(10).unwrap();
+        assert!(decisions
+            .iter()
+            .all(|decision| decision["session_id"] != stale.id));
+        assert!(decisions
+            .iter()
+            .any(|decision| decision["run_id"] == current_run && decision["kind"] == "fallback"));
+    }
+    #[test]
+    fn routing_decisions_survive_restart_and_link_fallback_run_outcomes() {
+        let dir = std::env::temp_dir().join(format!("fl-routing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.db");
+        let (session_id, run_id) = {
+            let store = Store::open(&path).unwrap();
+            let session = store.create_session(Some("routing".into())).unwrap();
+            let run_id = store.create_run(&session.id).unwrap();
+            let mut cfg = crate::Config::default();
+            cfg.provider.model = "primary".into();
+            let mut forecast = crate::forecast::estimate_store(
+                &store,
+                &cfg,
+                &formless_protocol::ForecastInput {
+                    session_id: Some(session.id.clone()),
+                    draft: "routing".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            forecast.routing_decision = Some(serde_json::json!({
+                "kind":"auto",
+                "requested":"auto",
+                "picked":"primary",
+                "reason":"legacy score",
+                "reason_kind":"legacy_score",
+                "candidates":[]
+            }));
+            store.record_forecast(&run_id, &forecast).unwrap();
+            let cfg = crate::Config::default();
+            let primary = identity(&cfg, "primary");
+            let middle = identity(&cfg, "middle");
+            let fallback = identity(&cfg, "fallback");
+            store.set_run_status(&run_id, "completed").unwrap();
+            store
+                .rate_run(&session.id, Some(&run_id), "good", None)
+                .unwrap();
+            store
+                .record_routing(&[Receipt::Call(Record {
+                    id: "fallback-call".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id.clone()),
+                    outcome: Outcome::Success(fallback.clone()),
+                    attempts: vec![
+                        AttemptRecord {
+                            id: "failed-primary".into(),
+                            identity: primary,
+                            fallback: false,
+                            sent: true,
+                            status: Some(404),
+                            neutral: Some(Neutral::Unavailable),
+                            usage: None,
+                            response_complete: false,
+                        },
+                        AttemptRecord {
+                            id: "failed-middle".into(),
+                            identity: middle,
+                            fallback: true,
+                            sent: true,
+                            status: Some(503),
+                            neutral: Some(Neutral::Server),
+                            usage: None,
+                            response_complete: false,
+                        },
+                        AttemptRecord {
+                            id: "served-fallback".into(),
+                            identity: fallback,
+                            fallback: true,
+                            sent: true,
+                            status: Some(200),
+                            neutral: None,
+                            usage: None,
+                            response_complete: true,
+                        },
+                    ],
+                    task_ids: Vec::new(),
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: chrono::Utc::now().timestamp_millis(),
+                    finished_at_ms: chrono::Utc::now().timestamp_millis(),
+                    elapsed_ms: Some(1),
+                })])
+                .unwrap();
+            (session.id, run_id)
+        };
+        let store = Store::open(&path).unwrap();
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "auto")
+            .unwrap();
+        assert_eq!(selected["session_id"], session_id);
+        assert_eq!(selected["run_id"], run_id);
+        assert_eq!(selected["picked"], "primary");
+        assert_eq!(selected["served_model"], "fallback");
+        assert_eq!(selected["failover"], true);
+        assert_eq!(selected["error_class"], "model_unavailable_http_404");
+        assert_eq!(selected["run_status"], "completed");
+        assert_eq!(selected["success"], true);
+        assert_eq!(selected["rating"], "good");
+        let primary_fallback = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "fallback" && decision["requested"] == "primary")
+            .unwrap();
+        assert_eq!(primary_fallback["picked"], "middle");
+        assert!(primary_fallback["served_model"].is_null());
+        assert_eq!(
+            primary_fallback["error_class"],
+            "model_unavailable_http_404"
+        );
+        assert_eq!(primary_fallback["run_id"], run_id);
+        assert_eq!(primary_fallback["run_status"], "completed");
+        assert_eq!(primary_fallback["success"], true);
+        assert_eq!(primary_fallback["rating"], "good");
+        let secondary_fallback = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "fallback" && decision["requested"] == "middle")
+            .unwrap();
+        assert_eq!(secondary_fallback["picked"], "fallback");
+        assert_eq!(secondary_fallback["served_model"], "fallback");
+        assert_eq!(secondary_fallback["error_class"], "server_error_http_503");
+        assert_eq!(secondary_fallback["run_id"], run_id);
+        assert_eq!(secondary_fallback["run_status"], "completed");
+        assert_eq!(secondary_fallback["success"], true);
+        assert_eq!(secondary_fallback["rating"], "good");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn all_failed_fallbacks_keep_served_model_unknown() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(Some("all-failed".into())).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({
+                    "kind":"auto",
+                    "requested":"auto",
+                    "picked":"primary",
+                    "reason":"explore",
+                    "candidates":[]
+                }),
+            )
+            .unwrap();
+        store.set_run_status(&run_id, "failed").unwrap();
+
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        let middle = identity(&cfg, "middle");
+        let fallback = identity(&cfg, "fallback");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "all-failed-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Neutral(Neutral::Unavailable),
+                attempts: vec![
+                    AttemptRecord {
+                        id: "failed-primary".into(),
+                        identity: primary,
+                        fallback: false,
+                        sent: true,
+                        status: Some(404),
+                        neutral: Some(Neutral::Unavailable),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "failed-middle".into(),
+                        identity: middle,
+                        fallback: true,
+                        sent: true,
+                        status: Some(503),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "failed-fallback".into(),
+                        identity: fallback,
+                        fallback: true,
+                        sent: true,
+                        status: Some(503),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                ],
+                task_ids: Vec::new(),
+                resource_only: false,
+                truncated: false,
+                started_at_ms: chrono::Utc::now().timestamp_millis(),
+                finished_at_ms: chrono::Utc::now().timestamp_millis(),
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "auto")
+            .unwrap();
+        assert!(selected["served_model"].is_null());
+        assert_eq!(selected["failover"], true);
+        assert_eq!(selected["error_class"], "model_unavailable_http_404");
+        assert_eq!(selected["run_status"], "failed");
+        assert_eq!(selected["success"], false);
+
+        let primary_fallback = decisions
+            .iter()
+            .find(|decision| decision["requested"] == "primary")
+            .unwrap();
+        assert_eq!(primary_fallback["picked"], "middle");
+        assert!(primary_fallback["served_model"].is_null());
+        assert_eq!(
+            primary_fallback["error_class"],
+            "model_unavailable_http_404"
+        );
+
+        let secondary_fallback = decisions
+            .iter()
+            .find(|decision| decision["requested"] == "middle")
+            .unwrap();
+        assert_eq!(secondary_fallback["picked"], "fallback");
+        assert!(secondary_fallback["served_model"].is_null());
+        assert_eq!(secondary_fallback["error_class"], "server_error_http_503");
+        assert_eq!(secondary_fallback["run_status"], "failed");
+        assert_eq!(secondary_fallback["success"], false);
+    }
+
+    #[test]
+    fn approved_forecast_keeps_model_and_decision_when_routing_stats_change() {
+        let st = Store::open_in_memory().unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.provider.model = "auto".into();
+        cfg.provider.routing_models = vec!["premium".into(), "cheap".into()];
+        cfg.provider.routing_min_samples = 1;
+        let session_id = st.create_session(None).unwrap().id;
+        let input = formless_protocol::ForecastInput {
+            session_id: Some(session_id),
+            model: Some("auto".into()),
+            draft: "task".into(),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        st.record_routing(&[
+            Receipt::Call(record(&cfg, "premium", Some(0.1), now.timestamp_millis())),
+            Receipt::Call(record(&cfg, "cheap", Some(0.2), now.timestamp_millis())),
+        ])
+        .unwrap();
+        let approved = st
+            .routing_auto_choice(&cfg, "default", false)
+            .unwrap()
+            .unwrap();
+        let selected = approved.model.clone();
+        assert_eq!(selected, "premium");
+        let mut decision = approved.explanation.clone();
+        decision["kind"] = serde_json::json!("auto (simple task)");
+        decision["requested"] = serde_json::json!("auto");
+        decision["reason_kind"] = serde_json::json!(approved.reason.kind());
+        let before =
+            crate::forecast::estimate_store_with_window_and_pending_attachments_and_decision(
+                &st,
+                &cfg,
+                &input,
+                None,
+                Some(&selected),
+                Some(&decision),
+                true,
+            )
+            .unwrap();
+
+        st.record_routing(&[
+            Receipt::Call(record(&cfg, "cheap", Some(0.001), now.timestamp_millis())),
+            Receipt::Call(record(&cfg, "cheap", Some(0.001), now.timestamp_millis())),
+        ])
+        .unwrap();
+        let changed = st
+            .routing_auto_choice(&cfg, "default", false)
+            .unwrap()
+            .unwrap();
+        assert_ne!(changed.model, selected);
+
+        let consented =
+            crate::forecast::estimate_store_with_window_and_pending_attachments_and_decision(
+                &st,
+                &cfg,
+                &input,
+                None,
+                Some(&selected),
+                Some(&decision),
+                true,
+            )
+            .unwrap();
+        assert_eq!(consented.basis.model, selected);
+        assert_eq!(consented.routing_decision, Some(decision));
+        assert_eq!(consented.fingerprint, before.fingerprint);
+    }
+
+    #[test]
+    fn routing_decision_retention_is_bounded() {
+        let store = Store::open_in_memory().unwrap();
+        for index in 0..2001 {
+            store
+                .record_routing_decision(
+                    None,
+                    None,
+                    serde_json::json!({
+                        "kind":"auto",
+                        "picked":format!("model-{index}"),
+                        "candidates":[]
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(store.routing_decisions(2001).unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn resumed_runs_update_existing_and_new_routing_decisions() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        let decision =
+            |picked: &str| serde_json::json!({"kind":"auto","picked":picked,"candidates":[]});
+        store
+            .record_routing_decision(Some(&session.id), Some(&run_id), decision("before"))
+            .unwrap();
+        store.set_run_status(&run_id, "paused").unwrap();
+
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS routing_decisions_run_status;
+                 CREATE TRIGGER routing_decisions_run_status
+                 AFTER UPDATE OF status ON runs
+                 WHEN NEW.status IN ('completed','paused','interrupted','failed','error','abandoned')
+                 BEGIN
+                   UPDATE routing_decisions SET run_status=NEW.status,
+                     success=CASE WHEN NEW.status='completed' THEN 1 ELSE 0 END
+                   WHERE run_id=NEW.id;
+                 END;",
+            )
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 85).unwrap();
+        crate::storage::migrate(&store.conn, None).unwrap();
+
+        store
+            .ex(
+                "UPDATE runs SET status='resumed' WHERE id=?1",
+                params![run_id],
+            )
+            .unwrap();
+        store
+            .record_routing_decision(Some(&session.id), Some(&run_id), decision("after"))
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions
+            .iter()
+            .all(|entry| { entry["run_status"] == "resumed" && entry["success"] == false }));
+    }
+
+    #[test]
+    fn open_circuit_selection_is_recorded_as_the_fallback_request() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"auto","picked":"primary","task_id":"child-task","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        let fallback = identity(&cfg, "fallback");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "open-circuit-fallback".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Success(fallback.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: "open-primary".into(),
+                        identity: primary,
+                        fallback: false,
+                        sent: false,
+                        status: None,
+                        neutral: Some(Neutral::Unavailable),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "served-fallback".into(),
+                        identity: fallback,
+                        fallback: true,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: vec!["child-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|entry| entry["kind"] == "auto")
+            .unwrap();
+        assert_eq!(selected["served_model"], "fallback");
+        assert_eq!(selected["failover"], true);
+        assert_eq!(selected["error_class"], "model_unavailable");
+        let fallback = decisions
+            .iter()
+            .find(|entry| entry["kind"] == "fallback")
+            .unwrap();
+        assert_eq!(fallback["requested"], "primary");
+        assert_eq!(fallback["picked"], "fallback");
+        assert_eq!(fallback["served_model"], "fallback");
+    }
+
+    #[test]
+    fn fallback_retry_to_original_model_does_not_create_reverse_transition() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"auto","picked":"primary","task_id":"primary-task","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        let fallback = identity(&cfg, "fallback");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "fallback-stream-retry".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Success(primary.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: "primary-rejected".into(),
+                        identity: primary.clone(),
+                        fallback: false,
+                        sent: true,
+                        status: Some(404),
+                        neutral: Some(Neutral::Unavailable),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "fallback-stream-error".into(),
+                        identity: fallback,
+                        fallback: true,
+                        sent: true,
+                        status: Some(200),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "primary-retry-succeeded".into(),
+                        identity: primary,
+                        fallback: false,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: vec!["primary-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "auto")
+            .unwrap();
+        assert_eq!(selected["served_model"], "primary");
+        assert_eq!(selected["failover"], true);
+        let fallbacks: Vec<_> = decisions
+            .iter()
+            .filter(|decision| decision["kind"] == "fallback")
+            .collect();
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0]["requested"], "primary");
+        assert_eq!(fallbacks[0]["picked"], "fallback");
+        assert!(fallbacks[0]["served_model"].is_null());
+    }
+
+    #[test]
+    fn neutral_http_200_does_not_report_provider_unavailable() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"auto","picked":"primary","task_id":"refusal-task","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "neutral-http-200".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Neutral(Neutral::Unknown),
+                attempts: vec![AttemptRecord {
+                    id: "refusal-response".into(),
+                    identity: primary,
+                    fallback: false,
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: vec!["refusal-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decision = store
+            .routing_decisions(10)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry["kind"] == "auto")
+            .unwrap();
+        assert!(decision["served_model"].is_null());
+        assert_eq!(decision["failover"], false);
+        assert!(decision["error_class"].is_null());
+    }
+
+    #[test]
+    fn forecast_primary_decision_binds_to_root_task_without_matching_child() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"role:primary","picked":"primary","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        let alternate = identity(&cfg, "alternate");
+        let backup = identity(&cfg, "backup");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "child-primary-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Success(primary.clone()),
+                attempts: vec![AttemptRecord {
+                    id: "child-primary-attempt".into(),
+                    identity: primary.clone(),
+                    fallback: false,
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: vec!["child-task".into(), "root-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let before_root_call = store
+            .routing_decisions(10)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry["kind"] == "role:primary")
+            .unwrap();
+        assert!(before_root_call["served_model"].is_null());
+        assert!(before_root_call["task_id"].is_null());
+
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "root-primary-fallback".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Success(backup.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: "root-primary-404".into(),
+                        identity: primary,
+                        fallback: false,
+                        sent: true,
+                        status: Some(404),
+                        neutral: Some(Neutral::Unavailable),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "root-alternate-503".into(),
+                        identity: alternate,
+                        fallback: true,
+                        sent: true,
+                        status: Some(503),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "root-backup-200".into(),
+                        identity: backup,
+                        fallback: true,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: vec!["root-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 3,
+                finished_at_ms: 4,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|entry| entry["kind"] == "role:primary")
+            .unwrap();
+        assert_eq!(selected["task_id"], "root-task");
+        assert_eq!(selected["served_model"], "backup");
+        assert_eq!(selected["failover"], true);
+        assert_eq!(selected["error_class"], "model_unavailable_http_404");
+
+        let fallbacks: Vec<_> = decisions
+            .iter()
+            .filter(|entry| entry["kind"] == "fallback")
+            .collect();
+        assert_eq!(fallbacks.len(), 2);
+        let first = fallbacks
+            .iter()
+            .find(|entry| entry["requested"] == "primary")
+            .unwrap();
+        assert_eq!(first["picked"], "alternate");
+        assert!(first["served_model"].is_null());
+        let second = fallbacks
+            .iter()
+            .find(|entry| entry["requested"] == "alternate")
+            .unwrap();
+        assert_eq!(second["picked"], "backup");
+        assert_eq!(second["served_model"], "backup");
+    }
+
+    #[test]
+    fn resource_only_compaction_receipt_does_not_claim_primary_decision() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"role:primary","picked":"primary","task_id":"root-task","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "resource-only-compaction-failure".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Neutral(Neutral::Server),
+                attempts: vec![AttemptRecord {
+                    id: "compaction-failed-attempt".into(),
+                    identity: primary,
+                    fallback: false,
+                    sent: true,
+                    status: Some(503),
+                    neutral: Some(Neutral::Server),
+                    usage: None,
+                    response_complete: false,
+                }],
+                task_ids: vec!["root-task".into()],
+                resource_only: true,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decision = store
+            .routing_decisions(10)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry["kind"] == "role:primary")
+            .unwrap();
+        assert!(decision["served_model"].is_null());
+        assert!(decision["failover"].is_null());
+        assert!(decision["error_class"].is_null());
+    }
+
+    #[test]
+    fn policy_denials_and_http_200_stream_failures_are_classified_from_attempt_evidence() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        for (picked, task_id) in [
+            ("unpriced", "budget-task"),
+            ("primary", "blocked-fallback-task"),
+            ("stream-error", "stream-error-task"),
+        ] {
+            store
+                .record_routing_decision(
+                    Some(&session.id),
+                    Some(&run_id),
+                    serde_json::json!({"kind":"auto","picked":picked,"task_id":task_id,"candidates":[]}),
+                )
+                .unwrap();
+        }
+        let cfg = crate::Config::default();
+        let unpriced = identity(&cfg, "unpriced");
+        let primary = identity(&cfg, "primary");
+        let fallback = identity(&cfg, "fallback");
+        let stream_error = identity(&cfg, "stream-error");
+        store
+            .record_routing(&[
+                Receipt::Call(Record {
+                    id: "budget-blocked-choice".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id.clone()),
+                    outcome: Outcome::Neutral(Neutral::Budget),
+                    attempts: vec![AttemptRecord {
+                        id: "unpriced-not-sent".into(),
+                        identity: unpriced,
+                        fallback: false,
+                        sent: false,
+                        status: None,
+                        neutral: None,
+                        usage: None,
+                        response_complete: false,
+                    }],
+                    task_ids: vec!["budget-task".into()],
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: 1,
+                    finished_at_ms: 2,
+                    elapsed_ms: Some(1),
+                }),
+                Receipt::Call(Record {
+                    id: "budget-blocked-fallback".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id.clone()),
+                    outcome: Outcome::Neutral(Neutral::Budget),
+                    attempts: vec![
+                        AttemptRecord {
+                            id: "primary-failed-before-budget-denial".into(),
+                            identity: primary,
+                            fallback: false,
+                            sent: true,
+                            status: Some(503),
+                            neutral: Some(Neutral::Server),
+                            usage: None,
+                            response_complete: false,
+                        },
+                        AttemptRecord {
+                            id: "fallback-not-sent".into(),
+                            identity: fallback,
+                            fallback: true,
+                            sent: false,
+                            status: None,
+                            neutral: None,
+                            usage: None,
+                            response_complete: false,
+                        },
+                    ],
+                    task_ids: vec!["blocked-fallback-task".into()],
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: 3,
+                    finished_at_ms: 4,
+                    elapsed_ms: Some(1),
+                }),
+                Receipt::Call(Record {
+                    id: "http-200-stream-failure".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id),
+                    outcome: Outcome::Neutral(Neutral::Unknown),
+                    attempts: vec![AttemptRecord {
+                        id: "stream-failed-after-headers".into(),
+                        identity: stream_error,
+                        fallback: false,
+                        sent: true,
+                        status: Some(200),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    }],
+                    task_ids: vec!["stream-error-task".into()],
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: 5,
+                    finished_at_ms: 6,
+                    elapsed_ms: Some(1),
+                }),
+            ])
+            .unwrap();
+
+        let decisions = store.routing_decisions(20).unwrap();
+        let unpriced = decisions
+            .iter()
+            .find(|entry| entry["picked"] == "unpriced")
+            .unwrap();
+        assert_eq!(unpriced["error_class"], "budget");
+        assert_eq!(unpriced["failover"], false);
+        assert!(unpriced["served_model"].is_null());
+
+        let blocked_fallback = decisions
+            .iter()
+            .find(|entry| entry["picked"] == "primary")
+            .unwrap();
+        assert_eq!(blocked_fallback["error_class"], "server_error_http_503");
+        assert_eq!(blocked_fallback["failover"], false);
+        assert!(blocked_fallback["served_model"].is_null());
+        assert!(!decisions.iter().any(|entry| {
+            entry["kind"] == "fallback"
+                && entry["requested"] == "primary"
+                && entry["picked"] == "fallback"
+        }));
+
+        let stream_error = decisions
+            .iter()
+            .find(|entry| entry["picked"] == "stream-error")
+            .unwrap();
+        assert_eq!(stream_error["error_class"], "server_error_http_200");
+        assert_eq!(stream_error["failover"], false);
+    }
+
+    #[test]
+    fn expired_decisions_are_hidden_but_run_forecasts_keep_their_copy() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        let cfg = crate::Config::default();
+        let mut forecast = crate::forecast::estimate_store(
+            &store,
+            &cfg,
+            &formless_protocol::ForecastInput {
+                session_id: Some(session.id.clone()),
+                draft: "retention".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decision = serde_json::json!({
+            "kind":"auto",
+            "requested":"auto",
+            "picked":"retained-model",
+            "reason":"retained with the Run",
+            "reason_kind":"explore",
+            "candidates":[]
+        });
+        forecast.routing_decision = Some(decision.clone());
+        store.record_forecast(&run_id, &forecast).unwrap();
+        let expired = chrono::Utc::now().timestamp_millis() - 91 * 24 * 60 * 60 * 1000i64;
+        store
+            .ex(
+                "UPDATE routing_decisions SET created_at_ms=?1 WHERE run_id=?2",
+                params![expired, run_id],
+            )
+            .unwrap();
+
+        assert!(store.routing_decisions(10).unwrap().is_empty());
+        let recorded = store.recorded_forecasts().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, run_id);
+        assert_eq!(recorded[0].1.routing_decision, Some(decision));
+    }
+
     #[test]
     fn direct_routing_stats_reads_preserve_legacy_physical_models() {
         let st = Store::open_in_memory().unwrap();

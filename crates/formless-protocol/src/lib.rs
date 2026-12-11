@@ -2130,6 +2130,9 @@ pub struct RunForecast {
     /// The model selected by automatic routing, if this request was routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_pick: Option<String>,
+    /// The exact automatic selection and explanation used for this forecast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_decision: Option<serde_json::Value>,
     pub comparable_runs: usize,
     #[serde(default)]
     pub comparables: Vec<ForecastComparable>,
