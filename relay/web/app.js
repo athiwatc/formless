@@ -5417,7 +5417,11 @@
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
     node.currentMessage = m;
     node.showBody = () => {
-      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) return;
+      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
+        // A detached cached body missed the document-wide theme change.
+        if (!node.isConnected) refreshDiagrams(node);
+        return;
+      }
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
