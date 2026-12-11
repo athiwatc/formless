@@ -2759,9 +2759,12 @@ None ship by default (principle 1).
   on the next call (the failed call is a failed Invocation, never a hung
   Run). Cancelling an Invocation sends `notifications/cancelled`.
 - **Registry:** at daemon start each enabled server's tools are listed into
-  the registry as `mcp__<server>__<tool>` (provider-safe name; the server's
-  own name is kept on the version), with the `mcp:<server>` Capability. A
-  changed tool list (`notifications/tools/list_changed`) re-syncs it:
+  the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
+  When a name needs sanitizing, truncating, or escaping a reserved separator,
+  a stable hash of the original pair distinguishes its registry entry within
+  the 64-character provider limit. Dispatch uses the original tool name on the
+  version. Simultaneous case variants receive distinct keys. An existing tool
+  keeps its key when another spelling is added or removed. A changed tool list (`notifications/tools/list_changed`) re-syncs it:
   new tools are added, changed ones get a new version, vanished ones are
   retired. The registry changes at once, but a Session's listing only at
   its safe points (§7.1): new tools are reached with `find_tools`, and a
@@ -3440,8 +3443,12 @@ safety bounds are stated explicitly.
 - A Tool that genuinely requires live network to replay is marked
   **replay-limited**; its Candidate can only be promoted with explicit user
   approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  Capability is replay-limited too. Either arm can require this approval.
+  The same approval applies to process,
+  LLM, agent, environment, clipboard, notifications, harness access and sensitive
+  reads. A recorded success counts as a regression when the baseline passes and
+  the Candidate fails on the same replay input. Shared sandbox denials count
+  as paired failures. All improvement and significance gates still apply.
 
 ### 8.5 Promotion
 
