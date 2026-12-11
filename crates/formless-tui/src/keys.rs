@@ -74,6 +74,8 @@ const METRICS: &[Hint] = &[
     h("r", "range", 1),
     h("b", "tokens by", 2),
     h("f", "forecast versus actual", 5),
+    h("[ ]", "failure signature", 6),
+    h("i", "Invocations", 6),
     h("m", "model metrics (when available)", 6),
     h("Tab", "views", 1),
     h("PgUp/PgDn", "page", 4),
