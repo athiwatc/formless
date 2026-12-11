@@ -2,6 +2,19 @@
 //! ambient authority. Every privileged effect goes through one native
 //! `__host(op, argsJson)` bridge, checked against declared Capabilities.
 
+//!
+//! # Unsafe code inventory
+//!
+//! - `process_executable` checks Unix executable access with `faccessat`, reads
+//!   the default search path with `confstr`, and queries Windows directory paths.
+//! - `process_group` checks SIGCHLD policy, inspects waitable children and kills
+//!   their Unix process groups. On Windows it owns job, snapshot and thread
+//!   handles, configures and terminates jobs, and resumes suspended children.
+//! - `run_capture_until` signals a Unix helper's process group at timeout.
+//! - The process-group unit test probes descendant PIDs. The process-streaming
+//!   fixture sets and restores SIGCHLD policy, probes process liveness on Unix
+//!   and Windows, and checks that Unix children were reaped.
+
 pub mod caps;
 mod clipboard_diagnostics;
 mod desktop_notification;
@@ -3031,7 +3044,8 @@ fn run_capture_until(
                     Err(_) => {
                         #[cfg(unix)]
                         if let Some(pid) = child.id() {
-                            // The leader is still owned until wait succeeds.
+                            // SAFETY: process_group(0) made this child its group leader.
+                            // kill takes the negated child PID and signal by value.
                             unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
                         }
                         let _ = tokio::time::timeout(

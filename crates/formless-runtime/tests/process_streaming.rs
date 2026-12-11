@@ -140,16 +140,20 @@ fn process_fixture_helper() {
         #[cfg(unix)]
         "unwaitable" => {
             for flags in [false, true] {
+                // SAFETY: The C sigaction record admits zero initialization. Its handler and mask are set below.
                 let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
                 action.sa_sigaction = if flags { libc::SIG_DFL } else { libc::SIG_IGN };
                 if flags {
                     action.sa_flags = libc::SA_NOCLDWAIT;
                 }
+                // SAFETY: action owns the writable signal mask for this initialization.
                 unsafe {
                     libc::sigemptyset(&mut action.sa_mask);
                 }
+                // SAFETY: Zero is valid for this native record, which receives the previous signal action.
                 let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
                 assert_eq!(
+                    // SAFETY: The helper owns both native records. action has a valid handler constant and mask.
                     unsafe { libc::sigaction(libc::SIGCHLD, &action, &mut old) },
                     0
                 );
@@ -162,6 +166,7 @@ fn process_fixture_helper() {
                 // Always restore before assertions; this is a private helper
                 // process, never the parallel test runner or actual daemon.
                 assert_eq!(
+                    // SAFETY: The previous successful call initialized old. A null output pointer is permitted.
                     unsafe { libc::sigaction(libc::SIGCHLD, &old, std::ptr::null_mut()) },
                     0
                 );
@@ -215,6 +220,7 @@ fn is_running(pid: u32) -> bool {
     {
         return false;
     }
+    // SAFETY: The fixture supplied a child PID. Signal zero tests existence without delivery.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 #[cfg(windows)]
@@ -226,6 +232,7 @@ fn is_running(pid: u32) -> bool {
             PROCESS_SYNCHRONIZE,
         },
     };
+    // SAFETY: OpenProcess takes scalar arguments and returns a new handle or null.
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -236,7 +243,9 @@ fn is_running(pid: u32) -> bool {
     if process.is_null() {
         return false;
     }
+    // SAFETY: The checked process handle remains open and has synchronization access.
     let running = unsafe { WaitForSingleObject(process, 0) } == 258;
+    // SAFETY: this function owns the non-null OpenProcess handle and closes it once.
     unsafe {
         CloseHandle(process);
     }
@@ -252,6 +261,7 @@ fn assert_reaped(pid: u32) {
     {
         let mut status = 0;
         assert_eq!(
+            // SAFETY: The fixture supplies its direct child PID and status points to writable c_int storage.
             unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) },
             -1,
             "the runtime left a direct child for its caller to reap"
