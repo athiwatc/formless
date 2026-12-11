@@ -363,13 +363,17 @@ def records(page):
     page.evaluate('void __interaction.draft("job")')
     task.fill("Keep this recurring task")
     page.locator("#ask-body label").filter(has=page.get_by_text("Schedule", exact=True)).locator("select").select_option("cron")
-    custom = page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True)
-    custom.fill("weekly")
-    page.evaluate('''__interaction.reply("preview_schedule", {
-      schedule:"weekly", cron:"0 0 * * 1",
-      assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
-      next:["2027-01-04T00:00:00Z"]
-    })''')
+    def fill_weekly_schedule():
+        page.evaluate("""() => {
+          const preview = {schedule:"weekly", cron:"0 0 * * 1",
+            assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
+            next:["2027-01-04T00:00:00Z"]};
+          __interaction.reply("preview_schedule", preview, preview);
+        }""")
+        page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True).fill("weekly")
+        expect(page.locator("#ask-body").get_by_role("status")).to_contain_text("0 0 * * 1")
+
+    fill_weekly_schedule()
     ok.click()
     expect(page.locator("#ask-title")).to_have_text("Confirm job schedule")
     expect(page.locator("#ask-text")).to_contain_text("weekly defaults to Monday")
@@ -382,12 +386,7 @@ def records(page):
     page.evaluate('void __interaction.draft("job")')
     task.fill("Keep this recurring task")
     page.locator("#ask-body label").filter(has=page.get_by_text("Schedule", exact=True)).locator("select").select_option("cron")
-    page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True).fill("weekly")
-    page.evaluate('''__interaction.reply("preview_schedule", {
-      schedule:"weekly", cron:"0 0 * * 1",
-      assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
-      next:["2027-01-04T00:00:00Z"]
-    })''')
+    fill_weekly_schedule()
     ok.click()
     expect(page.locator("#ask-title")).to_have_text("Confirm job schedule")
     page.evaluate('''__interaction.reply("add_job", {
@@ -399,7 +398,7 @@ def records(page):
     assert len(jobs) == 4
     assert jobs[-1]["cron"] == "weekly"
     previews = calls(page, "preview_schedule")
-    assert len(previews) == 2
+    assert len(previews) == 4
     assert all(r["schedule"] == "weekly" for r in previews)
 
     page.evaluate('void __interaction.draft("provider")')
