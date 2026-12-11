@@ -40,6 +40,11 @@ def expose(route):
     const fixture1040={S,h,renderAll,uiLang,uiLocale,uiFormat,uiFixed,uiMoney,clock,relTime,onEvent,viewportVariable,next:'auto',calls:[]};
     request=async req=>{
       fixture1040.calls.push(req.type);
+      if(req.type==='get_settings_snapshot'){
+        const version=`settings-${fixture1040.next}`;
+        const value={tui:{language:fixture1040.next,animations:false},provider:{model:'fixture'},limits:{}};
+        return req.known_version===version?{version,unchanged:true}:{version,unchanged:false,value};
+      }
       if(req.type==='get_settings')return {tui:{language:fixture1040.next,animations:false},provider:{model:'fixture'},limits:{}};
       return null;
     };

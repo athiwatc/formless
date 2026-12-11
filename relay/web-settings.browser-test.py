@@ -58,9 +58,15 @@ def expose(route, payload):
     assert end > 0
     hooks = '\nconst original822=' + json.dumps(payload) + ';\n' + r'''
     const fixture822={S,renderAll,renderSettings,filterSettings,setReading,settingsRows,
-      data:structuredClone(original822),calls:[],reject:false};
+      data:structuredClone(original822),calls:[],reject:false,version:0};
     request=async req=>{
       fixture822.calls.push(structuredClone(req));
+      if(req.type==='get_settings_snapshot'){
+        const version=`settings-${fixture822.version}`;
+        return req.known_version===version
+          ? {version,unchanged:true}
+          : {version,unchanged:false,value:structuredClone(fixture822.data)};
+      }
       if(req.type==='get_settings')return structuredClone(fixture822.data);
       if(req.type==='status')return {secure:true,protocol:1,pid:42,sessions:0};
       if(req.type==='set_setting'){
@@ -69,6 +75,7 @@ def expose(route, payload):
         fixture822.data.values[req.key]=structuredClone(req.value);
         const [prefix,leaf]=req.key.split('.');
         if(fixture822.data[prefix])fixture822.data[prefix][leaf]=structuredClone(req.value);
+        fixture822.version++;
         return {applies:(fixture822.data.on_tui_start||[]).includes(req.key)?'on_tui_start':'now'};
       }
       if(req.type==='list_providers')return {providers:[],roles:{}};

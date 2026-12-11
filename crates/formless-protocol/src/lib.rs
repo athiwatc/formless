@@ -2862,6 +2862,10 @@ pub enum Request {
     },
     /// Read-only configuration summary for remote clients (no secrets).
     GetSettings,
+    /// Read the settings summary only when it differs from `known_version`.
+    GetSettingsSnapshot {
+        known_version: Option<String>,
+    },
     Shutdown,
     ListSessions,
     CreateSession {
@@ -2918,6 +2922,26 @@ pub enum Request {
     },
     GetSession {
         id: String,
+    },
+    /// A bounded tail/older page or an incremental transcript delta.
+    GetSessionPage {
+        id: String,
+        #[serde(default)]
+        after_seq: Option<i64>,
+        #[serde(default)]
+        known_revision: Option<i64>,
+        #[serde(default)]
+        before_seq: Option<i64>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Read the Tools list only when it differs from `known_version`.
+    GetToolsSnapshot {
+        known_version: Option<String>,
+    },
+    /// Read the Proposals list only when it differs from `known_version`.
+    GetProposalsSnapshot {
+        known_version: Option<String>,
     },
     /// Persistent singleton identity for the user's primary chat conversation.
     GetMainChat,
@@ -4835,6 +4859,52 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paged_session_request_and_resource_snapshots_are_additive() {
+        let legacy: super::Request = serde_json::from_value(serde_json::json!({
+            "type": "get_session", "id": "fixture-session"
+        }))
+        .unwrap();
+        assert!(matches!(legacy, super::Request::GetSession { id } if id == "fixture-session"));
+
+        let page: super::Request = serde_json::from_value(serde_json::json!({
+            "type": "get_session_page", "id": "fixture-session", "after_seq": 41
+        }))
+        .unwrap();
+        assert!(
+            matches!(page, super::Request::GetSessionPage { id, after_seq: Some(41), known_revision: None, before_seq: None, limit: None } if id == "fixture-session")
+        );
+
+        let reconnect: super::Request = serde_json::from_value(serde_json::json!({
+            "type": "get_session_page", "id": "fixture-session", "after_seq": 41, "known_revision": 7
+        }))
+        .unwrap();
+        assert!(matches!(
+            reconnect,
+            super::Request::GetSessionPage {
+                known_revision: Some(7),
+                ..
+            }
+        ));
+
+        let settings: super::Request = serde_json::from_value(serde_json::json!({
+            "type": "get_settings_snapshot", "known_version": "fixture-etag"
+        }))
+        .unwrap();
+        assert!(
+            matches!(settings, super::Request::GetSettingsSnapshot { known_version: Some(version) } if version == "fixture-etag")
+        );
+
+        let proposals: super::Request = serde_json::from_value(serde_json::json!({
+            "type": "get_proposals_snapshot", "known_version": "proposal-etag"
+        }))
+        .unwrap();
+        assert!(matches!(
+            proposals,
+            super::Request::GetProposalsSnapshot { known_version: Some(version) } if version == "proposal-etag"
+        ));
+    }
+
     #[test]
     fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
         let legacy = serde_json::json!({

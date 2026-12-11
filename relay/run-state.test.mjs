@@ -17,6 +17,8 @@ function setup(){
   const c=vm.createContext({S:{current:'s',view:'chat',sessions:[],messages:[],liveTools:[],running:new Set(),approvals:[],questions:[]},h,$,tr:x=>x,uiLocale:()=>"en-US",forecastRevision:0,scheduleForecast(){},branchSummaryEvent(){},notifyFor(){},note(){},invalidateBranchSummary(){},closeSidebar(){},renderHistory(){renders++;},renderRunTools(){},renderStatus(){},renderComposer(){},renderQueue(){},renderChips(){},renderStep(){},renderRunBanner(){},renderWakeLock(){},renderAll(){},renderLive(){},renderApproval(){},showQuestion(){},cancelAsk(){},setActivity(){},clearQuestions(){},addApproval(){},queueQuestion(){},rendered:new Map(),prefs:{set(){}},loadDraft:()=>'',refreshAttachmentInventory:async()=>[],sessionCacheKey:(scope,id)=>(scope||'')+'\u0000'+id,sessionStorageKey:scope=>scope?'session:'+scope:'session',flushOutbox(){},request:async()=>({}),act:async()=>snapshot('r1'),isRunning:()=>c.S.running.has(c.S.current)});
   installEventRenderFixture(c, fn);
   c.renderWakeLock = () => {};
+  c.request = request => request.type === 'get_session_page' ? c.act({ type: 'get_session', id: request.id }) : Promise.resolve({});
+  vm.runInContext(['sessionPageOptions','mergeMessagePage','mergeSessionPage','loadSessionPage'].map(fn).join('\n')+'\nconst TRANSCRIPT_PAGE_SIZE=100;',c);
   vm.runInContext(['uiFormat','trFormat','relTime','planStateLabel','renderPlan','runFilesCaveat','recordedDuration','recapBlock','completedRunAnswer','restoreSessionRunState','applySessionLiveState','openSession','snapshotRetryActivity','onEvent','clearLiveState'].map(fn).join('\n')+'\nlet sessionSeq=0;const CLIENT_LABEL="fixture";const attachmentDrafts={};',c);
   return{c,elements,renders:()=>renders};
 }

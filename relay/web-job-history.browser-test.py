@@ -51,7 +51,7 @@ def expose(route):
         if(reply==='defer')return new Promise(resolve=>fixture1621.pending.push(resolve));
         return structuredClone(reply);
       }
-      if(req.type==='get_session')return {session:S.sessions.find(s=>s.id===req.id),messages:[],queued_items:[]};
+      if(req.type==='get_session_page'||req.type==='get_session')return {session:S.sessions.find(s=>s.id===req.id),messages:[],queued_items:[],history_has_older:false,history_revision:0};
       if(req.type==='session_usage')return {runs:0,total:{}};
       if(req.type==='context_usage')return {used_tokens:0,context_tokens:1000};
       return {};
@@ -128,8 +128,8 @@ def run():
             page.set_viewport_size({'width':900,'height':900})
             page.evaluate('document.documentElement.style.fontSize="16px"')
             page.get_by_role('button', name='Open', exact=True).click()
-            page.wait_for_function('__history1621.S.current==="history-session" && __history1621.calls.some(r=>r.type==="get_session")')
-            check(page.evaluate('__history1621.calls.some(r=>r.type==="get_session"&&r.id==="history-session")'), 'Open uses existing Session navigation with full id')
+            page.wait_for_function('__history1621.S.current==="history-session" && __history1621.calls.some(r=>r.type==="get_session_page")')
+            check(page.evaluate('__history1621.calls.some(r=>r.type==="get_session_page"&&r.id==="history-session")'), 'Open uses paged Session navigation with full id')
             close_history(page)
             # Return to the fixture view without invoking Settings refresh requests.
             page.evaluate('__history1621.S.view="settings";__history1621.renderChrome()')
