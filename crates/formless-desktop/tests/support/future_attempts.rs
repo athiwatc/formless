@@ -386,6 +386,7 @@ async fn future_attempt_send_midrun_barrier_and_legacy_reset_have_real_wire_boun
             sessions: Some(vec![fixture.session.clone()]),
             deltas: true,
             client: None,
+            can_decide_steps: false,
         })
         .await;
     observer.events.clear();

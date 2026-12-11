@@ -55,6 +55,7 @@ impl Client {
                 sessions: None,
                 deltas: true,
                 client: Some("progress-regression".into()),
+                can_decide_steps: false,
             },
         };
         self.write

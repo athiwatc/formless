@@ -176,6 +176,7 @@ impl Observer {
                 sessions: Some(vec![session.into()]),
                 deltas: true,
                 client: Some("private stream characterization".into()),
+                can_decide_steps: false,
             })
             .await;
         observer

@@ -486,6 +486,7 @@ async fn terminal_recap_is_durable_when_both_ipc_subscribers_receive_it() {
                 sessions: Some(vec![session.clone()]),
                 deltas: true,
                 client: Some(format!("run-state-acceptance-{id}")),
+                can_decide_steps: false,
             },
         };
         stream

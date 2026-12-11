@@ -147,6 +147,9 @@ impl Engine {
         self.stream_send_subscription();
         true
     }
+    pub(super) fn stream_subscription_pending(&self) -> bool {
+        self.reader.phase == Phase::Subscribing
+    }
     fn stream_send_subscription(&mut self) {
         if self.reader.phase != Phase::NeedSubscribe
             || self
@@ -491,6 +494,8 @@ mod tests {
     }
     fn loading() -> (Engine, u64) {
         let mut engine = setup(true, true);
+        let capability = request(&mut engine, "subscribe");
+        respond(&mut engine, capability.id, json!({"subscribed":true}));
         let subscribe = request(&mut engine, "subscribe_transcript_attempts");
         respond(
             &mut engine,
@@ -572,6 +577,7 @@ mod tests {
         Event::StepResolved {
             session_id: "a".into(),
             step_id: "step".into(),
+            outcome: "interrupted".into(),
         }
     }
     #[test]
@@ -672,6 +678,38 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn interrupted_step_resolution_is_notified_but_decisions_are_not() {
+        let mut engine = watching();
+        engine
+            .receive(ServerMessage::Event(Event::StepResolved {
+                session_id: "a".into(),
+                step_id: "step".into(),
+                outcome: "interrupted".into(),
+            }))
+            .unwrap();
+        assert!(engine.updates.iter().any(|update| matches!(
+            update,
+            Update::Notice(text) if text == "Run interrupted before the pending call was decided."
+        )));
+        assert!(engine
+            .updates
+            .iter()
+            .any(|update| matches!(update, Update::SessionStatusInvalidated { .. })));
+
+        let mut engine = watching();
+        engine
+            .receive(ServerMessage::Event(Event::StepResolved {
+                session_id: "a".into(),
+                step_id: "step".into(),
+                outcome: "continue".into(),
+            }))
+            .unwrap();
+        assert!(!engine.updates.iter().any(|update| matches!(
+            update,
+            Update::Notice(text) if text.contains("interrupted before the pending call")
+        )));
+    }
+    #[test]
     fn reordered_start_after_ignored_future_frame_retires_live_and_staged_admission() {
         for staged in [false, true] {
             let (mut engine, load) = if staged { loading() } else { (watching(), 0) };
@@ -713,6 +751,30 @@ mod tests {
         }
     }
     #[test]
+    fn future_stream_subscription_also_advertises_step_capability() {
+        let mut engine = setup(true, true);
+        let capability = request(&mut engine, "subscribe");
+        let transcript = request(&mut engine, "subscribe_transcript_attempts");
+        assert!(capability.id < transcript.id);
+        assert!(matches!(
+            capability.request,
+            Request::Subscribe {
+                deltas: false,
+                can_decide_steps: true,
+                ..
+            }
+        ));
+        assert!(!engine.ready);
+        respond(&mut engine, capability.id, json!({"subscribed":true}));
+        assert!(!engine.ready);
+        respond(
+            &mut engine,
+            transcript.id,
+            json!({"subscribed":true,"mode":"future_attempts_only_v1"}),
+        );
+        assert!(engine.ready);
+    }
+    #[test]
     fn shipping_mode_and_old_or_lying_peers_keep_canonical_subscription() {
         for (requested, capable) in [(false, true), (true, false)] {
             let mut engine = setup(requested, capable);
@@ -727,6 +789,15 @@ mod tests {
             )));
         }
         let mut engine = setup(true, true);
+        let capability = request(&mut engine, "subscribe");
+        assert!(matches!(
+            capability.request,
+            Request::Subscribe {
+                can_decide_steps: true,
+                ..
+            }
+        ));
+        respond(&mut engine, capability.id, json!({"subscribed":true}));
         let subscribe = request(&mut engine, "subscribe_transcript_attempts");
         respond(
             &mut engine,
@@ -736,7 +807,11 @@ mod tests {
         assert!(!engine.reader.available);
         assert!(matches!(
             request(&mut engine, "subscribe").request,
-            Request::Subscribe { deltas: false, .. }
+            Request::Subscribe {
+                deltas: false,
+                can_decide_steps: true,
+                ..
+            }
         ));
     }
     #[test]
@@ -839,6 +914,8 @@ mod tests {
     #[test]
     fn refresh_does_not_bypass_pending_subscription_and_reads_remain_bounded() {
         let mut engine = setup(true, true);
+        let capability = request(&mut engine, "subscribe");
+        respond(&mut engine, capability.id, json!({"subscribed":true}));
         engine.command(Command::Refresh);
         assert!(engine.reader.phase == Phase::Subscribing);
         let subscribe = request(&mut engine, "subscribe_transcript_attempts");

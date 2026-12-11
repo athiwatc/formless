@@ -3261,6 +3261,8 @@ pub enum Request {
     /// `client` names this connection to the others on the same Session
     /// ("TUI", "web", "web (relay)"; SPEC §10.4). The reply carries this
     /// connection's id, `{subscribed, conn}`.
+    /// `can_decide_steps` is true only for interactive clients that present
+    /// and accept Step prompts.
     Subscribe {
         #[serde(default)]
         sessions: Option<Vec<String>>,
@@ -3268,6 +3270,8 @@ pub enum Request {
         deltas: bool,
         #[serde(default)]
         client: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_decide_steps: bool,
     },
     /// Opt in on this connection to correlated answer attempts for one Session.
     /// Suppresses legacy answer/reasoning chunks. Subscribe resets this mode.
@@ -3326,8 +3330,8 @@ pub enum Request {
         #[serde(default)]
         prompt: Option<String>,
     },
-    /// Step mode (`/step`): pause before each Tool call of this Session's
-    /// Runs until the user decides (SPEC §5.9).
+    /// Step mode (`/step`): pause before each Tool call from the main Run;
+    /// calls made within a Tool are not separately paused (SPEC §5.9).
     SetStepMode {
         session_id: String,
         on: bool,
@@ -4321,6 +4325,9 @@ pub enum Event {
     StepResolved {
         session_id: String,
         step_id: String,
+        /// The accepted action, or "interrupted" if no decision was received.
+        #[serde(default)]
+        outcome: String,
     },
     /// A Session's queue of messages waiting for the current Run changed
     /// (queued, sent, edited, removed or reordered).
@@ -5631,6 +5638,7 @@ mod tests {
             Request::Subscribe {
                 client: None,
                 deltas: true,
+                can_decide_steps: false,
                 ..
             }
         ));

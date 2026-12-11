@@ -272,6 +272,7 @@ mod tests {
             transcript_attempts: opted,
             main_chat_backend: false,
             label: None,
+            can_decide_steps: false,
         };
         (
             Arc::new(StdMutex::new(vec![Subscriber {

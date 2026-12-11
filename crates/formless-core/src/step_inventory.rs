@@ -50,6 +50,7 @@ pub(super) struct Waiting<'a> {
     pub daemon: &'a Daemon,
     pub session: &'a str,
     pub id: &'a str,
+    pub outcome: String,
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -57,6 +58,7 @@ impl Drop for Waiting<'_> {
         self.daemon.broadcast(Event::StepResolved {
             session_id: self.session.into(),
             step_id: self.id.into(),
+            outcome: self.outcome.clone(),
         });
     }
 }
@@ -123,7 +125,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     struct Fixture {
         daemon: Arc<Daemon>,
         session: String,
@@ -148,11 +150,23 @@ mod tests {
             }
         }
         fn subscribe(&self) -> mpsc::Receiver<ServerMessage> {
+            self.subscribe_with(Some(HashSet::from([self.session.clone()])), true)
+        }
+        fn subscribe_with(
+            &self,
+            sessions: Option<HashSet<String>>,
+            can_decide_steps: bool,
+        ) -> mpsc::Receiver<ServerMessage> {
             let (tx, rx) = mpsc::channel(256);
             self.daemon.subs.locked().push(Subscriber {
                 conn: 1,
                 tx: tx.into(),
-                filter: Arc::new(StdMutex::new(EventFilter::default())),
+                filter: Arc::new(StdMutex::new(EventFilter {
+                    sessions,
+                    deltas: true,
+                    can_decide_steps,
+                    ..EventFilter::default()
+                })),
                 kick: CancellationToken::new(),
                 gaps: BTreeMap::new(),
             });
@@ -161,7 +175,14 @@ mod tests {
         fn start(
             &self,
             cancel: CancellationToken,
-        ) -> tokio::task::JoinHandle<Result<(Vec<ToolCall>, HashSet<String>)>> {
+        ) -> tokio::task::JoinHandle<
+            Result<(
+                Vec<ToolCall>,
+                HashSet<String>,
+                HashMap<String, String>,
+                bool,
+            )>,
+        > {
             self.daemon
                 .step_sessions
                 .locked()
@@ -174,10 +195,17 @@ mod tests {
                     name: "fixture-read".into(),
                     arguments: "{\"value\":1}".into(),
                 }];
-                let skipped = daemon
-                    .step_gate(&session, "fixture-run", &mut calls, &cancel)
+                let mut unattended_note_written = false;
+                let (skipped, decisions, interrupted) = daemon
+                    .step_gate(
+                        &session,
+                        "fixture-run",
+                        &mut calls,
+                        &cancel,
+                        &mut unattended_note_written,
+                    )
                     .await?;
-                Ok((calls, skipped))
+                Ok((calls, skipped, decisions, interrupted))
             })
         }
     }
@@ -405,9 +433,11 @@ mod tests {
             .pending_steps_snapshot(&f.session)
             .prompts
             .is_empty());
-        let (calls, skipped) = task.await.unwrap().unwrap();
+        let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
         assert_eq!(calls[0].arguments, "{\"value\":2}");
         assert!(skipped.is_empty());
+        assert_eq!(decisions.get("call").map(String::as_str), Some("edit"));
+        assert!(!interrupted);
         assert!(f
             .daemon
             .handle(Request::StepDecision {
@@ -434,9 +464,11 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (calls, skipped) = task.await.unwrap().unwrap();
+            let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
             assert_eq!(calls[0].arguments, "{\"value\":1}");
             assert_eq!(skipped.contains("call"), action == "skip");
+            assert_eq!(decisions.get("call").map(String::as_str), Some(action));
+            assert!(!interrupted);
             assert_eq!(
                 f.daemon.step_sessions.locked().contains(&f.session),
                 action != "all"
@@ -449,6 +481,138 @@ mod tests {
             assert!(matches!(
                 resolved(&mut events).await,
                 Some(ServerMessage::Event(Event::StepResolved { .. }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_or_unrelated_or_noninteractive_clients_do_not_hold_a_step() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        for subscription in [None, Some(false), Some(true)] {
+            let f = Fixture::new();
+            let _rx = match subscription {
+                None => None,
+                Some(false) => {
+                    Some(f.subscribe_with(Some(HashSet::from([f.session.clone()])), false))
+                }
+                Some(true) => Some(f.subscribe_with(Some(HashSet::from([f.other.clone()])), true)),
+            };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                f.start(CancellationToken::new()),
+            )
+            .await
+            .expect("an unattended Run must not wait for a step")
+            .unwrap()
+            .unwrap();
+            assert!(result.1.is_empty());
+            let snapshot = f
+                .daemon
+                .handle(Request::GetSession {
+                    id: f.session.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(snapshot["messages"]
+                .to_string()
+                .contains("Step mode was bypassed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_decision_client_skips_the_waiting_call() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut rx = f.subscribe();
+        let task = f.start(CancellationToken::new());
+        let id = pending(&mut rx).await;
+        assert_eq!(
+            f.daemon.pending_steps_snapshot(&f.session).prompts[0].step_id,
+            id
+        );
+        drop(rx);
+
+        f.daemon.resolve_unattended_step_waiters();
+        let (calls, skipped, _, interrupted) = task.await.unwrap().unwrap();
+        assert!(!interrupted);
+        assert_eq!(calls[0].arguments, "{\"value\":1}");
+        assert!(skipped.contains("call"));
+        assert!(f
+            .daemon
+            .pending_steps_snapshot(&f.session)
+            .prompts
+            .is_empty());
+        assert!(f
+            .daemon
+            .handle(Request::GetSession {
+                id: f.session.clone(),
+            })
+            .await
+            .unwrap()["messages"]
+            .to_string()
+            .contains("pending step was skipped"));
+    }
+
+    #[tokio::test]
+    async fn step_off_releases_waiters_and_step_decisions_are_control_requests() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut events = f.subscribe();
+        let task = f.start(CancellationToken::new());
+        let id = pending(&mut events).await;
+
+        f.daemon
+            .handle(Request::SetStepMode {
+                session_id: f.session.clone(),
+                on: false,
+            })
+            .await
+            .unwrap();
+        let (calls, skipped, _, interrupted) = task.await.unwrap().unwrap();
+        assert!(!interrupted);
+        assert_eq!(calls[0].arguments, "{\"value\":1}");
+        assert!(skipped.is_empty());
+        assert!(!f.daemon.step_sessions.locked().contains(&f.session));
+        assert!(f
+            .daemon
+            .pending_steps_snapshot(&f.session)
+            .prompts
+            .is_empty());
+        assert!(matches!(
+            resolved(&mut events).await,
+            Some(ServerMessage::Event(Event::StepResolved { step_id, .. })) if step_id == id
+        ));
+        assert!(crate::daemon::is_control(&Request::StepDecision {
+            step_id: "step".into(),
+            action: "continue".into(),
+            arguments: None,
+        }));
+    }
+    #[tokio::test]
+    async fn accepted_step_decisions_win_when_cancellation_is_also_ready() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut events = f.subscribe();
+        for _ in 0..16 {
+            let cancel = CancellationToken::new();
+            let task = f.start(cancel.clone());
+            let id = pending(&mut events).await;
+            f.daemon
+                .handle(Request::StepDecision {
+                    step_id: id,
+                    action: "continue".into(),
+                    arguments: None,
+                })
+                .await
+                .unwrap();
+            cancel.cancel();
+            let (_, _, decisions, interrupted) = task.await.unwrap().unwrap();
+            assert_eq!(decisions.get("call").map(String::as_str), Some("continue"));
+            assert!(!interrupted);
+            assert!(matches!(
+                resolved(&mut events).await,
+                Some(ServerMessage::Event(Event::StepResolved { outcome, .. }))
+                    if outcome == "continue"
             ));
         }
     }

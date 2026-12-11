@@ -1952,24 +1952,65 @@ pasting paths.
 
 ### 5.9 Step mode
 
-- `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
-  the Session's Runs stop before each Tool call. The daemon broadcasts
-  `StepPending {step_id, tool_name, arguments, index, count}` and waits
-  for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
-  `edit` runs it with new arguments (a JSON object, also stored on the
-  call) after they pass the Tool's input schema. An invalid edit is returned
-  to the deciding client and leaves the step waiting, without persisting or
-  dispatching the edit. `skip` answers the model that the user chose not to
-  run it, and `all` runs it and the rest of the Run without stopping (step
-  mode off).
-  `StepResolved` tells every client the step was decided. Esc interrupts
-  the Run as usual; with no client connected the Run does not wait.
-- The TUI shows the call and its arguments at the end of the chat: Enter
-  runs it, `e` puts the arguments in the input to edit (Enter runs, Esc
-  cancels), `s` skips, `a` runs the rest; the keys work while the input is
-  empty. The web shows a banner with Run, Edit, Skip and Run the rest.
-  If a restored prompt only has a bounded arguments preview, the web disables
-  Edit with an explanation while keeping Run and Skip available.
+- `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) enables
+  stopping a Session's Runs before each Tool call returned by the main model
+  loop. Calls made within a Tool's execution are not separately paused. A subscription counts as a
+  decision-capable client only when it advertises `can_decide_steps` and
+  includes that Session (or subscribes to all Sessions); omission defaults to
+  false so older clients do not hold Runs. A Run with no such
+  subscriber does not wait: it runs through the remaining Tool calls and
+  records a note in the Session. An unrelated, headless, or otherwise
+  non-decision-capable subscriber is not enough to make a Run wait.
+- With an eligible client attached, the daemon broadcasts
+  `StepPending {step_id, tool_name, arguments, index, count}` and waits for
+  `StepDecision {step_id, action, arguments?}`: `continue` runs it, `edit`
+  runs it with new arguments (a JSON object, also stored on the call) after
+  they pass the Tool's input schema. An invalid edit is returned to the
+  deciding client and leaves the step waiting, without persisting or
+  dispatching the edit. `skip` tells the model the call was not run; an
+  unattended skip is noted without attributing the decision to the user.
+  `all` runs it and the rest of the Run without stopping (step mode off).
+  `StepDecision` is a control request and is not queued behind
+  slow requests on the same connection.
+- `GetSession.pending_steps` is a bounded, read-only inventory of prompts
+  (`step_id`, Tool, bounded argument preview, and call index/count), not
+  decision authority. Clients restore it on attach, reconnect, and Session
+  switch; the daemon remains authoritative if a prompt was resolved after the
+  snapshot. A preview is not complete arguments and must not be used as an
+  editable replacement.
+  `StepResolved` tells every client the step outcome: its action, or
+  `interrupted` if no decision was received. If a later call is interrupted
+  after earlier calls were decided, the assistant tool-call turn is persisted
+  with results: approved calls say `not run (interrupted)`, skipped calls keep
+  their skip result, and calls not yet decided say they were interrupted
+  before a decision. The Run does not dispatch those calls. Esc interrupts the
+  Run, including while editing arguments; with no client connected the Run
+  does not wait. Persisted tool-result `meta.result_status` is optional and
+  records non-execution outcomes: `skipped` (the user declined to run the
+  call), `not_run_interrupted` (a decided call was interrupted before dispatch),
+  `interrupted_before_decision` (the call was not decided before interruption),
+  or `not_run_truncated` (the tool call was not run because its arguments were
+  truncated). This is distinct from `meta.is_error`, which remains the
+  provider-facing result flag; a non-execution result may have
+  `is_error: true` so the model knows it has no successful tool result. Clients
+  use a recognized `result_status` for the displayed outcome; `is_error` alone
+  does not establish that tool execution began.
+- If the last decision-capable client detaches while a prompt is waiting, the
+  current call is skipped and noted; later calls run through while no eligible
+  client is attached. A direct `SetStepMode {on:false}` releases already
+  waiting calls to run, so the Run does not remain blocked; the guarded
+  `DisableStepModeIfIdle` request still rejects active or waiting Sessions.
+  Esc interrupts the Run as usual, and plain `/stop` remains available while
+  a decision prompt is active.
+- The TUI shows the call and its arguments at the end of the chat: Enter runs
+  it, `e` puts complete arguments in the input to edit (Enter runs, Esc
+  interrupts the Run), `s` skips, `a` runs the rest; the keys work while the input is
+  empty. Restored bounded previews are shown as previews and are not
+  pre-populated into the editor. Plain mode prints a prompt and accepts Enter
+  or `c` to continue, `e <JSON>` to edit, `skip` to skip, and `a` to run the
+  rest. The web shows a banner with Run, Edit, Skip and Run the rest; if a
+  restored prompt only has a bounded arguments preview, it disables Edit with
+  an explanation while keeping Run and Skip available.
 
 ### 5.10 Comparing models
 
@@ -3780,11 +3821,14 @@ such as `read_file`, `read_text_file` and `file_read`.
   The answer's `MessageComplete` carries the whole text; plain/TUI/web clients
   warn about skipped text or progress. When a non-droppable event cannot be
   queued the client disconnects and all its connection's tasks end.
-- Each connection may `Subscribe {sessions, deltas}`: only the listed
-  Sessions' transcript and live events (and token deltas only if
-  `deltas`) reach it. Tool/module/proposal events, approvals, the Session
-  list and Run start/end stay global. A new connection receives everything;
-  the TUI, web and headless clients subscribe to the Session they show.
+- Each connection may `Subscribe {sessions, deltas, can_decide_steps}`: only
+  the listed Sessions' transcript and live events (and token deltas only if
+  `deltas`) reach it. `can_decide_steps` defaults to false and is true only
+  for clients that present pending step prompts and send `StepDecision`;
+  the daemon counts it only for the Session filter on that connection.
+  Tool/module/proposal events, approvals, the Session list and Run start/end
+  stay global. A new connection receives everything; the TUI, web and
+  headless clients subscribe to the Session they show.
 - Optional capability `future_transcript_attempts_v1` adds per-connection
   `SubscribeTranscriptAttempts`, `GetTranscriptBarrier`, and correlated
   answer-only `TranscriptAttempt` start/delta/close frames. It admits complete

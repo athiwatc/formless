@@ -316,8 +316,8 @@ const TH: &[(&str, &str)] = &[
         "ย้อนการแก้ไขไฟล์ของงานล่าสุด (ไฟล์เดียวหรือทั้งหมด)",
     ),
     (
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
-        "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง (Enter ทำ, e แก้, s ข้าม)",
+        "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
+        "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น (Enter ทำ, e แก้, s ข้าม)",
     ),
     (
         "the same prompt on two models; each can run tools in the shared working directory",

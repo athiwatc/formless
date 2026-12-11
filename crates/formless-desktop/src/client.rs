@@ -1566,9 +1566,6 @@ impl Engine {
     }
 
     fn subscribe(&mut self) {
-        if self.stream_subscribe() {
-            return;
-        }
         let sessions = self
             .active
             .iter()
@@ -1588,9 +1585,11 @@ impl Engine {
                 sessions: Some(sessions),
                 deltas: self.live_available && !self.reader.requested,
                 client: Some("Desktop".into()),
+                can_decide_steps: true,
             },
             Pending::Subscribe,
         );
+        self.stream_subscribe();
     }
 
     fn select(&mut self, session_id: Option<String>, generation: u64) {
@@ -2784,6 +2783,20 @@ impl Engine {
                     // neither a preview nor an event authorizes a decision.
                     self.updates.push(Update::Notice(format!("Step review requested for Session {}. Review the complete arguments using Review Step; oversized or unsupported prompts require Formless TUI.",questions::preview(session_id,200))));
                 }
+                if let Event::StepResolved {
+                    session_id,
+                    outcome,
+                    ..
+                } = &event
+                {
+                    if outcome == "interrupted"
+                        && Some(session_id.as_str()) == self.active.as_deref()
+                    {
+                        self.updates.push(Update::Notice(
+                            "Run interrupted before the pending call was decided.".into(),
+                        ));
+                    }
+                }
                 if matches!(
                     event,
                     Event::UserQuestion { .. }
@@ -3079,25 +3092,27 @@ impl Engine {
             Pending::MainBackendSubscription => {}
             Pending::Subscribe => {
                 result?;
-                self.ready = true;
-                self.recover_run_actions();
-                self.dirty_list = true;
-                self.dirty_session = true;
-                self.updates.push(Update::Connection {
-                    ready: true,
-                    notice: if self.live_available && !self.reader.requested {
-                        "Connected · provisional live text · canonical history on refresh"
-                    } else {
-                        "Connected · canonical messages · live token streaming unavailable"
+                if !self.stream_subscription_pending() {
+                    self.ready = true;
+                    self.recover_run_actions();
+                    self.dirty_list = true;
+                    self.dirty_session = true;
+                    self.updates.push(Update::Connection {
+                        ready: true,
+                        notice: if self.live_available && !self.reader.requested {
+                            "Connected · provisional live text · canonical history on refresh"
+                        } else {
+                            "Connected · canonical messages · live token streaming unavailable"
+                        }
+                        .into(),
+                    });
+                    self.emit_questions();
+                    if self.topics_available {
+                        self.topic_command(None, crate::topics::Action::Main);
                     }
-                    .into(),
-                });
-                self.emit_questions();
-                if self.topics_available {
-                    self.topic_command(None, crate::topics::Action::Main);
-                }
-                if let Some(page) = self.page {
-                    self.load_page(page);
+                    if let Some(page) = self.page {
+                        self.load_page(page);
+                    }
                 }
             }
             Pending::Sessions => match result
@@ -3358,10 +3373,10 @@ impl Engine {
                 let action = dispatch.action();
                 let valid=result.as_ref().is_ok_and(|value| {
                     value["session"]["id"].as_str()==Some(action.prompt.session_id.as_str()) &&
-                    matches!(crate::steps::Inventory::decode(&action.prompt.session_id,value.get("pending_steps")),crate::steps::Inventory::Snapshot(snapshot) if !snapshot.more && snapshot.prompts.len()==1 && snapshot.prompts.first()==Some(&action.prompt))
+                    matches!(crate::steps::Inventory::decode(&action.prompt.session_id,value.get("pending_steps")),crate::steps::Inventory::Snapshot(snapshot) if snapshot.prompts.first()==Some(&action.prompt))
                 });
                 if !self.step_current(&dispatch) || !dispatch.reserved() || !valid {
-                    dispatch.reject("The exact complete Step prompt could not be revalidated. No decision was sent; inspect Formless TUI or review again.");
+                    dispatch.reject("The exact Step prompt could not be revalidated. No decision was sent; inspect Formless TUI or review again.");
                 } else {
                     self.request(dispatch.action().request(), Pending::StepCommit(dispatch));
                 }
@@ -4469,6 +4484,7 @@ mod tests {
             .receive(ServerMessage::Event(Event::StepResolved {
                 session_id: "a".into(),
                 step_id: "step".into(),
+                outcome: "continue".into(),
             }))
             .unwrap();
         respond(

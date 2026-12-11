@@ -93,6 +93,7 @@ impl Connection {
             sessions: Some(sessions),
             deltas,
             client: Some("CLI".into()),
+            can_decide_steps: false,
         })?;
         Ok(())
     }
