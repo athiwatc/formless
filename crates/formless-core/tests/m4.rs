@@ -3647,6 +3647,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         max_steps: Some(7),
     })
     .await;
+    let mut saved_reports = Vec::new();
     for prompt in [Some("which is best?".to_owned()), None] {
         let expected = if let Some(text) = &prompt {
             text.clone()
@@ -3690,6 +3691,30 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                 {
                     // The first fork can be used again before its sibling finishes.
                     // Its later answer and Run metrics belong to the follow-up only.
+                    let prompt = store
+                        .list_messages(&session_id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|m| m.role == "user" && m.content == expected)
+                        .unwrap();
+                    let meta: Value =
+                        serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+                    let interrupted_paths = temp_paths("m4cmp-crash");
+                    store.backup_into(&interrupted_paths.db_file()).unwrap();
+                    let restarted =
+                        Arc::new(formless_core::daemon::Daemon::new(interrupted_paths).unwrap());
+                    let interrupted = restarted
+                        .handle(Request::GetComparison {
+                            comparison_id: meta["comparison"]["comparison_id"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(interrupted["forks"][1]["model"], "beta");
+                    assert_eq!(interrupted["forks"][1]["run_status"], "interrupted");
+                    assert!(interrupted["forks"][1]["result"].is_null());
                     let later = store.create_run(&session_id).unwrap();
                     store
                         .append_message(&session_id, "assistant", "unrelated later answer")
@@ -3719,6 +3744,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             assert_ne!(result.session_id, id, "each in its own fork");
             let messages = store.list_messages(&result.session_id).unwrap();
             let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
+            let prompt = users.last().unwrap();
+            let metadata: Value = serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+            let receipt = c
+                .rpc_result(Request::GetComparisonFork {
+                    run_id: metadata["comparison"]["run_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(receipt["origin"], id);
+            assert_eq!(receipt["forks"].as_array().unwrap().len(), 2);
+            assert_eq!(receipt["result"], serde_json::to_value(result).unwrap());
+            saved_reports.push(receipt);
             assert_eq!(users.last().unwrap().content, expected);
             assert!(!messages.iter().any(|m| m.content == "after latest user"));
         }
@@ -3902,6 +3942,59 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             )
         }));
     }
+    // Reopen the durable snapshot in a new daemon after deleting the origin.
+    // The new process has neither the comparison map nor its broadcast history.
+    assert!(store.delete_session(&id).unwrap());
+    let restored = temp_paths("m4cmp-restart");
+    store.backup_into(&restored.db_file()).unwrap();
+    let reopened = Arc::new(formless_core::daemon::Daemon::new(restored).unwrap());
+    for reports in saved_reports.chunks_exact(2) {
+        let comparison_id = reports[0]["comparison_id"].as_str().unwrap().to_owned();
+        let group = reopened
+            .handle(Request::GetComparison {
+                comparison_id: comparison_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(group["origin"], id);
+        for (member, report) in group["forks"].as_array().unwrap().iter().zip(reports) {
+            assert_eq!(member["run_id"], report["run_id"]);
+            assert_eq!(member["result"], report["result"]);
+        }
+    }
+    for receipt in &saved_reports {
+        let run_id = receipt["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reopened
+                .handle(Request::GetComparisonFork { run_id })
+                .await
+                .unwrap(),
+            *receipt
+        );
+    }
+    let first = &saved_reports[0];
+    let first_run = first["forks"][0]["run_id"].as_str().unwrap();
+    let second_run = first["forks"][1]["run_id"].as_str().unwrap();
+    // Reordered or cross-group keys cannot join unrelated comparison members.
+    let other_run = saved_reports[2]["run_id"].as_str().unwrap();
+    for key in [
+        format!("cmp1:{second_run}.{first_run}"),
+        format!("cmp1:{first_run}.{other_run}"),
+    ] {
+        assert!(reopened
+            .handle(Request::GetComparison { comparison_id: key })
+            .await
+            .is_err());
+    }
+    let deleted = first["forks"][0]["session_id"].as_str().unwrap();
+    assert!(store.delete_session(deleted).unwrap());
+    let group = c
+        .rpc(Request::GetComparison {
+            comparison_id: first["comparison_id"].as_str().unwrap().into(),
+        })
+        .await;
+    assert_eq!(group["forks"][0]["run_status"], "unavailable");
+    assert_eq!(group["forks"][1]["run_status"], "completed");
     server.abort();
 }
 

@@ -6580,6 +6580,14 @@ impl Daemon {
                 models,
                 prompt,
             } => self.compare_models(&session_id, models, prompt).await,
+            Request::GetComparison { comparison_id } => self.with_reader(|st| {
+                st.comparison_group(&comparison_id)?
+                    .context(RequestFailure::not_found("comparison not found"))
+            }),
+            Request::GetComparisonFork { run_id } => self.with_reader(|st| {
+                st.comparison_fork(&run_id)?
+                    .context(RequestFailure::not_found("comparison fork not found"))
+            }),
             Request::SetStepMode { session_id, on } => {
                 let mut set = self.step_sessions.locked();
                 if on {
@@ -9924,7 +9932,6 @@ impl Daemon {
             .into());
         }
         let cfg = self.config()?;
-        let comparison_id = uuid::Uuid::new_v4().to_string();
         let refusal = |f: &RunForecast| {
             anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
         };
@@ -10030,7 +10037,7 @@ impl Daemon {
             )
             .into());
         }
-        let prepared = self.with_store(|st| {
+        let (comparison_id, prepared) = self.with_store(|st| {
             let (session, up_to, text) = context(st)?;
             st.transaction(|st| {
                 let mut prepared = Vec::new();
@@ -10063,7 +10070,20 @@ impl Daemon {
                     st.record_forecast(&run, &forecast)?;
                     prepared.push((fork, message, run, admission, model.clone()));
                 }
-                Ok(prepared)
+                let runs = prepared
+                    .iter()
+                    .map(|(_, _, run, _, _)| run.as_str())
+                    .collect::<Vec<_>>();
+                let comparison_id = format!("cmp1:{}", runs.join("."));
+                let members: Vec<_> = prepared.iter().map(|(fork, _, run, _, model)| {
+                    json!({"session_id":fork.id,"run_id":run,"model":model})
+                }).collect();
+                for (_, message, run, _, _) in &mut prepared {
+                    let receipt = json!({"comparison_id":comparison_id,"origin":session_id,
+                        "run_id":run,"forks":members,"result":null});
+                    st.record_comparison_prompt(message, &receipt)?;
+                }
+                Ok((comparison_id, prepared))
             })
         })?;
         let forks = prepared
@@ -10145,7 +10165,11 @@ impl Daemon {
     fn comparison_answer(
         messages: &[formless_protocol::MessageInfo],
         prompt_seq: i64,
-    ) -> (String, Option<formless_protocol::ServedModelInfo>) {
+    ) -> (
+        String,
+        Option<formless_protocol::ServedModelInfo>,
+        Option<String>,
+    ) {
         let answer = messages.iter().rev().find(|message| {
             message.seq > prompt_seq && message.role == "assistant" && !message.content.is_empty()
         });
@@ -10156,6 +10180,7 @@ impl Daemon {
         (
             answer.map_or_else(String::new, |message| message.content.clone()),
             served_model,
+            answer.map(|message| message.id.clone()),
         )
     }
 
@@ -10183,8 +10208,8 @@ impl Daemon {
         };
         // Capture the answer and metrics at this fork's finish. While slower
         // siblings are running, the user may already be chatting in this fork.
-        let (answer, served_model) = if status == "not_started" {
-            (String::new(), None)
+        let (answer, served_model, answer_id) = if status == "not_started" {
+            (String::new(), None, None)
         } else {
             let messages = self
                 .with_reader(|st| st.list_messages_after(&session_id, prompt_seq))
@@ -10210,6 +10235,11 @@ impl Daemon {
             cost,
             steps: metrics.as_ref().map_or(0, |r| r.steps),
         };
+        if let Err(error) =
+            self.with_store(|st| st.record_comparison_result(run_id, &result, answer_id.as_deref()))
+        {
+            tracing::warn!(%run_id, "could not persist comparison result: {error:#}");
+        }
         let completed = {
             let mut all = self.comparisons.locked();
             let Some(comparison) = all.get_mut(&comparison_id) else {

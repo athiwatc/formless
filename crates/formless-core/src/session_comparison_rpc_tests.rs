@@ -137,11 +137,11 @@ fn comparison_attribution_tracks_the_displayed_answer_after_the_fork_prompt() {
         message(3, "assistant", "displayed answer", "answer-model"),
         message(4, "assistant", "", "later-tool-call-model"),
     ];
-    let (answer, served_model) = Daemon::comparison_answer(&messages, 2);
+    let (answer, served_model, _) = Daemon::comparison_answer(&messages, 2);
     assert_eq!(answer, "displayed answer");
     assert_eq!(served_model.unwrap().name, "answer-model");
 
-    let (answer, served_model) = Daemon::comparison_answer(&messages[..1], 2);
+    let (answer, served_model, _) = Daemon::comparison_answer(&messages[..1], 2);
     assert!(answer.is_empty());
     assert!(served_model.is_none());
 }
