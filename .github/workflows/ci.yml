@@ -28,6 +28,32 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  relay:
+    name: Relay push tests and Worker build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install and audit locked relay tooling
+        run: |
+          npm ci --ignore-scripts --no-audit
+          npm audit
+      - name: Test push notifications
+        run: node --test push.test.mjs
+      - name: Bundle the relay Worker and static assets
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: ./node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/relay-bundle"
+
   windows-smoke:
     name: Windows daemon and console smoke
     runs-on: windows-latest
@@ -125,13 +151,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
-
-      - name: Audit locked relay tooling
-        if: runner.os == 'Linux'
-        working-directory: relay
-        run: |
-          npm ci --ignore-scripts --dry-run
-          npm audit
 
       - name: Verify runner Python
         run: |
