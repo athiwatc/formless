@@ -269,10 +269,12 @@ and `FORMLESS_RELAY_SECRET=<32 random bytes, base64url>`, and open
 
 ```sh
 cd relay
-npx wrangler deploy
+npm ci
+npm audit
+npx --no-install wrangler deploy
 ```
 
-Requires `npx wrangler login` once. The custom domain, Durable Object
+Requires `npx --no-install wrangler login` once from the relay directory. The custom domain, Durable Object
 binding, and migration are all declared in `wrangler.toml`.
 
 ### Notifications (Web Push)
@@ -281,13 +283,13 @@ Optional. Without keys, `/push/key` answers 404 and the web app says the
 relay hasn't set up notifications. To turn it on:
 
 ```sh
-# Generate once so both secrets belong to the same pair.
+# From the relay directory, generate both secrets from one key pair.
 umask 077
-node relay/vapid-keys.mjs --json > vapid-keys.json
-node relay/vapid-keys.mjs --public vapid-keys.json | npx wrangler secret put VAPID_PUBLIC_KEY
-node relay/vapid-keys.mjs --private vapid-keys.json | npx wrangler secret put VAPID_PRIVATE_JWK
+node vapid-keys.mjs --json > vapid-keys.json
+node vapid-keys.mjs --public vapid-keys.json | npx --no-install wrangler secret put VAPID_PUBLIC_KEY
+node vapid-keys.mjs --private vapid-keys.json | npx --no-install wrangler secret put VAPID_PRIVATE_JWK
 rm vapid-keys.json
-npx wrangler secret put VAPID_SUBJECT   # optional, e.g. mailto:you@example.com
+npx --no-install wrangler secret put VAPID_SUBJECT   # optional, e.g. mailto:you@example.com
 ```
 
 The saved JSON contains the private key; keep it private and out of version

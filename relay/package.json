@@ -1,0 +1,7 @@
+{
+  "name": "formless-relay",
+  "private": true,
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}
