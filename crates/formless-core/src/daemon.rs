@@ -5677,44 +5677,44 @@ impl Daemon {
                 }
                 let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
                 let tools = conn.list_tools().await?;
-                let (listed_names, findable_names, registry_tools) = self.with_reader(|st| {
-                    let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
-                        .into_iter()
-                        .filter_map(|definition| {
-                            definition["function"]["name"].as_str().map(str::to_owned)
-                        })
-                        .collect::<std::collections::HashSet<_>>();
-                    let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
-                        .into_iter()
-                        .map(|tool| tool.name)
-                        .collect::<std::collections::HashSet<_>>();
-                    let server_capability = format!("mcp:{name}");
-                    let mut registry_tools = std::collections::HashMap::new();
-                    for (info, version) in st.current_tools()? {
-                        if version.author == "mcp"
-                            && version
-                                .capabilities
-                                .iter()
-                                .any(|capability| capability == &server_capability)
-                        {
-                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                let (listed_names, findable_names, registry_tools, names) =
+                    self.with_reader(|st| {
+                        let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                            .into_iter()
+                            .filter_map(|definition| {
+                                definition["function"]["name"].as_str().map(str::to_owned)
+                            })
+                            .collect::<std::collections::HashSet<_>>();
+                        let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                            .into_iter()
+                            .map(|tool| tool.name)
+                            .collect::<std::collections::HashSet<_>>();
+                        let server_capability = format!("mcp:{name}");
+                        let mut registry_tools = std::collections::HashMap::new();
+                        for (info, version) in st.current_tools()? {
+                            if version.author == "mcp"
+                                && version
+                                    .capabilities
+                                    .iter()
+                                    .any(|capability| capability == &server_capability)
+                            {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
                         }
-                    }
-                    for tool in &tools {
-                        let registry_name = crate::mcp::registry_name(&name, &tool.name);
-                        if let Some((info, version)) = st.get_tool_by_name(&registry_name)? {
-                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                        let names = crate::mcp::registry_names(st, &name, &tools, Some(&cfg.mcp))?;
+                        for registry_name in &names {
+                            if let Some((info, version)) = st.get_tool_by_name(registry_name)? {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
                         }
-                    }
-                    Ok((listed, findable, registry_tools))
-                })?;
-                let live_registry_names: std::collections::HashSet<String> = tools
-                    .iter()
-                    .map(|tool| crate::mcp::registry_name(&name, &tool.name).to_ascii_lowercase())
-                    .collect();
+                        Ok((listed, findable, registry_tools, names))
+                    })?;
+                let live_registry_names: std::collections::HashSet<String> =
+                    names.iter().map(|n| n.to_ascii_lowercase()).collect();
                 let mut list = Vec::with_capacity(tools.len() + registry_tools.len());
-                for tool in &tools {
-                    let registry_name = crate::mcp::registry_name(&name, &tool.name);
+                for (tool, registry_name) in tools.iter().zip(names) {
                     let stored = registry_tools.get(&registry_name.to_ascii_lowercase());
                     let canonical_name = stored
                         .map(|(info, _)| info.name.as_str())
@@ -5816,9 +5816,8 @@ impl Daemon {
                 self.broadcast(Event::McpServersChanged);
                 let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
                 if !enabled {
-                    let registry_name = crate::mcp::registry_name(&name, &tool);
                     let affected_sessions = self.with_reader(|st| {
-                        let Some((info, _)) = st.get_tool_by_name(&registry_name)? else {
+                        let Some(info) = crate::mcp::bound_registry_tool(st, &name, &tool)? else {
                             return Ok(Vec::<Value>::new());
                         };
                         let mut sessions = Vec::new();
@@ -13498,10 +13497,14 @@ impl Daemon {
         // A raw MCP tool that Tools already wrap is listed after them (they
         // carry measurement and optimisation); still listed, so the agent
         // can build on it. Searching for it by name or server keeps its rank.
-        let wrappers = self.with_reader(|st| st.mcp_wrappers())?;
+        let (wrappers, bindings) = self.with_reader(|st| {
+            let wrappers = st.mcp_wrappers()?;
+            let bindings = st.mcp_server_bindings(wrappers.keys())?;
+            Ok((wrappers, bindings))
+        })?;
         let q = query.to_lowercase();
         let wrapped_by = |name: &str| -> Option<&Vec<String>> {
-            let (server, _) = crate::mcp::split_name(name)?;
+            let server = bindings.get(name)?.strip_prefix("mcp:")?;
             let named = q.contains(&name.to_lowercase())
                 || q.contains(&format!("{}{}", crate::mcp::PREFIX, server.to_lowercase()));
             wrappers.get(name).filter(|_| !named)
@@ -17175,11 +17178,14 @@ impl Daemon {
         }
         let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(opt.mcp_chain_days)))
             .to_rfc3339();
-        let (pairs, wrappers, dismissed) = self.with_reader(|st| {
+        let (pairs, wrappers, dismissed, bindings) = self.with_reader(|st| {
+            let pairs = st.mcp_call_pairs(&since)?;
+            let bindings = st.mcp_server_bindings(pairs.iter().flat_map(|((a, b), _)| [a, b]))?;
             Ok((
-                st.mcp_call_pairs(&since)?,
+                pairs,
                 st.mcp_wrappers()?,
                 st.dismissed_mcp_chains()?,
+                bindings,
             ))
         })?;
         Ok(pairs
@@ -17190,20 +17196,18 @@ impl Daemon {
                 let (wa, wb) = (wrappers.get(a), wrappers.get(b));
                 !wa.zip(wb).is_some_and(|(wa, wb)| wa.iter().any(|w| wb.contains(w)))
             })
-            .map(|((a, b), runs)| {
-                let servers: std::collections::BTreeSet<&str> = [&a, &b]
-                    .iter()
-                    .filter_map(|n| crate::mcp::split_name(n).map(|(s, _)| s))
-                    .collect();
-                let caps: Vec<String> = servers.iter().map(|s| format!("mcp:{s}")).collect();
-                json!({
+            .filter_map(|((a, b), runs)| {
+                let mut caps = vec![bindings.get(&a)?.as_str(), bindings.get(&b)?.as_str()];
+                caps.sort_unstable();
+                caps.dedup();
+                Some(json!({
                     "calls": [a, b],
                     "runs": runs,
                     "suggestion": format!(
                         "these MCP calls succeeded back to back in {runs} Runs: create a Tool that makes them together with tools.call and declares {}, or read_metrics {{kind: \"mcp_chains\", dismiss: [the two calls]}} to stop this suggestion",
                         caps.join(", ")
                     ),
-                })
+                }))
             })
             .collect())
     }
@@ -18947,10 +18951,10 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
-        let tools = self.with_reader(|st| st.list_tools(false))?;
+        let tools = self.with_reader(|st| st.registry_tool_summaries(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
-            let prefix = crate::mcp::registry_name(name, "").to_lowercase();
+            let capability = format!("mcp:{name}");
             let http = s.transport == "http";
             out.push(McpServerInfo {
                 name: name.clone(),
@@ -18960,7 +18964,7 @@ impl Daemon {
                 running: self.mcp.is_running(name).await,
                 tool_count: tools
                     .iter()
-                    .filter(|t| t.name.to_lowercase().starts_with(&prefix))
+                    .filter(|t| t.author == "mcp" && t.capabilities.contains(&capability))
                     .count(),
                 last_error: self
                     .mcp
@@ -18987,13 +18991,14 @@ impl Daemon {
         }
         let result: Result<usize> = async {
             let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
-            let mut tools = conn.list_tools().await?;
-            // Tools the user turned off are left out (and so retired).
-            if let Some(s) = cfg.mcp.servers.get(name) {
-                tools.retain(|t| !s.disabled_tools.contains(&t.name));
-            }
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
-            Ok(tools.len())
+            let tools = conn.list_tools().await?;
+            self.with_store(|st| {
+                crate::mcp::sync_configured_registry(st, name, &tools, Some(&cfg.mcp))
+            })?;
+            Ok(tools
+                .iter()
+                .filter(|t| !cfg.mcp.servers[name].disabled_tools.contains(&t.name))
+                .count())
         }
         .await;
         result.map_err(|e| {
