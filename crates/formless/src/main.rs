@@ -3367,7 +3367,7 @@ fn platform_upgrade_command(exe: &str, windows: bool) -> &'static str {
                 .to_ascii_lowercase()
                 .contains("/.cargo/bin/"))
     {
-        "cargo install --git https://github.com/athiwatc/formless --locked formless-bin --force"
+        "cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin --force"
     } else if windows && is_cargo_build_executable(exe) {
         WINDOWS_SOURCE_BUILD_UPGRADE_GUIDANCE
     } else if windows && is_winget_executable(exe) {

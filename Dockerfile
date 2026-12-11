@@ -17,9 +17,9 @@ RUN cargo chef prepare --recipe-path /tmp/formless-recipe.json
 FROM build-base AS build
 # Only dependency inputs invalidate this layer, which BuildKit can export.
 COPY --from=planner /tmp/formless-recipe.json /tmp/formless-recipe.json
-RUN cargo chef cook --release --locked --bin formless --recipe-path /tmp/formless-recipe.json
+RUN cargo chef cook --release --locked --features formless-bin/embedded-llm --bin formless --recipe-path /tmp/formless-recipe.json
 COPY . .
-RUN cargo build --release --locked --bin formless
+RUN cargo build --release --locked --features formless-bin/embedded-llm --bin formless
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
 LABEL org.opencontainers.image.source="https://github.com/athiwatc/formless" \

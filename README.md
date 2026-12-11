@@ -90,7 +90,7 @@ export PATH="$HOME/.local/bin:$PATH"
 formless   # starts the daemon and opens the setup wizard
 ```
 
-Other ways in: build from source with `cargo install --git https://github.com/athiwatc/formless --locked formless-bin`,
+Other ways in: build from source with `cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin`,
 use the `.deb`/`.rpm` from a [release](https://github.com/athiwatc/formless/releases),
 run the daemon in [Docker](docs/docker.md), or follow the [Windows guide](docs/windows-install.md).
 The wizard needs a model endpoint with tool calling: OpenAI-compatible Chat

@@ -11,9 +11,9 @@ an MSRV. CI uses stable; using stable locally matches CI but does not establish
 a lower-bound compatibility promise.
 
 There is no project build-time target. Full builds and tests vary with the
-platform and Cargo cache. The default `formless-core` feature,
-`embedded-llm`, includes optional CPU Candle model dependencies, so the full
-workspace path is heavier than a focused crate test. The separate
+platform and Cargo cache. Developer builds use heuristic Session names by default. To build the release
+naming path with Candle and tokenizers, run
+`cargo build -p formless-bin --features embedded-llm --locked`. The separate
 `crates/formless-desktop` crate is outside the workspace; see
 `.github/workflows/desktop.yml` when changing it.
 
@@ -51,13 +51,11 @@ For a faster inner loop, test only the package and target you changed:
 
 ```bash
 cargo test -p formless-protocol --locked
-cargo test -p formless-core --no-default-features --test setting_docs --locked
+cargo test -p formless-core --test setting_docs --locked
 ```
 
-The first command does not build `formless-core` or Candle. The second turns
-off `formless-core`'s default `embedded-llm` feature, which is useful when the
-focused test does not exercise embedded session naming. Do not use it to
-validate that feature itself.
+To exercise embedded naming specifically, run
+`cargo test -p formless-core --features embedded-llm --lib namer::tests --locked`.
 
 ### Terminal layout snapshots
 
@@ -102,9 +100,9 @@ Review the text and style changes before accepting them. Commit the updated
    explicit cases.
 
 ```bash
-cargo test -p formless-core --no-default-features --test setting_docs --locked
-cargo test -p formless-core --no-default-features --test settings_inventory --locked
-cargo test -p formless-core --no-default-features --test settings --locked
+cargo test -p formless-core --test setting_docs --locked
+cargo test -p formless-core --test settings_inventory --locked
+cargo test -p formless-core --test settings --locked
 ```
 
 ### Add a protocol request
@@ -126,7 +124,7 @@ cargo test -p formless-core --no-default-features --test settings --locked
 
 ```bash
 cargo test -p formless-protocol --locked
-cargo test -p formless-core --no-default-features --lib --locked
+cargo test -p formless-core --lib --locked
 ```
 
 ### Add a built-in tool
@@ -146,8 +144,8 @@ cargo test -p formless-core --no-default-features --lib --locked
    already show direct calls through the daemon). Then run:
 
 ```bash
-cargo test -p formless-core --no-default-features --lib --locked
-cargo test -p formless-core --no-default-features --test v2_builtins --locked
+cargo test -p formless-core --lib --locked
+cargo test -p formless-core --test v2_builtins --locked
 ```
 
 ## Before opening a pull request

@@ -34,10 +34,10 @@ you need a provider API key or a local model endpoint.
 
 ```bash
 git clone https://github.com/athiwatc/formless && cd formless
-cargo build --release          # binary at ./target/release/formless
+cargo build --release -p formless-bin --features embedded-llm  # binary at ./target/release/formless
 ```
 
-`cargo run` (debug) and `cargo test --workspace` work the same way if you are working on the code. You can also `cargo install --git https://github.com/athiwatc/formless --locked formless-bin`.
+`cargo run` (debug) and `cargo test --workspace` work the same way if you are working on the code. You can also `cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin`.
 
 **Linux packages.** The installer supports checksum-verified x86_64 and ARM64 archives. Each release also has a `.deb` (`sudo apt install ./formless_<version>_amd64.deb`) and an `.rpm` (`sudo dnf install ./formless-<version>.x86_64.rpm`); Arch users can install `formless-bin` from the AUR once it is published.
 

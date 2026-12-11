@@ -259,7 +259,7 @@ jobs:
         run: bash scripts/ci-storage-budget.sh clean-debug
 
       - name: Build release workspace
-        run: cargo build --workspace --release --locked 2>&1 | tee "$CI_DIR/logs/release.log"
+        run: cargo build --workspace --release --locked --features formless-bin/embedded-llm 2>&1 | tee "$CI_DIR/logs/release.log"
 
       - name: Compile benchmark targets
         run: cargo bench --workspace --no-run --locked
