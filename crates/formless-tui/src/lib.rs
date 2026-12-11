@@ -4291,7 +4291,7 @@ impl App {
                             {
                                 if let Ok(rows) = serde_json::from_value::<Vec<DenialInfo>>(result)
                                 {
-                                    pager.lines.extend(denial_lines(&rows, family.as_deref()));
+                                    pager.append_lines(denial_lines(&rows, family.as_deref()));
                                 }
                             }
                         }
