@@ -2543,10 +2543,16 @@ pattern (§4.4).
     state.
     - `store` gates the Tool's own namespace, and `store:<ns>` gates a
       shared namespace other Tools can name too.
-    - Limits: 64 KB per value, 5 MB per namespace, keys of 1–256
-      characters, and `list` returns at most 1000 keys.
+    - Limits: 64 KiB per serialized JSON value, 5 MiB of keys and values
+      per namespace, and 50 MiB across a profile's Tool and test
+      namespaces, including the stored namespace names. Keys are 1–256
+      UTF-8 bytes, and `list`
+      returns at most 1000 keys. Delete keys to make room when a quota is
+      reached.
     - Values live in the `tool_kv` table (schema v23). They are never
       exported in bundles, and purging a Tool deletes its own namespace.
+      `formless storage` reports the count and size of shared namespaces
+      that no stored Tool version declares. Their values are retained.
     - Smoke tests and replay use an in-memory store that is thrown away.
   - Rejected Promises still unhandled when `run` completes fail the
     Invocation with the rejection message, including floating nested calls
@@ -4198,19 +4204,41 @@ refresh a cache, nightly cleanup.
     "yearly"/"annually"/"every year at 9am" (January 1).
     Clock suffixes accept `am`/`pm`, `a.m.`/`p.m.` and `am.`/`pm.`,
     case-insensitively; a dotted minute separator such as `9.30am` remains
-    unsupported. Natural schedules are stored as cron. Minute and hour
-    intervals must divide 60 minutes or 24 hours evenly. Use explicit cron
-    to schedule uneven gaps at particular clock times.
-    `PreviewSchedule {schedule}` returns the cron and up to three projected
-    recurring times from the daemon's current local time, as RFC3339 timestamps
-    with their offsets. A cron with no next occurrence returns the same
-    `cron never matches` error as `AddJob`. The web custom-schedule field
-    displays these daemon timestamps unchanged or its error.
-    `formless jobs add` prints the `next_run` returned with the stored Job,
-    rather than making a second time-dependent preview. `formless jobs preview
-    SCHEDULE [--json]` requests the same read-only preview without creating or
-    updating a Job. A successful preview does not guarantee that `jobs add`
-    will accept the prompt or target, or that a Job will fire.
+    unsupported. Natural schedules are stored as cron. Their defaults are
+    explicit: `weekly` means Monday at 00:00, `monthly` means day 1 at 00:00,
+    `yearly`/`annually` means January 1 at 00:00, an omitted time means
+    00:00, `morning` means 09:00, `evening` means 18:00, and `night` means
+    00:00. The cron alias `@weekly` retains its Cronie meaning of Sunday at
+    00:00. `jobs add` echoes the original schedule, any assumptions, the
+    resolved cron and projected times before storing a schedule that uses a
+    default; it asks for confirmation unless `--yes` was supplied. A weekly
+    or monthly job can be changed with `formless jobs edit-schedule ID
+    SCHEDULE`; the original schedule text remains on `JobInfo.schedule_text`
+    and is shown alongside cron in the CLI job list.
+    `UpdateJobSchedule {id, schedule}` accepts the same cron or natural-language
+    syntax for an existing recurring job, updates its `schedule_text`, cron and
+    `next_run`, and returns the updated `JobInfo`. Invalid schedules and missing
+    or one-shot job IDs return an error without changing the job; the CLI
+    previews and confirms before sending this request.
+    Minute and hour intervals must divide 60 minutes or 24 hours evenly;
+    minute intervals restart at minute 0 each hour, 60 minutes means hourly
+    at minute 0, and other hour intervals shorter than 24 hours are anchored
+    at 00:00. Every 24 hours means daily at 00:00 unless a clock time or
+    daypart is explicit. Hourly schedules use minute 0. Intervals such as
+    every 2 days or every 2 weeks that cannot be represented faithfully by
+    local calendar cron return an interval-specific error. Invalid clocks and
+    weekdays return time- or day-specific errors.
+    `PreviewSchedule {schedule}` returns the resolved cron, assumptions and
+    up to three projected recurring times from the daemon's current local
+    time, as RFC3339 timestamps with their offsets. A cron with no next
+    occurrence returns the same `cron never matches` error as `AddJob`.
+    After saving, the CLI displays the stored next run. `formless jobs preview SCHEDULE [--json]` requests the same preview
+    without creating or updating a Job. Adding or editing a Job performs its own validation.
+    Desktop and browser recurring-job forms show this same preview before
+    `AddJob`; the user must confirm before storage, and canceling the preview
+    leaves Jobs unchanged. Agent `schedule_run` approval shows its original
+    schedule, resolved cron and any parser assumptions before an approved
+    recurring Job is stored.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -7028,6 +7056,11 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   binding, schedule, overlap policy
   and delivery target, and Sessions with the same normalized name, model,
   reasoning effort, transcript metadata, checkpoints and portable plan history.
+  Each recurring job exports `cron` as its authoritative executable schedule
+  and may include `schedule_text`, the original schedule phrase. Import uses
+  `cron` for schedule validation, next-run calculation and duplicate identity,
+  preserves `schedule_text` when present, and falls back to `cron` when a
+  legacy bundle omits the optional field.
   An imported Session retains its source identity so re-import remains a skip
   after the local Session evolves; local Run provenance is not portable identity.
   A job's source Session ID is carried only for deduplication; imported jobs

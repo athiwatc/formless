@@ -141,6 +141,143 @@ fn natural_dotted_times_and_yearly_phrases_are_parsed_before_cron_diagnostics() 
 }
 
 #[test]
+fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
+    for (phrase, expected) in [
+        ("every 60 minutes", "0 * * * *"),
+        ("60 minutes", "0 * * * *"),
+        ("every 24 hours", "0 0 * * *"),
+        ("24 hours", "0 0 * * *"),
+        ("every 24 hours at morning", "0 9 * * *"),
+        ("every 24 hours at evening", "0 18 * * *"),
+        ("every 24 hours at 9am", "0 9 * * *"),
+        ("every 1 day", "0 0 * * *"),
+        ("every week on Monday", "0 0 * * 1"),
+        ("Monday to Friday", "0 0 * * 1-5"),
+        ("every Monday morning", "0 9 * * 1"),
+        ("every Monday evening", "0 18 * * 1"),
+        ("every weekday evening", "0 18 * * 1-5"),
+        ("every night", "0 0 * * *"),
+        ("every night at 10pm", "0 22 * * *"),
+        ("every Monday morning at noon", "0 12 * * 1"),
+    ] {
+        assert_eq!(to_cron(phrase).unwrap(), expected, "{phrase}");
+        assert!(Cron::parse(expected).is_ok(), "{phrase}");
+    }
+
+    for (phrase, component) in [
+        ("every 2 days", "interval"),
+        ("2 days", "interval"),
+        ("every 2 weeks", "interval"),
+        ("2 weeks", "interval"),
+        ("daily at 25:00", "time"),
+        ("every Monday morning at 25:00", "time"),
+        ("every Monday morning at evening", "time"),
+        ("every Monday to Blursday", "day"),
+        ("every 60 minutes at noon", "interval"),
+    ] {
+        let error = to_cron(phrase).unwrap_err().to_string();
+        assert!(
+            error.to_lowercase().contains(component),
+            "{phrase}: expected {component} diagnostic, got {error}"
+        );
+    }
+
+    for (phrase, expected_cron, assumption) in [
+        ("weekly", "0 0 * * 1", "weekly defaults to Monday"),
+        ("monthly", "0 0 1 * *", "monthly defaults to day 1"),
+        ("hourly", "0 * * * *", "hourly means minute 0 of every hour"),
+        (
+            "every 15 minutes",
+            "*/15 * * * *",
+            "every 15 minutes restarts at minute 0 of each hour",
+        ),
+        (
+            "every 60 minutes",
+            "0 * * * *",
+            "60 minutes means hourly at minute 0",
+        ),
+        (
+            "every 24 hours",
+            "0 0 * * *",
+            "24 hours means daily at 00:00",
+        ),
+        (
+            "every 24 hours at morning",
+            "0 9 * * *",
+            "24 hours means daily",
+        ),
+        (
+            "every 2 hours",
+            "0 */2 * * *",
+            "every 2 hours is anchored at 00:00",
+        ),
+        ("every morning", "0 9 * * *", "morning means 09:00"),
+        ("every evening", "0 18 * * *", "evening means 18:00"),
+        ("every night", "0 0 * * *", "night means 00:00"),
+    ] {
+        let parsed = parse_schedule(phrase).unwrap();
+        assert_eq!(parsed.cron, expected_cron, "{phrase}");
+        assert!(
+            parsed.assumptions.iter().any(|value| value == assumption),
+            "{phrase}: {:?}",
+            parsed.assumptions
+        );
+    }
+    let parsed = parse_schedule("every 24 hours at morning").unwrap();
+    assert!(parsed
+        .assumptions
+        .iter()
+        .any(|value| value == "morning means 09:00"));
+    let parsed = parse_schedule("every 24 hours at evening").unwrap();
+    assert!(parsed
+        .assumptions
+        .iter()
+        .any(|value| value == "evening means 18:00"));
+}
+
+#[test]
+fn explicit_clock_times_override_daypart_defaults() {
+    for (phrase, expected) in [
+        ("every night at 10pm", "0 22 * * *"),
+        ("every Monday morning at noon", "0 12 * * 1"),
+    ] {
+        let parsed = parse_schedule(phrase).unwrap();
+        assert_eq!(parsed.cron, expected, "{phrase}");
+        assert!(
+            parsed.assumptions.is_empty(),
+            "{phrase}: {:?}",
+            parsed.assumptions
+        );
+    }
+}
+
+#[test]
+fn comma_separated_weekday_abbreviations_are_classified_as_natural() {
+    assert_eq!(to_cron("Mon, Fri").unwrap(), "0 0 * * 1,5");
+    assert_eq!(to_cron("Mon, Fri at 9am").unwrap(), "0 9 * * 1,5");
+}
+
+#[test]
+fn natural_schedule_regressions_preserve_plural_days_and_daypart_recurrences() {
+    for (phrase, expected) in [
+        ("every Mondays", "0 0 * * 1"),
+        ("daily morning", "0 9 * * *"),
+        ("weekly evening", "0 18 * * 1"),
+        ("every 24 hours evening", "0 18 * * *"),
+    ] {
+        assert_eq!(to_cron(phrase).unwrap(), expected, "{phrase}");
+    }
+
+    for phrase in ["every 2 hours evening", "every 2 minutes morning"] {
+        let error = to_cron(phrase).unwrap_err().to_string();
+        assert!(
+            error.to_lowercase().contains("interval"),
+            "{phrase}: expected interval diagnostic, got {error}"
+        );
+    }
+}
+
+#[test]
 fn morning_combines_with_weekdays() {
     for (phrase, expected) in [
         ("every morning", "0 9 * * *"),
@@ -148,6 +285,7 @@ fn morning_combines_with_weekdays() {
         ("every monday at morning", "0 9 * * 1"),
         ("every weekday morning", "0 9 * * 1-5"),
         ("every weekend morning", "0 9 * * 0,6"),
+        ("every monday morning at noon", "0 12 * * 1"),
         ("Every Monday Morning.", "0 9 * * 1"),
         (
             "every friday, monday and wednesday morning",
@@ -161,7 +299,6 @@ fn morning_combines_with_weekdays() {
         assert!(Cron::parse(expected).is_ok());
     }
     for bad in [
-        "every monday morning at noon",
         "every 15 minutes morning",
         "every night morning",
         "every underday morning",

@@ -184,6 +184,7 @@ fn usage_report(
 ) -> Result<(Value, Option<PathBuf>)> {
     let (artifact_count, artifact_bytes) = crate::artifacts::usage(store)?;
     let inside = store.content_bytes()?;
+    let (tool_store_bytes, orphaned_namespaces, orphaned_bytes) = store.tool_store_usage()?;
     let snapshots = store.run_file_usage()?;
     let routing = &inside["routing"];
     let routing_calls = routing["calls"]["rows"].as_u64().unwrap_or(0);
@@ -210,6 +211,7 @@ fn usage_report(
         json!({"kind": "sessions", "bytes": inside["messages"], "detail": "messages, inside the database", "inside_db": true}),
         json!({"kind": "invocation logs", "bytes": inside["invocations"], "detail": "Tool inputs and outputs, inside the database", "inside_db": true}),
         json!({"kind": "tool versions", "bytes": inside["tool_versions"], "detail": "every version's code, inside the database", "inside_db": true}),
+        json!({"kind": "Tool store", "bytes": tool_store_bytes, "orphaned_namespaces": orphaned_namespaces, "orphaned_bytes": orphaned_bytes, "detail": format!("inside the database, {orphaned_namespaces} shared namespaces without a Tool version ({} retained)", human_bytes(orphaned_bytes as u64)), "inside_db": true}),
         json!({"kind": "file snapshots", "bytes": snapshots.retained_bytes.saturating_add(snapshots.after_state_bytes), "rows": snapshots.rows, "retained_files": snapshots.retained_files, "before_bytes": snapshots.before_bytes, "metadata_bytes": snapshots.metadata_bytes, "after_state_bytes": snapshots.after_state_bytes, "detail": format!("{} recorded paths, {} retained snapshots, inside the database", snapshots.rows, snapshots.retained_files), "inside_db": true}),
         json!({"kind": "routing receipts", "bytes": routing_payload_bytes.saturating_add(routing_link_id_bytes), "calls": routing_calls, "tasks": routing_tasks, "links": routing_links, "payload_bytes": routing_payload_bytes, "link_id_bytes": routing_link_id_bytes, "detail": format!("{routing_calls} calls, {routing_tasks} tasks, {routing_links} links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead"), "inside_db": true}),
         json!({"kind": "artifacts", "bytes": artifact_bytes, "detail": format!("{artifact_count} stored outputs")}),
@@ -1772,6 +1774,7 @@ mod tests {
         let backups = root.join("backups");
         let session = store.create_session(Some("usage fixture".into())).unwrap();
         store.append_message(&session.id, "user", "hello").unwrap();
+        store.kv_set("shared:usage", "x", &json!(1)).unwrap();
         let tool_code = "function run(){return 1;}";
         let (tool, version) = store
             .create_tool_version(
@@ -1907,6 +1910,7 @@ mod tests {
                     {"kind": "sessions", "bytes": 5, "detail": "messages, inside the database", "inside_db": true},
                     {"kind": "invocation logs", "bytes": 5, "detail": "Tool inputs and outputs, inside the database", "inside_db": true},
                     {"kind": "tool versions", "bytes": tool_code.len() + 4, "detail": "every version's code, inside the database", "inside_db": true},
+                    {"kind": "Tool store", "bytes": 14, "orphaned_namespaces": 1, "orphaned_bytes": 14, "detail": "inside the database, 1 shared namespaces without a Tool version (14 B retained)", "inside_db": true},
                     {"kind": "file snapshots", "bytes": 6 + 2 + after_state.len(), "rows": 1, "retained_files": 1, "before_bytes": 6, "metadata_bytes": 2, "after_state_bytes": after_state.len(), "detail": "1 recorded paths, 1 retained snapshots, inside the database", "inside_db": true},
                     {"kind": "routing receipts", "bytes": 0, "calls": 0, "tasks": 0, "links": 0, "payload_bytes": 0, "link_id_bytes": 0, "detail": "0 calls, 0 tasks, 0 links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead", "inside_db": true},
                     {"kind": "artifacts", "bytes": 11, "detail": "1 stored outputs"},
