@@ -23,6 +23,7 @@ async fn paged_session_lists_keep_legacy_response_and_apply_filters() {
             let beta = store.create_session(Some("beta fixture".into()))?;
             let archived = store.create_session(Some("beta archived".into()))?;
             store.set_session_archived(&archived.id, true)?;
+            store.set_session_tags(&alpha.id, &["catalog-test".into()])?;
             Ok((alpha.id, beta.id, archived.id))
         })
         .unwrap();
@@ -60,6 +61,20 @@ async fn paged_session_lists_keep_legacy_response_and_apply_filters() {
     assert!(first.sessions[0].id != second.sessions[0].id);
     assert!([&first.sessions[0].id, &second.sessions[0].id].contains(&&ids.0));
     assert!([&first.sessions[0].id, &second.sessions[0].id].contains(&&ids.1));
+
+    for query in [&ids.0[..], "#catalog-test"] {
+        let result = daemon
+            .handle(Request::ListSessionsPage {
+                limit: Some(1),
+                cursor: None,
+                query: Some(query.into()),
+                archived: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["sessions"][0]["id"], ids.0);
+    }
 
     let archived = daemon
         .handle(Request::ListSessionsPage {

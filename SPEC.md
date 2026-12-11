@@ -4872,14 +4872,17 @@ run_tool = "network_policy"     # a registry Tool, or…
   The legacy no-argument request still returns the full array.
   `ListSessionsPage {limit, cursor, query, archived}` is additive: it returns
   up to 200 `SessionInfo` rows, the filtered `total`, and an opaque next cursor.
-  Omitted page limits default to 200; query is a case-insensitive substring
-  over the name and preview, and an omitted archived filter includes both
-  groups. Cursors seek after the last row in the existing archive, pin,
+  Omitted page limits default to 200. A query matches an ID prefix or a
+  case-insensitive substring of a name, preview, or tag. Omitting the
+  archived filter includes both groups. Cursors seek after the last row in the existing archive, pin,
   activity and id order.
   - TUI: `a` archives or restores the selected Session, and the `v`
     quick filter cycles all → running → archived.
-  - Web: a collapsible "Archived (N)" group and Archive/Unarchive in the
-    Session menu.
+  - Web: the sidebar loads 50 Sessions at a time. Load more Sessions reads
+    the next page. The switcher searches beyond the loaded rows, includes
+    ID prefixes, and ranks an exact ID first. A Session link opens by ID
+    even when its row is outside the sidebar page.
+    A collapsible archive group shows the loaded archived Sessions.
   - CLI: `formless sessions list [--archived]`, `formless sessions
     archive|unarchive ID` (an id prefix is enough).
 - **Pinned Sessions.** `SetSessionPinned {id, pinned}` (`sessions.pinned`,

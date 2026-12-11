@@ -2582,7 +2582,10 @@ impl Store {
             filter_params.push(rusqlite::types::Value::Text(query.to_lowercase()));
             let parameter = filter_params.len();
             conditions.push(format!(
-                "(instr(lower(s.name), ?{parameter}) > 0 OR instr(lower(COALESCE(s.preview, '')), ?{parameter}) > 0)"
+                "(instr(s.id, ?{parameter}) = 1 OR instr(lower(s.name), ?{parameter}) > 0
+                  OR instr(lower(COALESCE(s.preview, '')), ?{parameter}) > 0
+                  OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags) THEN s.tags ELSE '[]' END) tag
+                             WHERE instr('#' || lower(tag.value), ?{parameter}) > 0))"
             ));
         }
         let filters = conditions.join(" AND ");
