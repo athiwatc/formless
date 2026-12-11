@@ -2789,10 +2789,13 @@ None ship by default (principle 1).
   calls in a Tool, never a 1:1 pass-through.
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
-  body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff). A 404 for a request carrying a session ID causes one
-  fresh initialize/initialized handshake and one retry; ambiguous transport
-  failures are not replayed. Stopping or dropping a session sends a best-effort
+  body or an SSE body; `Mcp-Session-Id` carried; only initialization, ping, list, read and prompt-get
+  requests retry 429/5xx responses. They honor Retry-After on 429/503 up to
+  30 seconds and otherwise use jittered backoff). A session-ID 404 triggers
+  one fresh handshake. Only those idempotent requests can be repeated after
+  recovery or a 401 token refresh. Tool calls, notifications, and server
+  replies are sent at most once. Configure the final server URL directly;
+  MCP clients refuse HTTP redirects. Stopping or dropping a session sends a best-effort
   DELETE with its session ID; 405 is accepted. The client falls back to the
   legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
   the initialize POST is refused with 404/405.

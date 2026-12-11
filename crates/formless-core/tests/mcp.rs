@@ -593,6 +593,9 @@ fn answer(id: &Value, method: &str, params: &Value) -> Value {
                 {"name": "slow", "description": "No response", "inputSchema": {"type": "object"}}
             ]})
         }
+        "prompts/get" => {
+            json!({"messages": [{"role": "user", "content": {"type":"text", "text":params["arguments"]["text"]}}]})
+        }
         "tools/call" => json!({"content": [{"type": "text", "text": params["arguments"]["text"]}]}),
         _ => json!({}),
     };
@@ -606,10 +609,14 @@ async fn streamable_http_servers_work() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
     let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_executions = executions.clone();
+    let observed_lists = failures.clone();
     let app = Router::new().route(
         "/mcp",
         post(move |headers: HeaderMap, Json(msg): Json<Value>| {
             let failures = failures.clone();
+            let executions = executions.clone();
             async move {
                 assert_eq!(headers["authorization"], "Bearer t0k");
                 let method = msg["method"].as_str().unwrap_or_default().to_string();
@@ -619,10 +626,18 @@ async fn streamable_http_servers_work() {
                 if method != "initialize" {
                     assert_eq!(headers["mcp-session-id"], "sess-1", "session id is carried");
                 }
-                if method == "tools/call"
+                if method == "tools/list"
                     && failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
                 {
-                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "0")],
+                    )
+                        .into_response();
+                }
+                if method == "tools/call" {
+                    executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
                 let reply = answer(&msg["id"], &method, &msg["params"]);
                 if method == "tools/list" {
@@ -660,11 +675,16 @@ async fn streamable_http_servers_work() {
         ["web"],
         "notice inside the SSE body"
     );
-    let r = mcp
+    let error = mcp
         .call(&paths, &cfg, "web", "echo", json!({"text": "over http"}))
         .await
-        .unwrap();
-    assert_eq!(call_result(&r).unwrap(), json!("over http"), "503 retried");
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("500"));
+    assert_eq!(
+        observed_executions.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(observed_lists.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -903,7 +923,7 @@ async fn streamable_http_recovery_does_not_wait_for_an_old_response_body() {
         recovered_before_release,
         "recovery waits for response headers, not body completion"
     );
-    expired_result.unwrap();
+    assert!(format!("{:#}", expired_result.unwrap_err()).contains("request was not repeated"));
     let state = fixture.lock().unwrap();
     assert_eq!(state.initializations, 2);
     assert_eq!(state.initialized, 2);
@@ -1015,6 +1035,12 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     let paths = temp_paths("mcp-http-session-recovery");
     let mcp = Manager::default();
 
+    let error = mcp
+        .call(&paths, &cfg, "web", "echo", json!({"text": "recover"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("request was not repeated"));
+
     let recovered = mcp
         .call(&paths, &cfg, "web", "echo", json!({"text": "recover"}))
         .await
@@ -1026,7 +1052,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("Streamable HTTP session expired"));
-    assert!(!mcp.is_running("web").await);
+    assert!(mcp.is_running("web").await);
 
     let restarted = mcp
         .call(&paths, &cfg, "web", "echo", json!({"text": "after"}))
@@ -1035,16 +1061,15 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     assert_eq!(call_result(&restarted).unwrap(), json!("after"));
     {
         let state = fixture.lock().unwrap();
-        assert_eq!(state.initializations, 4);
-        assert_eq!(state.initialized, 4);
+        assert_eq!(state.initializations, 3);
+        assert_eq!(state.initialized, 3);
         assert_eq!(
             state.calls,
             [
                 ("recover".into(), "sess-1".into()),
                 ("recover".into(), "sess-2".into()),
                 ("fail".into(), "sess-2".into()),
-                ("fail".into(), "sess-3".into()),
-                ("after".into(), "sess-4".into()),
+                ("after".into(), "sess-3".into()),
             ]
         );
     }
@@ -1057,7 +1082,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
                 .unwrap()
                 .deleted
                 .iter()
-                .any(|id| id == "sess-4")
+                .any(|id| id == "sess-3")
             {
                 break;
             }
@@ -1080,7 +1105,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
                 .unwrap()
                 .deleted
                 .iter()
-                .any(|id| id == "sess-5")
+                .any(|id| id == "sess-4")
             {
                 break;
             }
@@ -1256,7 +1281,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
                         .push(format!("initialized:{}", session.as_deref().unwrap()));
                     return StatusCode::ACCEPTED.into_response();
                 }
-                if method == "tools/call" {
+                if method == "prompts/get" {
                     let text = msg["params"]["arguments"]["text"]
                         .as_str()
                         .unwrap()
@@ -1323,7 +1348,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
     let first = tokio::spawn(async move {
         first_connection
             .request(
-                "tools/call",
+                "prompts/get",
                 json!({"name":"echo", "arguments":{"text":"first"}}),
             )
             .await
@@ -1332,7 +1357,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
     let second = tokio::spawn(async move {
         second_connection
             .request(
-                "tools/call",
+                "prompts/get",
                 json!({"name":"echo", "arguments":{"text":"second"}}),
             )
             .await
@@ -1350,7 +1375,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
         let _ = ordinary_started_tx.send(());
         ordinary_connection
             .request(
-                "tools/call",
+                "prompts/get",
                 json!({"name":"echo", "arguments":{"text":"ordinary"}}),
             )
             .await
