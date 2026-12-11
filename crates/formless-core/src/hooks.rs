@@ -73,6 +73,22 @@ pub fn tool_verdict(v: &Value) -> (bool, String) {
 pub const MAX_HOOK_OUTPUT: usize = 64 * 1024;
 const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// Cancelling the Run drops the command future, whose supervised child
+/// terminates the entire process group even if a pipe is still open.
+pub(crate) async fn run_command_until_cancelled(
+    cmd: &str,
+    args: &[String],
+    payload: &Value,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (bool, String) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => (false, "interrupted".into()),
+        result = run_command(cmd, args, payload, timeout) => result,
+    }
+}
+
 /// Run a hook command (no shell) with the payload on stdin. Exit 0
 /// allows; otherwise its output is the reason. The payload is written
 /// while the output is read, so a hook that echoes a large payload
@@ -219,6 +235,56 @@ mod pipe_tests {
         let child_survived = marker.exists();
         std::fs::remove_dir_all(&temp).unwrap();
         assert!(!child_survived, "a descendant outlived the hook");
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_running_hook_terminates_its_process_group() {
+        use std::time::Duration;
+        let temp = std::env::temp_dir().join(format!("formless-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        let ready = temp.join("ready");
+        let release = temp.join("release");
+        let survived = temp.join("survived");
+        let args = vec![
+            "-c".into(),
+            r#"(printf ready > "$1"; while [ ! -f "$2" ]; do sleep 0.05; done; printf survived > "$3") & wait"#.into(),
+            "formless-hook-fixture".into(),
+            ready.to_string_lossy().into_owned(),
+            release.to_string_lossy().into_owned(),
+            survived.to_string_lossy().into_owned(),
+        ];
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let payload = serde_json::json!({});
+        let hook = super::run_command_until_cancelled(
+            "sh",
+            &args,
+            &payload,
+            Duration::from_secs(30),
+            &cancel,
+        );
+        let interrupt = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("hook descendant started");
+            cancel.cancel();
+        };
+        let (verdict, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(hook, interrupt)
+        })
+        .await
+        .expect("hook interruption did not wait for its configured timeout");
+        assert_eq!(verdict, (false, "interrupted".into()));
+        std::fs::write(&release, b"release").unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !survived.exists(),
+            "hook descendant continued after cancellation"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test]
