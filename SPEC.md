@@ -2759,9 +2759,12 @@ None ship by default (principle 1).
   on the next call (the failed call is a failed Invocation, never a hung
   Run). Cancelling an Invocation sends `notifications/cancelled`.
 - **Registry:** at daemon start each enabled server's tools are listed into
-  the registry as `mcp__<server>__<tool>` (provider-safe name; the server's
-  own name is kept on the version), with the `mcp:<server>` Capability. A
-  changed tool list (`notifications/tools/list_changed`) re-syncs it:
+  the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
+  When a name needs sanitizing, truncating, or escaping a reserved separator,
+  a stable hash of the original pair distinguishes its registry entry within
+  the 64-character provider limit. Dispatch uses the original tool name on the
+  version. Simultaneous case variants receive distinct keys. An existing tool
+  keeps its key when another spelling is added or removed. A changed tool list (`notifications/tools/list_changed`) re-syncs it:
   new tools are added, changed ones get a new version, vanished ones are
   retired. The registry changes at once, but a Session's listing only at
   its safe points (§7.1): new tools are reached with `find_tools`, and a
@@ -2783,10 +2786,13 @@ None ship by default (principle 1).
   calls in a Tool, never a 1:1 pass-through.
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
-  body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff). A 404 for a request carrying a session ID causes one
-  fresh initialize/initialized handshake and one retry; ambiguous transport
-  failures are not replayed. Stopping or dropping a session sends a best-effort
+  body or an SSE body; `Mcp-Session-Id` carried; only initialization, ping, list, read and prompt-get
+  requests retry 429/5xx responses. They honor Retry-After on 429/503 up to
+  30 seconds and otherwise use jittered backoff). A session-ID 404 triggers
+  one fresh handshake. Only those idempotent requests can be repeated after
+  recovery or a 401 token refresh. Tool calls, notifications, and server
+  replies are sent at most once. Configure the final server URL directly;
+  MCP clients refuse HTTP redirects. Stopping or dropping a session sends a best-effort
   DELETE with its session ID; 405 is accepted. The client falls back to the
   legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
   the initialize POST is refused with 404/405.
@@ -3059,7 +3065,14 @@ suite cannot measure preferences.
 
 - **Built-ins:** `remember({text, scope?})` saves a note of at most 300
   characters. `scope` is `global` (the default) or
-  `project:<absolute path>`. A duplicate (same scope, same text ignoring
+  `project:<absolute path>`. Project scopes use a native absolute filesystem
+  path and are limited to 4,096 UTF-8 bytes including the prefix. Whitespace,
+  control characters and bidirectional text controls are refused. Local paths
+  are canonicalised when resolvable (including symlinks). Missing paths and
+  Windows UNC shares are normalised lexically; the daemon does not contact a
+  network share to validate a memory label. Normalisation removes redundant
+  separators, dot components and trailing separators except at a root. Legacy
+  scopes that fail validation are excluded from newly rendered prompts. A duplicate (same scope, same text ignoring
   case and spacing) refreshes the existing note without changing its enabled
   state; if it is disabled, the agent and user are told it remains off.
   `forget({id})` deletes one.
@@ -3379,7 +3392,7 @@ safety bounds are stated explicitly.
 ### 8.4 Sandboxed replay (the promotion gate)
 
 - Before contacting the candidate-generation provider, freeze a **server-owned
-  replay manifest** from recent terminal success/failure Invocations. Selection
+  replay manifest** from recent terminal success/failure Invocations of the base version. The trigger window also uses only the current version. Selection
   is independent of outcome: there is no balancing or oversampling of failures.
   `optimiser.replay_pool_limit` defaults to 200 unique inputs (2–512). Scan
   four times that many recent records, then continue if the pool is short of
@@ -3430,8 +3443,12 @@ safety bounds are stated explicitly.
 - A Tool that genuinely requires live network to replay is marked
   **replay-limited**; its Candidate can only be promoted with explicit user
   approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  Capability is replay-limited too. Either arm can require this approval.
+  The same approval applies to process,
+  LLM, agent, environment, clipboard, notifications, harness access and sensitive
+  reads. A recorded success counts as a regression when the baseline passes and
+  the Candidate fails on the same replay input. Shared sandbox denials count
+  as paired failures. All improvement and significance gates still apply.
 
 ### 8.5 Promotion
 
@@ -3448,7 +3465,9 @@ safety bounds are stated explicitly.
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
 - Promotion is atomic: running Invocations finish on their starting version;
-  subsequent Invocations use the promoted version. Every version is retained
+  subsequent Invocations use the promoted version. A version-write failure leaves
+  the current version intact and records a failed attempt and audit entry. Only
+  attempts awaiting approval accept a promotion decision. Every version is retained
   with **one-action rollback** in the Tool browser. Promotions, rollbacks,
   Candidate discards, and `needs attention` flags are audit-logged (§14).
 

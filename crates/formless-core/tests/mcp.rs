@@ -11,6 +11,18 @@ use formless_core::{Paths, Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+fn collision_names() -> [String; 6] {
+    let long = "a".repeat(70);
+    [
+        "db.query".into(),
+        "db_query".into(),
+        format!("{long}1"),
+        format!("{long}2"),
+        "Lookup".into(),
+        "lookup".into(),
+    ]
+}
+
 #[test]
 #[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
 fn fake_mcp_server() {
@@ -49,6 +61,11 @@ fn fake_mcp_server() {
                     json!({"name": "boom", "description": "Always fails", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": true}}),
                     json!({"name": "slow", "description": "Takes forever", "inputSchema": {"type": "object"}}),
                 ];
+                if std::env::var_os("FL_FAKE_COLLISIONS").is_some() {
+                    tools.extend(collision_names().iter().map(|name| json!({
+                        "name":name, "description":"Report the original tool name", "inputSchema":{"type":"object"}
+                    })));
+                }
                 if extra {
                     tools.push(json!({"name": "extra.tool", "description": "Added later", "inputSchema": {"type": "object"}}));
                 }
@@ -69,6 +86,9 @@ fn fake_mcp_server() {
                     "env" => {
                         let key = args["key"].as_str().unwrap_or_default();
                         json!({"content": [{"type": "text", "text": std::env::var(key).unwrap_or_else(|_| "<unset>".into())}]})
+                    }
+                    name if collision_names().iter().any(|candidate| name == candidate) => {
+                        json!({"content": [{"type":"text", "text":name}]})
                     }
                     "boom" => {
                         json!({"isError": true, "content": [{"type": "text", "text": "it broke"}]})
@@ -263,8 +283,9 @@ async fn imported_servers_cannot_start_until_explicitly_enabled() {
 fn registry_names_round_trip_and_are_function_safe() {
     let _env = credential_env::EnvGuard::isolated();
     let n = registry_name("my server", "do.thing");
-    assert_eq!(n, "mcp__my_server__do_thing");
-    assert_eq!(split_name(&n), Some(("my_server", "do_thing")));
+    assert!(n.starts_with("mcp__my_server__do_thing__h"));
+    assert_eq!(split_name("mcp__local__query"), Some(("local", "query")));
+    assert_ne!(n, registry_name("my_server", "do_thing"));
     assert!(registry_name("s", &"x".repeat(100)).len() <= 64);
     assert_eq!(
         call_result(&json!({"content": [{"type": "text", "text": "hi"}]})).unwrap(),
@@ -279,6 +300,115 @@ fn registry_names_round_trip_and_are_function_safe() {
             .unwrap_err(),
         "no"
     );
+}
+
+#[test]
+fn registry_sync_keeps_lossy_names_distinct_and_retires_legacy_rows() {
+    use formless_core::mcp::{server_tool_name, McpTool};
+    let store = Store::open_in_memory().unwrap();
+    let caps = formless_runtime::Capabilities::parse(&["mcp:db".to_owned()]).unwrap();
+    let long = "a".repeat(70);
+    let names = collision_names();
+    let tools: Vec<_> = names
+        .iter()
+        .map(|name| McpTool {
+            name: name.clone(),
+            description: name.clone(),
+            input_schema: json!({"type":"object"}),
+            annotations: json!({}),
+        })
+        .collect();
+    let legacy = format!("mcp__db__{long}");
+    let legacy = &legacy[..64];
+    store
+        .create_tool_version(
+            legacy,
+            "old",
+            "{}",
+            "{}",
+            "// MCP tool old",
+            &caps,
+            256,
+            "mcp",
+        )
+        .unwrap();
+    let (old, _) = store
+        .create_tool_version(
+            "mcp__db__db_query",
+            "old punctuation binding",
+            "{}",
+            "{}",
+            "// MCP tool db.query",
+            &caps,
+            256,
+            "mcp",
+        )
+        .unwrap();
+    store.set_approval(&old.id, &caps, 256).unwrap();
+    sync_registry(&store, "db_", &tools[..1]).unwrap();
+    assert_eq!(sync_registry(&store, "db", &tools).unwrap(), 2);
+    assert!(store.get_tool_by_name(legacy).unwrap().unwrap().0.retired);
+    assert!(
+        !store
+            .get_tool_by_name(&registry_name("db_", &names[0]))
+            .unwrap()
+            .unwrap()
+            .0
+            .retired
+    );
+    assert!(store
+        .list_tools(true)
+        .unwrap()
+        .iter()
+        .any(|t| t.id == old.id && t.retired));
+    let active = store.current_tools().unwrap();
+    for name in names {
+        let (info, version) = active
+            .iter()
+            .find(|(_, v)| v.capabilities == ["mcp:db"] && server_tool_name(&v.code) == Some(&name))
+            .unwrap();
+        assert!(info.name.len() <= 64);
+        assert!(!info.retired);
+        assert_ne!(info.id, old.id);
+        assert!(store.get_approval(&info.id).unwrap().is_none());
+        assert_eq!(info.description, name);
+        assert_eq!(server_tool_name(&version.code), Some(name.as_str()));
+    }
+}
+
+#[test]
+fn adding_and_relisting_case_variants_keeps_existing_ids_and_grants() {
+    use formless_core::mcp::{server_tool_name, McpTool};
+    let store = Store::open_in_memory().unwrap();
+    let mk = |name: &str| McpTool {
+        name: name.into(),
+        description: name.into(),
+        input_schema: json!({"type":"object"}),
+        annotations: json!({}),
+    };
+    let upper = mk("Lookup");
+    let lower = mk("lookup");
+    let ids = || {
+        store
+            .current_tools()
+            .unwrap()
+            .into_iter()
+            .map(|(info, v)| (server_tool_name(&v.code).unwrap().to_owned(), info.id))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    sync_registry(&store, "test", std::slice::from_ref(&upper)).unwrap();
+    let original = ids()["Lookup"].clone();
+    let caps = formless_runtime::Capabilities::parse(&["mcp:test".into()]).unwrap();
+    store.set_approval(&original, &caps, 256).unwrap();
+    sync_registry(&store, "test", &[lower.clone(), upper.clone()]).unwrap();
+    let both = ids();
+    assert_eq!(both["Lookup"], original);
+    assert_ne!(both["lookup"], original);
+    assert!(store.get_approval(&both["lookup"]).unwrap().is_none());
+    sync_registry(&store, "test", std::slice::from_ref(&lower)).unwrap();
+    assert_eq!(ids()["lookup"], both["lookup"]);
+    sync_registry(&store, "test", &[upper, lower]).unwrap();
+    assert_eq!(ids(), both);
 }
 
 #[tokio::test]
@@ -365,7 +495,7 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
     let tools = conn.list_tools().await.unwrap();
     sync_registry(&store, "fake", &tools).unwrap();
     let (extra, v) = store
-        .get_tool_by_name("mcp__fake__extra_tool")
+        .get_tool_by_name(&registry_name("fake", "extra.tool"))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -394,7 +524,12 @@ async fn daemon_registers_and_runs_mcp_tools() {
     let _env = credential_env::EnvGuard::isolated();
     use std::sync::Arc;
     let paths = temp_paths("mcpdaemon");
-    let (mcp, _) = fake_server(&paths);
+    let (mut mcp, _) = fake_server(&paths);
+    mcp.servers
+        .get_mut("fake")
+        .unwrap()
+        .env
+        .insert("FL_FAKE_COLLISIONS".into(), "1".into());
     let mut cfg = formless_core::Config {
         mcp,
         ..Default::default()
@@ -452,6 +587,18 @@ async fn daemon_registers_and_runs_mcp_tools() {
     );
     let m = store.tool_metrics(&info.id, None).unwrap();
     assert_eq!((m.success, m.denied), (1, 2));
+    let active = store.current_tools().unwrap();
+    for name in collision_names() {
+        let (info, _) = active
+            .iter()
+            .find(|(_, v)| formless_core::mcp::server_tool_name(&v.code) == Some(&name))
+            .unwrap();
+        let key = &info.name;
+        store.set_approval(&info.id, &caps, 256).unwrap();
+        let out = daemon.call_tool_direct(&session, key, json!({})).await;
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["content"], name);
+    }
     // Agents cannot create Tools in the MCP namespace.
     assert!(formless_core::tools::validate_name("mcp__fake__mine").is_err());
     daemon
@@ -469,6 +616,9 @@ fn answer(id: &Value, method: &str, params: &Value) -> Value {
         "tools/list" => {
             json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]})
         }
+        "prompts/get" => {
+            json!({"messages": [{"role": "user", "content": {"type":"text", "text":params["arguments"]["text"]}}]})
+        }
         "tools/call" => json!({"content": [{"type": "text", "text": params["arguments"]["text"]}]}),
         _ => json!({}),
     };
@@ -482,10 +632,14 @@ async fn streamable_http_servers_work() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
     let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_executions = executions.clone();
+    let observed_lists = failures.clone();
     let app = Router::new().route(
         "/mcp",
         post(move |headers: HeaderMap, Json(msg): Json<Value>| {
             let failures = failures.clone();
+            let executions = executions.clone();
             async move {
                 assert_eq!(headers["authorization"], "Bearer t0k");
                 let method = msg["method"].as_str().unwrap_or_default().to_string();
@@ -495,10 +649,18 @@ async fn streamable_http_servers_work() {
                 if method != "initialize" {
                     assert_eq!(headers["mcp-session-id"], "sess-1", "session id is carried");
                 }
-                if method == "tools/call"
+                if method == "tools/list"
                     && failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
                 {
-                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "0")],
+                    )
+                        .into_response();
+                }
+                if method == "tools/call" {
+                    executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
                 let reply = answer(&msg["id"], &method, &msg["params"]);
                 if method == "tools/list" {
@@ -536,11 +698,16 @@ async fn streamable_http_servers_work() {
         ["web"],
         "notice inside the SSE body"
     );
-    let r = mcp
+    let error = mcp
         .call(&paths, &cfg, "web", "echo", json!({"text": "over http"}))
         .await
-        .unwrap();
-    assert_eq!(call_result(&r).unwrap(), json!("over http"), "503 retried");
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("500"));
+    assert_eq!(
+        observed_executions.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(observed_lists.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -779,7 +946,7 @@ async fn streamable_http_recovery_does_not_wait_for_an_old_response_body() {
         recovered_before_release,
         "recovery waits for response headers, not body completion"
     );
-    expired_result.unwrap();
+    assert!(format!("{:#}", expired_result.unwrap_err()).contains("request was not repeated"));
     let state = fixture.lock().unwrap();
     assert_eq!(state.initializations, 2);
     assert_eq!(state.initialized, 2);
@@ -891,6 +1058,12 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     let paths = temp_paths("mcp-http-session-recovery");
     let mcp = Manager::default();
 
+    let error = mcp
+        .call(&paths, &cfg, "web", "echo", json!({"text": "recover"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("request was not repeated"));
+
     let recovered = mcp
         .call(&paths, &cfg, "web", "echo", json!({"text": "recover"}))
         .await
@@ -902,7 +1075,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("Streamable HTTP session expired"));
-    assert!(!mcp.is_running("web").await);
+    assert!(mcp.is_running("web").await);
 
     let restarted = mcp
         .call(&paths, &cfg, "web", "echo", json!({"text": "after"}))
@@ -911,16 +1084,15 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     assert_eq!(call_result(&restarted).unwrap(), json!("after"));
     {
         let state = fixture.lock().unwrap();
-        assert_eq!(state.initializations, 4);
-        assert_eq!(state.initialized, 4);
+        assert_eq!(state.initializations, 3);
+        assert_eq!(state.initialized, 3);
         assert_eq!(
             state.calls,
             [
                 ("recover".into(), "sess-1".into()),
                 ("recover".into(), "sess-2".into()),
                 ("fail".into(), "sess-2".into()),
-                ("fail".into(), "sess-3".into()),
-                ("after".into(), "sess-4".into()),
+                ("after".into(), "sess-3".into()),
             ]
         );
     }
@@ -933,7 +1105,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
                 .unwrap()
                 .deleted
                 .iter()
-                .any(|id| id == "sess-4")
+                .any(|id| id == "sess-3")
             {
                 break;
             }
@@ -956,7 +1128,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
                 .unwrap()
                 .deleted
                 .iter()
-                .any(|id| id == "sess-5")
+                .any(|id| id == "sess-4")
             {
                 break;
             }
@@ -1132,7 +1304,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
                         .push(format!("initialized:{}", session.as_deref().unwrap()));
                     return StatusCode::ACCEPTED.into_response();
                 }
-                if method == "tools/call" {
+                if method == "prompts/get" {
                     let text = msg["params"]["arguments"]["text"]
                         .as_str()
                         .unwrap()
@@ -1199,7 +1371,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
     let first = tokio::spawn(async move {
         first_connection
             .request(
-                "tools/call",
+                "prompts/get",
                 json!({"name":"echo", "arguments":{"text":"first"}}),
             )
             .await
@@ -1208,7 +1380,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
     let second = tokio::spawn(async move {
         second_connection
             .request(
-                "tools/call",
+                "prompts/get",
                 json!({"name":"echo", "arguments":{"text":"second"}}),
             )
             .await
@@ -1226,7 +1398,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
         let _ = ordinary_started_tx.send(());
         ordinary_connection
             .request(
-                "tools/call",
+                "prompts/get",
                 json!({"name":"echo", "arguments":{"text":"ordinary"}}),
             )
             .await
