@@ -258,7 +258,9 @@ fn cost_per_success_counts_attributed_tokens_and_time() {
         );
     }
     // A step of 900 tokens that made 3 calls; one Tool also spent 60 itself.
-    store.attribute_step_tokens(&run, since, 900, 3).unwrap();
+    store
+        .attribute_step_tokens(&run, since, 900, 3, 100)
+        .unwrap();
     store.add_invocation_tokens(&ids[0], 60).unwrap();
     let m = store.tool_metrics(&t.id, None).unwrap();
     assert_eq!(m.success, 2);

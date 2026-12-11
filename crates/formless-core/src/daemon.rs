@@ -1883,6 +1883,14 @@ impl Daemon {
             }
         }
         store.mark_orphan_runs_interrupted()?;
+        if !offline {
+            match Config::load(&paths) {
+                Ok(cfg) => store.recover_script_wrapper_retention(cfg.metrics.retention_per_tool)?,
+                Err(error) => tracing::warn!(
+                    "could not read Tool retention during startup; skipping script wrapper cleanup: {error:#}"
+                ),
+            }
+        }
         store.recover_topic_workflows()?;
         // Pending handles do not survive a restart; tell each Session's
         // agent instead of leaving a handle that later reads "unknown".
@@ -8301,6 +8309,23 @@ impl Daemon {
             self.record_run_status(&session_id, &run_id, final_status);
         }
         let final_status = self.topic_orchestrator_ended(&session_id, &run_id, final_status);
+        match Config::load(&self.paths) {
+            Ok(cfg) => {
+                if let Err(error) = self.with_store(|st| {
+                    st.finalize_script_wrapper_retention_for_run(
+                        &run_id,
+                        cfg.metrics.retention_per_tool,
+                    )
+                }) {
+                    tracing::warn!(
+                        "could not finalize script wrapper retention for Run {run_id}: {error:#}"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                "could not read Tool retention during Run cleanup; skipping script wrapper cleanup: {error:#}"
+            ),
+        }
         // Persist the exact terminal snapshot before a new Run or Resume can
         // acquire this Session, and before any recap event advertises it.
         let changes = self
@@ -9748,7 +9773,7 @@ impl Daemon {
                         )
                     } else {
                         this.dispatch_call_correction(
-                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0,
+                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, None, 0,
                         )
                         .await
                     };
@@ -9758,12 +9783,20 @@ impl Daemon {
             }
             let results = futures_util::future::join_all(futs).await;
             // Cost per Success (§8.1): this step's tokens, shared by its calls.
-            if let Some(u) = &result.usage {
-                let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-                let _ = self.with_store(|st| {
-                    st.attribute_step_tokens(run_id, &step_started, tokens, result.tool_calls.len())
-                });
-            }
+            let tokens = result
+                .usage
+                .as_ref()
+                .map(|u| (u.prompt_tokens + u.completion_tokens) as i64)
+                .unwrap_or_default();
+            let _ = self.with_store(|st| {
+                st.attribute_step_tokens(
+                    run_id,
+                    &step_started,
+                    tokens,
+                    result.tool_calls.len(),
+                    cfg.metrics.retention_per_tool,
+                )
+            });
             let mut warned = std::collections::HashSet::new();
             let mut stuck = None;
             let mut correction_batch = CorrectionBatch::default();
@@ -10608,6 +10641,7 @@ impl Daemon {
                 cancel_flag,
                 cancel,
                 denied,
+                None,
                 agent_depth,
             )
             .await;
@@ -10624,6 +10658,7 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
+        parent_inv: Option<&str>,
         agent_depth: usize,
     ) -> (String, bool, Option<CorrectionClass>) {
         CALL_CORRECTION
@@ -10638,6 +10673,7 @@ impl Daemon {
                             cancel_flag,
                             cancel,
                             denied,
+                            parent_inv,
                             agent_depth,
                         ))
                         .await;
@@ -10662,6 +10698,7 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
+        parent_inv: Option<&str>,
         agent_depth: usize,
     ) -> String {
         if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
@@ -10728,6 +10765,7 @@ impl Daemon {
         let builtin_call_id = builtin_progress.id.clone();
         let started = std::time::Instant::now();
         let mut created_kind = "";
+        let mut run_script_invocation_started = false;
         if bootstrap {
             self.broadcast(Event::ToolCallStarted {
                 invocation_id: Some(builtin_call_id.clone()),
@@ -10993,21 +11031,38 @@ impl Daemon {
                 Ok(text) => text,
                 Err(e) => call_failed(format!("error: test_tool failed: {e}")),
             },
-            toolreg::RUN_SCRIPT => match self
-                .run_script_impl(
-                    session_id,
-                    run_id,
-                    &args,
-                    cfg,
-                    cancel,
-                    agent_depth,
-                    builtin_progress.clone(),
-                )
-                .await
-            {
-                Ok(text) => text,
-                Err(e) => call_failed(format!("error: run_script failed: {e}")),
-            },
+            toolreg::RUN_SCRIPT => {
+                let wrapper_input = toolreg::redact(&args).to_string();
+                match self.with_store(|st| {
+                    st.start_run_script_invocation(
+                        &builtin_call_id,
+                        session_id,
+                        run_id,
+                        parent_inv,
+                        &wrapper_input,
+                    )
+                }) {
+                    Ok(_) => {
+                        run_script_invocation_started = true;
+                        match self
+                            .run_script_impl(
+                                session_id,
+                                run_id,
+                                &args,
+                                cfg,
+                                cancel,
+                                agent_depth,
+                                builtin_progress.clone(),
+                            )
+                            .await
+                        {
+                            Ok(text) => text,
+                            Err(e) => call_failed(format!("error: run_script failed: {e}")),
+                        }
+                    }
+                    Err(e) => call_failed(format!("error: run_script invocation failed: {e}")),
+                }
+            }
             toolreg::CREATE_MODULE => {
                 match self
                     .create_module_as(&args, cfg, "agent", cancel_flag)
@@ -11146,6 +11201,45 @@ impl Daemon {
             } else {
                 created_kind
             };
+            if tc.name == toolreg::RUN_SCRIPT && run_script_invocation_started {
+                let status = if ok { "success" } else { "failure" };
+                let error = if ok { "" } else { kind };
+                let _ = self.with_store(|st| {
+                    st.finish_run_script_invocation(
+                        &builtin_call_id,
+                        status,
+                        kind,
+                        error,
+                        elapsed_ms,
+                        cfg.metrics.retention_per_tool,
+                    )
+                });
+                if run_id == "direct" && parent_inv.is_none() {
+                    match self.with_store(|st| {
+                        st.mark_direct_script_wrapper_attributed(&builtin_call_id)
+                    }) {
+                        Ok(()) => match Config::load(&self.paths) {
+                            Ok(current_cfg) => {
+                                if let Err(error) = self.with_store(|st| {
+                                    st.prune_script_wrapper_retention(
+                                        current_cfg.metrics.retention_per_tool,
+                                    )
+                                }) {
+                                    tracing::warn!(
+                                        "could not prune direct run_script wrappers: {error:#}"
+                                    );
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                "could not read Tool retention after direct run_script; skipping wrapper pruning: {error:#}"
+                            ),
+                        },
+                        Err(error) => tracing::warn!(
+                            "could not mark direct run_script wrapper for retention: {error:#}"
+                        ),
+                    }
+                }
+            }
             let _ = self.with_store(|st| {
                 st.record_builtin_call(&tc.name, session_id, run_id, ok, kind, elapsed_ms)
             });
@@ -11546,6 +11640,7 @@ impl Daemon {
             &Arc::new(AtomicBool::new(false)),
             &cancel,
             &denied,
+            None,
             0,
         )
         .await
@@ -13140,6 +13235,7 @@ impl Daemon {
                                 cancel_flag,
                                 cancel,
                                 &denied,
+                                parent_inv,
                                 agent_depth,
                             )
                             .await;
@@ -16199,7 +16295,7 @@ impl Daemon {
         if cancel.is_cancelled() {
             bail!("interrupted");
         }
-        let script_id = uuid::Uuid::new_v4().to_string();
+        let script_id = progress.id.clone();
         let hash = crate::scripts::recurrence_key(source, &uses);
         self.with_store(|st| {
             st.record_script(
@@ -17317,7 +17413,7 @@ impl Daemon {
         duration_ms: i64,
         cfg: &Config,
     ) {
-        let _ = self.with_store(|st| {
+        match self.with_store(|st| {
             st.finish_invocation(
                 inv_id,
                 &info.id,
@@ -17328,7 +17424,22 @@ impl Daemon {
                 duration_ms,
                 cfg.metrics.retention_per_tool,
             )
-        });
+        }) {
+            Ok(false) => {}
+            Ok(true) => match Config::load(&self.paths) {
+                Ok(current_cfg) => {
+                    if let Err(error) = self.with_store(|st| {
+                        st.prune_script_wrapper_retention(current_cfg.metrics.retention_per_tool)
+                    }) {
+                        tracing::warn!("could not prune completed script wrappers: {error:#}");
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    "could not read Tool retention after Invocation completion; skipping wrapper pruning: {error:#}"
+                ),
+            },
+            Err(error) => tracing::warn!("could not finish Tool Invocation {inv_id}: {error:#}"),
+        }
     }
 
     fn record_data_origin(

@@ -81,6 +81,9 @@ impl Store {
         if !(2..=512).contains(&limit) {
             return Err(anyhow!("optimiser.replay_pool_limit must be 2..=512"));
         }
+        if tool_id == super::RUN_SCRIPT_WRAPPER_TOOL_ID {
+            return Ok((Vec::new(), 0, 0));
+        }
         // Keep the ordinary recent window so duplicates there can still add
         // their outcome evidence. If it is short of distinct inputs, keep
         // scanning the same newest-first index within fixed row and byte caps.

@@ -3214,11 +3214,13 @@ Decision: [ADR 0005](docs/adr/0005-run-script-orchestration.md).
 - **Recording.**
   - Each run is a row in the `scripts` table (schema v28): source, `uses`,
     a fingerprint, status, error, duration, and the saved Tool's name.
-  - Nested Invocations record `parent_id` = `script:<id>`. The live tree
-    (§10.6) shows them under the `run_script` call.
-  - Token attribution (§8.1): the step's share for the `run_script` call
-    is split evenly over the Tools it called. The script itself absorbs
-    none.
+  - Each `run_script` call has a wrapper Invocation whose ID is the script
+    ID. Nested Invocations record `parent_id` = `script:<id>`, and the live
+    tree (§10.6) shows them under that wrapper. The wrapper has no Tool
+    version and is excluded from the registry, Self-Optimisation and replay.
+  - Token attribution (§8.1): when a script has direct child Invocations,
+    its step share is split over those children and not added to the wrapper.
+    A childless wrapper retains its share.
   - `run_script` is a built-in: it is excluded from Self-Optimisation and
     never replayed.
 - **Promotion to a Tool.** `save_as: {name, description, input_schema,
@@ -3308,7 +3310,12 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
    provider tokens of all Invocations (failures included), divided by the
    successes. Tokens are attributed as follows:
    - A model step's prompt and completion tokens are split evenly across
-     the tool calls it made, and built-in calls absorb their share.
+     its tool calls. Direct top-level Invocations absorb their share; a
+     `run_script` wrapper with direct children passes its share to those
+     children, while a childless wrapper retains it. A script's share is
+     divided evenly among its direct children, with any integer remainder
+     assigned in stable child order. Nested and Tool-owned tokens remain
+     additive and are not replaced by the step share.
    - The tokens of a Tool's own `llm.complete` calls go to that
      Invocation.
    The `invocations.tokens` column is schema v21. The metric appears in
