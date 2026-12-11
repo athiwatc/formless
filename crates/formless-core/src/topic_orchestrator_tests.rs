@@ -3402,6 +3402,21 @@ async fn topic_orchestrator_fixture_run_error_fails_topic_and_releases_workspace
         true,
     )
     .await;
+    let hook_event = f.root.join("finished-topic.json");
+    let mut cfg = Config::load(&f.paths).unwrap();
+    cfg.hooks.push(crate::config::HookCfg {
+        event: "run_end".into(),
+        trusted: true,
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            r#"cat > "$1""#.into(),
+            "fixture".into(),
+            hook_event.to_str().unwrap().into(),
+        ],
+        ..Default::default()
+    });
+    cfg.save(&f.paths).unwrap();
     f.daemon()
         .handle(Request::StartTopicWorkflow {
             topic_id: topic.id.clone(),
@@ -3418,6 +3433,13 @@ async fn topic_orchestrator_fixture_run_error_fails_topic_and_releases_workspace
         .unwrap()
         .unwrap();
     assert_eq!(last.1, "abandoned");
+    wait_until(|| {
+        std::fs::read(&hook_event)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|event| event["run_id"] == last.0 && event["status"] == last.1)
+    })
+    .await;
     assert!(failed.features[0]
         .detail
         .as_ref()
