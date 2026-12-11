@@ -266,8 +266,11 @@ impl ReviewPath {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: open returned a fresh nonnegative descriptor for the root. File takes ownership.
             let mut parent = unsafe { std::fs::File::from_raw_fd(fd) };
             for name in names {
+                // SAFETY: parent keeps its fd live and name is a terminated component.
+                // The directory open requests no creation and needs no mode argument.
                 let fd = unsafe {
                     libc::openat(
                         parent.as_raw_fd(),
@@ -278,6 +281,7 @@ impl ReviewPath {
                 if fd < 0 {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                // SAFETY: openat returned a fresh nonnegative descriptor. This File is its sole owner.
                 parent = unsafe { std::fs::File::from_raw_fd(fd) };
             }
             Ok(Self {
@@ -593,6 +597,7 @@ impl ReviewPath {
         {
             use std::os::fd::{AsRawFd, FromRawFd};
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // SAFETY: The pinned parent and NUL-terminated leaf live through this read-only openat.
             let fd = unsafe {
                 libc::openat(
                     self.parent.as_raw_fd(),
@@ -607,6 +612,7 @@ impl ReviewPath {
                 }
                 return Err(error.into());
             }
+            // SAFETY: openat returned a fresh nonnegative descriptor. This File is its sole owner.
             let file = unsafe { std::fs::File::from_raw_fd(fd) };
             let metadata = file.metadata()?;
             if !metadata.is_file() || (!capture && metadata.nlink() != 1) {
@@ -734,6 +740,7 @@ impl ReviewPath {
         {
             use std::os::fd::AsRawFd;
             let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: The parent and leaf live through fstatat, and info is aligned writable stat storage.
             if unsafe {
                 libc::fstatat(
                     self.parent.as_raw_fd(),
@@ -745,6 +752,7 @@ impl ReviewPath {
             {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: fstatat succeeded and initialized info.
             let info = unsafe { info.assume_init() };
             if info.st_mode & libc::S_IFMT != libc::S_IFDIR {
                 bail!("Directory changed type since the Run");
@@ -773,6 +781,7 @@ impl ReviewPath {
         {
             use std::os::fd::AsRawFd;
             // AT_REMOVEDIR fails for a nonempty directory; unknown children are never deleted.
+            // SAFETY: The pinned parent fd and terminated leaf are live. AT_REMOVEDIR selects an empty directory.
             if unsafe {
                 libc::unlinkat(
                     self.parent.as_raw_fd(),
@@ -993,6 +1002,7 @@ impl ReviewPath {
             let outcome = if create_only {
                 // Publish an already-flushed regular inode without replacing a
                 // file another process created after our final missing check.
+                // SAFETY: Both names are terminated components relative to the same live parent fd.
                 unsafe {
                     libc::linkat(
                         self.parent.as_raw_fd(),
@@ -1003,6 +1013,7 @@ impl ReviewPath {
                     )
                 }
             } else if desired.bytes.is_some() {
+                // SAFETY: The live parent anchors both terminated names for the duration of renameat.
                 unsafe {
                     libc::renameat(
                         self.parent.as_raw_fd(),
@@ -1012,6 +1023,7 @@ impl ReviewPath {
                     )
                 }
             } else if expected.bytes.is_some() {
+                // SAFETY: The pinned parent and terminated leaf live through the non-directory unlink.
                 unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.leaf.as_ptr(), 0) }
             } else {
                 0
@@ -1167,6 +1179,7 @@ mod tests {
             .is_err());
         let fifo = dir.0.join("owned-fifo");
         let native = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: native is a live terminated fixture path and the mode is a scalar mode_t.
         assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
         assert!(
             ReviewPath::open(&fifo, &policy)
@@ -1592,12 +1605,13 @@ mod metadata_tests {
         let path = dir.0.join("created.txt");
         let policy = PathPolicy::default();
         let access = ReviewPath::open(&path, &policy).unwrap();
-        // SAFETY: geteuid and getegid have no inputs and cannot fail.
         let desired = ReviewImage {
             bytes: Some(b"created".to_vec()),
             mode: Some(0o100644),
             readonly: false,
+            // SAFETY: geteuid takes no arguments and returns the effective UID by value.
             owner: Some(unsafe { libc::geteuid() } as u32),
+            // SAFETY: getegid takes no arguments and returns the effective GID by value.
             group: Some(unsafe { libc::getegid() } as u32),
             security: None,
             security_complete: true,
@@ -1622,12 +1636,13 @@ mod metadata_tests {
         let path = dir.0.join("created.txt");
         let policy = PathPolicy::default();
         let access = ReviewPath::open(&path, &policy).unwrap();
-        // SAFETY: geteuid and getegid have no inputs and cannot fail.
         let desired = ReviewImage {
             bytes: Some(b"created".to_vec()),
             mode: Some(0o100644),
             readonly: false,
+            // SAFETY: geteuid takes no arguments and returns the effective UID by value.
             owner: Some(unsafe { libc::geteuid() } as u32),
+            // SAFETY: getegid takes no arguments and returns the effective GID by value.
             group: Some(unsafe { libc::getegid() } as u32),
             security: None,
             security_complete: true,
