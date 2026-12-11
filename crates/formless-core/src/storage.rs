@@ -661,13 +661,14 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
             .unwrap();
         tools.push((tool, version));
     }
-    let session_id = "model-blame-session";
+    let main_chat = store.main_chat().unwrap();
+    let session_id = main_chat.id.as_str();
     store
-        .conn
-        .execute(
-            "INSERT INTO sessions(id,name,created_at,updated_at) VALUES(?1,?1,?2,?2)",
-            params![session_id, now()],
-        )
+        .set_main_chat_backend(&formless_protocol::MainChatBackend::Provider {
+            name: "mock".into(),
+            model: Some("azure-deployment-b".into()),
+            effort: Some("high".into()),
+        })
         .unwrap();
     let model_a = formless_protocol::ModelIdentityInfo {
         provider: "mock".into(),
@@ -856,10 +857,17 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
         vec![same_model_tool.id.clone()]
     );
 
-    let session = store
+    let (session, backend) = store
         .revert_model_blame_signal(session_id, &signal.signal_id)
         .unwrap()
         .unwrap();
+    let restored = formless_protocol::MainChatBackend::Provider {
+        name: "mock".into(),
+        model: Some("azure-deployment-a".into()),
+        effort: Some("high".into()),
+    };
+    assert_eq!(backend, Some(restored.clone()));
+    assert_eq!(store.main_chat_backend().unwrap(), restored);
     assert_eq!(session.model.as_deref(), Some("azure-deployment-a"));
     assert_eq!(
         store.session_model_provider(session_id).unwrap().as_deref(),
@@ -3936,7 +3944,7 @@ impl Store {
         &self,
         session_id: &str,
         signal_id: &str,
-    ) -> Result<Option<SessionInfo>> {
+    ) -> Result<Option<(SessionInfo, Option<formless_protocol::MainChatBackend>)>> {
         use rusqlite::OptionalExtension;
         self.expire_model_blame_signals()?;
         let tx = self.conn.unchecked_transaction()?;
@@ -4000,8 +4008,23 @@ impl Store {
              VALUES(?1,'model_blame','session_reverted',?2,?3)",
             params![uuid::Uuid::new_v4().to_string(), payload, now()],
         )?;
+        let updated_backend = match self.session_main_chat_backend(Some(session_id))? {
+            formless_protocol::MainChatBackend::Provider { effort, .. } => {
+                let backend = formless_protocol::MainChatBackend::Provider {
+                    name: signal.previous.provider.clone(),
+                    model: Some(previous_selection_model.to_owned()),
+                    effort,
+                };
+                self.set_main_chat_backend(&backend)?;
+                Some(backend)
+            }
+            _ => None,
+        };
+        let session = self
+            .get_session(session_id)?
+            .context("model-blame Session vanished")?;
         tx.commit()?;
-        self.get_session(session_id)
+        Ok(Some((session, updated_backend)))
     }
 
     fn note_rewrite(&self) {

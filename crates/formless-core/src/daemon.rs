@@ -3611,6 +3611,7 @@ impl Daemon {
                 session_id,
                 signal_id,
             } => {
+                let _admission = self.forecast_admission.locked();
                 let signal = self
                     .with_reader(|st| st.model_blame_signal(&session_id))?
                     .filter(|signal| signal.signal_id == signal_id)
@@ -3619,11 +3620,15 @@ impl Daemon {
                     ))?;
                 let cfg = self.config()?;
                 cfg.provider_cfg(Some(&signal.previous.provider))?;
-                let session = self
+                let (session, backend) = self
                     .with_store(|st| st.revert_model_blame_signal(&session_id, &signal_id))?
                     .context(RequestFailure::not_found(
                         "active model-blame signal not found",
                     ))?;
+                self.mark_pending_model_selection_stale(&session_id);
+                if let Some(backend) = backend {
+                    self.broadcast(Event::MainChatBackendChanged { backend });
+                }
                 self.broadcast(Event::SessionUpdated {
                     session: session.clone(),
                 });
