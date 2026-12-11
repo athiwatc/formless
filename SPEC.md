@@ -2759,8 +2759,12 @@ None ship by default (principle 1).
   on the next call (the failed call is a failed Invocation, never a hung
   Run). Cancelling an Invocation sends `notifications/cancelled`.
 - **Registry:** at daemon start each enabled server's tools are listed into
-  the registry as `mcp__<server>__<tool>` (provider-safe name; the server's
-  own name is kept on the version), with the `mcp:<server>` Capability. A
+  the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
+  When a name needs sanitizing, truncating, or escaping a reserved separator,
+  a stable hash of the original pair distinguishes its registry entry within
+  the 64-character provider limit. Dispatch uses the original tool name on the
+  version. A listing with duplicate case-insensitive registry keys fails before
+  the registry is updated. A
   changed tool list (`notifications/tools/list_changed`) re-syncs it:
   new tools are added, changed ones get a new version, vanished ones are
   retired. The registry changes at once, but a Session's listing only at

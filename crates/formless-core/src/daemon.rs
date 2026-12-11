@@ -18915,10 +18915,10 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
-        let tools = self.with_reader(|st| st.list_tools(false))?;
+        let tools = self.with_reader(|st| st.registry_tool_summaries(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
-            let prefix = crate::mcp::registry_name(name, "").to_lowercase();
+            let capability = format!("mcp:{name}");
             let http = s.transport == "http";
             out.push(McpServerInfo {
                 name: name.clone(),
@@ -18928,7 +18928,7 @@ impl Daemon {
                 running: self.mcp.is_running(name).await,
                 tool_count: tools
                     .iter()
-                    .filter(|t| t.name.to_lowercase().starts_with(&prefix))
+                    .filter(|t| t.author == "mcp" && t.capabilities.contains(&capability))
                     .count(),
                 last_error: self
                     .mcp

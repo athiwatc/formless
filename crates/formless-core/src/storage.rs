@@ -8549,6 +8549,17 @@ impl Store {
         Ok(())
     }
 
+    /// Keep the historical identity and its grants separate when an old lossy
+    /// MCP name now belongs to another remote tool.
+    pub(crate) fn archive_mcp_registry_alias(&self, id: &str) -> Result<()> {
+        let archived = format!("mcp__retired.{id}");
+        self.ex(
+            "UPDATE tools SET retired=1, name=?2, name_lower=?2, updated_at=?3 WHERE id=?1",
+            params![id, archived, now()],
+        )?;
+        Ok(())
+    }
+
     /// Whether the user has approved using this MCP server at all.
     pub fn mcp_server_approved(&self, server: &str) -> Result<bool> {
         Ok(self.conn.query_row(

@@ -11,6 +11,16 @@ use formless_core::{Paths, Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+fn collision_names() -> [String; 4] {
+    let long = "a".repeat(70);
+    [
+        "db.query".into(),
+        "db_query".into(),
+        format!("{long}1"),
+        format!("{long}2"),
+    ]
+}
+
 #[test]
 #[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
 fn fake_mcp_server() {
@@ -49,6 +59,11 @@ fn fake_mcp_server() {
                     json!({"name": "boom", "description": "Always fails", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": true}}),
                     json!({"name": "slow", "description": "Takes forever", "inputSchema": {"type": "object"}}),
                 ];
+                if std::env::var_os("FL_FAKE_COLLISIONS").is_some() {
+                    tools.extend(collision_names().iter().map(|name| json!({
+                        "name":name, "description":"Report the original tool name", "inputSchema":{"type":"object"}
+                    })));
+                }
                 if extra {
                     tools.push(json!({"name": "extra.tool", "description": "Added later", "inputSchema": {"type": "object"}}));
                 }
@@ -69,6 +84,9 @@ fn fake_mcp_server() {
                     "env" => {
                         let key = args["key"].as_str().unwrap_or_default();
                         json!({"content": [{"type": "text", "text": std::env::var(key).unwrap_or_else(|_| "<unset>".into())}]})
+                    }
+                    name if collision_names().iter().any(|candidate| name == candidate) => {
+                        json!({"content": [{"type":"text", "text":name}]})
                     }
                     "boom" => {
                         json!({"isError": true, "content": [{"type": "text", "text": "it broke"}]})
@@ -263,8 +281,9 @@ async fn imported_servers_cannot_start_until_explicitly_enabled() {
 fn registry_names_round_trip_and_are_function_safe() {
     let _env = credential_env::EnvGuard::isolated();
     let n = registry_name("my server", "do.thing");
-    assert_eq!(n, "mcp__my_server__do_thing");
-    assert_eq!(split_name(&n), Some(("my_server", "do_thing")));
+    assert!(n.starts_with("mcp__my_server__do_thing__h"));
+    assert_eq!(split_name("mcp__local__query"), Some(("local", "query")));
+    assert_ne!(n, registry_name("my_server", "do_thing"));
     assert!(registry_name("s", &"x".repeat(100)).len() <= 64);
     assert_eq!(
         call_result(&json!({"content": [{"type": "text", "text": "hi"}]})).unwrap(),
@@ -279,6 +298,77 @@ fn registry_names_round_trip_and_are_function_safe() {
             .unwrap_err(),
         "no"
     );
+}
+
+#[test]
+fn registry_sync_keeps_lossy_names_distinct_and_retires_legacy_rows() {
+    use formless_core::mcp::{server_tool_name, McpTool};
+    let store = Store::open_in_memory().unwrap();
+    let caps = formless_runtime::Capabilities::parse(&["mcp:db".to_owned()]).unwrap();
+    let long = "a".repeat(70);
+    let names = collision_names();
+    let tools: Vec<_> = names
+        .iter()
+        .map(|name| McpTool {
+            name: name.clone(),
+            description: name.clone(),
+            input_schema: json!({"type":"object"}),
+            annotations: json!({}),
+        })
+        .collect();
+    let legacy = format!("mcp__db__{long}");
+    let legacy = &legacy[..64];
+    store
+        .create_tool_version(
+            legacy,
+            "old",
+            "{}",
+            "{}",
+            "// MCP tool old",
+            &caps,
+            256,
+            "mcp",
+        )
+        .unwrap();
+    let (old, _) = store
+        .create_tool_version(
+            "mcp__db__db_query",
+            "old punctuation binding",
+            "{}",
+            "{}",
+            "// MCP tool db.query",
+            &caps,
+            256,
+            "mcp",
+        )
+        .unwrap();
+    store.set_approval(&old.id, &caps, 256).unwrap();
+    sync_registry(&store, "db_", &tools[..1]).unwrap();
+    assert_eq!(sync_registry(&store, "db", &tools).unwrap(), 2);
+    assert!(store.get_tool_by_name(legacy).unwrap().unwrap().0.retired);
+    assert!(
+        !store
+            .get_tool_by_name(&registry_name("db_", &names[0]))
+            .unwrap()
+            .unwrap()
+            .0
+            .retired
+    );
+    assert!(store
+        .list_tools(true)
+        .unwrap()
+        .iter()
+        .any(|t| t.id == old.id && t.retired));
+    for name in names {
+        let key = registry_name("db", &name);
+        assert!(key.len() <= 64);
+        let (info, version) = store.get_tool_by_name(&key).unwrap().unwrap();
+        assert!(!info.retired);
+        assert_ne!(info.id, old.id);
+        assert!(store.get_approval(&info.id).unwrap().is_none());
+        assert_eq!(info.description, name);
+        assert_eq!(server_tool_name(&version.code), Some(name.as_str()));
+    }
 }
 
 #[tokio::test]
@@ -365,7 +455,7 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
     let tools = conn.list_tools().await.unwrap();
     sync_registry(&store, "fake", &tools).unwrap();
     let (extra, v) = store
-        .get_tool_by_name("mcp__fake__extra_tool")
+        .get_tool_by_name(&registry_name("fake", "extra.tool"))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -394,7 +484,12 @@ async fn daemon_registers_and_runs_mcp_tools() {
     let _env = credential_env::EnvGuard::isolated();
     use std::sync::Arc;
     let paths = temp_paths("mcpdaemon");
-    let (mcp, _) = fake_server(&paths);
+    let (mut mcp, _) = fake_server(&paths);
+    mcp.servers
+        .get_mut("fake")
+        .unwrap()
+        .env
+        .insert("FL_FAKE_COLLISIONS".into(), "1".into());
     let mut cfg = formless_core::Config {
         mcp,
         ..Default::default()
@@ -452,6 +547,14 @@ async fn daemon_registers_and_runs_mcp_tools() {
     );
     let m = store.tool_metrics(&info.id, None).unwrap();
     assert_eq!((m.success, m.denied), (1, 2));
+    for name in collision_names() {
+        let key = registry_name("fake", &name);
+        let (info, _) = store.get_tool_by_name(&key).unwrap().unwrap();
+        store.set_approval(&info.id, &caps, 256).unwrap();
+        let out = daemon.call_tool_direct(&session, &key, json!({})).await;
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["content"], name);
+    }
     // Agents cannot create Tools in the MCP namespace.
     assert!(formless_core::tools::validate_name("mcp__fake__mine").is_err());
     daemon
