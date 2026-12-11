@@ -657,6 +657,29 @@ impl Config {
                 &format!("hooks[{index}].event"),
                 &mut hook.event,
             )?;
+            if hook.run_tool.is_none() == hook.command.is_empty() {
+                bail!(
+                    "hooks[{index}] ({}): specify exactly one of run_tool or command",
+                    hook.event
+                );
+            }
+            if hook
+                .run_tool
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+            {
+                bail!("hooks[{index}].run_tool must name a Tool");
+            }
+            if hook
+                .command
+                .first()
+                .is_some_and(|program| program.trim().is_empty())
+            {
+                bail!("hooks[{index}].command must start with a program name");
+            }
+            if hook.event == "run_end" && (hook.tool.is_some() || hook.capability.is_some()) {
+                bail!("hooks[{index}] (run_end): tool and capability filters apply only to pre_tool and post_tool");
+            }
         }
         for (name, server) in &mut self.mcp.servers {
             if server.transport.is_empty() {

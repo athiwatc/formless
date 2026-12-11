@@ -4282,6 +4282,9 @@ refresh a cache, nightly cleanup.
 
 Hooks let users enforce policy and automate workflows. Each is a
 `[[hooks]]` entry in `config.toml`, and everything runs daemon-side.
+Each hook requires exactly one action, `run_tool` or `command`. Only
+`pre_tool` and `post_tool` accept `tool` and `capability` filters. Formless
+reports invalid hooks by their config index when loading the profile.
 
 ```toml
 [[hooks]]
