@@ -18763,7 +18763,8 @@ impl Daemon {
         let _ = crate::mcp_auth::logout(&self.paths, name);
         let retired = {
             let _registry_sync = self.mcp_registry_sync.locked();
-            let retired = self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
+            let retired =
+                self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
             self.mcp.clear_config_sync_state(name);
             retired
         };
@@ -19030,7 +19031,8 @@ impl Daemon {
     ) -> std::collections::HashSet<String> {
         let mut retired = std::collections::HashSet::new();
         for name in changed {
-            match self.with_store(|store| crate::mcp::retire_registry_tools_for_server(store, name)) {
+            match self.with_store(|store| crate::mcp::retire_registry_tools_for_server(store, name))
+            {
                 Ok(_) => {
                     retired.insert(name.to_string());
                 }
