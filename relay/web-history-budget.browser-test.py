@@ -2,6 +2,7 @@
 import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import subprocess
 import threading
 
 from playwright.sync_api import sync_playwright
@@ -38,6 +39,14 @@ try:
             created_at:"2026-01-01T00:00:00Z"
           }));
           renderHistory();
+          window.openPrintHistory = () => {
+            S.current = "print";
+            S.messages = Array.from({length:80}, (_, index) => ({
+              id:"print-" + index, seq:index, role:index % 2 ? "assistant" : "user",
+              content:"PrintableRow" + index + "End", created_at:"2026-01-01T00:00:00Z"
+            }));
+            renderHistory();
+          };
           window.openFixtureHistory = () => {
             const tasks = window.fixtureTasks = [];
             const observer = new PerformanceObserver(list => tasks.push(...list.getEntries().map(entry => entry.duration)));
@@ -80,6 +89,28 @@ try:
         page.wait_for_selector(".diagram-img", state="attached")
         assert len(vendor) == 1, vendor
         print("500 messages, 20 diagrams, 4x CPU throttle; longest observed task", max(tasks, default=0), "ms")
+        # Printing must include even unvisited rows, not a page of blank
+        # spacers and just the tail. Screen mode must remain windowed.
+        cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
+        page.evaluate("openPrintHistory()")
+        page.wait_for_selector('[data-message-id="print-79"] .md', state="attached")
+        page.locator("#transcript").hover()
+        page.mouse.wheel(0, -3000)
+        page.wait_for_selector('[data-message-id="print-79"]', state="detached")
+        page.wait_for_timeout(300)
+        top = page.locator("#transcript").evaluate("e => e.scrollTop")
+        rows = page.locator(".msg").evaluate_all("els => els.map(e => e.dataset.messageId)")
+        assert 1 < len(rows) <= 16
+        pdf = page.pdf(format="A4", print_background=True)
+        text = subprocess.run(["pdftotext", "-", "-"], input=pdf, capture_output=True, check=True).stdout.decode()
+        missing = [index for index in range(80) if f"PrintableRow{index}End" not in text]
+        assert not missing, (missing, text[-350:])
+        assert "Show earlier messages" not in text
+        page.wait_for_function("document.querySelectorAll('.msg').length <= 16")
+        after_top = page.locator("#transcript").evaluate("e => e.scrollTop")
+        after_rows = page.locator(".msg").evaluate_all("els => els.map(e => e.dataset.messageId)")
+        assert after_rows == rows, (top, rows, after_top, after_rows)
+        assert abs(after_top - top) <= 1, (top, after_top)
         # An embedded browser without IntersectionObserver still bounds the
         # transcript. The mounted window builds eagerly and remains navigable.
         page.add_init_script("window.IntersectionObserver = undefined")

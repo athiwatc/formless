@@ -6559,8 +6559,10 @@ platform APIs leave the feature inactive and do not retry automatically.
   for Sessions with at least 64 messages. Scroll or use the earlier/later
   controls to move the window. When viewport observation is available,
   message bodies are built near the visible area, across animation frames.
-  Without it, the same window is rendered eagerly. Collapsed historical
-  Tool calls and results build their full payload the first time they open.
+  Without it, the same window is rendered eagerly. Print and PDF output
+  temporarily render all loaded messages, including unvisited rows, then
+  restore the screen window. Collapsed historical Tool calls and results
+  build their full payload the first time they open.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest
