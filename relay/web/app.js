@@ -5775,9 +5775,25 @@
         renderHistory();
       };
       const spacer = (earlier) => {
-        const button = h("button", { type: "button", class: "btn ghost small", onclick: () => {
+        const button = h("button", { type: "button", class: "btn ghost small", onclick: (event) => {
+          // Replacing rows without moving the viewport can strand the reader
+          // inside a spacer. Anchor the nearest newly revealed message instead.
+          const moveFocus = document.activeElement === event.currentTarget;
+          const next = S.messages[view.start + (earlier ? -1 : size)];
+          if (view !== historyRender.window || !next) return;
           S.follow = false;
+          reading.anchor = null;
           changeWindow(view.start + (earlier ? -1 : 1) * size / 2);
+          const row = rendered.get(next.id);
+          if (!row?.isConnected) return;
+          row.showBody();
+          writeReadingTop(box.scrollTop + row.getBoundingClientRect().top -
+            box.getBoundingClientRect().top - box.clientHeight / 3);
+          reading.anchor = captureReadingAnchor();
+          if (moveFocus) {
+            row.tabIndex = -1;
+            row.focus({ preventScroll: true });
+          }
         } }, earlier ? "Show earlier messages" : "Show later messages");
         const el = h("div", { class: earlier ? "history-spacer earlier" : "history-spacer later" }, button);
         if (earlier) el.style.alignContent = "end";
@@ -5790,6 +5806,10 @@
         view.frame = requestAnimationFrame(() => {
           view.frame = 0;
           if (view !== historyRender.window || S.follow || viewportPrinting || view.jump) return;
+          // Tab can scroll a spacer's button into view. Do not skip another
+          // window before Enter or Space has activated that control.
+          if (performance.now() >= reading.intentUntil &&
+              (view.before.contains(document.activeElement) || view.after.contains(document.activeElement))) return;
           if (reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && performance.now() < reading.writeUntil) return;
           const viewport = box.getBoundingClientRect();
           const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();

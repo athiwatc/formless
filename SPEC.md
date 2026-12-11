@@ -6565,8 +6565,9 @@ platform APIs leave the feature inactive and do not retry automatically.
   or mobile drawer before returning to a previous Session or view in this tab.
   **Long transcripts:** the web client mounts a sliding window of 16 messages
   for Sessions with at least 64 messages. Scroll or use the earlier/later
-  controls to move the window. When viewport observation is available,
-  message bodies are built near the visible area, across animation frames.
+  controls to move the window. Keyboard activation focuses the nearest
+  newly visible message, not an empty spacer. When viewport observation is
+  available, message bodies are built near the visible area, across animation frames.
   Without it, the same window is rendered eagerly. Print and PDF output
   temporarily render all loaded messages, including unvisited rows, then
   restore the screen window. Collapsed historical Tool calls and results
