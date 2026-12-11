@@ -317,7 +317,7 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
         }
     }
     // Word by word: provider key prefixes, JWTs, random-looking tokens.
-    let is_delim = |c: char| c.is_whitespace() || "\"'`,;()[]{}<>=&?".contains(c);
+    let is_delim = |c: char| c.is_whitespace() || "\"'\\`,;()[]{}<>=&?".contains(c);
     let mut result = String::with_capacity(out.len());
     let mut word = String::new();
     let flush = |word: &mut String, result: &mut String, found: &mut dyn FnMut(&'static str)| {

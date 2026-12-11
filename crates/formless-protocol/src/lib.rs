@@ -2543,6 +2543,9 @@ pub struct SkillInfo {
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,
+    /// Loads after the first one for the same skill in a Run.
+    #[serde(default)]
+    pub repeated_loads: i64,
     /// Runs that loaded it, and how many of those completed.
     #[serde(default)]
     pub runs: i64,

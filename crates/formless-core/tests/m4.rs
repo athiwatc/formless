@@ -1598,6 +1598,192 @@ async fn subagents_emit_events_and_keep_a_transcript() {
     server.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn parent_skill_load_does_not_suppress_subagent_transcript_load() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Event, Request, SendMode, ServerMessage};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4skilltranscript");
+    {
+        let store = Store::open(&paths.db_file()).unwrap();
+        store
+            .create_tool_version(
+                "delegator",
+                "hands work to a sub-agent",
+                r#"{"type":"object","properties":{}}"#,
+                r#"{"type":"string"}"#,
+                "function run(i){ return agents.run('load the sub-skill'); }",
+                &Capabilities::parse(&["agent".to_string()]).unwrap(),
+                256,
+                "agent",
+            )
+            .unwrap();
+    }
+    let skill = paths.data_dir.join("src/sub-skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: sub-skill\ndescription: Synthetic subagent skill.\n---\n\nSUBAGENT-TRANSCRIPT-INSTRUCTIONS\n",
+    )
+    .unwrap();
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let tool_messages: Vec<_> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+                let subagent = msgs
+                    .first()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or_default()
+                    .contains("Formless sub-agent");
+                if subagent {
+                    return match tool_messages.len() {
+                        0 => sse_tool("child-load-1", "load_skill", json!({"name":"sub-skill"})),
+                        1 if tool_messages[0]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("SUBAGENT-TRANSCRIPT-INSTRUCTIONS") =>
+                        {
+                            sse_tool("child-load-2", "load_skill", json!({"name":"sub-skill"}))
+                        }
+                        1 => sse_text("subagent first load was a repeat stub"),
+                        _ => {
+                            let repeated = tool_messages[1]["content"].as_str().unwrap_or_default();
+                            if repeated.contains("already_loaded")
+                                && !repeated.contains("SUBAGENT-TRANSCRIPT-INSTRUCTIONS")
+                            {
+                                sse_text("subagent received body then stub")
+                            } else {
+                                sse_text("subagent repeat was not a stub")
+                            }
+                        }
+                    };
+                }
+                match tool_messages.len() {
+                    0 => sse_tool("parent-load", "load_skill", json!({"name":"sub-skill"})),
+                    1 if tool_messages[0]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("SUBAGENT-TRANSCRIPT-INSTRUCTIONS") =>
+                    {
+                        sse_tool("delegate", "delegator", json!({}))
+                    }
+                    1 => sse_text("parent skill load was missing its body"),
+                    _ => sse_text("parent finished"),
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let s = c.rpc(Request::CreateSession { name: None }).await;
+    let sid = s["id"].as_str().unwrap().to_string();
+    c.rpc(Request::AddSkill {
+        source: skill.to_string_lossy().into(),
+        subdir: None,
+        git_ref: None,
+    })
+    .await;
+    c.rpc(Request::SetSkillEnabled {
+        name: "sub-skill".into(),
+        enabled: true,
+    })
+    .await;
+    c.send(Request::SendMessage {
+        session_id: sid.clone(),
+        content: "load the skill".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let mut run_id = None;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(20), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        let Ok(ServerMessage::Event(ev)) = serde_json::from_str::<ServerMessage>(&line) else {
+            continue;
+        };
+        match ev {
+            Event::RunStarted {
+                session_id,
+                run_id: id,
+            } => {
+                assert_eq!(session_id, sid);
+                run_id = Some(id);
+            }
+            Event::ApprovalRequested { approval_id, .. } => {
+                c.send(Request::ApprovalDecision {
+                    remember_denial: Default::default(),
+                    paths: Default::default(),
+                    approval_id,
+                    approved: true,
+                    scope: formless_protocol::ApprovalScope::Once,
+                })
+                .await;
+            }
+            Event::RunFinished { .. } => break,
+            _ => {}
+        }
+    }
+    let list = c
+        .rpc(Request::ListSubagents {
+            session_id: sid.clone(),
+        })
+        .await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let got = c.rpc(Request::GetSubagent { id }).await;
+    assert_eq!(got["subagent"]["session_id"], sid);
+    assert_eq!(got["subagent"]["run_id"], run_id.unwrap());
+    assert_eq!(
+        got["subagent"]["result"],
+        "subagent received body then stub"
+    );
+    let tool_results: Vec<_> = got["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(tool_results.len(), 2);
+    let first_frame: Value =
+        serde_json::from_str(tool_results[0]["content"].as_str().unwrap()).unwrap();
+    let first_output: Value =
+        serde_json::from_str(first_frame["content"].as_str().unwrap()).unwrap();
+    assert!(first_output["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("SUBAGENT-TRANSCRIPT-INSTRUCTIONS"));
+    let repeated_frame: Value =
+        serde_json::from_str(tool_results[1]["content"].as_str().unwrap()).unwrap();
+    let repeated_output: Value =
+        serde_json::from_str(repeated_frame["content"].as_str().unwrap()).unwrap();
+    assert_eq!(repeated_output["already_loaded"], true);
+    assert!(repeated_output.get("instructions").is_none());
+    let skill = Store::open(&paths.db_file())
+        .unwrap()
+        .get_skill("sub-skill")
+        .unwrap()
+        .unwrap();
+    assert_eq!((skill.loads, skill.repeated_loads, skill.runs), (3, 1, 1));
+    server.abort();
+}
+
 /// The daemon caches config.toml but picks up edits to it (and says so).
 #[cfg(unix)]
 #[tokio::test]

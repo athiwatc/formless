@@ -372,7 +372,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -432,6 +432,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        assert!(has_col("skill_loads", "transcript_id"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1029,6 +1030,13 @@ pub(crate) struct SkillSummary {
 /// Columns for [`Store::row_skill`]: the row plus usage metrics.
 const SKILL_COLS: &str = "s.*,
   (SELECT COUNT(*) FROM skill_loads l WHERE l.skill_id=s.id) AS loads,
+  (SELECT COUNT(*) FROM skill_loads l
+     WHERE l.skill_id=s.id AND l.run_id IS NOT NULL AND l.run_id<>'')
+    - (SELECT COUNT(*) FROM (
+         SELECT l.session_id,l.run_id,l.transcript_id FROM skill_loads l
+         WHERE l.skill_id=s.id AND l.run_id IS NOT NULL AND l.run_id<>''
+         GROUP BY l.session_id,l.run_id,l.transcript_id
+       )) AS repeated_loads,
   (SELECT COUNT(DISTINCT NULLIF(l.run_id,'')) FROM skill_loads l WHERE l.skill_id=s.id) AS runs,
   (SELECT COUNT(DISTINCT l.run_id) FROM skill_loads l JOIN runs r ON r.id=l.run_id
      WHERE l.skill_id=s.id AND r.status='completed' AND r.followup='') AS runs_completed";
@@ -1321,7 +1329,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1628,8 +1636,20 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v85(conn: &Connection) -> Result<()> {
+    add_column(
+        conn,
+        "skill_loads",
+        "transcript_id TEXT NOT NULL DEFAULT ''",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_skill_load_scope ON skill_loads(skill_id,session_id,run_id,transcript_id);",
+    )?;
+    Ok(())
+}
+
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2002,6 +2022,7 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, migrate_v85),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -8131,6 +8152,7 @@ impl Store {
             script_classification_error: None,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
+            repeated_loads: r.get("repeated_loads")?,
             runs: r.get("runs")?,
             runs_completed: r.get("runs_completed")?,
             created_at: r.get("created_at")?,
@@ -8217,12 +8239,27 @@ impl Store {
     }
 
     /// Record a skill load. An empty Run ID represents a manual load.
-    pub fn record_skill_load(&self, name: &str, session_id: &str, run_id: &str) -> Result<()> {
+    pub fn record_skill_load(
+        &self,
+        name: &str,
+        session_id: &str,
+        run_id: &str,
+        transcript_id: &str,
+    ) -> Result<bool> {
+        let repeated = if run_id.is_empty() {
+            false
+        } else {
+            self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM skill_loads l JOIN skills s ON s.id=l.skill_id WHERE s.name=?1 AND l.session_id=?2 AND l.run_id=?3 AND l.transcript_id=?4)",
+                params![name, session_id, run_id, transcript_id],
+                |row| row.get(0),
+            )?
+        };
         self.ex(
-            "INSERT INTO skill_loads(skill_id, session_id, run_id, created_at) SELECT id, ?2, NULLIF(?3,''), ?4 FROM skills WHERE name=?1",
-            params![name, session_id, run_id, now()],
+            "INSERT INTO skill_loads(skill_id, session_id, run_id, transcript_id, created_at) SELECT id, ?2, NULLIF(?3,''), ?4, ?5 FROM skills WHERE name=?1",
+            params![name, session_id, run_id, transcript_id, now()],
         )?;
-        Ok(())
+        Ok(repeated)
     }
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,
@@ -12176,8 +12213,8 @@ mod skill_summary_projection_tests {
             .unwrap();
         let session = st.create_session(None).unwrap().id;
         let run = st.create_run(&session).unwrap();
-        st.record_skill_load("alpha", &session, &run).unwrap();
-        st.record_skill_load("alpha", &session, &run).unwrap();
+        st.record_skill_load("alpha", &session, &run, "").unwrap();
+        st.record_skill_load("alpha", &session, &run, "").unwrap();
         st.set_run_status(&run, "completed").unwrap();
         let original = st.list_skills().unwrap();
         let summaries = st.skill_summaries().unwrap();
@@ -12202,6 +12239,7 @@ mod skill_summary_projection_tests {
         );
         let skill = st.get_skill("alpha").unwrap().unwrap();
         assert_eq!((skill.loads, skill.runs, skill.runs_completed), (2, 1, 1));
+        assert_eq!(skill.repeated_loads, 1);
         assert_eq!(st.list_skills().unwrap(), original);
         let raw: String = st
             .conn
@@ -12232,6 +12270,40 @@ mod skill_summary_projection_tests {
                 .unwrap()
                 .contains(&crate::provenance::frame("skill_index", &[], &expected))
         );
+    }
+
+    #[test]
+    fn skill_load_repeats_are_scoped_to_the_transcript_within_a_run() {
+        let st = Store::open_in_memory().unwrap();
+        st.add_skill_version(
+            "transcript-skill",
+            "body",
+            1,
+            "/fixture",
+            "local",
+            "user",
+            false,
+        )
+        .unwrap();
+        let session = st.create_session(None).unwrap().id;
+        let run = st.create_run(&session).unwrap();
+        let subagent = "subagent-transcript";
+
+        assert!(!st
+            .record_skill_load("transcript-skill", &session, &run, "")
+            .unwrap());
+        assert!(st
+            .record_skill_load("transcript-skill", &session, &run, "")
+            .unwrap());
+        assert!(!st
+            .record_skill_load("transcript-skill", &session, &run, subagent)
+            .unwrap());
+        assert!(st
+            .record_skill_load("transcript-skill", &session, &run, subagent)
+            .unwrap());
+
+        let skill = st.get_skill("transcript-skill").unwrap().unwrap();
+        assert_eq!((skill.loads, skill.runs, skill.repeated_loads), (4, 1, 2));
     }
 
     #[test]

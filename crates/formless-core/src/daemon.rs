@@ -4148,11 +4148,26 @@ impl Daemon {
                     crate::skills::prepare(&paths, &source, subdir.as_deref(), git_ref.as_deref())
                 })
                 .await??;
+                let body_chars = staged.meta.body.chars().count();
+                let preview_chars = self
+                    .config()
+                    .unwrap_or_default()
+                    .tools
+                    .artifact_preview_chars;
+                let body_warning = (body_chars > preview_chars).then(|| {
+                    format!(
+                        "SKILL.md body has {body_chars} characters, above the {preview_chars}-character context preview; the skill remains installable and load_skill will store the full result as a read_artifact."
+                    )
+                });
                 let info =
                     self.with_store(|st| crate::skills::commit(&self.paths, st, &staged, "user"))?;
                 let _ = self.with_store(|st| st.audit("user", "skill.add", &info.name));
                 self.broadcast(Event::SkillsChanged);
-                Ok(serde_json::to_value(info)?)
+                let mut value = serde_json::to_value(info)?;
+                if let Some(warning) = body_warning {
+                    value["body_warning"] = json!(warning);
+                }
+                Ok(value)
             }
             Request::RemoveSkill { name } => {
                 let dirs = self.with_store(|st| st.remove_skill(&name))?;
@@ -4206,12 +4221,26 @@ impl Daemon {
                 args,
             } => {
                 let loaded = self.skill_load_payload(&name)?;
+                self.with_reader(|st| {
+                    st.get_session(&session_id)?
+                        .context(RequestFailure::not_found("session not found"))?;
+                    let skill = Self::enabled_skill_in(st, &name)?;
+                    if loaded["version"] != skill.version {
+                        return Err(RequestFailure::busy(
+                            "the skill changed while it was loading; try again",
+                        )
+                        .into());
+                    }
+                    Ok(())
+                })?;
+                let cfg = self.config().unwrap_or_default();
+                let instructions = self.model_text(&session_id, &loaded["instructions"], &cfg);
                 let framed = json!({
                     "name": loaded["name"],
                     "version": loaded["version"],
                     "source": loaded["source"],
                     "author": loaded["author"],
-                    "instructions": loaded["instructions"],
+                    "instructions": instructions,
                     "script_flags": loaded["script_flags"],
                 });
                 let mut note = format!(
@@ -4261,7 +4290,7 @@ impl Daemon {
                             &note,
                             Some(json!({"tool_data":true,"data_origins":origins}).to_string()),
                         )?;
-                        st.record_skill_load(&name, &session_id, "")?;
+                        st.record_skill_load(&name, &session_id, "", "")?;
                         Ok(msg)
                     })
                 })?;
@@ -9748,7 +9777,7 @@ impl Daemon {
                         )
                     } else {
                         this.dispatch_call_correction(
-                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0,
+                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0, None,
                         )
                         .await
                     };
@@ -10609,6 +10638,7 @@ impl Daemon {
                 cancel,
                 denied,
                 agent_depth,
+                None,
             )
             .await;
         (text, failed)
@@ -10625,6 +10655,7 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
         agent_depth: usize,
+        transcript_id: Option<&str>,
     ) -> (String, bool, Option<CorrectionClass>) {
         CALL_CORRECTION
             .scope(std::cell::Cell::new(None), async {
@@ -10639,6 +10670,7 @@ impl Daemon {
                             cancel,
                             denied,
                             agent_depth,
+                            transcript_id,
                         ))
                         .await;
                         (
@@ -10663,6 +10695,7 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
         agent_depth: usize,
+        transcript_id: Option<&str>,
     ) -> String {
         if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
             return call_failed("error: interrupted".into());
@@ -10831,10 +10864,12 @@ impl Daemon {
                 self.agent_add_mcp_server(session_id, run_id, &args, cancel)
                     .await
             }
-            toolreg::LOAD_SKILL => match self.load_skill_impl(session_id, run_id, &args) {
-                Ok(text) => text,
-                Err(e) => call_failed(format!("error: load_skill failed: {e}")),
-            },
+            toolreg::LOAD_SKILL => {
+                match self.load_skill_impl(session_id, run_id, transcript_id, &args, cfg) {
+                    Ok(text) => text,
+                    Err(e) => call_failed(format!("error: load_skill failed: {e}")),
+                }
+            }
             toolreg::READ_METRICS => match self.read_metrics_impl(&args) {
                 Ok(v) => v.to_string(),
                 Err(e) => call_failed(format!("error: read_metrics failed: {e}")),
@@ -10869,10 +10904,12 @@ impl Daemon {
                 Ok(text) => text,
                 Err(e) => call_failed(format!("error: forget failed: {e}")),
             },
-            toolreg::READ_SKILL_FILE => match self.read_skill_file_impl(&args) {
-                Ok(text) => self.model_text(session_id, &json!(text), cfg),
-                Err(e) => call_failed(format!("error: read_skill_file failed: {e}")),
-            },
+            toolreg::READ_SKILL_FILE => {
+                match self.read_skill_file_impl(&args, cfg.tools.artifact_preview_chars) {
+                    Ok(text) => self.model_text(session_id, &json!(text), cfg),
+                    Err(e) => call_failed(format!("error: read_skill_file failed: {e}")),
+                }
+            }
             toolreg::LIST_MCP_RESOURCES => {
                 match self
                     .list_mcp_resources(session_id, run_id, &args, cancel)
@@ -11547,6 +11584,7 @@ impl Daemon {
             &cancel,
             &denied,
             0,
+            None,
         )
         .await
     }
@@ -13141,6 +13179,7 @@ impl Daemon {
                                 cancel,
                                 &denied,
                                 agent_depth,
+                                Some(&sub_id),
                             )
                             .await;
                         let (source, origins) = self.with_store(|st| {
@@ -15730,11 +15769,103 @@ impl Daemon {
         Ok(json!({"forgotten": id}).to_string())
     }
 
-    fn load_skill_impl(&self, session_id: &str, run_id: &str, args: &Value) -> Result<String> {
+    fn load_skill_impl(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        transcript_id: Option<&str>,
+        args: &Value,
+        cfg: &Config,
+    ) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct SkillLoadResponse {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            already_loaded: Option<bool>,
+            name: Value,
+            version: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            instructions: Option<Value>,
+            files: Vec<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            files_truncated: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            source: Option<Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            author: Option<Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description_metadata: Option<Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scripts: Option<Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scripts_truncated: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            script_flags: Option<Vec<Value>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scripts_note: Option<Value>,
+        }
+
         let name = args["name"].as_str().context("name required")?;
         let payload = self.skill_load_payload(name)?;
-        let _ = self.with_store(|st| st.record_skill_load(name, session_id, run_id));
-        Ok(payload.to_string())
+        let repeated = self.with_store(|st| {
+            st.record_skill_load(name, session_id, run_id, transcript_id.unwrap_or_default())
+        })?;
+        const MAX_FILE_NAMES: usize = 32;
+        const MAX_FILE_LIST_CHARS: usize = 1024;
+        let bounded_paths = |value: Option<&Value>| {
+            let mut paths = Vec::new();
+            let mut chars = 2;
+            let mut truncated = false;
+            for path in value
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let path_chars = serde_json::to_string(path)
+                    .expect("a skill path serializes to JSON")
+                    .chars()
+                    .count();
+                let separator = usize::from(!paths.is_empty());
+                if paths.len() == MAX_FILE_NAMES
+                    || chars + separator + path_chars > MAX_FILE_LIST_CHARS
+                {
+                    truncated = true;
+                    break;
+                }
+                chars += separator + path_chars;
+                paths.push(path.to_string());
+            }
+            (paths, truncated)
+        };
+        let (files, files_truncated) = bounded_paths(payload.get("files"));
+        let (scripts, scripts_truncated) = bounded_paths(payload.get("scripts"));
+        let script_flags = payload["script_flags"]
+            .as_array()
+            .filter(|_| !repeated)
+            .map(|flags| flags.iter().take(scripts.len()).cloned().collect());
+        let response = SkillLoadResponse {
+            already_loaded: repeated.then_some(true),
+            name: payload["name"].clone(),
+            version: payload["version"].clone(),
+            instructions: (!repeated).then(|| payload["instructions"].clone()),
+            files,
+            files_truncated: files_truncated.then_some(true),
+            source: (!repeated).then(|| payload["source"].clone()),
+            author: (!repeated).then(|| payload["author"].clone()),
+            description_metadata: (!repeated).then(|| payload["description_metadata"].clone()),
+            scripts: (!repeated && payload.get("scripts").is_some()).then_some(scripts),
+            scripts_truncated: (!repeated && scripts_truncated).then_some(true),
+            script_flags,
+            scripts_note: if repeated {
+                None
+            } else if scripts_truncated {
+                Some(json!(crate::skills::SCRIPTS_NOTE))
+            } else {
+                payload.get("scripts_note").cloned()
+            },
+        };
+        let text = serde_json::to_string(&response)?;
+        Ok(self.model_text(session_id, &json!(text), cfg))
     }
 
     fn skill_load_payload(&self, name: &str) -> Result<Value> {
@@ -15768,11 +15899,35 @@ impl Daemon {
         Ok(out)
     }
 
-    fn read_skill_file_impl(&self, args: &Value) -> Result<String> {
+    fn read_skill_file_impl(&self, args: &Value, preview_chars: usize) -> Result<String> {
         let name = args["name"].as_str().context("name required")?;
         let path = args["path"].as_str().context("path required")?;
         self.enabled_skill(name)?;
-        self.with_store(|st| crate::skills::read_file(st, name, path))
+        let page_arg = |key: &str| -> Result<Option<usize>> {
+            args.get(key)
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .with_context(|| format!("{key} must be a nonnegative character count"))
+                })
+                .transpose()
+        };
+        let offset = page_arg("offset")?;
+        let length = page_arg("length")?;
+        let text = self.with_reader(|st| crate::skills::read_file(st, name, path))?;
+        if offset.is_none() && length.is_none() {
+            return Ok(text);
+        }
+        // Use the same representation as the full artifact so offsets stay
+        // stable and a page boundary cannot split a credential before masking.
+        let redacted = crate::secrets::redact(&text).0;
+        let page = crate::artifact_text::page(
+            &redacted,
+            offset.unwrap_or(0),
+            length.unwrap_or(preview_chars).min(preview_chars),
+        );
+        Ok(page.text.to_string())
     }
 
     /// Server-level MCP approval for reading resources (tools have the
@@ -17485,19 +17640,20 @@ impl Daemon {
         let path = dir.join(&fname);
         let preview: String = text.chars().take(cap).collect();
         // The stored copy outlives the Run: secrets in it are redacted (#709).
-        if std::fs::write(&path, crate::secrets::redact(&text).0).is_ok() {
+        let stored = crate::secrets::redact(&text).0;
+        if std::fs::write(&path, &stored).is_ok() {
             if let Ok(id) = self.with_store(|st| {
                 st.save_artifact(
                     Some(session_id),
                     &path.to_string_lossy(),
                     &preview,
-                    text.len() as i64,
+                    stored.len() as i64,
                 )
             }) {
                 // No filesystem path: transcripts reach remote clients too.
                 return format!(
                     "{preview}\n[full output ({} bytes) stored as artifact {id}; read it with read_artifact]",
-                    text.len()
+                    stored.len()
                 );
             }
         }
@@ -20809,6 +20965,85 @@ fn stored_tool_result_outcome_preserves_provider_projection() {
         crate::storage::provider_message(&message),
         legacy_projection
     );
+}
+
+#[cfg(test)]
+mod skill_load_fresh_run_tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fresh_run_receives_skill_body_again_after_same_run_stub() {
+        let root = std::env::temp_dir().join(format!("fl-skill-run-{}", uuid::Uuid::new_v4()));
+        let _fixture = Fixture(root.clone());
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        crate::Config::default().save(&paths).unwrap();
+
+        let source = paths.data_dir.join("src/fresh-skill");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: fresh-skill\ndescription: Synthetic fixture\n---\n\nfresh run body\n",
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        daemon
+            .handle(formless_protocol::Request::AddSkill {
+                source: source.to_string_lossy().into(),
+                subdir: None,
+                git_ref: None,
+            })
+            .await
+            .unwrap();
+        daemon
+            .handle(formless_protocol::Request::SetSkillEnabled {
+                name: "fresh-skill".into(),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let store = crate::storage::Store::open(&paths.db_file()).unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let first_run = store.create_run(&session).unwrap();
+        let fresh_run = store.create_run(&session).unwrap();
+        let cfg = crate::Config::default();
+        let args = json!({"name":"fresh-skill"});
+
+        let first: Value = serde_json::from_str(
+            &daemon
+                .load_skill_impl(&session, &first_run, None, &args, &cfg)
+                .unwrap(),
+        )
+        .unwrap();
+        let repeated: Value = serde_json::from_str(
+            &daemon
+                .load_skill_impl(&session, &first_run, None, &args, &cfg)
+                .unwrap(),
+        )
+        .unwrap();
+        let next: Value = serde_json::from_str(
+            &daemon
+                .load_skill_impl(&session, &fresh_run, None, &args, &cfg)
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(first["instructions"], "fresh run body\n");
+        assert_eq!(repeated["already_loaded"], true);
+        assert!(repeated.get("instructions").is_none());
+        assert_eq!(next["instructions"], "fresh run body\n");
+        assert!(next.get("already_loaded").is_none());
+        let metrics = store.get_skill("fresh-skill").unwrap().unwrap();
+        assert_eq!((metrics.loads, metrics.repeated_loads), (3, 1));
+    }
 }
 
 /// Outcome of a built-in call from its result text (no payload kept):
