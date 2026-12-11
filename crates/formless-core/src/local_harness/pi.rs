@@ -1586,16 +1586,21 @@ printf '1.6.0\n'"#,
     #[tokio::test]
     async fn fake_availability_keeps_installed_on_invalid_or_failed_version_probe() {
         let _guard = FAKE_PROCESS_LOCK.lock().await;
-        for (body, detail) in [
-            ("exit 0", "not a version number"),
-            ("printf 'private diagnostic'", "not a version number"),
-            ("printf '1.6.0\\n'; exit 7", "exited unsuccessfully"),
-            ("printf '%0130d' 1", "exceeded its limit"),
-            ("exec 1>&-; exec sleep 20", "timed out"),
+        // Execute a checked-in script. A concurrent fork can inherit a writable
+        // descriptor to a freshly generated executable and cause ETXTBSY.
+        let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-version.sh");
+        for (case, detail) in [
+            ("empty", "not a version number"),
+            ("diagnostic", "not a version number"),
+            ("unsuccessful", "exited unsuccessfully"),
+            ("oversized", "exceeded its limit"),
+            ("timeout", "timed out"),
         ] {
-            let (dir, _, request) = fake_pi(body);
+            let dir = super::tests::temp_dir();
+            let executable = dir.join(case);
+            std::os::unix::fs::symlink(&program, &executable).unwrap();
             let start = Instant::now();
-            let result = availability(request.executable.as_deref()).await;
+            let result = availability(Some(&executable)).await;
             assert!(start.elapsed() < Duration::from_secs(5));
             assert!(result.installed);
             assert_eq!(result.version, None);
@@ -2477,7 +2482,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    fn temp_dir() -> PathBuf {
+    pub(super) fn temp_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!("formless-pi-{}", Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         fs::canonicalize(path).unwrap()
