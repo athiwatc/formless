@@ -697,15 +697,15 @@ fn process_alias_grant_matches_canonical_runtime_evidence() {
     std::os::unix::fs::symlink(&target, &alias).unwrap();
 
     let process_grant = format!("process:{alias_name}");
-    let caps = Capabilities::parse(&[process_grant.clone(), "env:PATH".into()]).unwrap();
+    let caps =
+        Capabilities::parse(&[process_grant.clone(), "env:PATH".into(), "notify".into()]).unwrap();
     let declarations = caps.to_specs();
     let input = json!({
-        "command": alias_name,
+        "command": target.to_string_lossy(),
         "env": {"PATH": fixture.0.to_string_lossy()}
     });
     let effective =
         formless_runtime::caps::effective_capability_bindings(&declarations, &input).unwrap();
-    let invocation_scope = format!("process:{}", alias.display());
     let target_scope = format!("process:{}", target.canonicalize().unwrap().display());
 
     let store = Store::open_in_memory().unwrap();
@@ -740,7 +740,7 @@ fn process_alias_grant_matches_canonical_runtime_evidence() {
         formless_runtime::execute(&request, std::sync::Arc::new(formless_runtime::NoHostOps))
             .unwrap();
     assert_eq!(outcome.output, 0);
-    assert!(outcome.exercised_capabilities.contains(&invocation_scope));
+    assert!(outcome.exercised_capabilities.contains(&process_grant));
     assert!(outcome.exercised_capabilities.contains(&target_scope));
     store
         .set_invocation_capability_evidence(
@@ -759,7 +759,10 @@ fn process_alias_grant_matches_canonical_runtime_evidence() {
         .iter()
         .find(|entry| entry.declared == process_grant)
         .unwrap();
-    assert_eq!(entry.exercised, [invocation_scope]);
+    let proposed = audit.suggested_narrowing.as_ref().unwrap();
+    assert!(proposed.contains(&process_grant));
+    assert!(!proposed.iter().any(|grant| grant == "notify"));
+    assert_eq!(entry.exercised, [process_grant]);
     assert_eq!(entry.exercised_invocations, 1);
     assert_eq!(entry.unused_invocations, 0);
     assert_eq!(entry.unknown_invocations, 0);
@@ -1065,6 +1068,47 @@ fn capability_audit_requires_current_version_evidence_to_propose() {
         .unwrap();
     assert_eq!(current_history.invocations, 13);
     assert_eq!(current_history.suggested_narrowing, Some(vec![exercised]));
+}
+
+#[cfg(test)]
+#[test]
+fn narrowing_preserves_exercised_default_models_alongside_explicit_models() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&["llm".into(), "agent".into(), "notify".into()]).unwrap();
+    let (tool, version) = store
+        .create_tool_version("model_audit_fixture", "", "{}", "{}", "", &caps, 64, "test")
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    let declarations = caps.to_specs();
+    let bindings: Vec<_> = declarations
+        .iter()
+        .map(|s| (s.clone(), s.clone()))
+        .collect();
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &bindings,
+            &[
+                "llm".into(),
+                "llm:other".into(),
+                "agent".into(),
+                "agent:other".into(),
+            ],
+            true,
+        )
+        .unwrap();
+    let audit = store
+        .capability_audit(&tool.id, version, &declarations, 30)
+        .unwrap();
+    let proposal = audit.suggested_narrowing.unwrap();
+    assert_eq!(
+        Capabilities::parse(&proposal).unwrap().to_specs(),
+        Capabilities::parse(&["llm".into(), "agent".into()])
+            .unwrap()
+            .to_specs()
+    );
 }
 
 #[cfg(test)]
@@ -8519,6 +8563,14 @@ impl Store {
                         suggested.insert(capability.clone());
                     }
                 } else if let Some(entry) = entries.get(capability) {
+                    // A default-model call still needs the unrestricted grant even
+                    // if the same tool also requested a specific model.
+                    if matches!(capability.as_str(), "llm" | "agent")
+                        && entry.exercised.contains(capability)
+                    {
+                        suggested.insert(capability.clone());
+                        continue;
+                    }
                     let proposed = Capabilities::parse(&entry.exercised);
                     let original = Capabilities::parse(std::slice::from_ref(capability));
                     if matches!((original, proposed), (Ok(original), Ok(proposed)) if original.covers(&proposed))

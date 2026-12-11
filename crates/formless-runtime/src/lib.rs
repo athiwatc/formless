@@ -1136,6 +1136,7 @@ fn pinned_client(
 /// finite native I/O deadlines; cancelling cannot forcibly terminate a thread.
 fn cancellable_work<T: Send + 'static>(
     cancel: &AtomicBool,
+    evidence: &CapabilityEvidence,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1146,7 +1147,9 @@ fn cancellable_work<T: Send + 'static>(
         match rx.recv_timeout(std::time::Duration::from_millis(25)) {
             Ok(result) => return result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::SeqCst) => {
-                return Err("interrupted".into())
+                // The detached fetch can still follow redirects after this snapshot.
+                evidence.complete.store(false, Ordering::SeqCst);
+                return Err("interrupted".into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -2406,7 +2409,7 @@ impl State {
         &self,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        cancellable_work(&self.cancel, work)
+        cancellable_work(&self.cancel, &self.capability_evidence, work)
     }
 
     fn build_request(
@@ -2669,14 +2672,15 @@ impl State {
                     error
                 }
             })?;
-        if !process_executable::allowed(
+        let matching_grants = process_executable::matching_grants(
             allowed,
             cmd,
             first_arg,
             &executable,
             &effective_cwd,
             &child_env,
-        ) {
+        );
+        if !allowed.is_empty() && matching_grants.is_empty() {
             return Err(denied(format!(
                 "process:{cmd}{} not in scope",
                 first_arg.map(|arg| format!(" {arg}")).unwrap_or_default()
@@ -2753,19 +2757,19 @@ impl State {
         self.ops.untracked_writes_possible();
         let process = processes::Process::start(command, stdin, timeout, self.cancel.clone(), enc)
             .map_err(|error| format!("{cmd}: {error}"))?;
-        let broad_grant = allowed.is_empty()
-            || allowed.iter().any(|grant| {
-                process_grant(grant).1.is_none()
-                    && process_allowed(std::slice::from_ref(grant), cmd, first_arg)
-            });
-        let observed_subcommand = (!broad_grant).then_some(first_arg).flatten().filter(|arg| {
-            allowed.iter().any(|grant| {
-                process_grant(grant)
-                    .1
-                    .is_some_and(|subcommands| subcommands.contains(arg))
-                    && process_allowed(std::slice::from_ref(grant), cmd, Some(arg))
-            })
-        });
+        // Attribute the launch to the same executable identities checked above.
+        // An explicit path can match a bare-name grant through a symlink.
+        for grant in &matching_grants {
+            let (command, subcommands) = process_grant(grant);
+            let scope = match (subcommands, first_arg) {
+                (Some(_), Some(arg)) => format!("process:{command}:{arg}"),
+                _ => format!("process:{command}"),
+            };
+            self.observe_capability(scope);
+        }
+        let subcommand_only = !matching_grants.is_empty()
+            && matching_grants.iter().all(|g| process_grant(g).1.is_some());
+        let observed_subcommand = if subcommand_only { first_arg } else { None };
         let binary = executable.canonical.to_string_lossy();
         let scope = observed_subcommand
             .map(|subcommand| format!("process:{binary}:{subcommand}"))
@@ -5296,21 +5300,22 @@ mod tests {
         .unwrap();
 
         let outcome = execute(&request, Arc::new(CapabilityTestOps)).unwrap();
-        let process_scope = outcome
-            .exercised_capabilities
-            .iter()
-            .find(|scope| scope.starts_with("process:"))
-            .unwrap()
-            .clone();
-        assert!(process_scope.ends_with(observed_binary));
+        let child_env =
+            process_executable::ChildEnv::capture(&request.caps.env, &request.input["env"]);
+        let program =
+            process_executable::resolve(binary, &std::env::current_dir().unwrap(), &child_env)
+                .unwrap();
         let mut expected = vec![
             "agent:fixture-agent".to_string(),
             "env:HOME".to_string(),
             "llm:fixture-model".to_string(),
-            process_scope,
+            format!("process:{observed_binary}"),
+            format!("process:{}", program.raw.display()),
+            format!("process:{}", program.canonical.display()),
             "store:audit_fixture".to_string(),
         ];
         expected.sort();
+        expected.dedup();
         assert_eq!(outcome.exercised_capabilities, expected);
 
         let mut flags = live(
@@ -5397,6 +5402,7 @@ mod tests {
                 .unwrap();
         let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
         let mut expected_process_scopes = vec![
+            "process:true".to_string(),
             format!("process:{}", executable.raw.display()),
             format!("process:{}", executable.canonical.display()),
         ];
@@ -6166,8 +6172,10 @@ mod tests {
             let flag = cancel.clone();
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
             let (return_tx, return_rx) = std::sync::mpsc::channel();
+            let evidence = CapabilityEvidence::new(HostMode::Live);
+            let caller_evidence = evidence.clone();
             let caller = std::thread::spawn(move || {
-                cancellable_work(&flag, move || {
+                cancellable_work(&flag, &caller_evidence, move || {
                     let result = send_prepared_timeout_request(req, addr, &client).and_then(
                         |mut response| {
                             response
@@ -6190,6 +6198,7 @@ mod tests {
                 .unwrap();
             cancel.store(true, Ordering::SeqCst);
             assert_eq!(caller.join().unwrap().unwrap_err(), "interrupted");
+            assert!(!evidence.snapshot().1);
             return_tx.send(()).unwrap();
             let error = completed_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
