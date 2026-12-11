@@ -52,7 +52,7 @@ covers every visible root command, including `help`. Use `formless COMMAND --hel
 | `formless skills` | `reviews`, `add`, `remove`, `list`, `enable`, `disable`, `show`, `export`, `import` | Inspect and manage Skills and their retained description reviews. |
 | `formless storage` | `--json` | Report disk usage by data category. |
 | `formless tools` | `reviews`, `list`, `disable`, `enable`, `undo`, `pin`, `unpin`, `tag`, `show`, `diff`, `retire`, `restore`, `rollback`, `purge`, `run`, `export`, `import` | Inspect, manage, run, or transfer registry Tools. |
-| `formless tui` | `--plain`, `-c` / `--continue`, `--new` | Launch the full-screen terminal client; also the default with no command. |
+| `formless tui` | `--plain`, `--speak`, `-c` / `--continue`, `--new` | Launch the full-screen terminal client; also the default with no command. |
 | `formless uninstall` | `--keep-data`, `--keep-binary`, `--yes` (alias `--force`) | Remove Formless, optionally retaining data or the binary. |
 | `formless update` | No action, `check`, or `--check`; `--json` | Show newer release notes and the applicable upgrade command; never rewrite the binary. |
 | `formless usage` | `--by GROUP`, `--since DURATION`, `--json` | Read full-range grouped tokens and currently computed cost estimates. |
@@ -210,14 +210,16 @@ are addressed separately (#889).
 | `--profile` | — | Global | Select isolated profile `NAME`; separate daemon and data directory. |
 | `--secure` | — | Global | Ask for approval before sensitive Tool calls; also `security.secure = true`. |
 | `--plain` | — | Root/TUI startup | Use line-oriented, screen-reader-friendly output without redraws, spinners, or borders. |
+| `--speak` | - | Root/TUI startup | Read completed answers with the local `voice.speak` command. Requires `--plain`. |
 | `--continue` | `-c` | Root/TUI startup | Open the most recently active Session; conflicts with `--new`. |
 | `--new` | — | Root/TUI startup | Start a fresh Session; conflicts with `--continue`. |
 | `--help` | `-h` | Root; also available on subcommands | Print help for the selected command. |
 | `--version` | `-V` | Root | Print the executable version. |
 
-Global flags can appear before or after a subcommand. `--plain`,
-`--continue`/`-c`, and `--new` are root-only options for TUI startup: put them
-before `tui`, or omit the command. They are not inherited by subcommands.
+Global flags can appear before or after a subcommand. `--plain`, `--speak`,
+`--continue`/`-c`, and `--new` apply to TUI startup only: use them with `tui`
+or omit the command. `--plain --speak` requires a trusted local reader command
+in `voice.speak` in your profile’s `config.toml`. Type `/speak stop` to interrupt it.
 The separate `run --continue`/`run -c`
 continues the Session used by the previous headless Run.
 

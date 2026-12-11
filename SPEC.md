@@ -5523,6 +5523,45 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   The wheel over an active Sessions, Tools or Proposals list moves the
   selection by up to three filtered items without activating a row.
 
+- **Local dictation and read-aloud.** Both are off by default. The terminal
+  client loads optional argv arrays from the profile's `config.toml` at
+  startup, never from prompts or project configuration. Use absolute
+  executable paths (`.exe` on Windows) for trusted helpers. For example,
+  with a compatible local recorder, transcription wrapper and reader:
+
+  ```toml
+  [voice]
+  record = ["/usr/bin/arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"]
+  transcribe = ["/opt/local/bin/transcribe-wav"]
+  speak = ["/usr/bin/espeak-ng", "--stdin"]
+  ```
+
+  The example paths are not bundled. The recorder streams mono 16 kHz
+  signed 16-bit little-endian PCM on stdout until stopped. The transcription
+  helper reads one WAV on stdin and writes only UTF-8 text to stdout. The
+  reader accepts UTF-8 on stdin and stays in the foreground while speaking.
+  No automatic shell, network transcription or audio file is used by the
+  client; choose helpers whose handling of private audio and text you trust.
+  Helpers run from their executable directory with a limited environment;
+  use absolute paths for scripts and models. Do not put credentials in argv.
+  Local settings listings redact configured argv. Voice commands do not
+  travel in `export-all` bundles.
+  - Hold F8 in a chat composer on a terminal reporting key releases (Windows
+    console or kitty keyboard protocol). The client starts the recorder
+    only after drawing a visible mic indicator. Releasing F8 starts local
+    transcription; a tap before the first frame records nothing. Esc,
+    losing terminal focus or switching Session cancels. A changed draft is
+    not overwritten. Dictation is an editable literal insertion, not a
+    command or send: review the text and any file mentions before Enter.
+  - `/speak` reads a completed answer observed in this Session. In
+    `formless --plain --speak` (also `formless tui --plain --speak`),
+    successfully completed answers are read automatically. Never speak
+    stream deltas, reasoning or tool calls. Esc stops speech; press Enter
+    after Esc on a line-buffered plain terminal, or type `/speak stop` if
+    the terminal consumes Esc. Plain mode never records.
+  - Limits: one minute of PCM, two minutes to transcribe, ten minutes of
+    speech and 64 KiB of UTF-8 per transcript or spoken answer. Failure
+    leaves the draft intact and reports the helper to check.
 - **Plain mode for screen readers.** `formless --plain` (or
   `tui.screen_reader = true`) runs a line-oriented client instead of the
   full-screen TUI: no alternate screen, redraws, spinners or box drawing.
@@ -5891,7 +5930,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless skills` | `reviews`, `add`, `remove`, `list`, `enable`, `disable`, `show`, `export`, `import` | Inspect and manage Skills and their retained description reviews. |
 | `formless storage` | `--json` | Report disk usage by data category. |
 | `formless tools` | `reviews`, `list`, `disable`, `enable`, `undo`, `pin`, `unpin`, `tag`, `show`, `diff`, `retire`, `restore`, `rollback`, `purge`, `run`, `export`, `import` | Inspect, manage, run, or transfer registry Tools. |
-| `formless tui` | `--plain`, `-c` / `--continue`, `--new` | Launch the full-screen terminal client; also the default with no command. |
+| `formless tui` | `--plain`, `--speak`, `-c` / `--continue`, `--new` | Launch the full-screen terminal client; also the default with no command. |
 | `formless uninstall` | `--keep-data`, `--keep-binary`, `--yes` (alias `--force`) | Remove Formless, optionally retaining data or the binary. |
 | `formless update` | No action, `check`, or `--check`; `--json` | Show newer release notes and the applicable upgrade command; never rewrite the binary. |
 | `formless usage` | `--by GROUP`, `--since DURATION`, `--json` | Read full-range grouped tokens and currently computed cost estimates. Human daily rows show the applied UTC offset and mark a truncated cutoff day. |
@@ -6011,14 +6050,15 @@ never runs an updater.
 | `--profile` | — | Global | Select isolated profile `NAME`; separate daemon and data directory. |
 | `--secure` | — | Global | Ask for approval before sensitive Tool calls; also `security.secure = true`. |
 | `--plain` | — | Root/TUI startup | Use line-oriented, screen-reader-friendly output without redraws, spinners, or borders. |
+| `--speak` | - | Root/TUI startup | Read completed answers with the local `voice.speak` command. Requires `--plain`. |
 | `--continue` | `-c` | Root/TUI startup | Open the most recently active Session; conflicts with `--new`. |
 | `--new` | — | Root/TUI startup | Start a fresh Session; conflicts with `--continue`. |
 | `--help` | `-h` | Root; also available on subcommands | Print help for the selected command. |
 | `--version` | `-V` | Root | Print the executable version. |
 
-Only `--profile` and `--secure` are inherited global options. The root-only
-`--plain`, `--continue`/`-c`, and `--new` options apply to TUI startup; place
-them before `tui`, or omit the command.
+Only `--profile` and `--secure` are inherited global options. `--plain`,
+`--speak`, `--continue`/`-c`, and `--new` apply to TUI startup only; use
+them with `tui` or omit the command.
 `run --continue`/`run -c` is a distinct command option that selects the
 previous headless Run's Session.
 
@@ -6331,7 +6371,7 @@ previous headless Run's Session.
   on stderr. Flags that would silently override each other are refused by
   the parser (`run --json --output`, `export NAME --all`, `jobs add --cron
   --at`, `web --stop --port`, `approvals revoke … --all`), and the TUI's
-  `--plain`/`-c`/`--new` only go with starting the TUI. `relay enable`
+  `--plain`/`--speak`/`-c`/`--new` only go with starting the TUI. `relay enable`
   keeps the configured `relay.url` unless `--url` is given. `tools run`
   exits from the daemon's `ok` when present. Supply an inline
   JSON object with `--input JSON` or read one from a UTF-8 regular file or
@@ -6876,6 +6916,9 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tui.code_line_numbers` | false | Dim line numbers in the chat's code blocks (§10.2) |
 | `tui.inline_images` | auto | Image thumbnails in the chat on iTerm2, WezTerm, kitty and Ghostty; `off` keeps only the reference (§10.2) |
 | `tui.pane_widths` | [22, 26] | Multi-pane side panes as a percentage of the width, [left, right]; 0 hides one; `/panes wider\|narrower\|left\|right\|reset` or Ctrl+Shift+←/→ (§10.2) |
+| `voice.record` | [] | Local recorder argv for F8 dictation, emitting mono 16 kHz signed 16-bit little-endian PCM. File only. |
+| `voice.transcribe` | [] | Local transcription argv for F8 dictation, reading WAV and emitting UTF-8 text. File only. |
+| `voice.speak` | [] | Local reader argv for `/speak` or `--plain --speak`, receiving UTF-8 text on stdin. File only. |
 | `tui.screen_reader` | false | Start the line-oriented plain mode instead of the full-screen TUI, as `formless --plain` does (§10.5) |
 | `tui.on_start` | last | What the TUI opens on launch: `last`, `new` or `picker`; `formless -c` / `--new` override it (§10.1) |
 | `tui.notify` | desktop | `off`, `bell`, or `desktop` (terminal or browser notification plus the bell) while you are elsewhere (§10.6) |
@@ -7017,7 +7060,8 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   (providers, Roles, MCP servers, settings) with every value that can
   hold a credential blanked and listed in `blanked` (providers'
   `extra_headers` and auth secrets/tokens, MCP `env` values and
-  `headers`); API keys never leave the keychain. `--sessions` adds every
+  `headers`); API keys never leave the keychain. The machine-local `[voice]`
+  helper commands are omitted. `--sessions` adds every
   Session's transcript. `formless import-all FILE` (`ImportAll`) only
   adds: providers, Roles and MCP servers this machine lacks; modules
   before Tools; Tools as imports (renamed on collision for individual

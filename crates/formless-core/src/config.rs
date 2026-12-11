@@ -17,6 +17,9 @@ pub struct Config {
     pub scripts: ScriptsCfg,
     pub compaction: CompactionCfg,
     pub tui: TuiCfg,
+    /// Local client helpers only. Not exposed as remotely settable fields.
+    #[serde(skip_serializing_if = "VoiceCfg::disabled")]
+    pub voice: VoiceCfg,
     pub naming: NamingCfg,
     pub artifacts: ArtifactsCfg,
     pub run_files: RunFilesCfg,
@@ -37,6 +40,21 @@ pub struct Config {
     /// Roles: a purpose mapped to a provider + model, described for the
     /// agent so it can pick one for sub-agents (SPEC §4.5).
     pub roles: BTreeMap<String, RoleCfg>,
+}
+
+/// Opt-in argv arrays. Helpers receive audio and text via pipes, not argv.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceCfg {
+    pub record: Vec<String>,
+    pub transcribe: Vec<String>,
+    pub speak: Vec<String>,
+}
+
+impl VoiceCfg {
+    fn disabled(&self) -> bool {
+        self.record.is_empty() && self.transcribe.is_empty() && self.speak.is_empty()
+    }
 }
 
 /// Folders whose file access needs no approval (SPEC §10.3). Reading
@@ -314,6 +332,9 @@ pub fn documented_shape() -> Config {
         .sensitive_paths
         .push(formless_runtime::sensitive_paths::SensitivePathRule::Subtree(s("/srv/private")));
     cfg.tui.colors.insert(s("*"), s("cyan"));
+    cfg.voice.record.push(s("/path/to/recorder"));
+    cfg.voice.transcribe.push(s("/path/to/transcriber"));
+    cfg.voice.speak.push(s("/path/to/speaker"));
     cfg.hooks.push(HookCfg {
         event: s("pre_tool"),
         tool: Some(s("t")),
@@ -1341,7 +1362,10 @@ fn listing_redacts(key: &str, value: Option<&serde_json::Value>) -> bool {
         return false;
     }
     match key {
-        "provider.extra_body"
+        "voice.record"
+        | "voice.transcribe"
+        | "voice.speak"
+        | "provider.extra_body"
         | "provider.query_params"
         | "security.secret_patterns"
         | "security.sensitive_paths"
@@ -2627,9 +2651,13 @@ impl Config {
     /// The config to carry to another machine (`export-all`, SPEC §15):
     /// everything, with values that can hold credentials blanked —
     /// providers' `extra_headers` and auth secrets/tokens, MCP servers'
-    /// `env` values and `headers`. Returns it with the blanked paths.
+    /// `env` values and `headers`. Machine-local voice helper commands are
+    /// omitted entirely. Returns it with the blanked credential paths.
     pub fn portable(&self) -> (serde_json::Value, Vec<String>) {
         let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(map) = v.as_object_mut() {
+            map.remove("voice");
+        }
         let mut blanked = Vec::new();
         let mut blank_map = |obj: &mut serde_json::Value, at: String| {
             if let Some(m) = obj.as_object_mut() {
