@@ -95,12 +95,12 @@ fn network_scope_label(caps: &Capabilities) -> String {
 }
 
 fn replay_limited_approval_reason(
-    capability_narrowing: bool,
+    before_replay: bool,
     baseline_scope: &str,
     candidate_scope: &str,
 ) -> String {
-    if !capability_narrowing {
-        return "Held-out replay was offline; this approval is for promotion only, not permission to run a live replay. Review the network/MCP grants listed below; no network request will run now.".into();
+    if !before_replay {
+        return "Held-out replay was offline; this approval is for promotion only, not permission to run a live replay. Review the capabilities that could not be exercised live; no network request will run now.".into();
     }
     format!("ReplayLimited consent is required before held-out replay. The baseline uses its original network scope ({baseline_scope}); the Candidate uses its proposed network scope ({candidate_scope}). Both are limited to bodyless GET requests with address checks active. Candidate capabilities listed below are the proposed promotion grants; process and other external effects stay denied.")
 }
@@ -322,6 +322,21 @@ fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
         }
     }
     Ok(prompt)
+}
+
+/// These capabilities are denied, stubbed, or served from recordings in replay.
+fn replay_limited(caps: &Capabilities) -> bool {
+    caps.net.is_some()
+        || caps.process.is_some()
+        || caps.llm.is_some()
+        || caps.agent.is_some()
+        || !caps.mcp.is_empty()
+        || !caps.env.is_empty()
+        || !caps.harness.is_empty()
+        || !caps.sensitive_read.is_empty()
+        || caps.clipboard_read
+        || caps.clipboard_write
+        || caps.notify
 }
 
 fn replay_input_accepts(
@@ -1061,7 +1076,7 @@ impl Daemon {
             .with_store(|st| st.next_tool_version_number(&info.id))
             .ok();
         let replay_scope_reason = || {
-            if !ticket.approvals.capability_narrowing {
+            if !ticket.approvals.capability_narrowing || ticket.approvals.evaluation.is_some() {
                 return replay_limited_approval_reason(false, "none", "none");
             }
             let baseline = self
@@ -1479,7 +1494,7 @@ impl Daemon {
                     (false, true) => counts.baseline_only += 1,
                     (false, false) => counts.both_fail += 1,
                 }
-                if !cand_ok && item.recorded_success {
+                if item.recorded_success && base_ok && !cand_ok {
                     regressions += 1;
                 }
             }
@@ -1565,12 +1580,9 @@ impl Daemon {
                 );
                 return;
             }
-            if !approvals.capability_narrowing
-                && (cand_caps.net.is_some() || !cand_caps.mcp.is_empty())
+            if (replay_limited(&cur_caps) || replay_limited(&cand_caps))
                 && !approvals.replay_limited
             {
-                // Replay-limited (§8.4): net and MCP tools can only promote
-                // by hand (what a Candidate sends a server isn't checked).
                 let _ = self.with_store(|st| {
                     st.update_attempt(
                         &attempt_id,

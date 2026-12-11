@@ -1516,6 +1516,132 @@ async fn malformed_candidate_output_schema_never_becomes_an_any_schema_replay_su
 }
 
 #[tokio::test]
+async fn shared_network_denials_leave_real_improvements_awaiting_replay_limited_approval() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::with_capabilities(&env, 2,
+        "function run(i){if(i.live)return fetch('http://127.0.0.1:9/'); throw new Error('old failure');}",
+        "function run(i){if(i.live)return fetch('http://127.0.0.1:9/'); return {ok:true};}",
+        &Capabilities::parse(&["net:127.0.0.1".into()]).unwrap(),
+        vec!["net:127.0.0.1".into()]);
+    let id = f
+        .daemon
+        .with_store(|st| {
+            for live in [false, true] {
+                for index in 0..20 {
+                    st.record_invocation(
+                        &f.tool.id,
+                        1,
+                        None,
+                        None,
+                        None,
+                        if live { "success" } else { "failure" },
+                        if live { "" } else { "js" },
+                        &json!({"live":live,"index":index}).to_string(),
+                        "{}",
+                        "",
+                        1,
+                        1000,
+                    )?;
+                }
+            }
+            // Each half exceeds the four generation slots, guaranteeing both kinds
+            // appear in the holdout regardless of the randomly assigned Tool ID.
+            let snapshot = st.create_replay_snapshot(&f.tool.id, 1, 200, 90)?;
+            st.create_attempt_with_replay_snapshot(&f.tool.id, 1, &f.candidate, 0, &snapshot.id)
+        })
+        .unwrap();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "awaiting_approval");
+    assert!(matches!(f.ticket().gate, PromotionGate::ReplayLimited));
+    let report = f.detail(&id);
+    assert!(
+        report["holdout"]["paired_counts"]["both_fail"]
+            .as_u64()
+            .unwrap()
+            >= 16
+    );
+    assert_eq!(report["holdout"]["recorded_success_regressions"], 0);
+    assert_eq!(
+        f.daemon
+            .with_store(|st| st.get_opt_state(&f.tool.id))
+            .unwrap()
+            .1,
+        0
+    );
+}
+
+#[tokio::test]
+async fn removing_a_live_capability_does_not_establish_an_offline_improvement() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::with_capabilities(
+        &env,
+        2,
+        "function run(){return fetch('http://127.0.0.1:9/');}",
+        "function run(){return {ok:true};}",
+        &Capabilities::parse(&["net:127.0.0.1".into()]).unwrap(),
+        vec![],
+    );
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "awaiting_approval");
+    assert!(matches!(f.ticket().gate, PromotionGate::ReplayLimited));
+}
+
+#[tokio::test]
+async fn narrowing_a_stubbed_grant_requires_promotion_consent_after_offline_replay() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let caps = Capabilities::parse(&["env:EXAMPLE".into()]).unwrap();
+    let code = "function run(){return {ok:true};}";
+    let f = Fixture::with_capabilities(&env, 2, code, code, &caps, vec![]);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.daemon
+        .replay_and_maybe_promote(
+            id.clone(),
+            &f.daemon.config().unwrap(),
+            PromotionApprovals {
+                capability_narrowing: true,
+                ..PromotionApprovals::default()
+            },
+        )
+        .await;
+    let holdout = f.ticket();
+    assert!(matches!(&holdout.gate, PromotionGate::Holdout(_)));
+    f.daemon.clone().resume_promotion(holdout, true).await;
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::ReplayLimited));
+    assert!(ticket.approvals.evaluation.is_some());
+    assert_eq!(f.version(), 1);
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    assert_eq!(f.version(), 2);
+}
+
+#[test]
+fn offline_or_emulated_capabilities_require_replay_limited_approval() {
+    for raw in [
+        "net",
+        "process",
+        "llm",
+        "agent",
+        "env:TEST_FLAG",
+        "clipboard:read",
+        "clipboard:write",
+        "notify",
+        "mcp:example",
+        "harness:read",
+    ] {
+        assert!(
+            replay_limited(&Capabilities::parse(&[raw.to_string()]).unwrap()),
+            "{raw}"
+        );
+    }
+    assert!(!replay_limited(&Capabilities::default()));
+}
+
+#[tokio::test]
 async fn recorded_success_regressions_preserve_failure_credit_and_never_offer_manual_override() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::with_codes(

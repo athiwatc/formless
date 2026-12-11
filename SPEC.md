@@ -2832,10 +2832,13 @@ None ship by default (principle 1).
   calls in a Tool, never a 1:1 pass-through.
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
-  body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff). A 404 for a request carrying a session ID causes one
-  fresh initialize/initialized handshake and one retry; ambiguous transport
-  failures are not replayed. Stopping or dropping a session sends a best-effort
+  body or an SSE body; `Mcp-Session-Id` carried; only initialization, ping, list, read and prompt-get
+  requests retry 429/5xx responses. They honor Retry-After on 429/503 up to
+  30 seconds and otherwise use jittered backoff). A session-ID 404 triggers
+  one fresh handshake. Only those idempotent requests can be repeated after
+  recovery or a 401 token refresh. Tool calls, notifications, and server
+  replies are sent at most once. Configure the final server URL directly;
+  MCP clients refuse HTTP redirects. Stopping or dropping a session sends a best-effort
   DELETE with its session ID; 405 is accepted. The client falls back to the
   legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
   the initialize POST is refused with 404/405.
@@ -3483,8 +3486,8 @@ safety bounds are stated explicitly.
   with the recorded output of a successful Invocation of that MCP tool
   with the same redacted input; anything else fails that replay item with
   `unrecorded MCP call in replay`.
-- A Tool that genuinely requires live network to replay is marked
-  **replay-limited**; explicit user approval is requested before replay begins,
+- For a capability-narrowing attempt whose Candidate declares network or MCP
+  access, explicit ReplayLimited approval is requested before replay begins,
   never after a blocked fetch has already counted as a regression. In this mode
   only bodyless `GET` requests within each version's network scopes are sent;
   the baseline uses its original Tool-version capabilities and the Candidate
@@ -3499,9 +3502,13 @@ safety bounds are stated explicitly.
   nested MCP calls still use only recorded output and never reach a server.
   Replay-limited approval is not automatic-promotion evidence; all holdout and
   promotion gates still apply.
-- Normal optimizer repair remains offline during replay. A Candidate with
-  network or MCP capabilities may receive a manual promotion request after
-  offline replay; that request does not authorize or start a live replay.
+- Normal optimiser repair remains offline during replay. When either version
+  declares network, MCP, process, LLM, agent, environment, clipboard,
+  notifications, harness access or sensitive reads, offline replay requires a
+  separate manual promotion decision. This decision does not start live replay.
+  A recorded success counts as a regression when the baseline passes and the
+  Candidate fails on the same input. Shared sandbox denials count as paired
+  failures. All improvement and significance gates still apply.
 
 ### 8.5 Promotion
 
