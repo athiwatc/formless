@@ -4309,6 +4309,8 @@ run_tool = "network_policy"     # a registry Tool, or…
   After a command exits, Formless gives its output pipes a short grace
   period to drain and then stops any remaining processes in the hook's
   process group. A hook that reaches its timeout also stops the group.
+  Interrupting the Run terminates an active command hook and its process
+  group immediately, including while its output pipes are draining.
 - **pre_tool:**
   - Runs before every matching call, built-ins included.
   - A Tool hook returning `{deny: true, reason}`, or a command exiting
