@@ -5615,7 +5615,11 @@
     node.currentMessage = m;
     if (Number.isSafeInteger(m.seq)) node.setAttribute("data-seq", String(m.seq));
     node.showBody = () => {
-      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) return;
+      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
+        // A detached cached body missed the document-wide theme change.
+        if (!node.isConnected) refreshDiagrams(node);
+        return;
+      }
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
@@ -5671,14 +5675,14 @@
     try { calls = JSON.parse(m.meta || "{}").tool_calls || []; } catch (_) {}
     const item = (label, run, cls) => h("button", { type: "button", class: cls || null, onclick: () => { closePopover(); run(); } }, label);
     const items = [];
-    if (Number.isSafeInteger(m.seq)) items.push(item("Copy link", () =>
-      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) + "&m=" + m.seq, "message link")));
     if (m.role === "tool") items.push(item("Copy output", () => copy(m.content || "", "the output")));
     else if (m.content) {
       const text = m.role === "user" && m.generated_by != null ? m.content : messageCopyText(node);
       items.push(item("Copy", () => copy(text, "the message")));
       items.push(item("Copy as Markdown", () => copy(m.content, "as Markdown")));
     }
+    if (Number.isSafeInteger(m.seq)) items.push(item("Copy link", () =>
+      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) + "&m=" + m.seq, "message link")));
     for (const c of calls) {
       const f = c.function || {};
       items.push(item("Copy " + (f.name || "tool") + " input", () => copy(f.arguments || "", "the input")));
