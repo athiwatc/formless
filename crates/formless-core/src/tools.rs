@@ -130,7 +130,10 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
-    jsonschema::validator_for(schema).map_err(|e| anyhow!("invalid JSON Schema: {e}"))
+    jsonschema::options()
+        .offline()
+        .build(schema)
+        .map_err(|e| anyhow!("invalid JSON Schema: {e}"))
 }
 
 pub fn validate_object_input_schema(schema: &Value) -> Result<()> {
@@ -3387,6 +3390,22 @@ mod tests {
             assert!(error.contains("input_schema"), "{error}");
             assert!(error.contains("provider function parameters"), "{error}");
         }
+    }
+
+    #[test]
+    fn tool_schemas_require_external_references_to_be_supplied_locally() {
+        let url = "https://schemas.example.invalid/value";
+        let external = json!({"type": "object", "properties": {"value": {"$ref": url}}});
+        let error = compile_schema(&external)
+            .err()
+            .expect("unresolved reference must fail");
+        assert!(error.to_string().contains(url), "{error}");
+
+        let mut bundled = external;
+        bundled["$defs"] = json!({"value": {"$id": url, "type": "integer"}});
+        let validator = compile_schema(&bundled).unwrap();
+        assert!(validator.is_valid(&json!({"value": 7})));
+        assert!(!validator.is_valid(&json!({"value": "seven"})));
     }
 
     #[test]

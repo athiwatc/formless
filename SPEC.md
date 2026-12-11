@@ -2289,7 +2289,9 @@ pattern (§4.4).
   Tools. A retired Tool's name is reusable only by restoring or purging it.
 - Input/output contracts: JSON Schema draft 2020-12. Input-validation failure
   returns the schema error to the agent as a failed Invocation (metrics
-  category 4, §8.1) — never a daemon crash.
+  category 4, §8.1) — never a daemon crash. Tool schemas resolve references
+  within the supplied document, including resources identified by `$id`. A
+  reference that requires fetching another document fails schema compilation.
 
 ### 7.4 Capabilities (closed taxonomy)
 
