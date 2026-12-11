@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 fn temp_paths(tag: &str) -> Paths {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-{tag}-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-{tag}-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -15,6 +15,18 @@ fn temp_paths(tag: &str) -> Paths {
     std::fs::create_dir_all(&paths.data_dir).unwrap();
     std::fs::create_dir_all(&paths.config_dir).unwrap();
     paths
+}
+
+// A missing path within the platform's native absolute-path syntax.
+fn project_scope(name: &str) -> String {
+    #[cfg(windows)]
+    let root = r"C:\";
+    #[cfg(not(windows))]
+    let root = "/";
+    format!(
+        "project:{}",
+        std::path::Path::new(root).join(name).display()
+    )
 }
 
 #[test]
@@ -35,7 +47,7 @@ fn memories_are_validated_deduplicated_and_scoped() {
     store
         .add_memory(
             "Tests run with make check",
-            "project:/code/app",
+            &project_scope("formless-memory-test-project"),
             "agent",
             None,
         )
@@ -50,7 +62,10 @@ fn memories_are_validated_deduplicated_and_scoped() {
 
     let block = formless_core::memory::prompt_block(&store.list_memories().unwrap());
     assert!(block.contains(&format!("- Uses pnpm, not npm [{}]", a.id)));
-    assert!(block.contains("When working in /code/app:\n- Tests run with make check"));
+    assert!(block.contains(&format!(
+        "When working in {}:\n- Tests run with make check",
+        &project_scope("formless-memory-test-project")["project:".len()..]
+    )));
 
     store.update_memory(&a.id, None, None, Some(false)).unwrap();
     let (duplicate, new) = store
@@ -75,6 +90,111 @@ fn memories_are_validated_deduplicated_and_scoped() {
     assert!(!block.contains("pnpm"), "disabled notes are left out");
     assert!(store.delete_memory(&a.id).unwrap());
     assert!(!store.delete_memory(&a.id).unwrap());
+}
+
+#[test]
+fn spelling_variants_refresh_existing_memory_and_group_legacy_notes_safely() {
+    let paths = temp_paths("memory-scopes");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let root = paths.data_dir.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let plain = format!("project:{}", root.display());
+    let expected = format!("project:{}", root.canonicalize().unwrap().display());
+    let variant = format!("{plain}//./");
+    let (first, _) = store
+        .add_memory("a local convention", &variant, "user", None)
+        .unwrap();
+    assert_eq!(first.scope, expected);
+    let (legacy, _) = store
+        .add_memory("another convention", "global", "user", None)
+        .unwrap();
+    let (unsafe_note, _) = store
+        .add_memory("omitted legacy note", "global", "user", None)
+        .unwrap();
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute(
+        "UPDATE memories SET scope=?1 WHERE id=?2",
+        rusqlite::params![variant, legacy.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE memories SET scope=?1 WHERE id=?2",
+        rusqlite::params![format!("{plain}\nlegacy heading"), unsafe_note.id],
+    )
+    .unwrap();
+    let prompt = formless_core::memory::prompt_block(&store.list_memories().unwrap());
+    assert_eq!(prompt.matches("When working in ").count(), 1);
+    assert!(prompt.contains("a local convention") && prompt.contains("another convention"));
+    assert!(!prompt.contains("omitted legacy note") && !prompt.contains("legacy heading"));
+    let (duplicate, created) = store
+        .add_memory("another convention", &plain, "user", None)
+        .unwrap();
+    assert!(!created);
+    assert_eq!(duplicate.id, legacy.id);
+    assert_eq!(duplicate.scope, expected);
+    #[cfg(unix)]
+    {
+        let link = paths.data_dir.join("alias");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let (duplicate, created) = store
+            .add_memory(
+                "a local convention",
+                &format!("project:{}", link.display()),
+                "user",
+                None,
+            )
+            .unwrap();
+        assert!(!created);
+        assert_eq!(duplicate.id, first.id);
+    }
+}
+
+#[tokio::test]
+async fn all_memory_writers_refuse_multiline_project_scopes() {
+    use formless_protocol::Request;
+    let paths = temp_paths("memory-scope-writers");
+    formless_core::Config::default().save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths).unwrap());
+    let invalid = format!("{}\nsecond line", project_scope("formless-project"));
+    let args = serde_json::json!({"text":"saved preference","scope":invalid});
+    let (message, success) = daemon
+        .call_tool_direct_outcome(&session, "remember", args)
+        .await;
+    assert!(!success && message.contains("memory scope"), "{message}");
+    assert!(daemon
+        .handle(Request::UpsertMemory {
+            id: None,
+            text: Some("saved preference".into()),
+            scope: Some(invalid.clone()),
+            enabled: None
+        })
+        .await
+        .is_err());
+    let (valid, _) = store
+        .add_memory("saved preference", "global", "user", None)
+        .unwrap();
+    assert!(store
+        .update_memory(&valid.id, None, Some(&invalid), None)
+        .is_err());
+    assert_eq!(
+        store.get_memory(&valid.id).unwrap().unwrap().scope,
+        "global"
+    );
+    for bad in [
+        r"project:prefix:C:\x".to_owned(),
+        "project:relative".into(),
+        format!("{} extra", project_scope("app")),
+        format!("{}\u{202e}", project_scope("app")),
+        format!("{}/{}", project_scope("app"), "a".repeat(4096)),
+    ] {
+        assert!(
+            store.add_memory("invalid", &bad, "user", None).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(store.list_memories().unwrap().len(), 1);
 }
 
 #[test]
@@ -111,10 +231,15 @@ fn optimiser_edits_allow_long_notes_and_duplicate_edits_are_named() {
     );
 
     let moved = store
-        .update_memory(&optimiser_note.id, None, Some("project:/workspace"), None)
+        .update_memory(
+            &optimiser_note.id,
+            None,
+            Some(&project_scope("formless-memory-test-workspace")),
+            None,
+        )
         .unwrap()
         .unwrap();
-    assert_eq!(moved.scope, "project:/workspace");
+    assert_eq!(moved.scope, project_scope("formless-memory-test-workspace"));
     let disabled = store
         .update_memory(&optimiser_note.id, None, None, Some(false))
         .unwrap()
@@ -139,10 +264,20 @@ fn optimiser_edits_allow_long_notes_and_duplicate_edits_are_named() {
     );
 
     store
-        .add_memory("Use tabs in fixtures", "project:/workspace", "user", None)
+        .add_memory(
+            "Use tabs in fixtures",
+            &project_scope("formless-memory-test-workspace"),
+            "user",
+            None,
+        )
         .unwrap();
     let error = store
-        .update_memory(&first.id, None, Some("project:/workspace"), None)
+        .update_memory(
+            &first.id,
+            None,
+            Some(&project_scope("formless-memory-test-workspace")),
+            None,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("memory duplicate"), "{error}");
@@ -201,7 +336,12 @@ fn metadata_only_memory_edits_preserve_legacy_optimizer_text() {
 
     let store = Store::open(&db_path).unwrap();
     let scoped = store
-        .update_memory(&note.id, None, Some("project:/legacy"), None)
+        .update_memory(
+            &note.id,
+            None,
+            Some(&project_scope("formless-memory-test-legacy")),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(scoped.text, legacy_text);
