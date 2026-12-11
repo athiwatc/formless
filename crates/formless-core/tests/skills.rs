@@ -919,6 +919,32 @@ async fn revocations_reach_only_sessions_with_affected_snapshots() {
         .await
         .unwrap();
 
+    let inherited = store.fork_session(&session_a, None, None).unwrap().unwrap();
+    let prefix = store
+        .fork_session(&session_a, None, Some(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.get_skill("revocable-skill").unwrap().unwrap().loads,
+        1
+    );
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER abort_revocation BEFORE INSERT ON session_revocations
+        BEGIN SELECT RAISE(ABORT, 'fixture revocation write failed'); END;",
+    )
+    .unwrap();
+    assert!(daemon
+        .handle(formless_protocol::Request::SetSkillEnabled {
+            name: "revocable-skill".into(),
+            enabled: false,
+        })
+        .await
+        .is_err());
+    assert!(store.get_skill("revocable-skill").unwrap().unwrap().enabled);
+    assert!(store.session_revocations(&session_a).unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER abort_revocation").unwrap();
+
     let disabled_skill = daemon
         .handle(formless_protocol::Request::SetSkillEnabled {
             name: "revocable-skill".into(),
@@ -926,11 +952,13 @@ async fn revocations_reach_only_sessions_with_affected_snapshots() {
         })
         .await
         .unwrap();
-    assert_eq!(disabled_skill["sessions_notified"], 1);
+    assert_eq!(disabled_skill["sessions_notified"], 2);
+    assert!(!store.session_revocations(&inherited.id).unwrap().is_empty());
+    assert!(store.session_revocations(&prefix.id).unwrap().is_empty());
     assert!(disabled_skill["confirmation"]
         .as_str()
         .unwrap()
-        .contains("1 active Session now"));
+        .contains("2 active Sessions now"));
 
     let edited_memory = daemon
         .handle(formless_protocol::Request::UpsertMemory {
@@ -944,8 +972,8 @@ async fn revocations_reach_only_sessions_with_affected_snapshots() {
     assert_eq!(edited_memory["sessions_notified"], 1);
     let disabled_memory = daemon
         .handle(formless_protocol::Request::UpsertMemory {
-            id: Some(memory.id.clone()),
-            text: None,
+            id: None,
+            text: Some("Use spaces in local fixtures".into()),
             scope: None,
             enabled: Some(false),
         })
@@ -976,7 +1004,7 @@ async fn revocations_reach_only_sessions_with_affected_snapshots() {
         })
         .await
         .unwrap();
-    assert_eq!(removed_skill["sessions_notified"], 1);
+    assert_eq!(removed_skill["sessions_notified"], 2);
 
     let messages = store.list_messages(&session_a).unwrap();
     let notes: Vec<_> = messages

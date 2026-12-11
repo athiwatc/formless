@@ -4155,22 +4155,17 @@ impl Daemon {
                 Ok(serde_json::to_value(info)?)
             }
             Request::RemoveSkill { name } => {
-                let sessions = self.with_reader(|st| st.sessions_that_loaded_skill(&name))?;
-                let dirs = self.with_store(|st| st.remove_skill(&name))?;
-                if dirs.is_empty() {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no skill named '{name}'"
-                    ))));
-                }
+                let messages = self.with_store(|st| st.transaction(|st| {
+                    let sessions = st.sessions_that_loaded_skill(&name)?;
+                    if st.remove_skill(&name)?.is_empty() {
+                        return Err(RequestFailure::not_found(format!("no skill named '{name}'")).into());
+                    }
+                    Self::append_revocations_in(st, &sessions, &format!("skill:removed:{name}"),
+                        &format!("The user removed skill \"{name}\". Stop following the removed version; only follow a later version after its instructions appear in refreshed guidance."))
+                }))?;
                 let _ = std::fs::remove_dir_all(self.paths.data_dir.join("skills").join(&name));
                 let _ = self.with_store(|st| st.audit("user", "skill.remove", &name));
-                let sessions_notified = self.append_revocation_note(
-                    &sessions,
-                    &format!("skill:removed:{name}"),
-                    &format!(
-                        "The user removed skill \"{name}\". Stop following the removed version; only follow a later version after its instructions appear in refreshed guidance."
-                    ),
-                )?;
+                let sessions_notified = self.notify_revocations(messages);
                 self.broadcast(Event::SkillsChanged);
                 Ok(json!({
                     "removed": name,
@@ -4179,33 +4174,24 @@ impl Daemon {
                 }))
             }
             Request::SetSkillEnabled { name, enabled } => {
-                let sessions = if enabled {
-                    Vec::new()
-                } else {
-                    self.with_reader(|st| st.sessions_that_loaded_skill(&name))?
-                };
-                if !self.with_store(|st| st.set_skill_enabled_by_user(&name, enabled))? {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no skill named '{name}'"
-                    ))));
-                }
+                let messages = self.with_store(|st| st.transaction(|st| {
+                    if !st.set_skill_enabled_by_user(&name, enabled)? {
+                        return Err(RequestFailure::not_found(format!("no skill named '{name}'")).into());
+                    }
+                    if enabled {
+                        return Ok(Vec::new());
+                    }
+                    Self::append_revocations_in(st, &st.sessions_that_loaded_skill(&name)?,
+                        &format!("skill:disabled:{name}"),
+                        &format!("The user disabled skill \"{name}\". Stop following its instructions; this revocation takes precedence over any earlier skill content."))
+                }))?;
                 let action = if enabled {
                     "skill.enable"
                 } else {
                     "skill.disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &name));
-                let sessions_notified = if enabled {
-                    0
-                } else {
-                    self.append_revocation_note(
-                        &sessions,
-                        &format!("skill:disabled:{name}"),
-                        &format!(
-                            "The user disabled skill \"{name}\". Stop following its instructions; this revocation takes precedence over any earlier skill content."
-                        ),
-                    )?
-                };
+                let sessions_notified = self.notify_revocations(messages);
                 self.broadcast(Event::SkillsChanged);
                 let mut result = json!({"name": name, "enabled": enabled});
                 if !enabled {
@@ -5491,29 +5477,36 @@ impl Daemon {
                 scope,
                 enabled,
             } => {
-                let before = match id.as_deref() {
-                    Some(id) => self.with_reader(|st| st.get_memory(id))?,
-                    None => None,
-                };
-                let m = match id {
-                    Some(id) => self
-                        .with_store(|st| {
-                            st.update_memory(&id, text.as_deref(), scope.as_deref(), enabled)
-                        })?
-                        .with_context(|| RequestFailure::not_found(format!("no memory '{id}'")))?,
-                    None => {
-                        let text = text.context("text required")?;
-                        let scope = scope.as_deref().unwrap_or("global");
-                        let (m, _) =
-                            self.with_store(|st| st.add_memory(&text, scope, "user", None))?;
-                        if enabled == Some(false) {
-                            self.with_store(|st| st.update_memory(&m.id, None, None, Some(false)))?
-                                .unwrap_or(m)
-                        } else {
-                            m
+                let (before, m) = self.with_store(|st| {
+                    st.transaction(|st| match id {
+                        Some(id) => {
+                            let before = st.get_memory(&id)?;
+                            let memory = st
+                                .update_memory(&id, text.as_deref(), scope.as_deref(), enabled)?
+                                .with_context(|| {
+                                    RequestFailure::not_found(format!("no memory '{id}'"))
+                                })?;
+                            Ok((before, memory))
                         }
-                    }
-                };
+                        None => {
+                            let text = text.context("text required")?;
+                            let (memory, created) = st.add_memory(
+                                &text,
+                                scope.as_deref().unwrap_or("global"),
+                                "user",
+                                None,
+                            )?;
+                            if enabled == Some(false) {
+                                let updated = st
+                                    .update_memory(&memory.id, None, None, Some(false))?
+                                    .context("memory vanished")?;
+                                Ok(((!created).then_some(memory), updated))
+                            } else {
+                                Ok((None, memory))
+                            }
+                        }
+                    })
+                })?;
                 let mut sessions_notified = None;
                 if let Some(before) = before {
                     let edited = before.text != m.text || before.scope != m.scope;
@@ -15826,7 +15819,18 @@ impl Daemon {
     fn load_skill_impl(&self, session_id: &str, run_id: &str, args: &Value) -> Result<String> {
         let name = args["name"].as_str().context("name required")?;
         let payload = self.skill_load_payload(name)?;
-        let _ = self.with_store(|st| st.record_skill_load(name, session_id, run_id));
+        self.with_store(|st| {
+            st.transaction(|st| {
+                let skill = Self::enabled_skill_in(st, name)?;
+                if payload["version"] != skill.version {
+                    return Err(RequestFailure::busy(
+                        "the skill changed while it was loading; try again",
+                    )
+                    .into());
+                }
+                st.record_skill_load(name, session_id, run_id)
+            })
+        })?;
         Ok(payload.to_string())
     }
 
@@ -17338,41 +17342,47 @@ impl Daemon {
         item_key: &str,
         note: &str,
     ) -> Result<usize> {
-        if sessions.is_empty() {
-            return Ok(0);
-        }
-        let appended = self.with_store(|st| {
-            st.transaction(|st| {
-                sessions
-                    .iter()
-                    .map(|session_id| {
-                        Ok((session_id.clone(), {
-                            st.add_session_revocation(session_id, item_key, note)?;
-                            st.append_message_meta(
-                                session_id,
-                                "system-note",
-                                note,
-                                Some(json!({"revocation": true}).to_string()),
-                            )?
-                        }))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
+        let messages = self.with_store(|st| {
+            st.transaction(|st| Self::append_revocations_in(st, sessions, item_key, note))
         })?;
-        let count = appended.len();
+        Ok(self.notify_revocations(messages))
+    }
+
+    fn append_revocations_in(
+        st: &Store,
+        sessions: &[String],
+        item_key: &str,
+        note: &str,
+    ) -> Result<Vec<MessageInfo>> {
+        sessions
+            .iter()
+            .map(|session_id| {
+                st.add_session_revocation(session_id, item_key, note)?;
+                st.append_message_meta(
+                    session_id,
+                    "system-note",
+                    note,
+                    Some(json!({"revocation": true}).to_string()),
+                )
+            })
+            .collect()
+    }
+
+    fn notify_revocations(&self, messages: Vec<MessageInfo>) -> usize {
+        let count = messages.len();
         {
             let mut contexts = self.contexts.lock().unwrap();
-            for session_id in sessions {
-                contexts.remove(session_id);
+            for message in &messages {
+                contexts.remove(&message.session_id);
             }
         }
-        for (session_id, message) in appended {
+        for message in messages {
             self.broadcast(Event::MessageAppended {
-                session_id,
+                session_id: message.session_id.clone(),
                 message,
             });
         }
-        Ok(count)
+        count
     }
 
     fn revocation_confirmation(count: usize) -> String {

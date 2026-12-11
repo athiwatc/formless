@@ -3003,7 +3003,8 @@ Tools fill capability gaps; skills say how to use them well.
   files with `read_skill_file(name, path)` (confined to the skill's
   folder); `find_tools` also lists matching skills.
 - **Revocation.** Disabling or removing a skill records a Session-scoped
-  system-level overlay for each Session recorded in `skill_loads` and adds a
+  system-level overlay for each Session that loaded the skill or inherited
+  its loaded transcript range in a fork, and adds a
   visible transcript notice. The overlay is included in runtime, prepared
   first-request and forecast prompts without rewriting the frozen snapshot;
   it survives retry, edit, compaction and fork. The transcript notice remains

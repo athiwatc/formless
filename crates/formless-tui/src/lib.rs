@@ -17096,7 +17096,10 @@ impl App {
             ));
         } else {
             for id in &arm.memory_ids {
-                self.request(Pending::Revocation, Request::DeleteMemory { id: id.clone() });
+                self.request(
+                    Pending::Revocation,
+                    Request::DeleteMemory { id: id.clone() },
+                );
             }
             self.notes.push(format!("forgot {count} memories"));
         }
@@ -17124,7 +17127,10 @@ impl App {
                 .push("not deleted (forget confirmation expired; run /forget again)".into()),
             BulkAction::Forget { .. } if text.trim() == "delete" => {
                 for id in &ids {
-                    self.request(Pending::Revocation, Request::DeleteMemory { id: id.clone() });
+                    self.request(
+                        Pending::Revocation,
+                        Request::DeleteMemory { id: id.clone() },
+                    );
                 }
                 self.notes.push(format!("forgot {} memories", ids.len()));
             }

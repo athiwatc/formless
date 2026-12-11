@@ -2008,7 +2008,28 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
            PRIMARY KEY(session_id,item_key)
          );
          CREATE INDEX IF NOT EXISTS idx_session_revocations_session
-           ON session_revocations(session_id, item_key);",
+           ON session_revocations(session_id, item_key);
+         CREATE TABLE session_skill_context (
+           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+           skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+           first_seq INTEGER NOT NULL,
+           PRIMARY KEY(session_id, skill_id)
+         );
+         CREATE INDEX idx_session_skill_context_by_skill ON session_skill_context(skill_id, session_id);
+         WITH RECURSIVE direct(session_id,skill_id,loaded_at) AS (
+           SELECT l.session_id,l.skill_id,MIN(l.created_at) FROM skill_loads l
+           JOIN sessions s ON s.id=l.session_id GROUP BY l.session_id,l.skill_id
+         ), inherited(session_id,skill_id,first_seq,loaded_at) AS (
+           SELECT d.session_id,d.skill_id,COALESCE((SELECT MAX(m.seq) FROM messages m
+             WHERE m.session_id=d.session_id AND m.created_at<=d.loaded_at),1),d.loaded_at
+             FROM direct d
+           UNION
+           SELECT s.id,i.skill_id,i.first_seq,i.loaded_at FROM inherited i
+             JOIN sessions s ON s.forked_from=i.session_id
+             WHERE s.fork_point_seq>=i.first_seq AND s.created_at>=i.loaded_at
+         )
+         INSERT INTO session_skill_context SELECT session_id,skill_id,MIN(first_seq)
+           FROM inherited GROUP BY session_id,skill_id;",
         )?)
     }),
 ];
@@ -3751,6 +3772,11 @@ impl Store {
         for (item_key, note) in revocations {
             self.add_session_revocation(&fork.id, &item_key, &note)?;
         }
+        self.ex(
+            "INSERT INTO session_skill_context(session_id,skill_id,first_seq)
+             SELECT ?2,skill_id,first_seq FROM session_skill_context WHERE session_id=?1 AND first_seq<=?3",
+            params![id, fork.id, point],
+        )?;
         for message in messages {
             self.ex("INSERT INTO messages(id,session_id,seq,role,content,created_at,meta,generated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![uuid::Uuid::new_v4().to_string(),fork.id,message.seq,message.role,message.content,message.created_at,message.meta,message.generated_by])?;
             self.add_unicode_search_index(self.conn.last_insert_rowid(), &message.content)?;
@@ -8303,20 +8329,29 @@ impl Store {
 
     /// Record a skill load. An empty Run ID represents a manual load.
     pub fn record_skill_load(&self, name: &str, session_id: &str, run_id: &str) -> Result<()> {
-        self.ex(
-            "INSERT INTO skill_loads(skill_id, session_id, run_id, created_at) SELECT id, ?2, NULLIF(?3,''), ?4 FROM skills WHERE name=?1",
-            params![name, session_id, run_id, now()],
-        )?;
-        Ok(())
+        self.transaction(|st| {
+            st.ex(
+                "INSERT INTO skill_loads(skill_id, session_id, run_id, created_at) SELECT id, ?2, NULLIF(?3,''), ?4 FROM skills WHERE name=?1",
+                params![name, session_id, run_id, now()],
+            )?;
+            // A manual load has already appended its note. An agent result
+            // appears after the current end of the transcript.
+            st.ex(
+                "INSERT INTO session_skill_context(session_id,skill_id,first_seq)
+                 SELECT ?2,k.id,COALESCE((SELECT MAX(seq) FROM messages WHERE session_id=?2),0)+?3
+                 FROM skills k JOIN sessions s ON s.id=?2 WHERE k.name=?1
+                 ON CONFLICT(session_id,skill_id) DO UPDATE SET first_seq=MIN(first_seq,excluded.first_seq)",
+                params![name, session_id, i64::from(!run_id.is_empty())],
+            )?;
+            Ok(())
+        })
     }
 
-    /// Sessions that have loaded a skill and may still carry its instructions.
+    /// Sessions whose own or inherited transcript may contain the skill.
     pub fn sessions_that_loaded_skill(&self, name: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT s.id FROM sessions s
-             JOIN skill_loads l ON l.session_id=s.id
-             JOIN skills k ON k.id=l.skill_id
-             WHERE k.name=?1 ORDER BY s.id",
+            "SELECT c.session_id FROM session_skill_context c JOIN skills k ON k.id=c.skill_id
+             WHERE k.name=?1 ORDER BY c.session_id",
         )?;
         let rows = stmt.query_map(params![name], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
