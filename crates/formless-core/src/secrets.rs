@@ -341,6 +341,84 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
     (result, kind)
 }
 
+fn contextual_credential(contexts: &[String], value: &str) -> Option<&'static str> {
+    contexts.iter().rev().find_map(|context| {
+        let (_, kind) = redact(&format!("{context}: {value}"));
+        (kind == Some("credential")).then_some("credential")
+    })
+}
+
+fn redact_json_value(
+    value: &mut serde_json::Value,
+    contexts: &mut Vec<String>,
+    kind: &mut Option<&'static str>,
+) -> std::result::Result<(), ()> {
+    match value {
+        serde_json::Value::String(text) => {
+            let (redacted, found) = redact(text);
+            let contextual = if found.is_none() {
+                contextual_credential(contexts, text)
+            } else {
+                None
+            };
+            *text = if contextual.is_some() {
+                MARK.into()
+            } else {
+                redacted
+            };
+            if kind.is_none() {
+                *kind = contextual.or(found);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                redact_json_value(value, contexts, kind)?;
+            }
+        }
+        serde_json::Value::Object(values) => {
+            let entries = std::mem::take(values);
+            for (key, mut value) in entries {
+                let (redacted_key, found) = redact(&key);
+                if kind.is_none() {
+                    *kind = found;
+                }
+                contexts.push(key);
+                redact_json_value(&mut value, contexts, kind)?;
+                contexts.pop();
+                if values.insert(redacted_key, value).is_some() {
+                    return Err(());
+                }
+            }
+        }
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+            let serialized = value.to_string();
+            if let Some(contextual) = contextual_credential(contexts, &serialized) {
+                *value = serde_json::Value::String(MARK.into());
+                if kind.is_none() {
+                    *kind = Some(contextual);
+                }
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn redact_json(text: &str) -> (String, Option<&'static str>) {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (MARK.into(), Some("unsafe JSON preview"));
+    };
+    let mut kind = None;
+    if redact_json_value(&mut value, &mut Vec::new(), &mut kind).is_err() {
+        return (MARK.into(), kind.or(Some("unsafe JSON preview")));
+    }
+    let Ok(preview) = serde_json::to_string(&value) else {
+        return (MARK.into(), kind.or(Some("unsafe JSON preview")));
+    };
+    (preview, kind)
+}
+
 /// The kind of the first secret in `text`, if any.
 pub fn scan(text: &str) -> Option<&'static str> {
     redact(text).1
@@ -372,6 +450,64 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn json_unicode_escapes_are_scanned_without_rewriting_integer_text() {
+        let escaped = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","safe":"keep","wide":9007199254740993}"#;
+        let (preview, kind) = redact_json(escaped);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("GitHub token"));
+        assert_eq!(value["payload"], "[REDACTED]");
+        assert_eq!(value["safe"], "keep");
+        assert_eq!(value["wide"], 9007199254740993u64);
+        assert!(preview.contains("9007199254740993"));
+
+        let mixed = r#"{"visible":"escaped quote: \" then ghp_abcdefghijklmnopqrstuvwxyz0123456789","items":[{"secret":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789"}],"safe":"ordinary"}"#;
+        let (preview, kind) = redact_json(mixed);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("GitHub token"));
+        assert_eq!(value["visible"], "escaped quote: \" then [REDACTED]");
+        assert_eq!(value["items"][0]["secret"], "[REDACTED]");
+        assert_eq!(value["safe"], "ordinary");
+
+        let object_key = r#"{"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789":"ordinary"}"#;
+        let (preview, kind) = redact_json(object_key);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("GitHub token"));
+        assert_eq!(value["[REDACTED]"], "ordinary");
+        assert_eq!(
+            redact_json(r#"{"bad":\u0067}"#),
+            ("[REDACTED]".into(), Some("unsafe JSON preview"))
+        );
+    }
+
+    #[test]
+    fn contextual_credentials_are_redacted_across_nested_json_fields() {
+        let source = r#"{"password":"opaque","safe":"ordinary","nested":[{"credentials":{"password":"nested-opaque"}},{"\u0070assword":"escaped-opaque"}]}"#;
+        let (preview, kind) = redact_json(source);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("credential"));
+        assert_eq!(value["password"], "[REDACTED]");
+        assert_eq!(value["safe"], "ordinary");
+        assert_eq!(value["nested"][0]["credentials"]["password"], "[REDACTED]");
+        assert_eq!(value["nested"][1]["password"], "[REDACTED]");
+    }
+
+    #[test]
+    fn colliding_redacted_json_keys_fail_closed() {
+        let collision =
+            r#"{"ghp_abcdefghijklmnopqrstuvwxyz0123456789":"first","[REDACTED]":"second"}"#;
+        assert_eq!(
+            redact_json(collision),
+            ("[REDACTED]".into(), Some("GitHub token"))
+        );
+    }
+
+    #[test]
+    fn null_credential_fields_remain_unset() {
+        let source = r#"{"password":null,"safe":"ordinary"}"#;
+        assert_eq!(redact_json(source), (source.into(), None));
+    }
 
     #[test]
     fn ordinary_sk_names_survive_scanning_in_text_and_url_paths() {

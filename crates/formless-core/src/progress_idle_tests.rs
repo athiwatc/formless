@@ -127,6 +127,7 @@ async fn live_tool_progress_flushes_without_another_host_call() {
         routing_task: None,
         _taint_scope: daemon.taint_scope(&session_id, &run_id),
         read_identity: None,
+        store_writer_id: None,
         read_input: Value::Null,
         daemon: daemon.clone(),
         tool_name: "progress-fixture".into(),

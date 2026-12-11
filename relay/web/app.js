@@ -8003,6 +8003,91 @@
       if (S.editingCode === editing && area.isConnected && document.activeElement === active) area.focus();
     }, 0);
   }
+  async function showToolData(t, namespace, key, reveal) {
+    if (reveal && !(await ask({ title: "Reveal Tool data value?", text: "Secret scanning is bypassed for this read, and the reveal is audit logged.", ok: "Reveal" }))) return;
+    const value = await act({ type: "show_tool_data", id: t.id, namespace, key, reveal });
+    if (!value) return;
+    await ask({
+      title: (reveal ? "Revealed " : "Masked ") + namespace + " / " + key,
+      text: value.value + (value.masked ? "\n\nSecret-like content has been masked. Use Reveal only if you need the full value." : ""),
+      ok: "Close",
+    });
+  }
+  async function removeToolData(t, namespace, key) {
+    if (!(await ask({ title: "Delete Tool data key?", text: key + " from " + namespace + ". This is audit logged.", ok: "Delete", danger: true }))) return;
+    const result = await act({ type: "remove_tool_data", id: t.id, namespace, key }, "Deleted Tool data key");
+    if (result) await selectTool(t.id, true);
+  }
+  async function clearToolData(t, namespace, info) {
+    const writers = info.shared ? (info.writers || []) : [];
+    const potential = info.shared ? (info.potential_writers || []) : [];
+    const explanation = info.shared
+      ? "Recorded writers: " + writers.join(", ") + ". Possible legacy writers (declared capability only): " + potential.join(", ") + ". Clearing affects this shared namespace. "
+      : "This clears only the Tool's store namespace; versions, history, metrics, and approvals stay intact. ";
+    if (!(await ask({ title: "Clear Tool data namespace?", text: explanation + "Clear " + namespace + "? This is audit logged.", ok: "Clear namespace", danger: true }))) return;
+    const result = await act({ type: "clear_tool_data", id: t.id, namespace, acknowledge_shared: Boolean(info.shared) }, "Cleared Tool data");
+    if (result) await selectTool(t.id, true);
+  }
+  async function exportToolData(t, namespace) {
+    if (!(await ask({ title: "Export Tool data?", text: "Export the complete values in " + namespace + " to a local file? This may include secrets and is audit logged.", ok: "Export" }))) return;
+    const response = await act({ type: "export_tool_data", id: t.id, namespace });
+    const bundle = typeof response === "string" ? JSON.parse(response) : response;
+    if (bundle) {
+      download("formless-tool-data-" + slug(t.name) + "-" + slug(namespace) + ".json", bundle);
+    }
+  }
+  function importToolData(t, namespace) {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.addEventListener("change", async () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      if (file.size > 28 * 1024 * 1024) { toast("Tool data import must be no larger than 28 MiB.", true); return; }
+      let bundle;
+      try { bundle = JSON.parse(await file.text()); }
+      catch (_) { toast("Could not parse the selected Tool data JSON file.", true); return; }
+      const count = bundle && bundle.values && typeof bundle.values === "object" ? Object.keys(bundle.values).length : 0;
+      if (!(await ask({ title: "Import Tool data?", text: "Import " + count + " value(s) from " + file.name + " into " + namespace + "? This is audit logged.", ok: "Import" }))) return;
+      const result = await act({ type: "import_tool_data", id: t.id, namespace, bundle }, "Imported Tool data");
+      if (result) await selectTool(t.id, true);
+    });
+    input.click();
+  }
+  function renderToolData(t, data) {
+    const panel = h("section", { class: "tool-data" }, h("h3", null, "Tool data"));
+    const namespaces = Array.isArray(data) ? data : [];
+    if (!namespaces.length) {
+      panel.append(h("p", { class: "muted" }, "No Tool data namespaces."));
+      return panel;
+    }
+    for (const info of namespaces) {
+      const entries = Array.isArray(info.entries) ? info.entries : [];
+      panel.append(h("div", { class: "chip" },
+        h("strong", null, info.namespace),
+        info.shared ? h("p", { class: "muted" }, "Shared namespace · recorded writers: " + (info.writers || []).join(", ") + " · possible legacy writers (declared capability only): " + (info.potential_writers || []).join(", ")) : h("p", { class: "muted" }, "Tool-owned namespace"),
+        entries.length ? h("ul", null, entries.map((entry) => h("li", null,
+          h("code", null, entry.key), " · ", entry.bytes, " bytes · ", relTime(entry.updated_at), " ",
+          h("button", { class: "btn ghost small", type: "button", onclick: () => showToolData(t, info.namespace, entry.key, false) }, "Show"),
+          h("button", { class: "btn ghost small", type: "button", onclick: () => showToolData(t, info.namespace, entry.key, true) }, "Reveal"),
+          h("button", { class: "btn ghost small danger", type: "button", onclick: () => removeToolData(t, info.namespace, entry.key) }, "Delete")))) : h("p", { class: "muted" }, info.has_more ? "Keys available" : "Empty"),
+        info.has_more ? h("button", { class: "btn small", type: "button", onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          const page = await act({ type: "list_tool_data_page", id: t.id, namespace: info.namespace, after: entries.at(-1)?.key ?? null });
+          button.disabled = false;
+          if (!button.isConnected || !page) return;
+          info.entries = entries.concat(page.entries);
+          info.has_more = page.has_more;
+          panel.replaceWith(renderToolData(t, namespaces));
+        } }, "Load more keys") : null,
+        h("div", { class: "detail-actions" },
+          h("button", { class: "btn small danger", type: "button", onclick: () => clearToolData(t, info.namespace, info) }, "Clear namespace"),
+          h("button", { class: "btn small", type: "button", onclick: () => exportToolData(t, info.namespace) }, "Export data"),
+          h("button", { class: "btn small", type: "button", onclick: () => importToolData(t, info.namespace) }, "Import data"))));
+    }
+    return panel;
+  }
   function renderToolDetail(box, d) {
     const t = d.tool;
     const current = d.versions.find((v) => v.version === t.current_version) || d.versions[d.versions.length - 1];
@@ -8031,6 +8116,7 @@
         h("ul", null, d.attention.map((r) => h("li", null, r)))));
     }
     box.append(metricsBlock(d.metrics));
+    box.append(renderToolData(t, d.data));
     const servedModels = (d.recent_calls || []).flatMap((call) =>
       (call.served_models || []).map((served) => ({ call, served })));
     if (servedModels.length) {
