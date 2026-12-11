@@ -8619,6 +8619,31 @@ impl Store {
         )?)
     }
 
+    /// Actual server bindings for search and chain hints. Registry labels can
+    /// be sanitized or truncated and cannot be decoded into capabilities.
+    pub(crate) fn mcp_server_bindings<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        use rusqlite::OptionalExtension;
+        let mut stmt = self.ps("SELECT cap.value FROM tools t
+             JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
+             JOIN json_each(v.capabilities) cap
+             WHERE t.name_lower=?1 AND t.retired=0 AND cap.value GLOB 'mcp:*' LIMIT 1")?;
+        let mut bindings = std::collections::HashMap::new();
+        for name in names {
+            if !bindings.contains_key(name) {
+                if let Some(cap) = stmt
+                    .query_row([name.to_ascii_lowercase()], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    bindings.insert(name.clone(), cap);
+                }
+            }
+        }
+        Ok(bindings)
+    }
+
     /// Pairs of raw MCP tools the agent called back to back (top-level
     /// calls, nothing between them) since `since`, with the number of
     /// Runs each pair occurred in, most frequent first.

@@ -21,6 +21,10 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Registry name of a server's tool: `mcp__<server>__<tool>`, restricted
 /// to the characters provider function names allow (max 64).
 pub fn registry_name(server: &str, tool: &str) -> String {
+    build_registry_name(server, tool, false)
+}
+
+fn build_registry_name(server: &str, tool: &str, force_hash: bool) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -35,7 +39,8 @@ pub fn registry_name(server: &str, tool: &str) -> String {
     let mut label = clean(server);
     let mut function = clean(tool);
     let plain = format!("{PREFIX}{label}__{function}");
-    if plain.len() <= 64
+    if !force_hash
+        && plain.len() <= 64
         && label == server
         && function == tool
         && !server.contains("__")
@@ -1462,23 +1467,112 @@ pub fn prompt_text(result: &Value) -> String {
 /// Bring the registry in line with a server's tool list: new tools are
 /// added, changed ones get a new version, vanished ones are retired.
 pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
-    store.transaction(|store| sync_registry_locked(store, server, tools))
+    sync_configured_registry(store, server, tools, None)
 }
 
-fn sync_registry_locked(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
+fn owns_binding(
+    version: &formless_protocol::ToolVersionInfo,
+    capability: &str,
+    tool: &str,
+) -> bool {
+    version.author == "mcp"
+        && version.capabilities.iter().any(|cap| cap == capability)
+        && server_tool_name(&version.code) == Some(tool)
+}
+
+/// Resolve the full listing, including disabled tools, before assigning names.
+/// A case-only rename keeps its ordinary key. Simultaneous case variants use
+/// separate hashed keys unless an exact binding already owns the ordinary key.
+pub(crate) fn registry_names(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<Vec<String>> {
+    let capability = format!("mcp:{server}");
+    let peer_server = cfg.is_some_and(|cfg| {
+        cfg.servers
+            .keys()
+            .any(|s| s != server && s.eq_ignore_ascii_case(server))
+    });
+    let mut counts = HashMap::new();
+    for t in tools {
+        *counts.entry(t.name.to_ascii_lowercase()).or_insert(0usize) += 1;
+    }
+    tools
+        .iter()
+        .map(|t| {
+            let plain = registry_name(server, &t.name);
+            let hashed = build_registry_name(server, &t.name, true);
+            if plain == hashed
+                || store
+                    .get_tool_by_name(&hashed)?
+                    .is_some_and(|(_, version)| owns_binding(&version, &capability, &t.name))
+            {
+                return Ok(hashed);
+            }
+            if (peer_server || counts[&t.name.to_ascii_lowercase()] > 1)
+                && !store
+                    .get_tool_by_name(&plain)?
+                    .is_some_and(|(_, version)| owns_binding(&version, &capability, &t.name))
+            {
+                return Ok(hashed);
+            }
+            Ok(plain)
+        })
+        .collect()
+}
+
+pub(crate) fn bound_registry_tool(
+    store: &Store,
+    server: &str,
+    tool: &str,
+) -> Result<Option<formless_protocol::ToolInfo>> {
+    let cap = format!("mcp:{server}");
+    for name in [
+        registry_name(server, tool),
+        build_registry_name(server, tool, true),
+    ] {
+        if let Some((info, version)) = store.get_tool_by_name(&name)? {
+            if owns_binding(&version, &cap, tool) {
+                return Ok(Some(info));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn sync_configured_registry(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<usize> {
+    store.transaction(|store| sync_registry_locked(store, server, tools, cfg))
+}
+
+fn sync_registry_locked(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<usize> {
     let capability = format!("mcp:{server}");
     let caps = formless_runtime::Capabilities::parse(std::slice::from_ref(&capability))
         .map_err(|e| anyhow!(e))?;
-    let names: Vec<_> = tools
-        .iter()
-        .map(|t| registry_name(server, &t.name))
-        .collect();
-    let seen: std::collections::HashSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
-    if seen.len() != names.len() {
-        anyhow::bail!("MCP server listed duplicate registry names");
-    }
+    let names = registry_names(store, server, tools, cfg)?;
+    let disabled = cfg
+        .and_then(|c| c.servers.get(server))
+        .map(|s| &s.disabled_tools);
+    let mut seen = std::collections::HashSet::new();
     let mut retired = 0;
     for (t, name) in tools.iter().zip(names) {
+        if disabled.is_some_and(|d| d.contains(&t.name)) {
+            continue;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            anyhow::bail!("MCP server listed duplicate registry names");
+        }
         let normalized_description = crate::descriptions::screen(&t.description).text;
         let schema = t.input_schema.to_string();
         // The server's own tool name rides in the version's code field (never

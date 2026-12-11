@@ -11,13 +11,15 @@ use formless_core::{Paths, Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-fn collision_names() -> [String; 4] {
+fn collision_names() -> [String; 6] {
     let long = "a".repeat(70);
     [
         "db.query".into(),
         "db_query".into(),
         format!("{long}1"),
         format!("{long}2"),
+        "Lookup".into(),
+        "lookup".into(),
     ]
 }
 
@@ -359,16 +361,54 @@ fn registry_sync_keeps_lossy_names_distinct_and_retires_legacy_rows() {
         .unwrap()
         .iter()
         .any(|t| t.id == old.id && t.retired));
+    let active = store.current_tools().unwrap();
     for name in names {
-        let key = registry_name("db", &name);
-        assert!(key.len() <= 64);
-        let (info, version) = store.get_tool_by_name(&key).unwrap().unwrap();
+        let (info, version) = active
+            .iter()
+            .find(|(_, v)| v.capabilities == ["mcp:db"] && server_tool_name(&v.code) == Some(&name))
+            .unwrap();
+        assert!(info.name.len() <= 64);
         assert!(!info.retired);
         assert_ne!(info.id, old.id);
         assert!(store.get_approval(&info.id).unwrap().is_none());
         assert_eq!(info.description, name);
         assert_eq!(server_tool_name(&version.code), Some(name.as_str()));
     }
+}
+
+#[test]
+fn adding_and_relisting_case_variants_keeps_existing_ids_and_grants() {
+    use formless_core::mcp::{server_tool_name, McpTool};
+    let store = Store::open_in_memory().unwrap();
+    let mk = |name: &str| McpTool {
+        name: name.into(),
+        description: name.into(),
+        input_schema: json!({"type":"object"}),
+        annotations: json!({}),
+    };
+    let upper = mk("Lookup");
+    let lower = mk("lookup");
+    let ids = || {
+        store
+            .current_tools()
+            .unwrap()
+            .into_iter()
+            .map(|(info, v)| (server_tool_name(&v.code).unwrap().to_owned(), info.id))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    sync_registry(&store, "test", std::slice::from_ref(&upper)).unwrap();
+    let original = ids()["Lookup"].clone();
+    let caps = formless_runtime::Capabilities::parse(&["mcp:test".into()]).unwrap();
+    store.set_approval(&original, &caps, 256).unwrap();
+    sync_registry(&store, "test", &[lower.clone(), upper.clone()]).unwrap();
+    let both = ids();
+    assert_eq!(both["Lookup"], original);
+    assert_ne!(both["lookup"], original);
+    assert!(store.get_approval(&both["lookup"]).unwrap().is_none());
+    sync_registry(&store, "test", std::slice::from_ref(&lower)).unwrap();
+    assert_eq!(ids()["lookup"], both["lookup"]);
+    sync_registry(&store, "test", &[upper, lower]).unwrap();
+    assert_eq!(ids(), both);
 }
 
 #[tokio::test]
@@ -547,11 +587,15 @@ async fn daemon_registers_and_runs_mcp_tools() {
     );
     let m = store.tool_metrics(&info.id, None).unwrap();
     assert_eq!((m.success, m.denied), (1, 2));
+    let active = store.current_tools().unwrap();
     for name in collision_names() {
-        let key = registry_name("fake", &name);
-        let (info, _) = store.get_tool_by_name(&key).unwrap().unwrap();
+        let (info, _) = active
+            .iter()
+            .find(|(_, v)| formless_core::mcp::server_tool_name(&v.code) == Some(&name))
+            .unwrap();
+        let key = &info.name;
         store.set_approval(&info.id, &caps, 256).unwrap();
-        let out = daemon.call_tool_direct(&session, &key, json!({})).await;
+        let out = daemon.call_tool_direct(&session, key, json!({})).await;
         let value: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value["content"], name);
     }
