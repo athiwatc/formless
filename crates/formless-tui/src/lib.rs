@@ -275,6 +275,14 @@ fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, Stri
 }
 
 #[derive(Clone, PartialEq)]
+enum HistoryContinuation {
+    EditLastUser { expected_input: String },
+    PreviousInput { expected_input: String },
+    SearchOlder { expected_query: String },
+    FocusedMessage { message_id: String, action: char },
+}
+
+#[derive(Clone, PartialEq)]
 enum Pending {
     MainBackendSubscription,
     CanvasList {
@@ -401,7 +409,23 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
-    GetSessionMetadataOnly,
+    GetSessionPage {
+        session_id: String,
+        generation: u64,
+        preserve_position: bool,
+    },
+    GetOlderSessionPage {
+        session_id: String,
+        generation: u64,
+        anchor: Option<(i64, usize)>,
+        continuation: Option<HistoryContinuation>,
+    },
+    GetSessionFallback {
+        session_id: String,
+        generation: u64,
+        preserve_position: bool,
+        continuation: Option<HistoryContinuation>,
+    },
     TopicCapability {
         epoch: u64,
     },
@@ -450,7 +474,12 @@ enum Pending {
         topic_id: Option<String>,
         done: String,
     },
-    ReconnectSession,
+    ReconnectSession {
+        generation: u64,
+    },
+    ReconnectSessionPage {
+        generation: u64,
+    },
     CreateSession,
     ForkSession,
     SearchSessions {
@@ -2017,6 +2046,7 @@ fn history_preview(text: &str, columns: usize) -> String {
 /// Render persisted assistant tool-call metadata as display lines.
 /// How long the TUI waits for a request's answer before giving up on it.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+const CHAT_HISTORY_PAGE_SIZE: usize = 100;
 
 #[derive(Clone, PartialEq)]
 enum ForecastAction {
@@ -2068,6 +2098,11 @@ struct App {
     editor_generation: u64,
     current: Option<String>,
     messages: Vec<MessageInfo>,
+    history_generation: u64,
+    history_revision: Option<i64>,
+    history_has_older: bool,
+    history_loading_older: bool,
+    history_scroll_anchor: Option<(i64, usize)>,
     canvas_version: Option<formless_protocol::CanvasVersionInfo>,
     streaming: String,
     /// Live reasoning for the current Run (ephemeral; never persisted).
@@ -2269,9 +2304,8 @@ struct App {
     approval_code: Option<i64>,
     image_placed: Vec<images::Placed>,
     painted_images: Vec<images::Placed>,
-    /// Chat rows when the user scrolled away from the bottom, to count
-    /// what arrived since; and where the "new lines" badge was drawn
-    /// (row, first and last column) so a click can follow again.
+    /// Transcript rows, excluding focus-only hints, when scrolled away
+    /// from the bottom; and where the "new lines" badge was drawn.
     unseen_from: Option<usize>,
     new_badge: Option<(u16, u16, u16)>,
     /// Last listed running Invocations (for /kill and /drop by prefix).
@@ -2529,6 +2563,11 @@ impl App {
             editor_generation: 0,
             current: None,
             messages: Vec::new(),
+            history_generation: 0,
+            history_revision: None,
+            history_has_older: false,
+            history_loading_older: false,
+            history_scroll_anchor: None,
             canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
@@ -2851,6 +2890,8 @@ impl App {
         self.shares_approval_help = false;
         self.pending.clear();
         self.pending_since.clear();
+        self.history_loading_older = false;
+        self.history_scroll_anchor = None;
         self.activity = None;
         self.running_sessions.clear();
         self.streaming.clear();
@@ -2958,10 +2999,37 @@ impl App {
             },
         );
         self.pending_since.insert(permissions, Instant::now());
+        let generation = self.history_generation;
+        let id = client.send(Request::GetSessionPage {
+            id: session_id.clone(),
+            after_seq: None,
+            known_revision: self.history_revision,
+            before_seq: None,
+            limit: Some(CHAT_HISTORY_PAGE_SIZE),
+        });
+        self.pending
+            .insert(id, Pending::ReconnectSessionPage { generation });
+        self.pending_since.insert(id, Instant::now());
+        self.reconnect_request = Some((id, session_id));
+    }
+
+    fn reconnect_session_legacy(&mut self, generation: u64) {
+        let Some((_, session_id)) = self.reconnect_request.clone() else {
+            return;
+        };
+        if self.history_generation != generation
+            || self.current.as_deref() != Some(session_id.as_str())
+        {
+            return;
+        }
+        let Some(client) = &self.client else {
+            return;
+        };
         let id = client.send(Request::GetSession {
             id: session_id.clone(),
         });
-        self.pending.insert(id, Pending::ReconnectSession);
+        self.pending
+            .insert(id, Pending::ReconnectSession { generation });
         self.pending_since.insert(id, Instant::now());
         self.reconnect_request = Some((id, session_id));
     }
@@ -2994,6 +3062,11 @@ impl App {
             // Do not move an old Session's retained input into another Session.
             self.stash_current_draft(&session_id);
             self.current = None;
+            self.history_generation = self.history_generation.wrapping_add(1);
+            self.history_revision = None;
+            self.history_has_older = false;
+            self.history_loading_older = false;
+            self.history_scroll_anchor = None;
             self.input.invalidate_history();
             self.messages.clear();
             self.invalidate_chat_index();
@@ -3019,6 +3092,18 @@ impl App {
             ));
             self.refresh_tour();
         }
+    }
+
+    fn history_ranges_connect(retained: &[MessageInfo], newest: &[MessageInfo]) -> bool {
+        let (Some(retained_min), Some(retained_max), Some(newest_min), Some(newest_max)) = (
+            retained.iter().map(|message| message.seq).min(),
+            retained.iter().map(|message| message.seq).max(),
+            newest.iter().map(|message| message.seq).min(),
+            newest.iter().map(|message| message.seq).max(),
+        ) else {
+            return false;
+        };
+        newest_min <= retained_max.saturating_add(1) && retained_min <= newest_max.saturating_add(1)
     }
 
     fn restore_retry_snapshot(
@@ -3072,6 +3157,18 @@ impl App {
             self.reconnect_read_failed(id);
             return;
         };
+        let history_revision = result["history_revision"].as_i64();
+        let history_reset = result["history_reset"] == true;
+        if !history_reset
+            && self.history_revision.is_some()
+            && self.history_revision == history_revision
+            && Self::history_ranges_connect(&self.messages, &messages)
+        {
+            let mut existing = std::mem::take(&mut self.messages);
+            messages.append(&mut existing);
+            messages.sort_by_key(|message| message.seq);
+            messages.dedup_by_key(|message| message.seq);
+        }
         let events = std::mem::take(&mut self.reconnect_events);
         let completed_compaction_runs: HashSet<String> = events
             .iter()
@@ -3216,6 +3313,10 @@ impl App {
         messages.sort_by_key(|message| message.seq);
         self.input.invalidate_history();
         self.replace_messages(messages);
+        self.history_revision = history_revision;
+        self.history_has_older = result["history_has_older"].as_bool().unwrap_or(false);
+        self.history_loading_older = false;
+        self.history_scroll_anchor = None;
         self.apply_queued_items(queued);
         self.plan = plan;
         self.plan_state = plan_state;
@@ -3338,18 +3439,219 @@ impl App {
         self.send_request(kind, req);
     }
 
+    fn request_session_page(&mut self, session_id: String) {
+        self.reload_session_page(session_id, false);
+    }
+
+    fn reload_session_page(&mut self, session_id: String, preserve_position: bool) {
+        let limit = if preserve_position {
+            self.messages.len().max(CHAT_HISTORY_PAGE_SIZE)
+        } else {
+            CHAT_HISTORY_PAGE_SIZE
+        };
+        self.history_generation = self.history_generation.wrapping_add(1);
+        self.history_revision = None;
+        self.history_has_older = false;
+        self.history_loading_older = false;
+        self.history_scroll_anchor = None;
+        let generation = self.history_generation;
+        self.request(
+            Pending::GetSessionPage {
+                session_id: session_id.clone(),
+                generation,
+                preserve_position,
+            },
+            Request::GetSessionPage {
+                id: session_id,
+                after_seq: None,
+                known_revision: None,
+                before_seq: None,
+                limit: Some(limit),
+            },
+        );
+    }
+
+    fn request_older_history_page(&mut self, anchor_seq: i64, anchor_row: usize) {
+        self.request_history_page_with(Some((anchor_seq, anchor_row)), None);
+    }
+
+    fn request_history_action_page(&mut self, continuation: HistoryContinuation) -> bool {
+        self.request_history_page_with(None, Some(continuation))
+    }
+
+    fn request_history_page_with(
+        &mut self,
+        anchor: Option<(i64, usize)>,
+        continuation: Option<HistoryContinuation>,
+    ) -> bool {
+        if self.offline.is_some() || self.client.is_none() || self.history_loading_older {
+            return false;
+        }
+        let (Some(session_id), Some(before_seq), Some(known_revision)) = (
+            self.current.clone(),
+            self.messages.first().map(|message| message.seq),
+            self.history_revision,
+        ) else {
+            return false;
+        };
+        if !self.history_has_older {
+            return false;
+        }
+        let generation = self.history_generation;
+        self.history_loading_older = true;
+        if anchor.is_none() {
+            self.history_scroll_anchor = None;
+        }
+        self.request(
+            Pending::GetOlderSessionPage {
+                session_id: session_id.clone(),
+                generation,
+                anchor,
+                continuation,
+            },
+            Request::GetSessionPage {
+                id: session_id,
+                after_seq: None,
+                known_revision: Some(known_revision),
+                before_seq: Some(before_seq),
+                limit: Some(CHAT_HISTORY_PAGE_SIZE),
+            },
+        );
+        true
+    }
+
+    fn request_history_action_or_note(&mut self, continuation: HistoryContinuation) {
+        if !self.request_history_action_page(continuation) {
+            self.notes.push(if self.history_loading_older {
+                "history is still loading; try that action again".into()
+            } else {
+                "older history is unavailable; try that action again".into()
+            });
+        }
+    }
+
+    fn edit_last_user_message(&mut self) -> bool {
+        let Some(message) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .cloned()
+        else {
+            return false;
+        };
+        self.editing_id = Some(message.id);
+        self.edit_armed = false;
+        self.input.set(&message.content);
+        self.input.set_literal(true);
+        self.notes
+            .push("Editing your last message — Enter retries from there.".into());
+        true
+    }
+
+    fn resume_history_continuation(
+        &mut self,
+        continuation: HistoryContinuation,
+        added_user_messages: usize,
+    ) {
+        match continuation {
+            HistoryContinuation::EditLastUser { expected_input } => {
+                if self.input.expanded() != expected_input {
+                    return;
+                }
+                if self.edit_last_user_message() {
+                    return;
+                }
+                if self.history_has_older {
+                    self.request_history_action_or_note(HistoryContinuation::EditLastUser {
+                        expected_input,
+                    });
+                } else {
+                    self.notes.push("no user message to edit".into());
+                }
+            }
+            HistoryContinuation::PreviousInput { expected_input } => {
+                if self.input.expanded() != expected_input {
+                    return;
+                }
+                if added_user_messages == 0 && self.history_has_older {
+                    self.request_history_action_or_note(HistoryContinuation::PreviousInput {
+                        expected_input,
+                    });
+                    return;
+                }
+                let history: Vec<_> =
+                    input_history(&self.messages, self.current.as_deref()).collect();
+                self.input.history_prev(&history);
+            }
+            HistoryContinuation::SearchOlder { expected_query } => {
+                let Some((query, before)) = self.input.searching().map(|(q, m)| (q.to_string(), m))
+                else {
+                    return;
+                };
+                if query != expected_query {
+                    return;
+                }
+                let history: Vec<_> =
+                    input_history(&self.messages, self.current.as_deref()).collect();
+                self.input.search_older(&history);
+                let after = self.input.searching().and_then(|(_, found)| found);
+                if before == after && self.history_has_older {
+                    self.request_history_action_or_note(HistoryContinuation::SearchOlder {
+                        expected_query,
+                    });
+                }
+            }
+            HistoryContinuation::FocusedMessage { message_id, action } => {
+                if self.call_focus.as_deref() != Some(format!("msg:{message_id}").as_str()) {
+                    return;
+                }
+                if let Some(message) = self
+                    .messages
+                    .iter()
+                    .find(|message| message.id == message_id)
+                    .cloned()
+                {
+                    if message.role == "user" && message.generated_by.is_none() {
+                        self.activate_focused_user_action(message, action);
+                    } else {
+                        self.notes.push("e and f work on your own messages".into());
+                    }
+                } else if self.history_has_older {
+                    self.request_history_action_or_note(HistoryContinuation::FocusedMessage {
+                        message_id,
+                        action,
+                    });
+                } else {
+                    self.notes.push("e and f work on your own messages".into());
+                }
+            }
+        }
+    }
+
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
                 Request::GetSession { id }
-                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                    if matches!(
+                        &kind,
+                        Pending::GetSession | Pending::GetSessionFallback { .. }
+                    ) =>
                 {
                     Some((id.clone(), self.run_state_revision))
                 }
+                Request::GetSessionPage { id, .. } => Some((id.clone(), self.run_state_revision)),
                 _ => None,
             };
             let retry_activity_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id } | Request::GetSessionPage { id, .. }
+                    if matches!(
+                        kind,
+                        Pending::GetSession
+                            | Pending::GetSessionPage { .. }
+                            | Pending::GetSessionFallback { .. }
+                    ) =>
+                {
                     Some((id.clone(), self.retry_activity_revision, HashSet::new()))
                 }
                 _ => None,
@@ -3449,6 +3751,24 @@ impl App {
             {
                 self.cancel_branch_summary();
             }
+            match &kind {
+                Pending::GetOlderSessionPage {
+                    session_id,
+                    generation,
+                    ..
+                } if self.history_generation == *generation
+                    && self.current.as_deref() == Some(session_id.as_str()) =>
+                {
+                    self.history_loading_older = false;
+                }
+                Pending::GetSessionPage { generation, .. }
+                | Pending::GetSessionFallback { generation, .. }
+                    if self.history_generation == *generation =>
+                {
+                    self.history_loading_older = false;
+                }
+                _ => {}
+            }
             self.notes.push(format!(
                 "the daemon did not answer within {}s; try again",
                 REQUEST_DEADLINE.as_secs()
@@ -3457,7 +3777,10 @@ impl App {
                 self.restore_unsent_draft();
                 self.tour_send_lost(Some(id));
             }
-            if matches!(kind, Pending::ReconnectSession) {
+            if matches!(
+                &kind,
+                Pending::ReconnectSession { .. } | Pending::ReconnectSessionPage { .. }
+            ) {
                 self.reconnect_read_failed(id);
             }
             if matches!(kind, Pending::MentionAttach { .. }) {
@@ -3784,6 +4107,72 @@ impl App {
                         continue;
                     }
                     if !ok {
+                        let unsupported = result.as_ref().and_then(|reply| reply["code"].as_str())
+                            == Some(codes::UNSUPPORTED);
+                        match &kind {
+                            Pending::GetSessionPage {
+                                session_id,
+                                generation,
+                                preserve_position,
+                            } if unsupported
+                                && self.history_generation == *generation
+                                && self.current.as_deref() == Some(session_id.as_str()) =>
+                            {
+                                self.request(
+                                    Pending::GetSessionFallback {
+                                        session_id: session_id.clone(),
+                                        generation: *generation,
+                                        preserve_position: *preserve_position,
+                                        continuation: None,
+                                    },
+                                    Request::GetSession {
+                                        id: session_id.clone(),
+                                    },
+                                );
+                                continue;
+                            }
+                            Pending::GetOlderSessionPage {
+                                session_id,
+                                generation,
+                                continuation,
+                                ..
+                            } if unsupported
+                                && self.history_generation == *generation
+                                && self.current.as_deref() == Some(session_id.as_str()) =>
+                            {
+                                self.history_loading_older = false;
+                                self.history_has_older = false;
+                                self.history_scroll_anchor = None;
+                                self.request(
+                                    Pending::GetSessionFallback {
+                                        session_id: session_id.clone(),
+                                        generation: *generation,
+                                        preserve_position: false,
+                                        continuation: continuation.clone(),
+                                    },
+                                    Request::GetSession {
+                                        id: session_id.clone(),
+                                    },
+                                );
+                                continue;
+                            }
+                            Pending::ReconnectSessionPage { generation } if unsupported => {
+                                self.reconnect_session_legacy(*generation);
+                                continue;
+                            }
+                            Pending::GetOlderSessionPage { generation, .. }
+                                if self.history_generation == *generation =>
+                            {
+                                self.history_loading_older = false;
+                            }
+                            Pending::GetSessionPage { generation, .. }
+                            | Pending::GetSessionFallback { generation, .. }
+                                if self.history_generation == *generation =>
+                            {
+                                self.history_loading_older = false;
+                            }
+                            _ => {}
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -3795,7 +4184,10 @@ impl App {
                         if matches!(kind, Pending::ForecastHint { .. }) {
                             continue;
                         }
-                        if matches!(kind, Pending::ReconnectSession) {
+                        if matches!(
+                            &kind,
+                            Pending::ReconnectSession { .. } | Pending::ReconnectSessionPage { .. }
+                        ) {
                             if result.as_ref().and_then(|result| result["code"].as_str())
                                 == Some(codes::NOT_FOUND)
                             {
@@ -3839,10 +4231,31 @@ impl App {
                         ) {
                             self.cancel_branch_summary();
                         }
-                        if matches!(kind, Pending::ReconnectSession) {
+                        match &kind {
+                            Pending::GetOlderSessionPage { generation, .. }
+                                if self.history_generation == *generation =>
+                            {
+                                self.history_loading_older = false;
+                            }
+                            Pending::GetSessionPage { generation, .. }
+                            | Pending::GetSessionFallback { generation, .. }
+                                if self.history_generation == *generation =>
+                            {
+                                self.history_loading_older = false;
+                            }
+                            _ => {}
+                        }
+                        if matches!(
+                            &kind,
+                            Pending::ReconnectSession { .. } | Pending::ReconnectSessionPage { .. }
+                        ) {
                             self.reconnect_read_failed(id);
                         }
                         continue;
+                    };
+                    let history_continuation = match &kind {
+                        Pending::GetSessionFallback { continuation, .. } => continuation.clone(),
+                        _ => None,
                     };
                     match kind {
                         Pending::MainBackendSubscription => {}
@@ -4008,7 +4421,15 @@ impl App {
                                 self.seen.approval_help |= seen;
                             }
                         }
-                        Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
+                        Pending::ReconnectSession { generation }
+                        | Pending::ReconnectSessionPage { generation } => {
+                            if self.history_generation == generation {
+                                self.apply_reconnect_snapshot(id, result);
+                            } else {
+                                self.reconnect_read_failed(id);
+                                self.begin_reconnect_snapshot();
+                            }
+                        }
                         Pending::ListSessions => {
                             if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
                                 let selected = self.selected_session().map(|s| s.id.clone());
@@ -4030,10 +4451,7 @@ impl App {
                                     }
                                     if let Some(first) = self.start_session() {
                                         self.switch_session(first.id.clone());
-                                        self.request(
-                                            Pending::GetSession,
-                                            Request::GetSession { id: first.id },
-                                        );
+                                        self.request_session_page(first.id);
                                     } else {
                                         self.request(
                                             Pending::CreateSession,
@@ -4112,7 +4530,7 @@ impl App {
                             if let Ok(s) = serde_json::from_value::<SessionInfo>(result) {
                                 self.switch_session(s.id.clone());
                                 self.sessions.insert(0, s.clone());
-                                self.request(Pending::GetSession, Request::GetSession { id: s.id });
+                                self.request_session_page(s.id);
                                 self.view = View::Chat;
                                 self.notes.push("session forked".into());
                                 if let Some(text) = self.fork_prefill.take() {
@@ -5994,9 +6412,36 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
-                            let preserve_chat_position =
-                                matches!(&kind, Pending::GetSessionMetadataOnly);
+                        Pending::GetSession
+                        | Pending::GetSessionPage { .. }
+                        | Pending::GetSessionFallback { .. } => {
+                            if let Pending::GetSessionPage {
+                                session_id,
+                                generation,
+                                ..
+                            }
+                            | Pending::GetSessionFallback {
+                                session_id,
+                                generation,
+                                ..
+                            } = &kind
+                            {
+                                if self.history_generation != *generation
+                                    || self.current.as_deref() != Some(session_id.as_str())
+                                {
+                                    continue;
+                                }
+                            }
+                            let preserve_chat_position = matches!(
+                                &kind,
+                                Pending::GetSessionPage {
+                                    preserve_position: true,
+                                    ..
+                                } | Pending::GetSessionFallback {
+                                    preserve_position: true,
+                                    ..
+                                }
+                            );
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
@@ -6025,10 +6470,16 @@ impl App {
                                     &completed_compaction_runs,
                                 );
                             }
+                            let mut history_loaded = false;
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
                                     self.input.invalidate_history();
                                     self.replace_messages(v);
+                                    self.history_has_older =
+                                        result["history_has_older"].as_bool().unwrap_or(false);
+                                    self.history_revision = result["history_revision"].as_i64();
+                                    self.history_loading_older = false;
+                                    self.history_scroll_anchor = None;
                                     if let Some(at) = self.jump_to.take() {
                                         self.focus_call_at(&at);
                                     }
@@ -6044,6 +6495,7 @@ impl App {
                                     }
                                     self.search_jump = search_jump;
                                     self.loaded_search_jump(id);
+                                    history_loaded = true;
                                 }
                             }
                             self.run_banner = result["unfinished_run"].as_object().map(|r| {
@@ -6061,6 +6513,58 @@ impl App {
                                     .unwrap_or_default();
                             }
                             self.step_mode = result["step_mode"] == true;
+                            if history_loaded {
+                                if let Some(continuation) = history_continuation {
+                                    self.resume_history_continuation(continuation, 0);
+                                }
+                            }
+                        }
+                        Pending::GetOlderSessionPage {
+                            session_id,
+                            generation,
+                            anchor,
+                            continuation,
+                        } => {
+                            if self.history_generation != generation
+                                || self.current.as_deref() != Some(session_id.as_str())
+                            {
+                                continue;
+                            }
+                            self.history_loading_older = false;
+                            let mut added_user_messages = 0;
+                            if let Ok(mut page) = serde_json::from_value::<Vec<MessageInfo>>(
+                                result["messages"].clone(),
+                            ) {
+                                self.history_has_older =
+                                    result["history_has_older"].as_bool().unwrap_or(false);
+                                self.history_revision = result["history_revision"].as_i64();
+                                if result["history_reset"] == true {
+                                    self.input.invalidate_history();
+                                    self.replace_messages(page);
+                                    self.history_scroll_anchor = None;
+                                    self.follow_chat_bottom();
+                                } else if !page.is_empty() {
+                                    let existing_user_messages =
+                                        input_history(&self.messages, self.current.as_deref())
+                                            .count();
+                                    page.append(&mut self.messages);
+                                    page.sort_by_key(|message| message.seq);
+                                    page.dedup_by_key(|message| message.seq);
+                                    self.replace_messages(page);
+                                    added_user_messages =
+                                        input_history(&self.messages, self.current.as_deref())
+                                            .count()
+                                            .saturating_sub(existing_user_messages);
+                                    self.input.history_prepend(added_user_messages);
+                                    self.history_scroll_anchor = anchor;
+                                }
+                                if let Some(continuation) = continuation {
+                                    self.resume_history_continuation(
+                                        continuation,
+                                        added_user_messages,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -6647,6 +7151,11 @@ impl App {
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
         self.search_serial = self.search_serial.wrapping_add(1);
+        self.history_generation = self.history_generation.wrapping_add(1);
+        self.history_revision = None;
+        self.history_has_older = false;
+        self.history_loading_older = false;
+        self.history_scroll_anchor = None;
         self.cancel_rename();
         self.vim_input.reset();
         if self.current.as_deref() != Some(&id) {
@@ -7918,12 +8427,7 @@ impl App {
                 metadata_only,
             } => {
                 if self.current.as_deref() == Some(&session_id) {
-                    let pending = if metadata_only == Some(true) {
-                        Pending::GetSessionMetadataOnly
-                    } else {
-                        Pending::GetSession
-                    };
-                    self.request(pending, Request::GetSession { id: session_id });
+                    self.reload_session_page(session_id, metadata_only == Some(true));
                 }
             }
             Event::SessionDeleted { id } => {
@@ -7943,6 +8447,11 @@ impl App {
                     self.stash_current_draft(&id);
                     self.invalidate_forget();
                     self.current = None;
+                    self.history_generation = self.history_generation.wrapping_add(1);
+                    self.history_revision = None;
+                    self.history_has_older = false;
+                    self.history_loading_older = false;
+                    self.history_scroll_anchor = None;
                     self.input.invalidate_history();
                     self.messages.clear();
                     self.invalidate_chat_index();
@@ -9109,15 +9618,18 @@ impl App {
                 self.notes
                     .push("Type a search query, then Enter (searches all sessions).".into());
             }
-            "edit" => match self.messages.iter().rev().find(|m| m.role == "user") {
-                Some(m) => {
-                    self.editing_id = Some(m.id.clone());
-                    self.input.set(&m.content); self.input.set_literal(true);
-                    self.notes
-                        .push("Editing your last message — Enter retries from there.".into());
+            "edit" => {
+                let expected_input = self.input.expanded();
+                if !self.edit_last_user_message() {
+                    if self.history_has_older {
+                        self.request_history_action_or_note(
+                            HistoryContinuation::EditLastUser { expected_input },
+                        );
+                    } else {
+                        self.notes.push("no user message to edit".into());
+                    }
                 }
-                None => self.notes.push("no user message to edit".into()),
-            },
+            }
             cmd if cmd == "queue" || cmd.starts_with("queue ") => self.queue_command(cmd),
             "recap" => match self.recap {
                 Some(_) => self.recap_open = !self.recap_open,
@@ -11717,7 +12229,7 @@ impl App {
                 KeyCode::Enter => {
                     if let Some(s) = self.selected_session().cloned() {
                         self.switch_session(s.id.clone());
-                        self.request(Pending::GetSession, Request::GetSession { id: s.id });
+                        self.request_session_page(s.id);
                         self.view = View::Chat;
                     }
                 }
@@ -12910,6 +13422,39 @@ impl App {
             .find(|m| m.id == id && m.role == "user" && m.generated_by.is_none())
     }
 
+    fn activate_focused_user_action(&mut self, message: MessageInfo, action: char) {
+        self.call_focus = None;
+        if action == 'e' {
+            self.editing_id = Some(message.id.clone());
+            self.edit_armed = false;
+            self.input.set(&message.content);
+            self.input.set_literal(true);
+            let later = self
+                .messages
+                .iter()
+                .filter(|item| item.seq > message.seq)
+                .count();
+            self.notes.push(format!(
+                "Editing this message — Enter re-runs from here{}",
+                if later > 0 {
+                    format!(" and discards the {later} later message(s) (asks first)")
+                } else {
+                    String::new()
+                }
+            ));
+        } else if let Some(id) = self.current.clone() {
+            self.fork_prefill = Some(message.content.clone());
+            self.request(
+                Pending::ForkSession,
+                Request::ForkSession {
+                    id,
+                    name: None,
+                    up_to_seq: Some(message.seq - 1),
+                },
+            );
+        }
+    }
+
     fn focused_topic_instructions(&self) -> Option<&MessageInfo> {
         let id = self.call_focus.as_deref()?.strip_prefix("msg:")?;
         self.messages.iter().find(|m| {
@@ -13140,38 +13685,26 @@ impl App {
             }
             KeyCode::Char(c @ ('e' | 'f')) => {
                 let Some(m) = self.focused_user_message().cloned() else {
+                    if let Some(message_id) = self
+                        .call_focus
+                        .as_deref()
+                        .and_then(|focus| focus.strip_prefix("msg:"))
+                        .filter(|id| !self.messages.iter().any(|message| message.id == *id))
+                    {
+                        if self.history_has_older {
+                            self.request_history_action_or_note(
+                                HistoryContinuation::FocusedMessage {
+                                    message_id: message_id.to_string(),
+                                    action: c,
+                                },
+                            );
+                            return true;
+                        }
+                    }
                     self.notes.push("e and f work on your own messages".into());
                     return true;
                 };
-                self.call_focus = None;
-                if c == 'e' {
-                    // Rewind to this message: Enter re-runs from it.
-                    self.editing_id = Some(m.id.clone());
-                    self.edit_armed = false;
-                    self.input.set(&m.content);
-                    self.input.set_literal(true);
-                    let later = self.messages.iter().filter(|x| x.seq > m.seq).count();
-                    self.notes.push(format!(
-                        "Editing this message — Enter re-runs from here{}",
-                        if later > 0 {
-                            format!(" and discards the {later} later message(s) (asks first)")
-                        } else {
-                            String::new()
-                        }
-                    ));
-                } else if let Some(id) = self.current.clone() {
-                    // A new Session with everything before it; the message
-                    // waits in the input.
-                    self.fork_prefill = Some(m.content.clone());
-                    self.request(
-                        Pending::ForkSession,
-                        Request::ForkSession {
-                            id,
-                            name: None,
-                            up_to_seq: Some(m.seq - 1),
-                        },
-                    );
-                }
+                self.activate_focused_user_action(m, c);
             }
             KeyCode::Char('o') => {
                 let Some(m) = self.focused_user_message().cloned() else {
@@ -13323,7 +13856,21 @@ impl App {
         if self.input.searching().is_some() {
             let history: Vec<_> = input_history(&self.messages, self.current.as_deref()).collect();
             match key.code {
-                KeyCode::Char('r') if ctrl => self.input.search_older(&history),
+                KeyCode::Char('r') if ctrl => {
+                    let before = self
+                        .input
+                        .searching()
+                        .map(|(query, found)| (query.to_string(), found));
+                    self.input.search_older(&history);
+                    if let Some((query, previous)) = before {
+                        let current = self.input.searching().and_then(|(_, found)| found);
+                        if !query.is_empty() && previous == current && self.history_has_older {
+                            self.request_history_action_or_note(HistoryContinuation::SearchOlder {
+                                expected_query: query,
+                            });
+                        }
+                    }
+                }
                 KeyCode::Char('g') if ctrl => self.input.search_cancel(),
                 KeyCode::Esc => self.input.search_cancel(),
                 KeyCode::Enter => {
@@ -13432,7 +13979,15 @@ impl App {
             KeyCode::Up => {
                 let history: Vec<_> =
                     input_history(&self.messages, self.current.as_deref()).collect();
-                self.input.history_prev(&history);
+                if (history.is_empty() || self.input.history_browsing_oldest())
+                    && self.history_has_older
+                {
+                    self.request_history_action_or_note(HistoryContinuation::PreviousInput {
+                        expected_input: self.input.expanded(),
+                    });
+                } else {
+                    self.input.history_prev(&history);
+                }
             }
             KeyCode::Down => {
                 let history: Vec<_> =
@@ -17661,7 +18216,7 @@ impl App {
                 if let Some(&i) = matches.get(sel.min(matches.len().saturating_sub(1))) {
                     let id = self.sessions[i].id.clone();
                     self.switch_session(id.clone());
-                    self.request(Pending::GetSession, Request::GetSession { id });
+                    self.request_session_page(id);
                     self.view = View::Chat;
                 }
             }
@@ -18573,9 +19128,11 @@ struct ChatRender {
     lines: Vec<Line<'static>>,
     markdown_links: Vec<markdown::Link>,
     focus_line: Option<usize>,
+    focus_hint_lines: Vec<usize>,
     search_line: Option<usize>,
     search_nearby: bool,
     user_lines: Vec<usize>,
+    message_lines: Vec<(i64, usize)>,
     image_lines: Vec<(usize, String)>,
     /// Persisted tool calls' header lines, for clicks.
     call_lines: Vec<(usize, String)>,
@@ -18647,7 +19204,10 @@ impl ChatIndex {
             offset_line(line);
             self.render.focus_line = Some(*line);
         }
-        for line in &mut part.user_lines {
+        for (_, line) in &mut part.message_lines {
+            offset_line(line);
+        }
+        for line in part.user_lines.iter_mut().chain(&mut part.focus_hint_lines) {
             offset_line(line);
         }
         for (line, _) in &mut part.image_lines {
@@ -18673,6 +19233,8 @@ impl ChatIndex {
                     .max(1)
             };
         }
+        self.render.message_lines.extend(part.message_lines);
+        self.render.focus_hint_lines.extend(part.focus_hint_lines);
         self.render.lines.extend(part.lines);
         self.render.markdown_links.extend(part.markdown_links);
         self.render.user_lines.extend(part.user_lines);
@@ -18692,6 +19254,12 @@ impl ChatIndex {
                 .map(|layout| (layout.group_after.clone(), layout.day_after))
         });
         let (group, day) = group_day.unwrap_or_default();
+        self.render
+            .message_lines
+            .retain(|(_, line)| *line < start_line);
+        self.render
+            .focus_hint_lines
+            .retain(|line| *line < start_line);
         self.render.lines.truncate(start_line);
         self.render
             .markdown_links
@@ -19233,6 +19801,7 @@ fn render_message_range(
                         fg(app.color, Color::Yellow),
                     ));
                 }
+                render.message_lines.push((message.seq, render.lines.len()));
                 let focused = app.current_question().is_none()
                     && app.call_focus.as_deref() == Some(&format!("msg:{}", message.id));
                 if focused {
@@ -19267,6 +19836,7 @@ fn render_message_range(
                     app.color,
                 );
                 if focused {
+                    render.focus_hint_lines.push(render.lines.len());
                     render.lines.push(focus_hint(
                         app.color,
                         message.generated_by.is_none(),
@@ -19302,6 +19872,7 @@ fn render_message_range(
                     None,
                     when,
                 );
+                render.message_lines.push((message.seq, render.lines.len()));
                 render.lines.push(tool_result_line(message, app.color));
             }
             "system-note" => {
@@ -19314,6 +19885,7 @@ fn render_message_range(
                     None,
                     when,
                 );
+                render.message_lines.push((message.seq, render.lines.len()));
                 for line in message.content.lines() {
                     render.lines.push(Line::styled(
                         format!("  {line}"),
@@ -19336,6 +19908,7 @@ fn render_message_range(
                         .lines
                         .push(Line::styled(format!("  {via}"), ui::dim(app.color)));
                 }
+                render.message_lines.push((message.seq, render.lines.len()));
                 let focused = app.call_focus.as_deref() == Some(&format!("msg:{}", message.id));
                 if focused {
                     render.focus_line = Some(render.lines.len());
@@ -19355,6 +19928,7 @@ fn render_message_range(
                         .push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
+                    render.focus_hint_lines.push(render.lines.len());
                     render
                         .lines
                         .push(focus_hint(app.color, false, false, false));
@@ -19374,6 +19948,7 @@ fn render_message_range(
                             .and_then(|&index| app.messages.get(index));
                         let mut block = tool_call_block(app, call, result);
                         if focused && focus_actions {
+                            render.focus_hint_lines.push(render.lines.len() + 1);
                             block.insert(
                                 1,
                                 Line::styled(
@@ -19411,6 +19986,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
     let mut lines: Vec<Line> = Vec::new();
     let mut markdown_links = Vec::new();
     let mut focus_line = None;
+    let mut focus_hint_lines = Vec::new();
     let mut search_line = None;
     let mut search_nearby = false;
     let search_target = app
@@ -19418,6 +19994,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
         .as_ref()
         .filter(|target| target.ready && app.is_current(&target.session));
     let mut user_lines = Vec::new();
+    let mut message_lines = Vec::new();
     // Rows reserved for image thumbnails: (first line, file).
     let mut image_lines: Vec<(usize, String)> = Vec::new();
     let mut call_lines: Vec<(usize, String)> = Vec::new();
@@ -19474,6 +20051,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
             day = Some(d);
         }
         let first_line = lines.len();
+        let content_line;
         match m.role.as_str() {
             "user" => {
                 if m.generated_by.is_none() {
@@ -19498,6 +20076,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                         fg(app.color, Color::Yellow),
                     ));
                 }
+                content_line = lines.len();
                 let focused = app.current_question().is_none()
                     && app.call_focus.as_deref() == Some(&format!("msg:{}", m.id));
                 if focused {
@@ -19526,6 +20105,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                     app.color,
                 );
                 if focused {
+                    focus_hint_lines.push(lines.len());
                     lines.push(focus_hint(
                         app.color,
                         m.generated_by.is_none(),
@@ -19539,10 +20119,12 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                     continue;
                 }
                 open_group(&mut lines, &mut group, "assistant", None, when);
+                content_line = lines.len();
                 lines.push(tool_result_line(m, app.color));
             }
             "system-note" => {
                 open_group(&mut lines, &mut group, "system-note", None, when);
+                content_line = lines.len();
                 for l in m.content.lines() {
                     lines.push(Line::styled(
                         format!("  {l}"),
@@ -19555,6 +20137,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                 if let Some(via) = served_by(m) {
                     lines.push(Line::styled(format!("  {via}"), ui::dim(app.color)));
                 }
+                content_line = lines.len();
                 let focused = app.call_focus.as_deref() == Some(&format!("msg:{}", m.id));
                 if focused {
                     focus_line = Some(lines.len());
@@ -19569,6 +20152,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                     lines.push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
+                    focus_hint_lines.push(lines.len());
                     lines.push(focus_hint(app.color, false, false, false));
                 }
                 if let Some(meta) = &m.meta {
@@ -19583,6 +20167,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                         let result = results.get(&call.0).copied();
                         let mut block = tool_call_block(app, &call, result);
                         if focused && focus_actions {
+                            focus_hint_lines.push(lines.len() + 1);
                             block.insert(
                                 1,
                                 Line::styled(
@@ -19609,6 +20194,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
         if let Some(footer) = footers.get(&mi) {
             lines.push(Line::styled(format!("  {footer}"), ui::dim(app.color)));
         }
+        message_lines.push((m.seq, content_line));
     }
     if search_line.is_none() {
         if let Some(call) = search_target.and_then(|target| target.call.as_ref()) {
@@ -19818,9 +20404,11 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
         lines,
         markdown_links,
         focus_line,
+        focus_hint_lines,
         search_line,
         search_nearby,
         user_lines,
+        message_lines,
         image_lines,
         call_lines,
         timestamp_headers: Vec::new(),
@@ -20200,6 +20788,21 @@ fn visible_chat_lines(
     (visible, offset)
 }
 
+fn shift_history_viewport(
+    scroll: &mut Option<usize>,
+    unseen: &mut Option<usize>,
+    old_row: usize,
+    new_row: usize,
+) {
+    if let Some(top) = scroll {
+        let delta = new_row as isize - old_row as isize;
+        *top = top.saturating_add_signed(delta);
+        if let Some(from) = unseen {
+            *from = from.saturating_add_signed(delta);
+        }
+    }
+}
+
 fn draw_chat_fast(
     f: &mut Frame,
     area: Rect,
@@ -20398,19 +21001,56 @@ fn draw_chat_fast(
             app.chat_scroll_top = Some(row.saturating_sub(height / 3).min(max_top));
         }
     }
+    if let Some((seq, old_row)) = app.history_scroll_anchor.take() {
+        if let Ok(i) = index
+            .render
+            .message_lines
+            .binary_search_by_key(&seq, |(seq, _)| *seq)
+        {
+            if let Some(&row) = index.line_rows.get(index.render.message_lines[i].1) {
+                shift_history_viewport(
+                    &mut app.chat_scroll_top,
+                    &mut app.unseen_from,
+                    old_row,
+                    row,
+                );
+            }
+        }
+    }
     let scroll_top = match app.chat_scroll_top {
         Some(top) => top.min(max_top),
         None => max_top,
     };
-    if app.chat_scroll_top == Some(scroll_top) && scroll_top >= max_top {
+    let older_anchor = if scroll_top == 0 && app.chat_scroll_top == Some(0) && app.history_has_older
+    {
+        index
+            .render
+            .message_lines
+            .first()
+            .and_then(|(seq, line)| index.line_rows.get(*line).map(|row| (*seq, *row)))
+    } else {
+        None
+    };
+    if app.chat_scroll_top == Some(scroll_top) && scroll_top >= max_top && older_anchor.is_none() {
         app.chat_scroll_top = None;
     }
+    let focus_hint_rows: usize = index
+        .render
+        .focus_hint_lines
+        .iter()
+        .map(|&line| {
+            index.line_rows.get(line + 1).copied().unwrap_or(base_rows) - index.line_rows[line]
+        })
+        .sum();
+    let unseen_rows = rows.saturating_sub(focus_hint_rows);
     match app.chat_scroll_top {
         None => app.unseen_from = None,
-        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(rows),
+        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(unseen_rows),
         Some(_) => {}
     }
-    let unseen = app.unseen_from.map_or(0, |from| rows.saturating_sub(from));
+    let unseen = app
+        .unseen_from
+        .map_or(0, |from| unseen_rows.saturating_sub(from));
     let mut block = ui::panel(" Chat ", app.color, Color::DarkGray);
     app.new_badge = None;
     if unseen > 0 {
@@ -20562,6 +21202,9 @@ fn draw_chat_fast(
         })
         .collect();
     drop(index);
+    if let Some((seq, row)) = older_anchor {
+        app.request_older_history_page(seq, row);
+    }
     app.chat_markdown_links = painted;
     for (row, id) in visible_calls {
         clickable(
@@ -20615,9 +21258,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
         mut lines,
         markdown_links,
         focus_line,
+        focus_hint_lines,
         search_line,
         search_nearby,
         user_lines,
+        message_lines,
         image_lines,
         call_lines,
         timestamp_headers: _,
@@ -20667,10 +21312,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
     // Ctrl+↑/↓) and find matches.
     let mut line_rows = Vec::with_capacity(lines.len());
     let mut row = 0;
-    for l in &lines {
+    let mut focus_hint_rows = 0;
+    for (line, l) in lines.iter().enumerate() {
         line_rows.push(row);
         // Most lines fit in one row; only wrap-measure the long ones.
-        row += if l.width() <= width as usize {
+        let line_height = if l.width() <= width as usize {
             1
         } else {
             Paragraph::new(l.clone())
@@ -20678,8 +21324,17 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
                 .line_count(width)
                 .max(1)
         };
+        if focus_hint_lines.contains(&line) {
+            focus_hint_rows += line_height;
+        }
+        row += line_height;
     }
     let rows = row;
+    let unseen_rows = rows.saturating_sub(focus_hint_rows);
+    let message_rows: Vec<(i64, usize)> = message_lines
+        .iter()
+        .filter_map(|(seq, line)| line_rows.get(*line).map(|row| (*seq, *row)))
+        .collect();
     app.user_rows = user_lines.iter().map(|&i| line_rows[i]).collect();
     if app.find.is_some() {
         app.user_rows_generation = app.chat_index.borrow().generation.wrapping_add(1);
@@ -20736,20 +21391,40 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
             app.chat_scroll_top = Some(row.saturating_sub(height / 3).min(max_top));
         }
     }
+    if let Some((seq, old_row)) = app.history_scroll_anchor.take() {
+        if let Some((_, row)) = message_rows.iter().find(|(message, _)| *message == seq) {
+            shift_history_viewport(
+                &mut app.chat_scroll_top,
+                &mut app.unseen_from,
+                old_row,
+                *row,
+            );
+        }
+    }
     let scroll_top = match app.chat_scroll_top {
         Some(top) => top.min(max_top),
         None => max_top,
     };
-    if app.chat_scroll_top == Some(scroll_top) && scroll_top >= max_top {
+    if app.chat_scroll_top == Some(scroll_top)
+        && scroll_top >= max_top
+        && !(scroll_top == 0 && app.history_has_older)
+    {
         app.chat_scroll_top = None;
+    }
+    if scroll_top == 0 && app.chat_scroll_top == Some(0) && app.history_has_older {
+        if let Some((anchor_seq, anchor_row)) = message_rows.first().copied() {
+            app.request_older_history_page(anchor_seq, anchor_row);
+        }
     }
     // Output that arrived while scrolled up (SPEC §10.2).
     match app.chat_scroll_top {
         None => app.unseen_from = None,
-        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(rows),
+        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(unseen_rows),
         Some(_) => {}
     }
-    let unseen = app.unseen_from.map_or(0, |from| rows.saturating_sub(from));
+    let unseen = app
+        .unseen_from
+        .map_or(0, |from| unseen_rows.saturating_sub(from));
     let mut block = ui::panel(" Chat ", app.color, Color::DarkGray);
     app.new_badge = None;
     if unseen > 0 {
@@ -24620,6 +25295,11 @@ mod tests {
             editor_generation: 0,
             current: Some("s1".into()),
             messages: Vec::new(),
+            history_generation: 0,
+            history_revision: None,
+            history_has_older: false,
+            history_loading_older: false,
+            history_scroll_anchor: None,
             canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
@@ -25744,6 +26424,36 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_keeps_history_only_when_newest_tail_meets_cached_range() {
+        for (tail_start, expected_first, expected_len) in
+            [(101_i64, 1_i64, 200_usize), (202, 202, 100)]
+        {
+            let mut app = test_app();
+            app.current = Some("s1".into());
+            app.messages = (1..=100)
+                .map(|seq| history_message("s1", seq, format!("cached-{seq}")))
+                .collect();
+            app.history_revision = Some(9);
+            app.history_has_older = true;
+            app.reconnect_request = Some((77, "s1".into()));
+
+            let mut snapshot = reconnect_snapshot(false, vec![]);
+            snapshot["messages"] = serde_json::json!((tail_start..tail_start + 100)
+                .map(|seq| history_message("s1", seq, format!("tail-{seq}")))
+                .collect::<Vec<_>>());
+            snapshot["history_revision"] = serde_json::json!(9);
+            snapshot["history_has_older"] = serde_json::json!(true);
+            snapshot["history_reset"] = serde_json::json!(false);
+
+            app.apply_reconnect_snapshot(77, snapshot);
+            assert_eq!(app.messages.len(), expected_len);
+            assert_eq!(app.messages.first().unwrap().seq, expected_first);
+            assert_eq!(app.messages.last().unwrap().seq, tail_start + 99);
+            assert_eq!(app.history_revision, Some(9));
+        }
+    }
+
+    #[test]
     fn reconnect_restores_active_provider_retry_from_the_session_snapshot() {
         let mut app = test_app();
         app.current = Some("s1".into());
@@ -25919,9 +26629,13 @@ mod tests {
             .try_iter()
             .map(|line| serde_json::from_str(&line).unwrap())
             .collect();
-        assert!(requests
-            .iter()
-            .any(|request| matches!(request.request, Request::GetSession { .. })));
+        assert!(requests.iter().any(|request| matches!(
+            request.request,
+            Request::GetSessionPage {
+                limit: Some(100),
+                ..
+            }
+        )));
         assert!(
             app.offline.is_some(),
             "a connected socket is not a recovered Session"
@@ -26592,7 +27306,12 @@ mod tests {
         assert_eq!(retried.len(), 3);
         assert!(retried.iter().all(|request| matches!(
             request.request,
-            Request::Subscribe { .. } | Request::PendingApprovals | Request::GetSession { .. }
+            Request::Subscribe { .. }
+                | Request::PendingApprovals
+                | Request::GetSessionPage {
+                    limit: Some(100),
+                    ..
+                }
         )));
         let (next, _) = app.reconnect_request.clone().unwrap();
         assert_ne!(next, id);
@@ -27244,6 +27963,7 @@ mod tests {
         let (tx, inbox) = mpsc::channel();
         app.attach_daemon(client, inbox);
         let _: Vec<_> = sent.try_iter().collect();
+        app.replace_messages(history_messages(101, 250, "user", "retained"));
         app.chat_scroll_top = Some(37);
 
         app.on_event(Event::MessagesEdited {
@@ -27252,9 +27972,14 @@ mod tests {
         });
 
         let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(&request.request, Request::GetSession { id } if id == "s1"));
+        assert!(
+            matches!(&request.request, Request::GetSessionPage { id, limit: Some(150), .. } if id == "s1")
+        );
         let mut snapshot = reconnect_snapshot(false, vec![]);
-        snapshot["messages"] = serde_json::json!([msg("user", "attachment expired")]);
+        let mut refreshed = app.messages.clone();
+        refreshed[0].content = "attachment expired".into();
+        snapshot["messages"] = serde_json::json!(refreshed);
+        snapshot["history_has_older"] = serde_json::json!(true);
         tx.send(ServerMessage::Response {
             id: request.id,
             ok: true,
@@ -27265,6 +27990,9 @@ mod tests {
 
         app.drain_daemon();
 
+        assert_eq!(app.messages.len(), 150);
+        assert_eq!(app.messages[0].content, "attachment expired");
+        assert!(app.history_has_older);
         assert_eq!(app.chat_scroll_top, Some(37));
     }
 
@@ -28603,6 +29331,501 @@ mod tests {
         }
     }
 
+    fn history_session(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            forked_from: None,
+            fork_point_seq: None,
+            name: "History fixture".into(),
+            model: None,
+            reasoning_effort: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            cwd: None,
+            message_count: 0,
+            preview: None,
+            last_run_status: None,
+            pinned: false,
+            archived: false,
+            tags: Vec::new(),
+            instructions: None,
+        }
+    }
+
+    fn history_message(session_id: &str, seq: i64, content: String) -> MessageInfo {
+        MessageInfo {
+            id: format!("history-{seq}"),
+            session_id: session_id.into(),
+            seq,
+            role: "user".into(),
+            generated_by: None,
+            content,
+            created_at: "2025-01-01T00:00:00Z".into(),
+            meta: None,
+        }
+    }
+
+    fn history_result(
+        messages: Vec<MessageInfo>,
+        history_has_older: bool,
+        history_revision: i64,
+        history_reset: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "session": history_session("s1"),
+            "messages": messages,
+            "running": false,
+            "pending_events": [],
+            "queued_items": [],
+            "plan": [],
+            "step_mode": false,
+            "unfinished_run": null,
+            "history_has_older": history_has_older,
+            "history_revision": history_revision,
+            "history_reset": history_reset,
+        })
+    }
+
+    fn history_messages(start: i64, end: i64, role: &str, prefix: &str) -> Vec<MessageInfo> {
+        (start..=end)
+            .map(|seq| {
+                let mut message = history_message("s1", seq, format!("{prefix}-{seq}"));
+                message.role = role.into();
+                message
+            })
+            .collect()
+    }
+
+    fn next_page_request(sent: &mpsc::Receiver<String>) -> formless_protocol::RequestEnvelope {
+        sent.try_iter()
+            .filter_map(|line| {
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).ok()
+            })
+            .find(|request| matches!(request.request, Request::GetSessionPage { .. }))
+            .expect("history page request")
+    }
+
+    #[test]
+    fn initial_session_open_uses_bounded_page_and_small_transcripts_stay_complete() {
+        let mut app = test_app();
+        app.view = View::Sessions;
+        app.sessions = vec![history_session("s1")];
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.key(key(KeyCode::Enter));
+        let requests = sent
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .collect::<Vec<_>>();
+        let page = requests
+            .iter()
+            .find(|request| matches!(request.request, Request::GetSessionPage { .. }))
+            .expect("initial GetSessionPage request");
+        assert!(matches!(
+            &page.request,
+            Request::GetSessionPage {
+                after_seq: None,
+                before_seq: None,
+                limit: Some(100),
+                ..
+            }
+        ));
+
+        tx.send(ServerMessage::Response {
+            id: page.id,
+            ok: true,
+            result: Some(history_result(
+                (1..=3)
+                    .map(|seq| history_message("s1", seq, format!("small-{seq}")))
+                    .collect(),
+                false,
+                0,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.messages.len(), 3);
+        assert!(!app.history_has_older);
+        let _ = render(&mut app, 80, 20);
+        app.scroll_chat_up(100);
+        let _ = render(&mut app, 80, 20);
+        assert!(!sent.try_iter().any(|line| {
+            let request =
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap();
+            matches!(request.request, Request::GetSessionPage { .. })
+        }));
+    }
+
+    #[test]
+    fn older_history_page_uses_first_seq_and_retains_the_visible_message() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.messages = (901..=1000)
+            .map(|seq| history_message("s1", seq, format!("anchor-message-{seq}")))
+            .collect();
+        app.history_revision = Some(7);
+        app.history_has_older = true;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        let _ = render(&mut app, 80, 20);
+        app.scroll_chat_up(usize::MAX);
+        let _ = render(&mut app, 80, 20);
+        let requests = sent
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .collect::<Vec<_>>();
+        let page = requests
+            .iter()
+            .find(|request| matches!(request.request, Request::GetSessionPage { .. }))
+            .expect("older-page request");
+        assert!(matches!(
+            &page.request,
+            Request::GetSessionPage {
+                before_seq: Some(901),
+                known_revision: Some(7),
+                limit: Some(100),
+                ..
+            }
+        ));
+
+        tx.send(ServerMessage::Response {
+            id: page.id,
+            ok: true,
+            result: Some(history_result(
+                (801..=900)
+                    .map(|seq| history_message("s1", seq, format!("older-{seq}")))
+                    .collect(),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.messages.first().unwrap().seq, 801);
+        assert_eq!(app.messages.last().unwrap().seq, 1000);
+        assert_eq!(app.messages.len(), 200);
+        assert!(render(&mut app, 80, 20).contains("anchor-message-901"));
+        assert!(app.chat_scroll_top.is_some());
+
+        app.scroll_chat_up(usize::MAX);
+        let _ = render(&mut app, 80, 20);
+        let reset_page = sent
+            .try_iter()
+            .filter_map(|line| {
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).ok()
+            })
+            .find(|request| matches!(request.request, Request::GetSessionPage { .. }))
+            .expect("second older-page request");
+        assert!(matches!(
+            &reset_page.request,
+            Request::GetSessionPage {
+                before_seq: Some(801),
+                known_revision: Some(7),
+                ..
+            }
+        ));
+        tx.send(ServerMessage::Response {
+            id: reset_page.id,
+            ok: true,
+            result: Some(history_result(
+                (901..=1000)
+                    .map(|seq| history_message("s1", seq, format!("reset-message-{seq}")))
+                    .collect(),
+                true,
+                8,
+                true,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.messages.len(), 100);
+        assert_eq!(app.messages.first().unwrap().seq, 901);
+        assert_eq!(app.history_revision, Some(8));
+        assert_eq!(app.history_scroll_anchor, None);
+        assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn older_same_role_page_preserves_content_row_without_new_output_badge() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.messages = (99_901..=100_000)
+            .map(|seq| history_message("s1", seq, format!("seq-{seq:06}")))
+            .map(|mut message| {
+                message.role = "assistant".into();
+                message
+            })
+            .collect();
+        app.history_revision = Some(7);
+        app.history_has_older = true;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        let _ = render(&mut app, 80, 20);
+        app.scroll_chat_up(usize::MAX);
+        let before = render(&mut app, 80, 20);
+        let before_row = before
+            .lines()
+            .position(|line| line.contains("seq-099901"))
+            .expect("first cached message is visible at the top of history");
+        let page = next_page_request(&sent);
+        assert!(matches!(
+            &page.request,
+            Request::GetSessionPage {
+                before_seq: Some(99_901),
+                limit: Some(100),
+                ..
+            }
+        ));
+
+        tx.send(ServerMessage::Response {
+            id: page.id,
+            ok: true,
+            result: Some(history_result(
+                (99_801..=99_900)
+                    .map(|seq| {
+                        let mut message = history_message("s1", seq, format!("seq-{seq:06}"));
+                        message.role = if seq == 99_820 { "user" } else { "assistant" }.into();
+                        message
+                    })
+                    .collect(),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.messages[99].role, app.messages[100].role);
+        let after = render(&mut app, 80, 20);
+        let after_row = after
+            .lines()
+            .position(|line| line.contains("seq-099901"))
+            .expect("cached message remains visible after prepend");
+        assert_eq!(after_row, before_row);
+        assert!(!after.contains("new line"), "{after}");
+        let baseline_rows = app.chat_line_count;
+        assert_eq!(app.unseen_from, Some(baseline_rows));
+
+        app.call_focus = Some("msg:history-99820".into());
+        app.scroll_to_focus = true;
+        let focused = render(&mut app, 80, 20);
+        assert!(focused.contains("fork from here"), "{focused}");
+        assert_eq!(app.unseen_from, Some(baseline_rows));
+        assert!(!focused.contains("new line"), "{focused}");
+
+        let mut output = history_message("s1", 100_001, "actual new output".into());
+        output.role = "assistant".into();
+        app.messages.push(output);
+        let appended = render(&mut app, 80, 20);
+        assert!(appended.contains("new line"), "{appended}");
+    }
+
+    #[test]
+    fn off_page_edit_fetches_until_a_user_message_is_found() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.messages = history_messages(901, 1000, "assistant", "cached");
+        app.history_revision = Some(7);
+        app.history_has_older = true;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("edit");
+        let first = next_page_request(&sent);
+        assert!(matches!(
+            first.request,
+            Request::GetSessionPage {
+                before_seq: Some(901),
+                ..
+            }
+        ));
+        tx.send(ServerMessage::Response {
+            id: first.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(801, 900, "assistant", "cached"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+
+        let second = next_page_request(&sent);
+        assert!(matches!(
+            second.request,
+            Request::GetSessionPage {
+                before_seq: Some(801),
+                ..
+            }
+        ));
+        tx.send(ServerMessage::Response {
+            id: second.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(701, 800, "user", "older"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.editing_id.as_deref(), Some("history-800"));
+        assert_eq!(app.input, "older-800");
+    }
+
+    #[test]
+    fn off_page_fork_fetches_the_focused_user_message_before_forking() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.messages = history_messages(901, 1000, "assistant", "cached");
+        app.history_revision = Some(7);
+        app.history_has_older = true;
+        app.call_focus = Some("msg:history-800".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        assert!(app.call_focus_key(&key(KeyCode::Char('f'))));
+        let first = next_page_request(&sent);
+        tx.send(ServerMessage::Response {
+            id: first.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(801, 900, "assistant", "cached"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        let second = next_page_request(&sent);
+        tx.send(ServerMessage::Response {
+            id: second.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(701, 800, "user", "older"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+
+        assert_eq!(app.fork_prefill.as_deref(), Some("older-800"));
+        assert!(sent
+            .try_iter()
+            .filter_map(|line| {
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).ok()
+            })
+            .any(|request| matches!(
+                request.request,
+                Request::ForkSession {
+                    up_to_seq: Some(799),
+                    ..
+                }
+            )));
+    }
+
+    #[test]
+    fn composer_history_and_search_fetch_older_messages_on_demand() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.messages = history_messages(901, 1000, "assistant", "cached");
+        app.history_revision = Some(7);
+        app.history_has_older = true;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.input_key(key(KeyCode::Up));
+        let first = next_page_request(&sent);
+        tx.send(ServerMessage::Response {
+            id: first.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(801, 900, "assistant", "cached"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        let second = next_page_request(&sent);
+        tx.send(ServerMessage::Response {
+            id: second.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(701, 800, "user", "older"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.input, "older-800");
+
+        app.input.clear();
+        app.messages = history_messages(901, 1000, "user", "new");
+        app.history_has_older = true;
+        app.input_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        app.input_key(key(KeyCode::Char('o')));
+        app.input_key(key(KeyCode::Char('l')));
+        app.input_key(key(KeyCode::Char('d')));
+        app.input_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        let search_page = next_page_request(&sent);
+        tx.send(ServerMessage::Response {
+            id: search_page.id,
+            ok: true,
+            result: Some(history_result(
+                history_messages(601, 700, "user", "old"),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(
+            app.input
+                .searching()
+                .map(|(query, found)| (query, found.is_some())),
+            Some(("old", true))
+        );
+    }
+
     #[test]
     fn cached_timestamp_headers_refresh_only_when_visible() {
         let mut app = test_app();
@@ -29078,6 +30301,90 @@ mod tests {
         eprintln!(
             "indexed cache boundary 1024/1025/1026/subsequent: entries={entry_counts:?}, cold-1024={initial_time:?}, appends-1025/1026={timings:?}, warm-subsequent={subsequent_warm:?}"
         );
+    }
+
+    #[test]
+    fn unsupported_history_page_falls_back_to_legacy_get_session() {
+        let mut app = test_app();
+        app.view = View::Sessions;
+        app.sessions = vec![history_session("s1")];
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        app.key(key(KeyCode::Enter));
+        let page_id = sent
+            .try_iter()
+            .filter_map(|line| {
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).ok()
+            })
+            .find_map(|request| {
+                matches!(request.request, Request::GetSessionPage { .. }).then_some(request.id)
+            })
+            .expect("initial page request");
+        tx.send(ServerMessage::Response {
+            id: page_id,
+            ok: false,
+            result: Some(serde_json::json!({"code": codes::UNSUPPORTED})),
+            error: Some("unsupported request".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+        let legacy_id = sent
+            .try_iter()
+            .filter_map(|line| {
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).ok()
+            })
+            .find_map(|request| {
+                matches!(request.request, Request::GetSession { .. }).then_some(request.id)
+            })
+            .expect("legacy GetSession fallback");
+        let mut legacy = history_result(
+            (1..=3)
+                .map(|seq| history_message("s1", seq, format!("legacy-{seq}")))
+                .collect(),
+            false,
+            0,
+            false,
+        );
+        legacy.as_object_mut().unwrap().remove("history_has_older");
+        legacy.as_object_mut().unwrap().remove("history_revision");
+        legacy.as_object_mut().unwrap().remove("history_reset");
+        tx.send(ServerMessage::Response {
+            id: legacy_id,
+            ok: true,
+            result: Some(legacy),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.messages.len(), 3);
+        assert!(!app.history_has_older);
+        assert!(app.history_revision.is_none());
+
+        app.request_session_page("s1".into());
+        let page_id = sent
+            .try_iter()
+            .filter_map(|line| {
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).ok()
+            })
+            .find_map(|request| {
+                matches!(request.request, Request::GetSessionPage { .. }).then_some(request.id)
+            })
+            .expect("retry page request");
+        tx.send(ServerMessage::Response {
+            id: page_id,
+            ok: false,
+            result: None,
+            error: Some("connection lost".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(!sent.try_iter().any(|line| {
+            let request =
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap();
+            matches!(request.request, Request::GetSession { .. })
+        }));
     }
 
     #[test]
@@ -33104,11 +34411,12 @@ mod tests {
             .find_map(|envelope| {
                 matches!(
                     &envelope.request,
-                    Request::GetSession { id } if id == "session-reconnect"
+                    Request::GetSessionPage { id, limit: Some(100), .. }
+                        if id == "session-reconnect"
                 )
                 .then_some(envelope.id)
             })
-            .expect("reconnect GetSession request");
+            .expect("reconnect GetSessionPage request");
 
         send_wire(ServerMessage::Response {
             id: pending_id,

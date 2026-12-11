@@ -61,6 +61,83 @@ mod request_dispatch_tests {
     }
 
     #[tokio::test]
+    #[ignore = "release-mode 100k-message first-window measurement"]
+    async fn hundred_thousand_message_first_page_is_bounded_and_indexed() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (directory, daemon) = new_daemon();
+        let session_id = daemon
+            .with_store(|store| Ok(store.create_session(Some("history perf".into()))?.id))
+            .unwrap();
+        let db_path = daemon.paths.db_file();
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "WITH RECURSIVE seq(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?2
+             )
+             INSERT INTO messages(id, session_id, seq, role, content, created_at)
+             SELECT 'history-' || n, ?1, n, 'user', printf('%0128d', n), '2025-01-01T00:00:00Z'
+             FROM seq",
+            rusqlite::params![&session_id, 100_000_i64],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let query_plan = {
+            let mut plan = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                 SELECT * FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+                )
+                .unwrap();
+            plan.query_map(rusqlite::params![&session_id, 101_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert!(
+            query_plan
+                .iter()
+                .any(|detail| detail.contains("idx_messages_session_seq")),
+            "unexpected query plan: {query_plan:?}"
+        );
+        assert!(
+            query_plan
+                .iter()
+                .all(|detail| !detail.contains("TEMP B-TREE")),
+            "unexpected sort in query plan: {query_plan:?}"
+        );
+
+        let started = std::time::Instant::now();
+        let result = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id,
+                after_seq: None,
+                known_revision: None,
+                before_seq: None,
+                limit: Some(100),
+            })
+            .await
+            .unwrap();
+        let bytes = serde_json::to_vec(&result).unwrap().len();
+        let elapsed = started.elapsed();
+        assert_eq!(result["messages"].as_array().unwrap().len(), 100);
+        assert_eq!(result["history_has_older"], true);
+        assert!(bytes < 1_000_000, "response was {bytes} bytes");
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "request took {elapsed:?}"
+        );
+        println!("100k-message first page: {elapsed:?}, {bytes} bytes, query plan: {query_plan:?}");
+
+        drop(conn);
+        drop(daemon);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn paged_session_dispatch_resets_when_transcript_revision_changes() {
         let _env = crate::credential_env::EnvGuard::isolated();
         let (directory, daemon) = new_daemon();

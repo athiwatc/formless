@@ -896,6 +896,23 @@ impl InputLine {
         self.browsing = Some((idx, draft, literal));
     }
 
+    pub(crate) fn history_browsing_oldest(&self) -> bool {
+        self.browsing
+            .as_ref()
+            .is_some_and(|(index, _, _)| *index == 0)
+    }
+
+    pub(crate) fn history_prepend(&mut self, count: usize) {
+        if let Some((index, _, _)) = &mut self.browsing {
+            *index = index.saturating_add(count);
+        }
+        if let Some((_, found)) = &mut self.search {
+            if let Some(index) = found {
+                *index = index.saturating_add(count);
+            }
+        }
+    }
+
     /// Down back towards the draft.
     pub fn history_next(&mut self, history: &[impl AsRef<str>]) {
         let Some((idx, draft, literal)) = self.browsing.take() else {
