@@ -1776,9 +1776,9 @@ async fn topic_human_answer_send_failure_rolls_back_receipt() {
     let waiter_cancel = CancellationToken::new();
     let question = Question::single("Ledger format?".into(), vec!["CSV".into()]);
     let handler = f.handler();
+    let mut events = f.events();
     let waiting =
         tokio::spawn(async move { handler.ask_question(vec![question], &waiter_cancel).await });
-    let mut events = f.events();
     let event = next_event(&mut events, |event| {
         matches!(event, Event::UserQuestion { .. })
     })
