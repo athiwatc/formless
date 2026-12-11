@@ -1599,6 +1599,9 @@ impl MessageSearchMaintenance {
     }
 }
 
+#[cfg(test)]
+type RunStepTest = Box<dyn FnOnce(&Daemon) -> Result<()> + Send>;
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1619,7 +1622,13 @@ pub struct Daemon {
     #[cfg(test)]
     run_publication_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    run_terminal_status_recorded_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    storage_full_before_publish_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     run_final_decision_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    run_step_test: StdMutex<Option<RunStepTest>>,
     #[cfg(test)]
     model_download_test_spec: StdMutex<Option<ModelSpec>>,
     /// Fires when an approval or question starts waiting on the user (the
@@ -1641,6 +1650,8 @@ pub struct Daemon {
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
     backup_retry_pending: AtomicBool,
+    storage_full: StdMutex<Option<StorageFullState>>,
+    queued_message_recovery_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
@@ -1794,6 +1805,15 @@ pub struct Daemon {
     _ownership: crate::profile_lock::ProfileLock,
 }
 
+#[derive(Clone)]
+struct StorageFullState {
+    generation: u64,
+    reason: String,
+    affected_runs: HashMap<String, String>,
+    notified_runs: std::collections::HashSet<String>,
+    terminal_pause_runs: HashSet<String>,
+}
+
 impl Daemon {
     pub fn new(paths: Paths) -> Result<Self> {
         Self::new_mode(paths, false)
@@ -1928,7 +1948,13 @@ impl Daemon {
             #[cfg(test)]
             run_publication_test: StdMutex::new(None),
             #[cfg(test)]
+            run_terminal_status_recorded_test: StdMutex::new(None),
+            #[cfg(test)]
+            storage_full_before_publish_test: StdMutex::new(None),
+            #[cfg(test)]
             run_final_decision_test: StdMutex::new(None),
+            #[cfg(test)]
+            run_step_test: StdMutex::new(None),
             #[cfg(test)]
             model_download_test_spec: StdMutex::new(None),
             attention: tokio::sync::broadcast::channel(16).0,
@@ -1942,6 +1968,8 @@ impl Daemon {
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
             backup_retry_pending: AtomicBool::new(false),
+            storage_full: StdMutex::new(None),
+            queued_message_recovery_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
@@ -2685,7 +2713,7 @@ impl Daemon {
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let guard = self.store.lock().map_err(|_| anyhow!("store poisoned"))?;
-        let result = f(&guard);
+        let result = f(&guard).map_err(|error| guard.normalize_write_error(error));
         let notifications = guard.take_description_notifications();
         drop(guard);
         match notifications {
@@ -2699,7 +2727,177 @@ impl Daemon {
             }
             Err(error) => self.broadcast(Event::Note {session_id:None,text:format!("Description review notification failed; inspect the retained Description reviews: {error}")}),
         }
+        if let Err(error) = &result {
+            if crate::storage::is_storage_full_error(error) {
+                self.remember_storage_full(error, None);
+            }
+        }
         result
+    }
+
+    fn remember_storage_full(&self, error: &anyhow::Error, current_run: Option<(&str, &str)>) {
+        let Some(reason) = crate::storage::storage_full_message(error) else {
+            return;
+        };
+        let mut cancels = Vec::new();
+        let mut events = Vec::new();
+        // A Run must not register between choosing which Runs to pause and publishing the outage.
+        let runs = self.runs.locked();
+        #[cfg(test)]
+        if let Some(hook) = self.storage_full_before_publish_test.locked().take() {
+            hook();
+        }
+        let mut state = self.storage_full.locked();
+        let storage = state.get_or_insert_with(|| StorageFullState {
+            generation: 0,
+            reason: reason.clone(),
+            affected_runs: HashMap::new(),
+            notified_runs: std::collections::HashSet::new(),
+            terminal_pause_runs: HashSet::new(),
+        });
+        storage.generation = storage.generation.saturating_add(1);
+        storage.reason = reason.clone();
+        for (session_id, run) in runs.iter() {
+            if !run.steering.mark_storage_full() {
+                continue;
+            }
+            storage
+                .affected_runs
+                .insert(run.run_id.clone(), session_id.clone());
+            if storage.notified_runs.insert(run.run_id.clone()) {
+                events.push(Event::RunPaused {
+                    session_id: session_id.clone(),
+                    run_id: run.run_id.clone(),
+                    error: reason.clone(),
+                    explained: None,
+                });
+            }
+            cancels.push((run.cancel.clone(), run.cancel_flag.clone()));
+        }
+        if let Some((session_id, run_id)) = current_run {
+            if !runs.get(session_id).is_some_and(|run| run.run_id == run_id) {
+                storage
+                    .affected_runs
+                    .insert(run_id.to_string(), session_id.to_string());
+                if storage.notified_runs.insert(run_id.to_string()) {
+                    events.push(Event::RunPaused {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        error: reason,
+                        explained: None,
+                    });
+                }
+            }
+        }
+        drop(state);
+        drop(runs);
+        for (cancel, cancel_flag) in cancels {
+            cancel_flag.store(true, Ordering::SeqCst);
+            cancel.cancel();
+        }
+        for event in events {
+            self.broadcast(event);
+        }
+    }
+
+    fn latch_storage_full_error(
+        &self,
+        error: anyhow::Error,
+        current_run: Option<(&str, &str)>,
+    ) -> anyhow::Error {
+        let error = crate::storage::normalize_storage_error(error);
+        if crate::storage::is_storage_full_error(&error) {
+            self.remember_storage_full(&error, current_run);
+        }
+        error
+    }
+
+    fn storage_full_error(&self) -> anyhow::Error {
+        anyhow::Error::new(crate::storage::StorageFullError)
+    }
+
+    fn storage_full_run_notified(&self, run_id: &str) -> bool {
+        self.storage_full
+            .locked()
+            .as_ref()
+            .is_some_and(|state| state.notified_runs.contains(run_id))
+    }
+
+    fn finish_run_storage_status(&self, session_id: &str, run_id: &str) -> bool {
+        let steering = self
+            .runs
+            .locked()
+            .get(session_id)
+            .filter(|run| run.run_id == run_id)
+            .map(|run| run.steering.clone());
+        let mut storage = self.storage_full.locked();
+        let storage_paused = steering.map_or_else(
+            || {
+                storage
+                    .as_ref()
+                    .is_some_and(|state| state.notified_runs.contains(run_id))
+            },
+            |steering| steering.finish_terminal(),
+        );
+        if storage_paused {
+            if let Some(state) = storage.as_mut() {
+                if state.notified_runs.contains(run_id)
+                    && state.terminal_pause_runs.insert(run_id.to_string())
+                {
+                    state.generation = state.generation.saturating_add(1);
+                }
+            }
+        }
+        storage_paused
+    }
+
+    fn ensure_storage_available(&self) -> Result<bool> {
+        let snapshot = self.storage_full.locked().clone();
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        if !self.runs.locked().is_empty() {
+            return Err(self.storage_full_error());
+        }
+        if let Err(error) = self.with_store(|store| store.probe_write()) {
+            tracing::warn!("storage recovery write probe failed: {error:#}");
+            return Err(self.storage_full_error());
+        }
+        if let Err(error) = self.with_store(|store| {
+            store.transaction(|store| {
+                for (run_id, _) in &snapshot.affected_runs {
+                    store.pause_run_for_storage_full(
+                        run_id,
+                        &snapshot.reason,
+                        snapshot.terminal_pause_runs.contains(run_id),
+                    )?;
+                }
+                Ok(())
+            })
+        }) {
+            tracing::warn!("could not persist paused Run state after storage recovery: {error:#}");
+            return Err(self.storage_full_error());
+        }
+        if !self.runs.locked().is_empty() {
+            return Err(self.storage_full_error());
+        }
+        let mut state = self.storage_full.locked();
+        let recovered = match state.as_ref() {
+            None => true,
+            Some(current) if current.generation == snapshot.generation => {
+                *state = None;
+                true
+            }
+            Some(_) => {
+                drop(state);
+                return Err(self.storage_full_error());
+            }
+        };
+        if recovered {
+            self.queued_message_recovery_pending
+                .store(true, Ordering::SeqCst);
+        }
+        Ok(recovered)
     }
 
     fn ensure_maintenance_idle(&self) -> Result<()> {
@@ -7374,6 +7572,9 @@ impl Daemon {
         }
         self.with_reader(|st| Self::ensure_session_description_trust(st, &session_id))?;
         let control = self.runs.locked().get(&session_id).cloned();
+        if control.is_none() {
+            self.ensure_storage_available()?;
+        }
         let active_harness = control.as_ref().is_some_and(|control| {
             self.run_admissions
                 .locked()
@@ -7596,6 +7797,7 @@ impl Daemon {
         input: &ForecastInput,
         mutation: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<(T, String, Arc<RunAdmission>)> {
+        self.ensure_storage_available()?;
         self.with_store(|st| {
             let forecast = self.consented_forecast(st, cfg, input)?;
             st.transaction(|st| {
@@ -7948,6 +8150,7 @@ impl Daemon {
         session_id: String,
         forecast: Option<RunForecast>,
     ) -> Result<()> {
+        self.ensure_storage_available()?;
         if let Some(ctl) = self.runs.locked().get(&session_id) {
             return Err(anyhow::Error::new(RequestFailure::busy(format!(
                 "already running: run {}",
@@ -7985,7 +8188,18 @@ impl Daemon {
         run_id: String,
         admission: Arc<RunAdmission>,
     ) -> Result<()> {
-        self.with_store(|st| st.resume_topic_orchestrator(&session_id))?;
+        if let Err(error) = self.ensure_storage_available() {
+            if crate::storage::is_storage_full_error(&error) {
+                self.remember_storage_full(&error, Some((&session_id, &run_id)));
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.with_store(|st| st.resume_topic_orchestrator(&session_id)) {
+            if crate::storage::is_storage_full_error(&error) {
+                self.remember_storage_full(&error, Some((&session_id, &run_id)));
+            }
+            return Err(error);
+        }
         let cancel = CancellationToken::new();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (steer_tx, steer_rx) = mpsc::unbounded_channel::<i64>();
@@ -8014,6 +8228,12 @@ impl Daemon {
                     retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
                 },
             );
+        }
+        if self.storage_full.locked().is_some() {
+            let error = self.storage_full_error();
+            self.remember_storage_full(&error, Some((&session_id, &run_id)));
+            self.runs.locked().remove(&session_id);
+            return Err(error);
         }
         self.topic_wait_seen.locked().remove(&session_id);
         self.run_admissions
@@ -8106,8 +8326,23 @@ impl Daemon {
         let taint_scope = self.taint_scope(&session_id, &run_id);
         let mut final_status = "completed";
         loop {
-            let step = Box::pin(self.run_step(&session_id, &run_id, &cancel, &cancel_flag));
-            match step.await {
+            #[cfg(test)]
+            let test_step = self.run_step_test.locked().take();
+            let step = {
+                #[cfg(test)]
+                if let Some(test_step) = test_step {
+                    test_step(&self)
+                } else {
+                    self.run_step(&session_id, &run_id, &cancel, &cancel_flag)
+                        .await
+                }
+                #[cfg(not(test))]
+                {
+                    self.run_step(&session_id, &run_id, &cancel, &cancel_flag)
+                        .await
+                }
+            };
+            match step {
                 Ok(()) => {
                     #[cfg(test)]
                     if let Some(hook) = self.run_final_decision_test.locked().take() {
@@ -8123,20 +8358,76 @@ impl Daemon {
                         steering_daemon::SteeringOutcome::Extend => continue,
                         steering_daemon::SteeringOutcome::Completed => {}
                         steering_daemon::SteeringOutcome::Interrupted => {
-                            final_status = "interrupted";
-                            let _ = self
-                                .with_store(|st| st.set_run_error(&run_id, "interrupted by you"));
+                            let storage_error = self
+                                .storage_full
+                                .locked()
+                                .as_ref()
+                                .map(|state| state.reason.clone());
+                            if let Some(error) = storage_error {
+                                final_status = "paused";
+                                let _ = self.with_store(|st| st.set_run_error(&run_id, &error));
+                                if !self.storage_full_run_notified(&run_id) {
+                                    self.broadcast(Event::RunPaused {
+                                        session_id: session_id.clone(),
+                                        run_id: run_id.clone(),
+                                        error,
+                                        explained: None,
+                                    });
+                                }
+                            } else {
+                                final_status = "interrupted";
+                                let _ = self.with_store(|st| {
+                                    st.set_run_error(&run_id, "interrupted by you")
+                                });
+                            }
                         }
                     }
                     break;
                 }
                 Err(_) if run_cancelled(&cancel, &cancel_flag) => {
-                    final_status = "interrupted";
                     self.close_run_steering(&session_id, &run_id);
-                    let _ = self.with_store(|st| st.set_run_error(&run_id, "interrupted by you"));
+                    let storage_error = self
+                        .storage_full
+                        .locked()
+                        .as_ref()
+                        .map(|state| state.reason.clone());
+                    if let Some(error) = storage_error {
+                        final_status = "paused";
+                        self.record_run_status(&session_id, &run_id, "paused");
+                        let _ = self.with_store(|st| st.set_run_error(&run_id, &error));
+                        if !self.storage_full_run_notified(&run_id) {
+                            self.broadcast(Event::RunPaused {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                error,
+                                explained: None,
+                            });
+                        }
+                    } else {
+                        final_status = "interrupted";
+                        let _ =
+                            self.with_store(|st| st.set_run_error(&run_id, "interrupted by you"));
+                    }
                     break;
                 }
                 Err(e) => {
+                    let e = crate::storage::normalize_storage_error(e);
+                    if let Some(error) = crate::storage::storage_full_message(&e) {
+                        final_status = "paused";
+                        self.close_run_steering(&session_id, &run_id);
+                        self.remember_storage_full(&e, Some((&session_id, &run_id)));
+                        self.record_run_status(&session_id, &run_id, "paused");
+                        let _ = self.with_store(|st| st.set_run_error(&run_id, &error));
+                        if !self.storage_full_run_notified(&run_id) {
+                            self.broadcast(Event::RunPaused {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                error,
+                                explained: None,
+                            });
+                        }
+                        break;
+                    }
                     final_status = "paused";
                     self.close_run_steering(&session_id, &run_id);
                     self.record_run_status(&session_id, &run_id, "paused");
@@ -8245,6 +8536,14 @@ impl Daemon {
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
+        if let Err(error) = self.ensure_storage_available() {
+            if crate::storage::is_storage_full_error(&error) {
+                self.queued_message_recovery_pending
+                    .store(true, Ordering::SeqCst);
+            }
+            tracing::warn!("queued message remains until storage recovers: {error:#}");
+            return;
+        }
         let ready = async {
             let backend = self.with_reader(|st| {
                 if st.peek_queued_message_with_policy(&session_id)?.is_none() {
@@ -8295,9 +8594,18 @@ impl Daemon {
     ) {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
+        let mut final_status = final_status;
         let publication = self.begin_run_publication(&session_id, &run_id);
         self.finish_run_file_capture(&session_id, &run_id);
         if final_status != "paused" {
+            self.record_run_status(&session_id, &run_id, final_status);
+            #[cfg(test)]
+            if let Some(hook) = self.run_terminal_status_recorded_test.locked().take() {
+                hook();
+            }
+        }
+        if self.finish_run_storage_status(&session_id, &run_id) && final_status != "paused" {
+            final_status = "paused";
             self.record_run_status(&session_id, &run_id, final_status);
         }
         let final_status = self.topic_orchestrator_ended(&session_id, &run_id, final_status);
@@ -9904,6 +10212,7 @@ impl Daemon {
             ));
         }
         let _admission = self.forecast_admission.locked();
+        self.ensure_storage_available()?;
         let _settings = self.config_guard();
         if self.runs.locked().contains_key(session_id) {
             return Err(RequestFailure::busy(
@@ -15212,6 +15521,34 @@ impl Daemon {
     }
 
     pub async fn run_due_jobs(self: &Arc<Self>) {
+        let recovered = match self.ensure_storage_available() {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                if crate::storage::is_storage_full_error(&error) {
+                    self.queued_message_recovery_pending
+                        .store(true, Ordering::SeqCst);
+                }
+                tracing::warn!("scheduled jobs deferred until storage recovers: {error:#}");
+                return;
+            }
+        };
+        let retry_queued_messages = self
+            .queued_message_recovery_pending
+            .swap(false, Ordering::SeqCst);
+        if recovered || retry_queued_messages {
+            match self.with_reader(|store| store.queued_message_sessions()) {
+                Ok(sessions) => {
+                    for session_id in sessions {
+                        self.start_next_queued_message(session_id).await;
+                    }
+                }
+                Err(error) => {
+                    self.queued_message_recovery_pending
+                        .store(true, Ordering::SeqCst);
+                    tracing::warn!("queued messages remain until storage recovers: {error:#}")
+                }
+            }
+        }
         let Ok(due) = self.with_store(|st| st.due_jobs(chrono::Utc::now())) else {
             return;
         };
@@ -15318,6 +15655,7 @@ impl Daemon {
         trigger: &str,
         missed: usize,
     ) -> Result<String> {
+        self.ensure_storage_available()?;
         let late = if missed > 0 {
             format!("ran late, {} firing(s) coalesced", missed + 1)
         } else {
@@ -16507,9 +16845,16 @@ impl Daemon {
             })?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
         let emitted = if let Some(mut emitted) = ops.emitted.lock().unwrap().take() {
-            let path = emitted
-                .settle(&ops.artifact_dir)
-                .context("could not settle emitted artifact")?;
+            let path = match emitted.settle(&ops.artifact_dir) {
+                Ok(path) => path,
+                Err(error) => {
+                    let error = self.latch_storage_full_error(
+                        error.context("could not settle emitted artifact"),
+                        None,
+                    );
+                    return Err(error);
+                }
+            };
             let bytes = emitted.bytes();
             Some((emitted, path, bytes))
         } else {
@@ -17802,8 +18147,11 @@ impl Daemon {
                         let path = match emitted.settle(&ops.artifact_dir) {
                             Ok(path) => path,
                             Err(error) => {
-                                let message =
-                                    format!("could not settle emitted artifact: {error:#}");
+                                let error = self.latch_storage_full_error(
+                                    error.context("could not settle emitted artifact"),
+                                    Some((&session_id, &run_id)),
+                                );
+                                let message = format!("{error:#}");
                                 self.finish_inv(
                                     &inv_id, &info, "failure", "", "", &message, elapsed, &cfg,
                                 );
@@ -20711,16 +21059,28 @@ impl HostOps for NestedOps {
         ))
     }
     fn emit(&self, chunk: &str) -> std::result::Result<(), String> {
-        let mut guard = self.emitted.locked();
-        let cap = self.cfg.tools.max_emit_bytes;
-        if guard.is_none() {
-            crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
-            let mut emitted = crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?;
-            emitted.emit(chunk, cap)?;
-            *guard = Some(emitted);
-            Ok(())
-        } else {
-            guard.as_mut().unwrap().emit(chunk, cap)
+        let result = (|| -> Result<()> {
+            let mut guard = self.emitted.locked();
+            let cap = self.cfg.tools.max_emit_bytes;
+            if let Some(emitted) = guard.as_mut() {
+                emitted.emit(chunk, cap)
+            } else {
+                crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)
+                    .map_err(anyhow::Error::msg)?;
+                let mut emitted = crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?;
+                emitted.emit(chunk, cap)?;
+                *guard = Some(emitted);
+                Ok(())
+            }
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let error = self
+                    .daemon
+                    .latch_storage_full_error(error, Some((&self.session_id, &self.run_id)));
+                Err(format!("{error:#}"))
+            }
         }
     }
 }
@@ -25604,6 +25964,10 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+#[path = "daemon_storage_full_tests.rs"]
+mod daemon_storage_full_tests;
 
 #[cfg(test)]
 mod invalid_config_session_retention_tests {
