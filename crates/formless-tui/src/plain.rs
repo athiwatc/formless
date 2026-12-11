@@ -750,11 +750,18 @@ fn wait_response(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalKind {
+    Tool,
+    Other,
+    Promotion,
+}
+
 /// Something waiting for the user's next line.
 enum Prompt {
     Approval {
         id: String,
-        promotion: bool,
+        kind: ApprovalKind,
         path_options: Vec<PathOption>,
     },
     Question {
@@ -799,12 +806,12 @@ enum PendingReply {
 }
 fn plain_approval_reply(
     id: &str,
-    promotion: bool,
+    kind: ApprovalKind,
     options: &[PathOption],
     text: &str,
 ) -> Result<(Request, PendingReply), &'static str> {
     let answer = text.trim().to_ascii_lowercase();
-    if promotion {
+    if kind == ApprovalKind::Promotion {
         let approved = match answer.as_str() {
             "y" | "yes" => true,
             "n" | "no" => false,
@@ -819,7 +826,10 @@ fn plain_approval_reply(
         ));
     }
     let remember_denial = answer == "always deny";
-    let (mode, kind) = if remember_denial {
+    if remember_denial && kind != ApprovalKind::Tool {
+        return Err("This request can only be denied once. Type n to deny it.");
+    }
+    let (mode, path_kind) = if remember_denial {
         ("n", None)
     } else {
         answer
@@ -834,9 +844,10 @@ fn plain_approval_reply(
         "s" | "session" => (true, ApprovalScope::Session),
         "h" | "hour" => (true, ApprovalScope::Hour),
         "n" | "no" => (false, ApprovalScope::Always),
-        _ => return Err("Type y, o, s, h, n, or always deny."),
+        _ if kind == ApprovalKind::Tool => return Err("Type y, o, s, h, n, or always deny."),
+        _ => return Err("Type y, o, s, h or n."),
     };
-    let paths = match kind {
+    let paths = match path_kind {
         None => Default::default(),
         Some(_) if !approved || scope == ApprovalScope::Once => return Err("Wider paths require y, s or h."),
         Some(kind) => plain_approval_paths(options, kind).ok_or("Choose a scope offered for every path, or reply without a scope to keep the exact paths.")?,
@@ -898,7 +909,7 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (
             Prompt::Approval {
                 id,
-                promotion: true,
+                kind: ApprovalKind::Promotion,
                 ..
             },
             Event::PromotionApprovalResolved { promotion_id },
@@ -906,7 +917,7 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (
             Prompt::Approval {
                 id,
-                promotion: false,
+                kind: ApprovalKind::Tool | ApprovalKind::Other,
                 ..
             },
             Event::ApprovalAnswered { approval_id, .. },
@@ -914,7 +925,7 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (
             Prompt::Approval {
                 id,
-                promotion: false,
+                kind: ApprovalKind::Tool | ApprovalKind::Other,
                 ..
             },
             Event::ApprovalClosed { approval_id },
@@ -1048,6 +1059,7 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::ApprovalRequested {
             context,
             tool_name,
+            tool_id,
             capabilities,
             path_options,
             detail,
@@ -1092,8 +1104,13 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                 format!("{what}\n{evidence}")
             };
             let what = escape_approval_controls(&what);
+            let denial = if tool_id.is_some() {
+                "n to deny, or always deny to remember the denial"
+            } else {
+                "or n to deny this request"
+            };
             format!(
-                "{}Approval needed. {what}. Type y to always allow, o for this once, s for this Session, h for an hour, n to deny, or always deny to remember the denial.",
+                "{}Approval needed. {what}. Type y to always allow, o for this once, s for this Session, h for an hour, {denial}.",
                 end_stream(streaming)
             )
         }
@@ -1563,17 +1580,22 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             match ev {
                 Event::ApprovalRequested {
                     approval_id,
+                    tool_id,
                     path_options,
                     ..
                 } => prompts.push_back(Prompt::Approval {
                     id: approval_id,
-                    promotion: false,
+                    kind: if tool_id.is_some() {
+                        ApprovalKind::Tool
+                    } else {
+                        ApprovalKind::Other
+                    },
                     path_options,
                 }),
                 Event::PromotionApprovalRequested { promotion_id, .. } => {
                     prompts.push_back(Prompt::Approval {
                         id: promotion_id,
-                        promotion: true,
+                        kind: ApprovalKind::Promotion,
                         path_options: vec![],
                     })
                 }
@@ -1608,11 +1630,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             match p {
                 Prompt::Approval {
                     id,
-                    promotion,
+                    kind,
                     path_options,
                 } => {
                     let (decision, pending) =
-                        match plain_approval_reply(id, *promotion, path_options, &text) {
+                        match plain_approval_reply(id, *kind, path_options, &text) {
                             Ok(reply) => reply,
                             Err(error) => {
                                 say(error);
@@ -2806,7 +2828,7 @@ mod tests {
                 ..
             },
             _,
-        ) = plain_approval_reply("id", false, &options, "y folder").unwrap()
+        ) = plain_approval_reply("id", ApprovalKind::Tool, &options, "y folder").unwrap()
         else {
             panic!("expected approval")
         };
@@ -2821,14 +2843,26 @@ mod tests {
             "y /arbitrary",
             "always deny folder",
         ] {
-            assert!(plain_approval_reply("id", false, &options, invalid).is_err());
+            assert!(plain_approval_reply("id", ApprovalKind::Tool, &options, invalid).is_err());
         }
         for (answer, remember) in [("n", false), ("N", false), ("always deny", true)] {
             assert!(
-                matches!(plain_approval_reply("id",false,&options,answer), Ok((Request::ApprovalDecision {approved:false,remember_denial,paths,..},_)) if remember_denial == remember && paths.is_empty())
+                matches!(plain_approval_reply("id",ApprovalKind::Tool,&options,answer), Ok((Request::ApprovalDecision {approved:false,remember_denial,paths,..},_)) if remember_denial == remember && paths.is_empty())
             );
         }
-        assert!(plain_approval_reply("id", true, &options, "y folder").is_err());
+        assert!(plain_approval_reply("id", ApprovalKind::Other, &options, "always deny").is_err());
+        assert!(matches!(
+            plain_approval_reply("id", ApprovalKind::Other, &options, "n"),
+            Ok((
+                Request::ApprovalDecision {
+                    approved: false,
+                    remember_denial: false,
+                    ..
+                },
+                _
+            ))
+        ));
+        assert!(plain_approval_reply("id", ApprovalKind::Promotion, &options, "y folder").is_err());
     }
 
     #[test]
@@ -2836,12 +2870,12 @@ mod tests {
         let mut prompts = VecDeque::from([
             Prompt::Approval {
                 id: "p".into(),
-                promotion: true,
+                kind: ApprovalKind::Promotion,
                 path_options: vec![],
             },
             Prompt::Approval {
                 id: "next".into(),
-                promotion: false,
+                kind: ApprovalKind::Other,
                 path_options: vec![],
             },
         ]);
@@ -2859,7 +2893,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(prompts.front(), Some(Prompt::Approval { id, promotion: false, .. }) if id == "next")
+            matches!(prompts.front(), Some(Prompt::Approval { id, kind: ApprovalKind::Other, .. }) if id == "next")
         );
     }
 
@@ -2957,18 +2991,22 @@ mod tests {
             text.contains("net:example.com (can reach example.com over the network)"),
             "{text}"
         );
-        assert!(text.ends_with("n to deny, or always deny to remember the denial."));
+        assert!(text.ends_with("or n to deny this request."));
+        assert!(!text.contains("always deny"));
         let mut sensitive = approval.clone();
         if let Event::ApprovalRequested {
             capabilities,
             detail,
+            tool_id,
             ..
         } = &mut sensitive
         {
+            *tool_id = Some("reader".into());
             *capabilities = vec!["fs:read-sensitive:/private/project/token\u{200b}.json".into()];
             *detail = Some("Pinned reader v2 requests credential access\u{e0061}".into());
         }
         let text = format_event(&sensitive, &mut streaming, "").unwrap();
+        assert!(text.ends_with("n to deny, or always deny to remember the denial."));
         assert!(text.contains("Pinned reader v2 requests credential access⟨U+E0061⟩"));
         assert!(text.contains("fs:read-sensitive:/private/project/token⟨U+200B⟩.json"));
         assert!(text.contains("exact approved path identity only, not descendants"));
