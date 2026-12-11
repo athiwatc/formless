@@ -11588,6 +11588,7 @@ impl Daemon {
             _taint_scope: self.taint_scope(&session_id, &run_id),
             daemon: self.clone(),
             tool_name: info.name.clone(),
+            store_writer_id: Some(info.id.clone()),
             kv_scope: format!("tool:{}", info.id),
             session_id: session_id.to_string(),
             run_id: run_id.clone(),
@@ -16374,6 +16375,7 @@ impl Daemon {
             _taint_scope: self.taint_scope(&session_id, &run_id),
             daemon: self.clone(),
             tool_name: "run_script".into(),
+            store_writer_id: None,
             kv_scope: String::new(),
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
@@ -16565,6 +16567,7 @@ impl Daemon {
         };
         // Approval as for a real call: an existing Tool's grant applies; a
         // new draft is asked about each time (nothing is persisted for it).
+        let store_writer_id = existing.as_ref().map(|(tool, _)| tool.id.clone());
         let info = existing.map(|(i, _)| i).unwrap_or_else(|| ToolInfo {
             id: format!("test:{}", d.name),
             name: format!("{} (test)", d.name),
@@ -16629,6 +16632,7 @@ impl Daemon {
             _taint_scope: self.taint_scope(&session_id, &run_id),
             daemon: self.clone(),
             tool_name: d.name.clone(),
+            store_writer_id,
             kv_scope: format!("test:{}", d.name),
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
@@ -17910,6 +17914,7 @@ impl Daemon {
                 _taint_scope: self.taint_scope(&session_id, &run_id),
                 daemon: self.clone(),
                 tool_name: info.name.clone(),
+                store_writer_id: Some(info.id.clone()),
                 kv_scope: format!("tool:{}", info.id),
                 session_id: session_id.clone(),
                 run_id: run_id.clone(),
@@ -20310,6 +20315,8 @@ struct NestedOps {
     read_input: Value,
     daemon: Arc<Daemon>,
     tool_name: String,
+    /// Registry writer for attribution; absent for a new draft or standalone script.
+    store_writer_id: Option<String>,
     /// The Tool's own store namespace ("tool:<id>"; "test:<name>" drafts).
     kv_scope: String,
     session_id: String,
@@ -20575,10 +20582,7 @@ impl HostOps for NestedOps {
                         &ns,
                         key,
                         value.unwrap_or(&Value::Null),
-                        self.read_identity
-                            .as_ref()
-                            .map(|(tool, _)| tool.id.as_str())
-                            .or_else(|| self.kv_scope.strip_prefix("tool:")),
+                        self.store_writer_id.as_deref(),
                     )
                     .map(|_| Value::Null),
                 "delete" => Ok(json!(st.kv_delete(&ns, key)?)),

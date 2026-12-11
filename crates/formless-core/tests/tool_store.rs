@@ -312,6 +312,23 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         .kv_get("shared:team", "unregistered_writer_probe")
         .unwrap()
         .is_none());
+    let draft = daemon.call_tool_direct(
+        &sid,
+        "test_tool",
+        serde_json::json!({
+            "name":"unregistered_draft_fixture",
+            "input_schema":{"type":"object"}, "output_schema":{},
+            "implementation_js":"function run(){ store.set('result', 42, {ns:'draft-only'}); return 42; }",
+            "capabilities":["store:draft-only"],
+            "input": {}
+        }),
+    ).await;
+    let draft: serde_json::Value = serde_json::from_str(&draft).unwrap();
+    assert_eq!(draft["ok"], true, "{draft}");
+    assert_eq!(
+        store.kv_get("shared:draft-only", "result").unwrap(),
+        Some(serde_json::json!(42))
+    );
     let legacy = daemon
         .call_tool_direct(
             &sid,
