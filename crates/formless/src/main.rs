@@ -4039,10 +4039,9 @@ enum Fix {
 fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
     let mut out = Vec::new();
     if let Ok(free) = formless_core::housekeeping::available_space(&paths.data_dir) {
-        if let Some(problem) = doctor_storage_space_problem(
-            free,
-            formless_core::housekeeping::largest_consumers(paths),
-        ) {
+        if let Some(problem) = doctor_storage_space_problem(free, || {
+            formless_core::housekeeping::largest_consumers(paths)
+        }) {
             out.push(problem);
         }
     }
@@ -4203,13 +4202,16 @@ fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
     out
 }
 
-fn doctor_storage_space_problem(free: u64, consumers: Vec<(String, u64)>) -> Option<Problem> {
+fn doctor_storage_space_problem(
+    free: u64,
+    consumers: impl FnOnce() -> Vec<(String, u64)>,
+) -> Option<Problem> {
     use formless_core::housekeeping::{human_bytes, STORAGE_FREE_SPACE_WARNING_BYTES};
 
     if free >= STORAGE_FREE_SPACE_WARNING_BYTES {
         return None;
     }
-    let consumers = consumers
+    let consumers = consumers()
         .into_iter()
         .map(|(name, bytes)| format!("{name}: {}", human_bytes(bytes)))
         .collect::<Vec<_>>()

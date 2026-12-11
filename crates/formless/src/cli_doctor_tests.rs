@@ -75,13 +75,15 @@ fn doctor_low_space_warning_names_consumers_and_threshold() {
     }
     let problem = super::doctor_storage_space_problem(
         formless_core::housekeeping::STORAGE_FREE_SPACE_WARNING_BYTES - 1,
-        vec![
-            ("formless.db".into(), 900),
-            ("-wal".into(), 800),
-            ("artifacts".into(), 700),
-            ("rotated logs".into(), 600),
-            ("backups (including .bak files)".into(), 500),
-        ],
+        || {
+            vec![
+                ("formless.db".into(), 900),
+                ("-wal".into(), 800),
+                ("artifacts".into(), 700),
+                ("rotated logs".into(), 600),
+                ("backups (including .bak files)".into(), 500),
+            ]
+        },
     )
     .expect("doctor should warn below the documented free-space threshold");
     for name in [
@@ -105,7 +107,7 @@ fn doctor_low_space_warning_names_consumers_and_threshold() {
         .contains("formless gc --dry-run"));
     assert!(super::doctor_storage_space_problem(
         formless_core::housekeeping::STORAGE_FREE_SPACE_WARNING_BYTES,
-        Vec::new(),
+        || panic!("healthy storage should not scan the profile"),
     )
     .is_none());
 }
