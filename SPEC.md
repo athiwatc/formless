@@ -4315,8 +4315,16 @@ run_tool = "network_policy"     # a registry Tool, or…
     non-zero (its output is the reason), denies the call. The model sees
     `error: denied by a pre_tool hook: <reason>`.
   - Hooks run in order, and the first denial wins.
-- **post_tool and run_end:** automation only. Their results are logged
-  and never change the call.
+- A nonzero exit, timeout, spawn error, refused approval or failed hook Tool
+  records a `hook.failed` audit entry with the config index, event, Session,
+  Run and, for Tool calls, the Tool name.
+
+  | Hook point | Effect of failure |
+  | --- | --- |
+  | `pre_tool` | Deny the call and return the reason. |
+  | `post_tool` | Preserve the call outcome and continue with later hooks. |
+  | `run_end` | Preserve the Run status and continue with later hooks. The Session can start its next queued message while these hooks run. |
+
 - **Trust:**
   - Hook Tools run through the normal approval rules.
   - With approvals off (`security.secure = false`, the default) a hook
