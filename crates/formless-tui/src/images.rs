@@ -262,8 +262,6 @@ mod tests {
         assert_eq!(detect("off"), None);
     }
 
-    /// A JPEG is transcoded to PNG for kitty, so it actually appears, and
-    /// a file nothing can draw reserves no rows (#881).
     #[test]
     fn photo_metadata_rotation_survives_terminal_transcoding() {
         use image::ImageEncoder;
@@ -289,6 +287,8 @@ mod tests {
         }
     }
 
+    /// A JPEG is transcoded to PNG for kitty, so it actually appears, and
+    /// a file nothing can draw reserves no rows (#881).
     #[test]
     fn kitty_draws_jpeg_by_transcoding() {
         use base64::Engine;

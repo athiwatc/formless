@@ -330,6 +330,77 @@ async fn intake_storage_chips_and_provider_share_one_sanitized_copy() {
 }
 
 #[tokio::test]
+async fn sanitized_photo_reused_in_history_and_fork_uses_the_registered_size() {
+    let (_root, daemon, store) = fixture(true);
+    let source = photo(ImageFormat::Png, 6);
+    let clean = strip("image/png", &source).unwrap().unwrap();
+    assert!(clean.len() < source.len());
+    let sid = store.create_session(None).unwrap().id;
+    daemon
+        .handle(Request::AttachFile {
+            session_id: sid.clone(),
+            name: "photo.png".into(),
+            mime: None,
+            data_b64: STANDARD.encode(&source),
+        })
+        .await
+        .unwrap();
+    let held = store.take_pending_attachments(&sid).unwrap();
+    assert_eq!(held.len(), 1);
+    let photo = &held[0];
+    let (owner, path, size) = store
+        .get_artifact(photo["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.as_ref(), Some(&sid));
+    assert_eq!(std::fs::read(path).unwrap(), clean);
+    assert_eq!(size, clean.len() as i64);
+    assert_eq!(photo["bytes"], clean.len());
+    assert_eq!(photo["source_bytes"], source.len());
+
+    for count in [8, 9] {
+        store
+            .append_message_meta(
+                &sid,
+                "user",
+                "view photos",
+                Some(json!({"attachments": vec![photo; count]}).to_string()),
+            )
+            .unwrap();
+    }
+    let fork = store.fork_session(&sid, None, None).unwrap().unwrap();
+    let expected = format!("data:image/png;base64,{}", STANDARD.encode(&clean));
+    for session in [sid, fork.id] {
+        let history: Vec<_> = store
+            .list_messages(&session)
+            .unwrap()
+            .iter()
+            .map(crate::storage::provider_message)
+            .collect();
+        let provider = Provider::new(
+            ProviderCfg {
+                vision: Some(true),
+                image_max_px: 0,
+                ..Default::default()
+            },
+            "fixture-key".into(),
+        )
+        .unwrap()
+        .with_attachment_snapshot(&store, &history)
+        .unwrap();
+        for _ in 0..2 {
+            let projected = provider.prepare_attachments(&history, "fixture");
+            let images: Vec<_> = projected
+                .iter()
+                .flat_map(|m| m["content"].as_array().unwrap())
+                .filter_map(|p| p["image_url"]["url"].as_str())
+                .collect();
+            assert_eq!(images, vec![expected.as_str(); 16]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn explicit_daemon_opt_out_keeps_original_without_notice() {
     let (_root, daemon, store) = fixture(false);
     let source = photo(ImageFormat::Png, 6);
