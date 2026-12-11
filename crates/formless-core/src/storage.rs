@@ -216,6 +216,15 @@ pub(crate) struct DatabaseMaintenanceStats {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct CanvasArtifactRecord {
+    pub id: String,
+    pub path: String,
+    pub preview: String,
+    pub bytes: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum ProfilePathRebase {
     Artifact {
         id: String,
@@ -3566,6 +3575,139 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn model_comparison_context(
+        &self,
+        session_id: &str,
+    ) -> Result<(i64, Option<(i64, String)>)> {
+        let messages = self.list_messages(session_id)?;
+        let snapshot_up_to = Self::completed_turn_boundary(&messages)?;
+        let last_standalone_user = messages
+            .iter()
+            .rev()
+            .find(|message| Self::is_standalone_user_message(message))
+            .map(|message| (message.seq, message.content.clone()));
+        Ok((snapshot_up_to, last_standalone_user))
+    }
+
+    fn is_standalone_user_message(message: &MessageInfo) -> bool {
+        Self::is_comparison_turn_start(message) && message.generated_by.is_none()
+    }
+
+    fn is_comparison_turn_start(message: &MessageInfo) -> bool {
+        message.role == "user" && !Self::is_steer_message(message)
+    }
+
+    fn is_steer_message(message: &MessageInfo) -> bool {
+        message
+            .meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+            .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+    }
+
+    fn comparison_tool_call_ids(message: &MessageInfo) -> Result<Option<Vec<String>>> {
+        if message.role != "assistant"
+            || !message
+                .meta
+                .as_deref()
+                .is_some_and(|meta| meta.contains("\"tool_calls\""))
+        {
+            return Ok(None);
+        }
+        let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap_or("{}"))?;
+        let Some(calls) = meta["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ids = calls
+            .iter()
+            .map(|call| call["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .context("comparison snapshot found a tool call without an id")?;
+        Ok(Some(ids))
+    }
+
+    fn assistant_response_was_truncated(message: &MessageInfo) -> bool {
+        message.role == "assistant"
+            && message
+                .meta
+                .as_deref()
+                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                .is_some_and(|meta| {
+                    meta["truncated"] == true
+                        || meta["stop_reason"] == "model_context_window_exceeded"
+                        || meta["stop_reason"] == "max_tokens"
+                })
+    }
+
+    fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
+        let mut safe_up_to = 0;
+        let mut turn_open = false;
+        let mut pending_tool_calls = BTreeSet::new();
+
+        for message in messages {
+            if Self::assistant_response_was_truncated(message) {
+                return Ok(safe_up_to);
+            }
+
+            if Self::is_comparison_turn_start(message) {
+                if turn_open {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+            }
+
+            if let Some(call_ids) = Self::comparison_tool_call_ids(message)? {
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+                pending_tool_calls.extend(call_ids);
+                continue;
+            }
+
+            if message.role == "tool" {
+                if let Some(call_id) = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .and_then(|meta| meta["tool_call_id"].as_str().map(str::to_owned))
+                {
+                    pending_tool_calls.remove(&call_id);
+                }
+                continue;
+            }
+
+            if message.role == "system-note" {
+                if !turn_open && pending_tool_calls.is_empty() {
+                    safe_up_to = message.seq;
+                }
+                continue;
+            }
+
+            if message.role == "assistant" {
+                let paused = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .is_some_and(|meta| meta["stop_reason"].as_str() == Some("pause_turn"));
+                if paused {
+                    turn_open = true;
+                    continue;
+                }
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                safe_up_to = message.seq;
+                turn_open = false;
+            }
+        }
+
+        Ok(safe_up_to)
+    }
+
     /// Suggest-name prompt: the latest four nonblank user rows, in transcript
     /// order. Step through a single SQL snapshot rather than materializing
     /// unrelated messages or retaining unbounded user text.
@@ -6109,6 +6251,10 @@ impl Store {
     /// result (the Run stopped mid-batch), as (call id, tool name).
     pub fn dangling_tool_calls(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let msgs = self.list_messages(session_id)?;
+        Self::dangling_tool_calls_in_messages(&msgs)
+    }
+
+    fn dangling_tool_calls_in_messages(msgs: &[MessageInfo]) -> Result<Vec<(String, String)>> {
         let Some(pos) = msgs.iter().rposition(|m| {
             m.role == "assistant"
                 && m.meta
@@ -6403,19 +6549,6 @@ impl Store {
         // Look-up and insert under one write lock: two connections (the
         // daemon and a CLI import) creating one name must serialise into
         // versions of one Tool, not race on the unique name (SPEC §16).
-        if !self.conn.is_autocommit() {
-            return self.create_tool_version_locked(
-                name,
-                description,
-                input_schema,
-                output_schema,
-                code,
-                caps,
-                memory_mb,
-                author,
-                policy,
-            );
-        }
         self.transaction(|store| {
             store.create_tool_version_locked(
                 name,
@@ -8258,6 +8391,8 @@ impl Store {
             source: r.get("source")?,
             author: r.get("author")?,
             has_scripts: r.get::<_, i64>("has_scripts")? != 0,
+            script_flags: Vec::new(),
+            script_classification_error: None,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
             runs: r.get("runs")?,
@@ -8491,6 +8626,32 @@ impl Store {
         })
     }
 
+    /// Older databases can contain spelling variants of the same project scope.
+    fn duplicate_memory(
+        &self,
+        scope: &str,
+        key: &str,
+        exclude: Option<&str>,
+    ) -> Result<Option<String>> {
+        let exact = self.conn.query_row(
+            "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND (?3 IS NULL OR id<>?3)",
+            params![scope, key, exclude],
+            |row| row.get(0),
+        ).optional()?;
+        if exact.is_some() || scope == "global" {
+            return Ok(exact);
+        }
+        let mut stmt = self.ps("SELECT id,scope FROM memories WHERE dedup_key=?1 AND (?2 IS NULL OR id<>?2) ORDER BY rowid")?;
+        let mut rows = stmt.query(params![key, exclude])?;
+        while let Some(row) = rows.next()? {
+            let stored: String = row.get(1)?;
+            if crate::memory::normalize_scope(&stored).as_deref().ok() == Some(scope) {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+        Ok(None)
+    }
+
     /// Save a memory note; a duplicate (same scope, same text ignoring
     /// case and spacing) refreshes the existing note instead. Returns the
     /// note and whether it is new.
@@ -8501,27 +8662,20 @@ impl Store {
         author: &str,
         session_id: Option<&str>,
     ) -> Result<(formless_protocol::MemoryInfo, bool)> {
-        if author == "optimiser" {
-            crate::memory::validate_len(text, crate::memory::MAX_OPTIMISER_CHARS)?;
-            crate::memory::validate_scope(scope)?;
+        let max = if author == "optimiser" {
+            crate::memory::MAX_OPTIMISER_CHARS
         } else {
-            crate::memory::validate(text, scope)?;
-        }
+            crate::memory::MAX_CHARS
+        };
+        crate::memory::validate_len(text, max)?;
+        let scope = crate::memory::normalize_scope(scope)?;
         let key = crate::memory::dedup_key(text);
         let t = now();
         self.transaction(|st| {
-            let existing: Option<String> = st
-                .conn
-                .query_row(
-                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2",
-                    params![scope, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = existing {
+            if let Some(id) = st.duplicate_memory(&scope, &key, None)? {
                 st.ex(
-                    "UPDATE memories SET updated_at=?2 WHERE id=?1",
-                    params![id, t],
+                    "UPDATE memories SET scope=?3,updated_at=?2 WHERE id=?1",
+                    params![id, t, scope],
                 )?;
                 return Ok((st.get_memory(&id)?.context("memory vanished")?, false));
             }
@@ -8552,9 +8706,14 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT * FROM memories ORDER BY scope, created_at, rowid")?;
-        let rows = stmt
+        let mut rows: Vec<formless_protocol::MemoryInfo> = stmt
             .query_map([], Self::row_memory)?
             .collect::<rusqlite::Result<_>>()?;
+        for memory in &mut rows {
+            if let Ok(scope) = crate::memory::normalize_scope(&memory.scope) {
+                memory.scope = scope;
+            }
+        }
         Ok(rows)
     }
 
@@ -8573,15 +8732,17 @@ impl Store {
         let text_was_provided = text.is_some();
         let text = text.unwrap_or(&cur.text);
         let scope = scope.unwrap_or(&cur.scope);
-        if revalidate_text_and_scope {
+        let scope = if revalidate_text_and_scope {
             let max_chars = if cur.author == "optimiser" {
                 crate::memory::MAX_OPTIMISER_CHARS
             } else {
                 crate::memory::MAX_CHARS
             };
             crate::memory::validate_len(text, max_chars)?;
-            crate::memory::validate_scope(scope)?;
-        }
+            crate::memory::normalize_scope(scope)?
+        } else {
+            scope.to_owned()
+        };
         let dedup_key = crate::memory::dedup_key(text);
         let stored_text = if text_was_provided {
             crate::memory::clean(text)
@@ -8592,15 +8753,7 @@ impl Store {
             || scope != cur.scope
             || enabled.unwrap_or(cur.enabled) != cur.enabled;
         self.transaction(|st| {
-            let duplicate: Option<String> = st
-                .conn
-                .query_row(
-                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND id<>?3",
-                    params![scope, dedup_key, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if duplicate.is_some() {
+            if revalidate_text_and_scope && st.duplicate_memory(&scope, &dedup_key, Some(id))?.is_some() {
                 anyhow::bail!(
                     "memory duplicate: another note already has this text in the selected scope; edit that note instead"
                 );
@@ -8677,6 +8830,14 @@ impl Store {
         self.ex(
             "INSERT OR REPLACE INTO mcp_server_grants(server, approved_at) VALUES(?1, ?2)",
             params![server, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_mcp_server(&self, server: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM mcp_server_grants WHERE server=?1",
+            params![server],
         )?;
         Ok(())
     }
@@ -9214,13 +9375,52 @@ impl Store {
         Ok(id)
     }
 
+    pub(crate) fn canvas_artifacts(&self, session_id: &str) -> Result<Vec<CanvasArtifactRecord>> {
+        let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
+             WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
+             ORDER BY created_at,rowid")?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                Ok(CanvasArtifactRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    preview: row.get(2)?,
+                    bytes: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|artifact| {
+            let path = std::path::Path::new(&artifact.path);
+            if self
+                .artifact_root
+                .as_deref()
+                .is_some_and(|root| path.parent() != Some(root))
+            {
+                return false;
+            }
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(stem) = filename.strip_prefix("canvas-") else {
+                return false;
+            };
+            let Some((id, extension)) = stem.rsplit_once('.') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(extension, "md" | "html" | "mmd" | "csv" | "txt")
+        });
+        Ok(rows)
+    }
+
     // --- Optimiser state (SPEC §8) ---
 
     /// Success rate over the last `window` executed invocations
     /// (success+failure only). Returns (sample, rate).
     pub fn windowed_success(&self, tool_id: &str, window: usize) -> Result<(i64, Option<f64>)> {
         let (sample, succ): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(status='success'),0) FROM (SELECT status FROM invocations WHERE tool_id=?1 AND status IN ('success','failure') ORDER BY rowid DESC LIMIT ?2)",
+            "SELECT COUNT(*), COALESCE(SUM(status='success'),0) FROM (SELECT status FROM invocations WHERE tool_id=?1 AND version=(SELECT current_version FROM tools WHERE id=?1) AND status IN ('success','failure') ORDER BY created_at DESC,rowid DESC LIMIT ?2)",
             params![tool_id, window as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -9238,9 +9438,9 @@ impl Store {
         let mut stmt = self.ps("SELECT tool_id,COUNT(*),COALESCE(SUM(status='success'),0)
              FROM (
                  SELECT i.tool_id,i.status,
-                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.rowid DESC) AS position
+                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.created_at DESC,i.rowid DESC) AS position
                  FROM invocations i JOIN tools t ON t.id=i.tool_id
-                 WHERE i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
+                 WHERE i.version=t.current_version AND i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
              )
              WHERE position<=?1
              GROUP BY tool_id")?;
@@ -9256,8 +9456,32 @@ impl Store {
 
     /// Bounded recent terminal inputs, selected without balancing outcomes.
     pub fn replay_set(&self, tool_id: &str) -> Result<Vec<ReplayItem>> {
+        let version: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT current_version FROM tools WHERE id=?1",
+                [tool_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match version {
+            Some(version) => self.replay_set_for_version(
+                tool_id,
+                version,
+                crate::config::OptimiserCfg::default().replay_pool_limit,
+            ),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn replay_set_for_version(
+        &self,
+        tool_id: &str,
+        version: i64,
+        limit: usize,
+    ) -> Result<Vec<ReplayItem>> {
         Ok(self
-            .replay_pool(tool_id, 200)?
+            .replay_pool(tool_id, version, limit)?
             .0
             .into_iter()
             .map(|group| {

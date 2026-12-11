@@ -194,6 +194,78 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn manual_edit_supersedes_an_awaiting_candidate_without_overwriting_it() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(10);
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    let ticket = f.ticket();
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                &f.tool.name,
+                "manual edit",
+                "{}",
+                "{}",
+                "function run(){return {manual:true};}",
+                &Capabilities::default(),
+                64,
+                "user",
+            )
+        })
+        .unwrap();
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    assert_eq!(f.status(&id), "discarded");
+    assert!(f.detail(&id).to_string().contains("stale"));
+    let (tool, version) = f
+        .daemon
+        .with_store(|st| st.get_tool_current(&f.tool.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool.current_version, 2);
+    assert!(version.code.contains("manual:true"));
+}
+
+#[tokio::test]
+async fn failed_version_insert_is_terminal_and_audited() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    let connection = rusqlite::Connection::open(f.paths.db_file()).unwrap();
+    connection.execute_batch("CREATE TRIGGER refuse_fixture_version BEFORE INSERT ON tool_versions BEGIN SELECT RAISE(ABORT, 'fixture refuses version'); END;").unwrap();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "failed");
+    assert!(f
+        .detail(&id)
+        .to_string()
+        .contains("fixture refuses version"));
+    let audit = f
+        .daemon
+        .with_store(|st| st.list_audit(Some("tool.promotion_failed"), None, 10))
+        .unwrap();
+    assert!(audit
+        .iter()
+        .any(|row| row.detail.contains(&id) && row.detail.contains("fixture refuses version")));
+}
+
+#[tokio::test]
+async fn a_promotion_decision_only_applies_to_a_waiting_attempt() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.daemon
+        .clone()
+        .resume_promotion(PromotionTicket::widening(id.clone()), true)
+        .await;
+    assert_eq!(f.status(&id), "generated");
+    assert_eq!(f.version(), 1);
+}
+
+#[tokio::test]
 async fn exact_five_vs_six_discordant_wins_select_manual_vs_automatic_promotion() {
     let env = crate::credential_env::EnvGuard::isolated();
     let manual = Fixture::new(&env, 2);
@@ -403,6 +475,9 @@ async fn weak_holdout_ack_composes_with_capability_network_and_schema_gates_with
         .with_store(|st| st.set_consecutive_failures(&f.tool.id, 2))
         .unwrap();
     f.daemon
+        .with_store(|st| st.update_attempt(&id, "awaiting_approval", "widening", None, None, 0, 0))
+        .unwrap();
+    f.daemon
         .request_promotion_ticket(&f.tool, PromotionTicket::widening(id.clone()), &f.candidate);
     let widening = f.ticket();
     f.daemon.clone().resume_promotion(widening, true).await;
@@ -590,4 +665,45 @@ async fn mixed_prior_success_and_latest_capability_denials_make_zero_provider_re
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn promotion_starts_new_trigger_and_replay_windows() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    let mut cfg = f.daemon.config().unwrap();
+    cfg.metrics.trigger_min_invocations = 5;
+    f.seed(32);
+    assert!(f.daemon.scan_triggers(&cfg).unwrap().contains(&f.tool.id));
+    let (attempt, _) = f.attempt();
+    f.replay(&attempt).await;
+    assert_eq!(f.version(), 2);
+    assert!(!f.daemon.scan_triggers(&cfg).unwrap().contains(&f.tool.id));
+    f.daemon
+        .with_store(|st| {
+            assert_eq!(st.windowed_success(&f.tool.id, 100)?, (0, None));
+            assert!(st.replay_set(&f.tool.id)?.is_empty());
+            let fresh = st.create_replay_snapshot(&f.tool.id, 2, 20, 50)?;
+            assert_eq!(fresh.source_count, 0);
+            st.record_invocation(
+                &f.tool.id,
+                2,
+                None,
+                None,
+                None,
+                "success",
+                "",
+                r#"{"current":true}"#,
+                "{}",
+                "",
+                1,
+                1000,
+            )?;
+            assert_eq!(st.windowed_success(&f.tool.id, 100)?, (1, Some(1.0)));
+            let replay = st.replay_set(&f.tool.id)?;
+            assert_eq!(replay.len(), 1);
+            assert_eq!(replay[0].input, r#"{"current":true}"#);
+            Ok(())
+        })
+        .unwrap();
 }

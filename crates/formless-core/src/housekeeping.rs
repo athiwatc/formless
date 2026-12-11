@@ -329,6 +329,7 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
         dry_run,
         true,
         chrono::Utc::now().timestamp_millis(),
+        |_| {},
     )
     .map(|(report, _)| report)
 }
@@ -338,6 +339,7 @@ pub(crate) fn gc_deferred_vacuum(
     store: &Store,
     cfg: &Config,
     dry_run: bool,
+    notify_expired: impl FnMut(String),
 ) -> Result<(Value, bool)> {
     gc_inner(
         paths,
@@ -346,6 +348,7 @@ pub(crate) fn gc_deferred_vacuum(
         dry_run,
         false,
         chrono::Utc::now().timestamp_millis(),
+        notify_expired,
     )
 }
 
@@ -357,7 +360,7 @@ pub(crate) fn gc_at(
     dry_run: bool,
     now_ms: i64,
 ) -> Result<Value> {
-    gc_inner(paths, store, cfg, dry_run, true, now_ms).map(|(report, _)| report)
+    gc_inner(paths, store, cfg, dry_run, true, now_ms, |_| {}).map(|(report, _)| report)
 }
 
 fn gc_inner(
@@ -367,6 +370,7 @@ fn gc_inner(
     dry_run: bool,
     vacuum_here: bool,
     now_ms: i64,
+    mut notify_expired: impl FnMut(String),
 ) -> Result<(Value, bool)> {
     let free = store.free_bytes()?;
     let mut rows = Vec::new();
@@ -374,7 +378,10 @@ fn gc_inner(
     let (n, bytes) = if dry_run {
         crate::artifacts::gc_preview(store, &cfg.artifacts)?
     } else {
-        let c = crate::artifacts::gc(store, &cfg.artifacts)?;
+        let (c, sessions) = crate::artifacts::gc_with_expired_sessions(store, &cfg.artifacts)?;
+        for session_id in sessions {
+            notify_expired(session_id);
+        }
         (c.files, c.bytes)
     };
     // Files the database lost track of (#609).

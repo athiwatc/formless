@@ -157,7 +157,7 @@ function liveRendererFixture(tools) {
   c.announcedRun = null;
   c.lastAnnouncedFinishedRun = null;
   c.completedRunAnswer = () => '';
-  vm.runInContext(fn('reconcileChildren') + fn('liveToolRow') + fn('updateLiveTool') + fn('focusedLiveTools') + fn('liveTree') + fn('renderLive') + fn('onEvent'), c);
+  vm.runInContext(fn('releaseAttachmentObjectUrls') + fn('reconcileChildren') + fn('liveToolRow') + fn('updateLiveTool') + fn('focusedLiveTools') + fn('liveTree') + fn('renderLive') + fn('onEvent'), c);
   const createLiveToolRow = c.liveToolRow;
   c.liveToolRow = tool => {
     const row = createLiveToolRow(tool);
@@ -244,7 +244,7 @@ test('onEvent announces no streaming tokens or timer ticks and reads the final a
   c.$ = id => id === 'chat-announcer' ? announcer : id === 'live' ? liveElement : null;
   let elapsed = '1s';
   c.elapsed = () => elapsed;
-  vm.runInContext(fn('focusedLiveTools') + fn('onEvent') + fn('updateElapsedTimers'), c);
+  vm.runInContext(fn('focusedLiveTools') + fn('expireRetryActivity') + fn('onEvent') + fn('updateElapsedTimers'), c);
 
   c.onEvent({ type: 'run_started', session_id: 'session', run_id: 'run' });
   c.onEvent({ type: 'message_delta', session_id: 'session', delta: 'A token' });

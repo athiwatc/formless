@@ -232,6 +232,7 @@
     outboxFlushing: false,
     outboxFlushRequested: false,
     messages: [],
+    canvas: null,
     sessionLoad: null, // { id, status: pending | failed | loaded }
     streaming: "",
     thinking: "",
@@ -880,7 +881,8 @@
       "just now": "เมื่อกี้",
       "{}m ago": "{} นาทีที่แล้ว", "{}h ago": "{} ชม.ที่แล้ว", "{}d ago": "{} วันที่แล้ว",
       "{} · retrying in {}s {} · {}": "{} · ลองใหม่ใน {} วินาที {} · {}",
-      "{} · retrying {} · {}": "{} · ลองใหม่ {} · {}",
+      "{} · retrying… {} · {}": "{} · ลองใหม่… {} · {}",
+      "{} · failed model {}": "{} · โมเดลที่ล้มเหลว {}",
       "{}… {}": "{}… {}",
       "running {}": "กำลังทำงาน {}",
       "pulling {}: {}": "กำลังดึง {}: {}",
@@ -896,7 +898,7 @@
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
       "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
-      "the same prompt on two models, side by side with time and cost": "ถามคำถามเดียวกันกับสองโมเดล เทียบคำตอบ เวลา และค่าใช้จ่าย",
+      "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
   };
@@ -1443,6 +1445,14 @@
 
   // ------------------------------------------------------------ activity
   // "thinking… 12s", or "rate limited · retrying in 8s (2/5) · Esc to stop".
+  const RETRY_OUTCOME_GRACE_MS = 30000;
+  function expireRetryActivity(now = Date.now()) {
+    if (S.activity && S.activity.retryUntil && now >= S.activity.retryUntil) {
+      S.activity = null;
+      return true;
+    }
+    return false;
+  }
   function subagentStepText(step) {
     if (typeof step === "string") return step;
     if (!step || typeof step !== "object") return "";
@@ -1479,9 +1489,10 @@
     if (a.retryAt) {
       const left = Math.ceil((a.retryAt - Date.now()) / 1000);
       const label = activityLabel(a.label, a.isAnswering), stop = tr("Esc to stop");
+      const count = a.model ? trFormat("{} · failed model {}", [a.count, a.model]) : a.count;
       return left > 0
-        ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), a.count, stop])
-        : trFormat("{} · retrying {} · {}", [label, a.count, stop]);
+        ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), count, stop])
+        : trFormat("{} · retrying… {} · {}", [label, count, stop]);
     }
     return trFormat("{}… {}", [activityLabel(a.label, a.isAnswering), elapsed(a.since)]);
   }
@@ -2172,11 +2183,18 @@
     return lines.join("\n");
   }
   async function compareModelsCommand(arg) {
-    S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const generation = S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const session_id = S.current, channel = S.channel, conn = S.conn;
     const [a, b, ...rest] = (arg || "").trim().split(/\s+/);
-    if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last message again)", true);
-    const r = await act({ type: "compare_models", session_id: S.current, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; the answers show here when both finish"); refreshSessions(); }
+    if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)", true);
+    if (!(await ask({
+      title: "Compare models with tool access?",
+      text: "Each model can run tools in the same working directory. File changes, network sends, and other side effects can happen once per model.",
+      ok: "Run comparison",
+    }))) return;
+    if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
+    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -4303,6 +4321,7 @@
     const label = [name || "Tool", status, duration && "duration " + duration].filter(Boolean).join(" · ");
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
+    const canvas = canvasRef(content);
     const chip = h("details", { class: "chip result" + (failed ? " failed" : "") },
       h("summary", null,
         h("span", { class: "tname" },
@@ -4312,9 +4331,18 @@
         lines > 1 ? h("span", { class: "sr-only" }, ", ") : null,
         lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null),
       payload(content));
-    if (!refs.length) return chip;
-    return h("div", null, chip, ...refs.map((id) =>
-      h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")));
+    if (!refs.length && !canvas) return chip;
+    return h("div", null, chip,
+      ...refs.map((id) => h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")),
+      ...(canvas ? [h("button", { class: "btn ghost small", type: "button", onclick: () => openCanvas(canvas.canvas_id) }, "Open canvas · " + canvas.name)] : []));
+  }
+  function canvasRef(text) {
+    try {
+      const result = JSON.parse(text);
+      const canvas = result?.canvas;
+      return typeof canvas?.canvas_id === "string" && typeof canvas?.version_id === "string"
+        ? canvas : null;
+    } catch (_) { return null; }
   }
   // Artifact ids in a tool result (mirrors formless_protocol::artifact_refs).
   function artifactRefs(text) {
@@ -4376,6 +4404,433 @@
     close.onclick = done;
     openDialog(viewer, { trigger, initialFocus: close, onDismiss: done });
     sync();
+  }
+
+  async function closeCanvas() {
+    const state = S.canvas;
+    if (state?.expired && (state.dirty || state.saving)) {
+      if (state.saving) {
+        try {
+          await state.saving;
+        } catch {}
+        if (S.canvas !== state) return false;
+      }
+      if (state.dirty) {
+        const discard = await ask({
+          title: "Canvas history has expired",
+          text: "This Canvas can no longer be saved. Discard its unsaved edits?",
+          ok: "Discard edits",
+          cancelLabel: "Keep editing",
+          danger: true,
+        });
+        if (!discard || S.canvas !== state) return false;
+        state.dirty = false;
+      }
+    } else if (state && (state.dirty || state.saving)) {
+      const saved = await saveCanvas();
+      if (!saved || S.canvas !== state) return false;
+    }
+    if (S.canvas !== state) return false;
+    if (state?.pollTimer) clearInterval(state.pollTimer);
+    S.canvas = null;
+    $("view-chat").classList.remove("canvas-open");
+    const pane = $("canvas-pane");
+    pane.classList.add("hidden");
+    pane.replaceChildren();
+    return true;
+  }
+
+  async function openCanvas(canvasId) {
+    if (!S.current) return;
+    if (!await closeCanvas() || S.canvas) return;
+    const sessionId = S.current;
+    const history = await act({ type: "canvas_history", session_id: sessionId, canvas_id: canvasId });
+    if (!history || S.current !== sessionId) return;
+    const head = history.versions?.find((version) => version.version_id === history.head_version_id);
+    if (!head) return;
+    const page = await act({ type: "read_canvas_version", session_id: sessionId, canvas_id: canvasId, version_id: head.version_id });
+    if (!page || S.current !== sessionId) return;
+    S.canvas = {
+      sessionId, canvasId, name: history.name, kind: history.kind, language: history.language,
+      headVersionId: head.version_id, versions: history.versions || [], content: page.content || "",
+      dirty: false, remoteHead: null, reviewed: null, diff: null, saving: null, pollTimer: null,
+      historyTruncated: history.history_truncated === true, expired: false,
+    };
+    renderCanvasPane();
+    $("view-chat").classList.add("canvas-open");
+    S.canvas.pollTimer = setInterval(() => refreshCanvasHead(), 1200);
+  }
+
+  async function openCanvasPicker() {
+    if (!S.current) return toast("Open a Session to browse its canvases", true);
+    const sessionId = S.current;
+    const result = await act({ type: "list_canvases", session_id: sessionId });
+    if (S.current !== sessionId) return;
+    if (!result) return;
+    const canvases = result.canvases || [];
+    if (!canvases.length) return toast("This Session has no canvases yet");
+    const trigger = document.activeElement;
+    let dialog;
+    const close = h("button", { class: "btn small", type: "button" }, "Close");
+    const done = () => closeDialog(dialog);
+    close.onclick = done;
+    const items = canvases.map((canvas) => h("button", {
+      class: "btn ghost canvas-pick", type: "button",
+      onclick: () => { done(); void openCanvas(canvas.canvas_id); },
+    }, canvas.name + " · v" + canvas.version + " · " + canvas.author));
+    dialog = h("div", { class: "backdrop", role: "dialog", "aria-modal": "true", "aria-label": "Session canvases" },
+      h("div", { class: "modal canvas-picker" }, h("h2", null, "Session canvases"), ...items,
+        h("div", { class: "modal-actions" }, close)));
+    openDialog(dialog, { trigger, initialFocus: items[0] || close, onDismiss: done });
+  }
+
+  function canvasPreview(panel, state, content) {
+    const preview = panel.querySelector(".canvas-preview");
+    if (!preview) return;
+    preview.replaceChildren();
+    if (state.kind === "html") {
+      const frame = h("iframe", {
+        class: "canvas-preview-frame", sandbox: "", title: "Sandboxed HTML canvas preview",
+        referrerpolicy: "no-referrer",
+      });
+      frame.srcdoc = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">" + content;
+      preview.append(frame);
+    } else if (state.kind === "markdown") {
+      preview.append(markdown(content));
+    } else if (state.kind === "code") {
+      preview.append(codeBlock(content, state.language || ""));
+    } else if (state.kind === "mermaid") {
+      preview.append(markdown("```mermaid\n" + content + "\n```"));
+    } else {
+      preview.append(h("pre", { class: "diff" }, content));
+    }
+  }
+
+  function canvasDiff(before, after) {
+    if (before === after) return h("pre", { class: "canvas-diff" }, "No differences");
+    const left = before.split("\n");
+    const right = after.split("\n");
+    let prefix = 0;
+    while (prefix < left.length && prefix < right.length && left[prefix] === right[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < left.length - prefix && suffix < right.length - prefix
+      && left[left.length - 1 - suffix] === right[right.length - 1 - suffix]) suffix++;
+    const result = h("pre", { class: "canvas-diff" });
+    let hasRow = false;
+    const appendRow = row => {
+      if (hasRow) result.append("\n");
+      result.append(row);
+      hasRow = true;
+    };
+    for (let i = 0; i < prefix; i++) appendRow(h("span", null, " " + left[i]));
+    for (let i = prefix; i < left.length - suffix; i++) appendRow(h("span", { class: "tok-del" }, "-" + left[i]));
+    for (let i = prefix; i < right.length - suffix; i++) appendRow(h("span", { class: "tok-add" }, "+" + right[i]));
+    for (let i = left.length - suffix; i < left.length; i++) appendRow(h("span", null, " " + left[i]));
+    return result;
+  }
+
+  function canvasReadWhileUnchanged(state, read) {
+    const content = state.content;
+    return Promise.resolve(read()).then((page) => state.content === content ? page : null);
+  }
+
+  function canvasHistoryNotice(state) {
+    if (state.expired) return "Canvas history expired under artifact retention. Unsaved edits remain in this pane.";
+    if (state.historyTruncated) return "Older versions expired under artifact retention.";
+    return null;
+  }
+
+  function showCanvasConflict() {
+    const prompt = $("canvas-pane")?.querySelector(".canvas-conflict");
+    if (prompt) prompt.hidden = false;
+  }
+
+  function renderCanvasHistory(state, history = $("canvas-pane")?.querySelector(".canvas-history"), notice = $("canvas-pane")?.querySelector(".canvas-history-notice")) {
+    if (!history) return;
+    history.replaceChildren();
+    const headVersionId = state.remoteHead?.version_id || state.headVersionId;
+    for (const version of [...state.versions].reverse()) {
+      const when = uiFormat(new Date(version.created_at));
+      history.append(h("div", { class: "canvas-history-item" },
+        h("button", { class: "btn ghost small", type: "button", title: "Review version " + version.version,
+          onclick: () => reviewCanvasVersion(version.version_id) }, "v" + version.version),
+        h("span", { class: "muted" }, version.author + " · " + when),
+        version.version_id === headVersionId ? null : h("button", {
+          class: "btn ghost small", type: "button", title: "Restore as a new head version",
+          onclick: () => restoreCanvasVersion(version.version_id),
+        }, "Restore")));
+    }
+    if (notice) {
+      const message = canvasHistoryNotice(state);
+      notice.textContent = message || "";
+      notice.hidden = !message;
+    }
+  }
+
+  function renderCanvasReview(state, region = $("canvas-pane")?.querySelector(".canvas-review-region")) {
+    if (!region) return;
+    region.replaceChildren();
+    const page = state.reviewed;
+    if (!page) return;
+    const currentHeadVersionId = state.remoteHead?.version_id || state.headVersionId;
+    region.append(h("section", { class: "canvas-review" },
+      h("div", { class: "canvas-pane-actions" },
+        h("strong", null, "Review v" + page.version.version),
+        h("button", { class: "btn ghost small", type: "button", onclick: () => showCanvasDiff(page.version.version_id) }, "Diff to head"),
+        page.version.version_id === currentHeadVersionId ? null : h("button", {
+          class: "btn small", type: "button", onclick: () => restoreCanvasVersion(page.version.version_id),
+        }, "Restore as new version")),
+      state.diff || h("pre", { class: "diff artifact-text" }, page.content)));
+  }
+
+  function renderCanvasPane() {
+    const state = S.canvas;
+    const pane = $("canvas-pane");
+    pane.replaceChildren();
+    if (!state) return;
+    pane.classList.remove("hidden");
+    const switchDocument = h("button", {
+      class: "btn ghost small", type: "button", "aria-label": "Switch Canvas document",
+      onclick: () => openCanvasPicker(),
+    }, "Switch document");
+    const close = h("button", { class: "btn ghost small", type: "button", "aria-label": "Close Canvas pane", onclick: closeCanvas }, "Close");
+    const title = h("h2", null, state.name);
+    const status = h("span", { class: "muted", "aria-live": "polite" }, state.dirty ? "Unsaved edits" : "v" + (state.versions.find((version) => version.version_id === state.headVersionId)?.version || ""));
+    const editor = h("textarea", {
+      class: "canvas-editor", "aria-label": "Edit Canvas " + state.name, spellcheck: state.kind === "markdown",
+      oninput: (event) => {
+        state.content = event.target.value;
+        state.dirty = true;
+        status.textContent = "Unsaved edits";
+        canvasPreview(pane, state, state.content);
+      },
+      onblur: () => { if (state.dirty && !state.remoteHead) void saveCanvas(); },
+      onkeydown: (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          void saveCanvas();
+        }
+      },
+    });
+    editor.value = state.content;
+    const save = h("button", { class: "btn small primary", type: "button", onclick: () => saveCanvas() }, "Save");
+    const conflict = h("div", { class: "canvas-conflict", role: "alert", hidden: !state.remoteHead },
+      h("span", null, "A newer agent version arrived while you had unsaved edits."),
+      h("button", { class: "btn small", type: "button", onclick: () => keepCanvasEdits() }, "Save my edits as a new version"),
+      h("button", { class: "btn small", type: "button", onclick: () => reloadCanvasHead() }, "Reload agent version"));
+    const history = h("div", { class: "canvas-history", "aria-label": "Canvas version history" });
+    const noticeText = canvasHistoryNotice(state);
+    const historyNotice = h("p", {
+      class: "canvas-history-notice muted", role: "status", hidden: !noticeText,
+    }, noticeText || "");
+    const preview = h("div", { class: "canvas-preview", "aria-label": "Canvas preview" });
+    const reviewRegion = h("div", { class: "canvas-review-region" });
+    for (const child of [
+      h("div", { class: "canvas-pane-head" }, title, status, switchDocument, close),
+      conflict,
+      editor,
+      h("div", { class: "canvas-pane-actions" }, save, h("span", { class: "muted" }, "Save on blur · Ctrl/⌘+S")),
+      h("h3", null, "Preview"), preview,
+      h("h3", null, "Version history"),
+      historyNotice,
+      history,
+      reviewRegion,
+    ]) {
+      if (child != null && child !== false) pane.append(child);
+    }
+    renderCanvasHistory(state, history, historyNotice);
+    renderCanvasReview(state, reviewRegion);
+    canvasPreview(pane, state, state.content);
+  }
+
+  async function refreshCanvasHead() {
+    const state = S.canvas;
+    if (!state || state.sessionId !== S.current) return;
+    try {
+      const history = await request({ type: "canvas_history", session_id: state.sessionId, canvas_id: state.canvasId }, 10000);
+      if (S.canvas !== state) return;
+      const versions = history.versions || [];
+      const historyTruncated = history.history_truncated === true;
+      const historyChanged = historyTruncated !== state.historyTruncated
+        || JSON.stringify(versions.map((version) => version.version_id))
+          !== JSON.stringify(state.versions.map((version) => version.version_id));
+      const current = state.versions.find((version) => version.version_id === state.headVersionId);
+      let reviewRemoved = false;
+      state.versions = versions;
+      state.historyTruncated = historyTruncated;
+      if (state.reviewed && !versions.some((version) => version.version_id === state.reviewed.version.version_id)) {
+        state.reviewed = null;
+        state.diff = null;
+        reviewRemoved = true;
+      }
+      if (history.head_version_id === state.headVersionId) {
+        if (historyChanged && state.dirty) {
+          renderCanvasHistory(state);
+          if (reviewRemoved) renderCanvasReview(state);
+        } else if (historyChanged) {
+          renderCanvasPane();
+        }
+        return;
+      }
+      const next = versions.find((version) => version.version_id === history.head_version_id);
+      if (!next || (current && next.version <= current.version)) return;
+      if (state.dirty) {
+        state.remoteHead = next;
+        if (historyChanged) renderCanvasHistory(state);
+        if (reviewRemoved) renderCanvasReview(state);
+        showCanvasConflict();
+      } else {
+        const page = await request({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id }, 10000);
+        if (S.canvas !== state || !page) return;
+        if (state.dirty) {
+          state.remoteHead = next;
+          if (historyChanged) renderCanvasHistory(state);
+          if (reviewRemoved) renderCanvasReview(state);
+          showCanvasConflict();
+          return;
+        }
+        state.headVersionId = next.version_id;
+        state.content = page.content || "";
+        state.reviewed = null;
+        renderCanvasPane();
+      }
+    } catch (error) {
+      if (S.canvas === state && /Canvas not found in this Session/.test(error?.message || "")) {
+        state.expired = true;
+        renderCanvasPane();
+      }
+    }
+  }
+
+  async function saveCanvas() {
+    const state = S.canvas;
+    if (!state || !state.dirty) return;
+    if (state.saving) return state.saving;
+    const content = state.content;
+    const saving = (async () => {
+      const result = await act({
+        type: "save_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId,
+        expected_head_version_id: state.headVersionId, content,
+      });
+      if (S.canvas !== state || !result) return false;
+      if (result.conflict) {
+        state.remoteHead = result.current_head;
+        state.versions = [...state.versions.filter((version) => version.version_id !== result.current_head?.version_id), result.current_head].filter(Boolean);
+        if (state.sessionId === S.current) {
+          renderCanvasHistory(state);
+          renderCanvasReview(state);
+          showCanvasConflict();
+        }
+        return false;
+      }
+      state.headVersionId = result.version.version_id;
+      state.versions = [...state.versions.filter((version) => version.version_id !== result.version.version_id), result.version];
+      state.dirty = state.content !== content;
+      state.remoteHead = null;
+      state.reviewed = null;
+      if (state.sessionId === S.current && result.message && !S.messages.some((message) => message.id === result.message.id)) {
+        S.messages.push(result.message);
+        renderHistory({ newContent: true });
+      }
+      if (state.sessionId === S.current) renderCanvasPane();
+      toast("Canvas version saved");
+      return !state.dirty;
+    })();
+    state.saving = saving;
+    try {
+      return await saving;
+    } finally {
+      if (state.saving === saving) state.saving = null;
+    }
+  }
+
+  async function keepCanvasEdits() {
+    const state = S.canvas;
+    if (!state?.remoteHead) return;
+    state.headVersionId = state.remoteHead.version_id;
+    state.remoteHead = null;
+    await saveCanvas();
+  }
+
+  async function reloadCanvasHead() {
+    const state = S.canvas;
+    if (!state?.remoteHead) return;
+    const next = state.remoteHead;
+    const page = await canvasReadWhileUnchanged(state, () => act({
+      type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id,
+    }));
+    if (!page || S.canvas !== state) return;
+    state.headVersionId = next.version_id;
+    state.content = page.content || "";
+    state.dirty = false;
+    state.remoteHead = null;
+    state.reviewed = null;
+    renderCanvasPane();
+  }
+
+  async function reviewCanvasVersion(versionId) {
+    const state = S.canvas;
+    if (!state) return;
+    const page = await act({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: versionId });
+    if (!page || S.canvas !== state) return;
+    state.reviewed = page;
+    state.diff = null;
+    renderCanvasReview(state);
+  }
+
+  async function showCanvasDiff(versionId) {
+    const state = S.canvas;
+    const page = state?.reviewed;
+    if (!state || page?.version?.version_id !== versionId) return;
+    const headVersionId = state.remoteHead?.version_id || state.headVersionId;
+    const head = versionId === headVersionId ? page : await act({
+      type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: headVersionId,
+    });
+    if (!head || S.canvas !== state
+      || (state.remoteHead?.version_id || state.headVersionId) !== headVersionId
+      || state.reviewed !== page) return;
+    state.diff = canvasDiff(page.content || "", head.content || "");
+    renderCanvasReview(state);
+  }
+
+  async function restoreCanvasVersion(versionId) {
+    const state = S.canvas;
+    if (!state) return;
+    if (state.dirty) {
+      return toast("Save or reload your edits before restoring a version", true);
+    }
+    const result = await act({
+      type: "save_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId,
+      expected_head_version_id: state.headVersionId, restore_from_version_id: versionId, content: "",
+    });
+    if (!result || S.canvas !== state) return;
+    if (result.conflict) {
+      state.remoteHead = result.current_head;
+      renderCanvasPane();
+      return;
+    }
+    state.versions = [...state.versions.filter((version) => version.version_id !== result.version.version_id), result.version];
+    if (state.dirty) {
+      state.remoteHead = result.version;
+      renderCanvasPane();
+      return toast("Restore created a new version; resolve your unsaved edits to continue", true);
+    }
+    const page = await act({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: result.version.version_id });
+    if (!page || S.canvas !== state) return;
+    if (state.dirty) {
+      state.remoteHead = result.version;
+      renderCanvasPane();
+      return toast("Restore created a new version; resolve your unsaved edits to continue", true);
+    }
+    state.headVersionId = result.version.version_id;
+    state.content = page.content || "";
+    state.reviewed = null;
+    if (result.message && !S.messages.some((message) => message.id === result.message.id)) {
+      S.messages.push(result.message);
+      renderHistory({ newContent: true });
+    }
+    renderCanvasPane();
+    toast("Restored as a new Canvas version");
   }
 
   // ------------------------------------------------------- @ mentions
@@ -4819,12 +5274,25 @@
   // later messages arrive. Only an edited message's own body is rebuilt.
   const rendered = new Map();
   const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };
+  function releaseAttachmentObjectUrls(root) {
+    const players = [];
+    if (root.matches && root.matches("[data-attachment-object-url]")) players.push(root);
+    if (root.querySelectorAll) players.push(...root.querySelectorAll("[data-attachment-object-url]"));
+    for (const player of players) {
+      const url = player.getAttribute("data-attachment-object-url");
+      if (url) URL.revokeObjectURL(url);
+      player.removeAttribute("data-attachment-object-url");
+    }
+  }
   function reconcileChildren(parent, wanted) {
     const wantedSet = new Set(wanted);
     let child = parent.firstChild;
     while (child) {
       const next = child.nextSibling;
-      if (!wantedSet.has(child)) child.remove();
+      if (!wantedSet.has(child)) {
+        releaseAttachmentObjectUrls(child);
+        child.remove();
+      }
       child = next;
     }
     let cursor = parent.firstChild;
@@ -4832,7 +5300,12 @@
       if (node === cursor) cursor = cursor.nextSibling;
       else parent.insertBefore(node, cursor);
     }
-    while (cursor) { const next = cursor.nextSibling; cursor.remove(); cursor = next; }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      releaseAttachmentObjectUrls(cursor);
+      cursor.remove();
+      cursor = next;
+    }
   }
   function updateText(node, value) {
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
@@ -4849,6 +5322,7 @@
     node.currentMessage = m;
     if (changed) {
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+      releaseAttachmentObjectUrls(node);
       node.replaceChildren();
       build(node);
       const details = node.querySelectorAll("details");
@@ -4955,6 +5429,7 @@
     return historyRender.loadNotice.node;
   }
   function renderHistory({ newContent = false } = {}) {
+    if (S.canvas && S.canvas.sessionId !== S.current) closeCanvas();
     const box = $("transcript");
     withTranscriptLayout(() => {
       if (historyRender.session !== S.current) {
@@ -5078,7 +5553,12 @@
         }
       }
       for (const [key, entry] of historyRender.turns) {
-        if (!active.has(key)) { entry.el.remove(); historyRender.turns.delete(key); continue; }
+        if (!active.has(key)) {
+          releaseAttachmentObjectUrls(entry.el);
+          entry.el.remove();
+          historyRender.turns.delete(key);
+          continue;
+        }
         const answerHere = lastAnswer && entry.items.includes(rendered.get(lastAnswer.id)) && !isRunning()
           && !(S.topicsAvailable && currentTopicAttempt());
         if (answerHere) {
@@ -5601,6 +6081,7 @@
     }, { newContent });
   }
   function updateElapsedTimers() {
+    if (expireRetryActivity()) scheduleEventRender({ status: true, live: true });
     withTranscriptLayout(() => {
       if (statusRender.text) updateText(statusRender.text, isRunning() ? S.activity ? activityText(S.activity) : "running" : "● ready");
       if (liveRender.session !== S.current || liveRender.root !== $("live")) return;
@@ -7974,7 +8455,11 @@
       skills.length ? h("table", { class: "table" },
         h("tbody", null, skills.map((sk) => h("tr", null,
           h("td", null, h("strong", null, sk.name + " v" + sk.version), h("div", { class: "muted" }, sk.description), descriptionReviewCard(sk.description_review, []),
-            sk.has_scripts ? h("div", { class: "muted" }, "bundles scripts (never run on the host)") : null,
+            sk.script_classification_error
+              ? h("div", { class: "muted" }, sk.script_classification_error)
+              : sk.script_flags && sk.script_flags.length
+              ? h("div", { class: "muted" }, "Flagged files: " + sk.script_flags.map((flag) => flag.path + " (" + flag.reasons.join("; ") + ")").join(", "))
+              : sk.has_scripts ? h("div", { class: "muted" }, "bundles executable content (never run on the host)") : null,
             sk.author === "auto" ? h("div", { class: "muted" }, sk.retired ? "auto-created · retired (enable to restore)" : "auto-created from a successful Run") : null,
             sk.retired && sk.retire_reason ? h("div", { class: "muted" }, "Retired: " + sk.retire_reason) : null),
           h("td", { class: "num" }, sk.loads + " loads" + (sk.runs ? " · " + uiFormat(sk.runs_completed / sk.runs, { style: "percent", maximumFractionDigits: 0 }) + " of " + sk.runs + " Runs completed" : "")),
@@ -8590,7 +9075,11 @@
   async function reviewSkill(name) {
     const r = await act({ type: "get_skill", name });
     if (!r) return;
-    await ask({ title: r.skill.name + " v" + r.skill.version, text: r.body + "\n\nFiles: " + r.files.join(", "), body: descriptionReviewCard(r.skill.description_review, r.skill.description_reviews), ok: "Close" });
+    const flags = (r.script_flags || []).map((flag) => flag.path + ": " + flag.reasons.join("; "));
+    const flagged = flags.length
+      ? "\n\nFlagged executable/script-like files (never run on the host):\n- " + flags.join("\n- ")
+      : "";
+    await ask({ title: r.skill.name + " v" + r.skill.version, text: r.body + "\n\nFiles: " + r.files.join(", ") + flagged, body: descriptionReviewCard(r.skill.description_review, r.skill.description_reviews), ok: "Close" });
   }
   function namingDownloadInfo(naming) {
     const model = typeof naming?.model === "string" ? naming.model.trim() : "";
@@ -8618,12 +9107,15 @@
     let value;
     if (kind === "bool") value = !(current === "on" || current === true);
     else if (kind === "choice") {
+      const options = settingChoiceValues(key, current, choices);
+      const currentIndex = current == null ? -1 : options.findIndex(choice => String(choice) === String(current));
       const select = h("select", { id: "setting-choice" },
-        h("option", { value: "" }, "default"), settingChoiceValues(key, current, choices).map(choice => h("option", { value: choice }, choice)));
-      select.value = current == null ? "" : String(current);
+        h("option", { value: "" }, "default"), options.map((choice, index) =>
+          h("option", { value: String(index + 1) }, choice === "" ? "heuristic only" : choice)));
+      select.value = currentIndex < 0 ? "" : String(currentIndex + 1);
       const body = h("label", null, "Value ", select);
       if (!await ask({ title: "Set " + key, body, ok: "Save" })) return;
-      value = select.value || null;
+      value = select.value === "" ? null : options[Number(select.value) - 1] ?? null;
     } else {
       const initial = current == null ? "" : kind === "json" || kind === "list" ? JSON.stringify(current) : String(current);
       let draft = initial, error = "";
@@ -9004,24 +9496,40 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const list = await act({ type: "mcp_import_candidates", cwd: null });
-    if (!list) return;
-    if (!list.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
-    const rows = list.map((c) => h("tr", null,
+    const response = await act({ type: "mcp_import_candidates", cwd: null, include_errors: true });
+    if (!response) return;
+    const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
+    const safeImport = list.safe_import === true;
+    const candidates = (list.candidates || []).map(candidate => ({
+      ...candidate,
+      unresolved: candidate.unresolved || candidate.missing_env || [],
+    }));
+    const errors = list.errors || [];
+    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
-        c.missing_env.length ? h("div", { class: "error" }, "not imported (placeholders): " + c.missing_env.join(", ")) : null),
-      h("td", null, c.exists ? h("span", { class: "muted" }, "added") : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+        c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
+      h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
+        ? h("span", { class: "error" }, "update the daemon for safe imports")
+        : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
           h("label", null, skip, " Skip secrets; I'll set env/header values myself"));
-        if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling.", body, ok: "Import disabled" }))) return;
-        const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked }, null, 120000);
+        const warning = c.unresolved.length
+          ? "\nUnresolved placeholders: " + c.unresolved.join(", ") + ". Confirm explicitly; this server may not work until they're resolved."
+          : "";
+        if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling." + warning, body, ok: "Import disabled" }))) return;
+        const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked, allow_unresolved: c.unresolved.length > 0, replace: false }, null, 120000);
         if (!r) return;
         ev.target.replaceWith(h("span", { class: "muted" }, "imported disabled and untrusted"));
         refreshSettings();
       } }, "Add"))));
-    modal("Import MCP servers", h("div", null, h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."), h("table", { class: "table" }, h("tbody", null, rows))), { trigger });
+    modal("Import MCP servers", h("div", null,
+      h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
+      !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
+      rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
   }
 
   /** Settings → Add MCP server: a stdio command or an HTTP URL. Adding
@@ -9145,7 +9653,9 @@
     const cron = h("input", { type: "text", placeholder: "every weekday at 9am, or 0 9 * * 1-5", spellcheck: "false" });
     const session = h("select", null, h("option", { value: "" }, "A new Session each time"),
       S.sessions.filter((s) => !s.archived).map((s) => h("option", { value: s.id }, s.name)));
-    const preview = h("div", { class: "muted" });
+    const preview = h("div", { class: "muted", role: "status", "aria-live": "polite" });
+    let previewTimer = null;
+    let previewSeq = 0;
     const fields = { time: field("Time", time), day: field("Day", day), at: field("When", at), cron: field("Schedule: plain English or cron (minute hour day month weekday)", cron) };
     const schedule = () => {
       const [hh, mm] = (time.value || "09:00").split(":").map(Number);
@@ -9165,7 +9675,38 @@
       fields.at.classList.toggle("hidden", v !== "once");
       fields.cron.classList.toggle("hidden", v !== "cron");
       const s = schedule();
+      const seq = ++previewSeq;
+      if (previewTimer !== null) clearTimeout(previewTimer);
+      if (v === "cron") {
+        if (!s.cron) {
+          preview.textContent = "";
+          preview.className = "muted";
+          preview.setAttribute("role", "status");
+          return;
+        }
+        preview.textContent = "Previewing schedule…";
+        preview.className = "muted";
+        preview.setAttribute("role", "status");
+        previewTimer = setTimeout(async () => {
+          try {
+            const result = await request({ type: "preview_schedule", schedule: s.cron });
+            if (seq !== previewSeq) return;
+            const next = Array.isArray(result.next) ? result.next : [];
+            preview.textContent = "Runs " + describeCron(result.cron) + " (" + result.cron + ")" + (next.length ? " · Next: " + next.join(", ") : "");
+            preview.className = "muted";
+            preview.setAttribute("role", "status");
+          } catch (e) {
+            if (seq !== previewSeq) return;
+            preview.textContent = "Schedule preview failed: " + (e.message || String(e));
+            preview.className = "error";
+            preview.setAttribute("role", "alert");
+          }
+        }, 250);
+        return;
+      }
       preview.textContent = s.cron ? "Runs " + describeCron(s.cron) + " (" + s.cron + ")" : s.at ? "Runs once at " + s.at : "";
+      preview.className = "muted";
+      preview.setAttribute("role", "status");
     };
     for (const el of [when, time, day, at, cron]) el.addEventListener("input", sync);
     when.addEventListener("change", sync);
@@ -9494,11 +10035,12 @@
     closeSidebar();
     S.current = id;
     S.sessionLoad = { id, status: "pending" };
-    const snapshot = S.sessionSnapshot = { events: [] };
+    const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
       S.messages = [];
       clearLiveText();
       S.liveTools = []; S.liveRun = null;
+      if (S.activity?.retryAt) S.activity = null;
     }
     if (!stay && S.view !== "chat") setView("chat");
     renderSessions();
@@ -9546,6 +10088,8 @@
     S.sessionLoad = { id, status: r ? "loaded" : "failed" };
     if (r) {
       applySessionLiveState(id, r, snapshot.events);
+      const retrying = snapshotRetryActivity(snapshot, r);
+      if (retrying?.type === "provider_retrying" && retrying.session_id === id) onEvent(retrying);
       const live = S.messages;
       const ids = new Set((r.messages || []).map((m) => m.id));
       S.messages = (r.messages || []).concat(live.filter((message) =>
@@ -9588,6 +10132,11 @@
     if (!isRunning()) S.activity = null;
     renderAll();
     void flushOutbox();
+  }
+  function snapshotRetryActivity(snapshot, result) {
+    if (snapshot.retrying !== undefined) return snapshot.retrying;
+    const retrying = result.provider_retrying;
+    return retrying?.run_id && snapshot.completedCompactionRuns?.has(retrying.run_id) ? null : retrying;
   }
   async function newSession() {
     const s = await act({ type: "create_session", name: null });
@@ -10002,7 +10551,7 @@
     { name: "gc", group: "Settings", desc: "clean up: shows what it frees first", run: () => showGc() },
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
-    { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models, side by side with time and cost", run: compareModelsCommand },
+    { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
     { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
       S.stepMode = !S.stepMode;
       if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
@@ -10829,6 +11378,17 @@
       forecastRevision++;
       scheduleForecast();
     }
+    if (S.sessionSnapshot && ev.session_id === S.sessionSnapshot.id) {
+      if (ev.type === "provider_retrying") S.sessionSnapshot.retrying = ev;
+      else if (ev.type === "compaction_notice") {
+        if (ev.run_id) {
+          if (!S.sessionSnapshot.completedCompactionRuns) S.sessionSnapshot.completedCompactionRuns = new Set();
+          S.sessionSnapshot.completedCompactionRuns.add(ev.run_id);
+          if (S.sessionSnapshot.retrying?.run_id === ev.run_id) S.sessionSnapshot.retrying = null;
+        }
+      } else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
+        && !(ev.type === "message_appended" && ev.message?.role !== "assistant")) S.sessionSnapshot.retrying = null;
+    }
     if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
       S.sessionSnapshot.events.push(ev);
     }
@@ -10870,6 +11430,7 @@
         // the live stream, so the next step starts fresh.
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
+        if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
         if (here) {
           const index = S.messages.findIndex((m) => m.id === ev.message.id);
           if (index < 0) S.messages.push(ev.message);
@@ -10881,7 +11442,7 @@
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
         break;
       case "provider_stalled":
-        if (here) { setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
+        if (here) { if (!S.activity?.retryAt) setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
         break;
       case "model_pull_progress":
         if (ev.done) note(ev.error ? "could not pull " + ev.model + ": " + ev.error : "pulled " + ev.model + "; pick it with /model", !!ev.error);
@@ -10918,12 +11479,16 @@
         break;
       case "provider_retrying":
         if (here) {
-          S.activity = { label: ev.reason, since: Date.now(), retryAt: Date.now() + ev.wait_secs * 1000, count: "(" + ev.attempt + "/" + ev.max_attempts + ")" };
+          const now = Date.now();
+          const retryAt = Number.isFinite(ev.retry_at_ms) && ev.retry_at_ms > 0
+            ? ev.retry_at_ms : now + ev.wait_secs * 1000;
+          S.activity = { label: ev.reason, since: now, retryAt, retryUntil: retryAt + RETRY_OUTCOME_GRACE_MS, count: "(" + ev.attempt + "/" + ev.max_attempts + ")", model: ev.model || "", runId: ev.run_id };
+          expireRetryActivity(now);
           scheduleEventRender({ live: true });
         }
         break;
       case "stream_restarted":
-        if (here) { clearLiveText(); note("provider stream dropped; retrying"); scheduleEventRender({ live: true }); }
+        if (here) { if (S.activity?.retryAt) S.activity = null; clearLiveText(); note("provider stream dropped; retrying"); scheduleEventRender({ live: true }); }
         break;
       case "reasoning_delta":
         if (here) { appendLiveText("thinking", ev.delta); if (!S.activity || S.activity.label !== "thinking") setActivity("thinking"); else scheduleEventRender({ live: true }); }
@@ -11143,7 +11708,7 @@
         note(ev.text, /fail|error|denied|paused/i.test(ev.text));
         break;
       case "compaction_notice":
-        if (here) note("compacted earlier context: " + truncate(ev.summary_preview, 80));
+        if (here) { if (ev.run_id && S.activity?.retryAt && S.activity.runId === ev.run_id) S.activity = null; note("compacted earlier context: " + truncate(ev.summary_preview, 80)); }
         break;
       case "invocation_pending": {
         refreshRunning();
@@ -11787,6 +12352,21 @@
 
   // Local mode (SPEC §12): `formless web` serves this page on 127.0.0.1
   // and the protocol runs over a same-origin WebSocket, no relay crypto.
+  const LOCAL_SESSION_KEY = "formless_local_session";
+  const LOCAL_PROTOCOL = "formless-local-v1";
+  const LOCAL_SIGN_IN_REQUIRED = "Not signed in to the local daemon: run formless web for a new link.";
+  const validLocalSession = (session) => typeof session === "string" && /^[a-f0-9]{64}$/.test(session);
+  function setLocalSession(session) {
+    S.localSession = session;
+    try {
+      if (session) sessionStorage.setItem(LOCAL_SESSION_KEY, session);
+      else sessionStorage.removeItem(LOCAL_SESSION_KEY);
+    } catch (_) {}
+  }
+  function localSession() {
+    if (S.localSession !== undefined) return S.localSession;
+    try { return sessionStorage.getItem(LOCAL_SESSION_KEY); } catch (_) { return null; }
+  }
   async function connectLocal(token) {
     S.toolVersionDiff = null;
     if (S.relayLink) S.relayLink.endpoint.dispose();
@@ -11796,14 +12376,36 @@
     S.userClosed = false;
     if (token) {
       history.replaceState(null, "", location.pathname);
-      const r = await fetch("auth", { method: "POST", body: token, credentials: "same-origin" }).catch(() => null);
-      if (!r || !r.ok) {
-        $("pair-error").textContent = r ? await r.text() : "Could not reach the local daemon.";
+      S.localLogin?.abort();
+      const attempt = S.localLogin = new AbortController();
+      S.localConnected = false;
+      S.channel = null;
+      S.daemonOnline = false;
+      const r = await fetch(new URL("/auth", location.origin), {
+        method: "POST", body: token, credentials: "omit", redirect: "error",
+        cache: "no-store", signal: attempt.signal,
+      }).catch(() => null);
+      const session = r?.ok ? await r.text().catch(() => null) : null;
+      if (attempt.signal.aborted) return;
+      S.localLogin = null;
+      if (!validLocalSession(session)) {
+        $("pair-error").textContent = r?.status === 401
+          ? "This link was already used or is invalid; run formless web again."
+          : "Could not sign in to the local daemon.";
         showPair();
         return;
       }
+      setLocalSession(session);
     }
-    const ws = new WebSocket((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws");
+    const session = localSession();
+    if (!validLocalSession(session)) {
+      $("pair-error").textContent = LOCAL_SIGN_IN_REQUIRED;
+      showPair();
+      return;
+    }
+    const url = new URL("/ws", location.origin);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(url, [LOCAL_PROTOCOL, "auth." + session]);
     S.ws = ws;
     ws.onopen = () => {
       markStable();
@@ -11824,7 +12426,7 @@
       try { msg = JSON.parse(String(e.data)); } catch (_) { return; }
       onMessage(msg);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (S.ws !== ws) return;
       clearTimeout(S.stableTimer);
       const wasOpen = S.channel != null;
@@ -11834,8 +12436,9 @@
       for (const p of S.pending.values()) p.reject(new Error("local daemon connection closed"));
       S.pending.clear();
       if (S.userClosed) return;
-      if (!wasOpen && !S.localConnected) {
-        $("pair-error").textContent = "Not signed in to the local daemon: run formless web for a new link.";
+      if (e.code === 1008 || (!wasOpen && !S.localConnected)) {
+        if (e.code === 1008) setLocalSession(null);
+        $("pair-error").textContent = LOCAL_SIGN_IN_REQUIRED;
         showPair();
         return;
       }
@@ -11926,6 +12529,10 @@
     S.userClosed = true;
     cancelReconnect();
     try { sessionStorage.removeItem("formless_secret"); } catch (_) {}
+    if (S.local) {
+      S.localLogin?.abort();
+      setLocalSession(null);
+    }
     let warning = "";
     try {
       if (!S.local) {
@@ -11957,6 +12564,7 @@
   $("new-session").onclick = pickNewSession;
   $("import-session").onclick = importSession;
   $("fork-btn").onclick = () => forkSession(S.current);
+  $("canvas-list").onclick = () => openCanvasPicker();
   $("propose-topic").onclick = () => proposeTopic();
   $("export-session").onclick = () => pickExport(S.current);
   $("show-thinking").onchange = (e) => setThinking(e.target.checked);
@@ -12108,7 +12716,7 @@
       } });
       children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
       children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
-        " Upload original image bytes unchanged instead (some providers may not support them)."));
+        h("span", null, "Upload original image bytes unchanged instead (some providers may not support them).")));
     }
     const accepted = await ask({
       title: large.length ? "Review large attachments" : "Prepare images for chat",
@@ -12200,9 +12808,10 @@
       failed.add(file);
       removeAttachmentTransfer(sid, transfer.id);
     };
+    const budgetError = "attachment budget exceeded: a message may contain at most " + limits.max_count
+      + " attachments and " + limits.max_total_bytes + " bytes total";
     const rejectBudget = () => {
-      note("attachment budget exceeded: a message may contain at most " + limits.max_count
-        + " attachments and " + limits.max_total_bytes + " bytes total", true);
+      note(budgetError, true);
       return rejectBatch();
     };
     // Optimization can shrink a source image, but bound each decode before opening it.
@@ -12237,6 +12846,7 @@
       return incoming;
     }
     let totalBytes = pendingBytes + fixedBytes;
+    let skippedForBudget = false;
     const preparedFiles = [];
     for (let index = 0; index < eligible.length; index++) {
       const file = eligible[index];
@@ -12244,6 +12854,12 @@
       let prepared = file;
       const image = isImageAttachment(file);
       if (image && !options.preserveOriginal) {
+        if (totalBytes >= limits.max_total_bytes) {
+          skippedForBudget = true;
+          failed.add(file);
+          removeAttachmentTransfer(sid, transfer.id);
+          continue;
+        }
         transfer.preparing = true;
         if (S.current === sid) renderChips();
         try { prepared = await prepareImageAttachment(file); }
@@ -12265,6 +12881,7 @@
       if (totalBytes > limits.max_total_bytes) return rejectBudget();
       preparedFiles.push({ file, prepared, transfer });
     }
+    if (skippedForBudget) note(budgetError, true);
     if (S.current === sid) renderChips();
     for (const { file, prepared, transfer } of preparedFiles) {
       transfer.waiting = false;
@@ -12309,15 +12926,77 @@
     await refreshAttachmentInventory(sid, storageScope);
     return incoming.filter(file => failed.has(file));
   }
-  /** A sent message's attachments by name; one retention removed says
-   * so instead of vanishing (#858). */
+  const ATTACHMENT_CHUNK_BYTES = 256 * 1024;
+  const MAX_HISTORY_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+  async function attachmentBlob(sessionId, attachment) {
+    if (!sessionId || !attachment.id) throw new Error("attachment is not available in this Session");
+    const pieces = [];
+    let offset = 0, total = null;
+    for (;;) {
+      const page = await request({ type: "get_attachment", session_id: sessionId,
+        id: attachment.id, offset, length: ATTACHMENT_CHUNK_BYTES });
+      if (page.id !== attachment.id || page.offset !== offset || !Number.isSafeInteger(page.total_bytes) || page.total_bytes < 0 || page.total_bytes > MAX_HISTORY_ATTACHMENT_BYTES) {
+        throw new Error("the daemon returned an invalid attachment range");
+      }
+      if (total !== null && total !== page.total_bytes) throw new Error("the attachment changed while downloading");
+      total = page.total_bytes;
+      const binary = atob(page.data_b64 || "");
+      if (binary.length > ATTACHMENT_CHUNK_BYTES || offset + binary.length > total || (offset < total && !binary.length)) {
+        throw new Error("the daemon returned an incomplete attachment range");
+      }
+      const piece = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) piece[i] = binary.charCodeAt(i);
+      pieces.push(piece);
+      offset += piece.length;
+      if (offset === total) break;
+    }
+    return new Blob(pieces, { type: attachment.mime || "application/octet-stream" });
+  }
+  /** A sent message's attachments by name, size, and available actions. */
   function attachmentTags(m) {
     let atts = [];
     try { atts = JSON.parse(m.meta || "{}").attachments || []; } catch (_) {}
-    if (!atts.length) return [];
-    return [h("div", { class: "muted sent-from" }, ...atts.map((a) => h("span", { class: "tag attach-chip" },
-      h("span", { class: "attach-icon" }, a.reference ? "↗" : (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : "", attachmentReadWarning(a) ? " · ⚠ name and size only" : ""))))];
+    if (!Array.isArray(atts) || !atts.length) return [];
+    const sessionId = m.session_id || S.current;
+    return [h("div", { class: "attachment-history" }, ...atts.map((value) => {
+      const a = value && typeof value === "object" ? value : {};
+      const mime = typeof a.mime === "string" && a.mime ? a.mime : "unknown type";
+      const size = Number.isSafeInteger(a.bytes) && a.bytes >= 0 ? humanBytes(a.bytes) : "size unknown";
+      const warning = attachmentReadWarning(a);
+      const row = h("div", { class: "attachment-history-row" },
+        h("span", { class: "attach-icon", "aria-hidden": "true" }, a.reference ? "↗" : mime.startsWith("image/") ? "🖼" : "📎"),
+        h("span", { class: "attach-name" }, a.name || "attachment"),
+        h("span", { class: "muted attachment-meta" }, mime + " · " + size),
+        a.expired ? h("span", { class: "muted" }, "expired") : null,
+        warning ? h("span", { class: "muted", title: warning }, "⚠ Agent sees name and size only") : null,
+        a.reference ? h("span", { class: "muted" }, "referenced file · not stored") : null,
+        a.imported ? h("span", { class: "muted" }, "imported · not stored") : null);
+      if (a.expired || a.reference || a.imported || !a.id) return row;
+      const save = async (button) => {
+        button.disabled = true;
+        try { downloadBlob(a.name || "attachment", await attachmentBlob(sessionId, a)); }
+        catch (error) { note("Could not download attachment: " + error.message, true); }
+        finally { button.disabled = false; }
+      };
+      const download = h("button", { class: "btn ghost small", type: "button", onclick: (event) => { event.stopPropagation(); return save(event.currentTarget); } }, "Download");
+      row.append(download);
+      if (mime.startsWith("audio/") || mime.startsWith("video/")) {
+        const media = mime.startsWith("audio/") ? "audio" : "video";
+        row.append(h("button", { class: "btn ghost small", type: "button", onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            const blob = await attachmentBlob(sessionId, a);
+            if (row.isConnected === false) return;
+            const url = URL.createObjectURL(blob);
+            row.append(h(media, { class: "attachment-player", controls: true, preload: "metadata", src: url,
+              "data-attachment-object-url": url, "aria-label": a.name || "attachment" }));
+            button.remove();
+          } catch (error) { note("Could not load attachment: " + error.message, true); button.disabled = false; }
+        } }, media === "audio" ? "Play audio" : "Play video"));
+      }
+      return row;
+    }))];
   }
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {
@@ -12496,7 +13175,7 @@
   });
   // Tick elapsed timers (activity + running Tools) once a second.
   setInterval(() => {
-    if (isRunning() || S.liveTools.some((t) => t.status === "running")) updateElapsedTimers();
+    if (isRunning() || S.activity?.retryUntil || S.liveTools.some((t) => t.status === "running")) updateElapsedTimers();
   }, 1000);
   // Update relative times without replacing the Session controls.
   setInterval(updateSessionTimes, 60000);
@@ -12535,14 +13214,16 @@
       }
       return;
     }
-    if (frag.s && !frag.local && S.channel) {
+    const local = document.querySelector('meta[name="formless-local"]');
+    if (frag.s && !frag.local && (S.channel || local)) {
       history.replaceState(null, "", location.pathname);
-      if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
+      if (!S.channel) S.linkedSession = frag.s;
+      else if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
       else note("That Session link points to a Session that no longer exists.", true);
       return;
     }
-    if (!document.querySelector('meta[name="formless-local"]') || !frag.local) return;
-    S.linkedSession = frag.s || null;
+    if (!local || !frag.local) return;
+    if (frag.s) S.linkedSession = frag.s;
     const token = frag.local;
     const old = S.ws;
     S.ws = null;
@@ -12566,6 +13247,7 @@
     // A Session link (#s=…) opens that Session once connected.
     S.linkedSession = frag.s || null;
     if (document.querySelector('meta[name="formless-local"]')) {
+      if (!frag.local && location.hash) history.replaceState(null, "", location.pathname);
       connectLocal(frag.local || null);
       return;
     }

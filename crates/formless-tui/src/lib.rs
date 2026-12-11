@@ -72,7 +72,7 @@ use ratatui::widgets::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{stdout, Read, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use client::DaemonClient;
 use i18n::{tr, tr_format};
@@ -237,9 +237,54 @@ impl View {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpImportPick {
+    name: String,
+    copy_secrets: bool,
+    allow_unresolved: bool,
+    replace: bool,
+}
+
+fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, String> {
+    let mut args = input.split_whitespace();
+    let Some(name) = args.next().filter(|name| !name.starts_with('-')) else {
+        return Err(
+            "usage: /mcp import NAME [--copy-secrets] [--allow-unresolved] [--replace]".into(),
+        );
+    };
+    let mut pick = McpImportPick {
+        name: name.to_string(),
+        copy_secrets: false,
+        allow_unresolved: false,
+        replace: false,
+    };
+    for arg in args {
+        match arg {
+            "--copy-secrets" => pick.copy_secrets = true,
+            "--allow-unresolved" => pick.allow_unresolved = true,
+            "--replace" => pick.replace = true,
+            _ if arg.starts_with('-') => {
+                return Err(format!(
+                    "unknown MCP import flag '{arg}' (valid flags: --copy-secrets, --allow-unresolved, --replace)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(pick)
+}
+
 #[derive(Clone, PartialEq)]
 enum Pending {
     MainBackendSubscription,
+    CanvasList {
+        session_id: String,
+        name: String,
+    },
+    CanvasRead {
+        session_id: String,
+        version: formless_protocol::CanvasVersionInfo,
+    },
     QuestionAnswer {
         question: OpenQuestion,
         index: usize,
@@ -356,6 +401,7 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetSessionMetadataOnly,
     TopicCapability {
         epoch: u64,
     },
@@ -464,6 +510,14 @@ enum Pending {
     GapInvocations,
     ListInvocations,
     GetArtifact,
+    GetAttachment {
+        session_id: String,
+        id: String,
+        name: String,
+        offset: usize,
+        total_bytes: Option<usize>,
+        data: Vec<u8>,
+    },
     GenerateProposal,
     ListProviders,
     ListModels,
@@ -1370,7 +1424,38 @@ struct Activity {
     since: Instant,
     answering: bool,
     /// A provider retry: when the next attempt is sent, and "(2/5)".
-    retry: Option<(Instant, String)>,
+    retry: Option<RetryActivity>,
+}
+
+struct RetryActivity {
+    run_id: String,
+    at: Instant,
+    clear_at: Instant,
+    count: String,
+    model: String,
+}
+
+const RETRY_ACTIVITY_GRACE: Duration = Duration::from_secs(30);
+
+fn retry_deadlines(retry_at_ms: u64, wait_secs: u64) -> (Instant, Instant) {
+    let now = Instant::now();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let retry_at_ms = if retry_at_ms == 0 {
+        now_ms.saturating_add(wait_secs.saturating_mul(1000))
+    } else {
+        retry_at_ms
+    };
+    let retry_in = Duration::from_millis(retry_at_ms.saturating_sub(now_ms));
+    let clear_in = Duration::from_millis(
+        retry_at_ms
+            .saturating_add(RETRY_ACTIVITY_GRACE.as_millis() as u64)
+            .saturating_sub(now_ms),
+    );
+    (now + retry_in, now + clear_in)
 }
 
 struct EditorReview {
@@ -1983,6 +2068,7 @@ struct App {
     editor_generation: u64,
     current: Option<String>,
     messages: Vec<MessageInfo>,
+    canvas_version: Option<formless_protocol::CanvasVersionInfo>,
     streaming: String,
     /// Live reasoning for the current Run (ephemeral; never persisted).
     thinking: String,
@@ -2078,6 +2164,7 @@ struct App {
     /// Files and pasted images for the next message, shown as chips in
     /// the input and uploaded when it is sent (SPEC §5.6).
     attachments: Vec<(String, Vec<u8>)>,
+    attachment_temp_dir: Option<std::path::PathBuf>,
     /// Local prompt-template cache, bound to this Session's working directory.
     user_commands: std::cell::RefCell<user_commands_ui::State>,
     /// The `/` palette's selected row.
@@ -2267,11 +2354,13 @@ struct App {
     recap_run_id: Option<String>,
     run_state_revision: u64,
     run_state_reads: HashMap<u64, (String, u64)>,
+    retry_activity_revision: u64,
+    retry_activity_reads: HashMap<u64, (String, u64, HashSet<String>)>,
     /// The agent's checklist (`update_plan`), pinned under the chat.
     plan: Vec<formless_protocol::PlanItem>,
     plan_state: Option<formless_protocol::PlanState>,
-    /// `/mcp import NAME`: the server to add once the candidates arrive.
-    mcp_import_pick: Option<String>,
+    /// Validated `/mcp import NAME` options to apply once candidates arrive.
+    mcp_import_pick: Option<McpImportPick>,
     /// An Ollama download in progress (`/pull`), for the status bar.
     pull_status: Option<String>,
     /// One-time onboarding moments, persisted.
@@ -2281,6 +2370,7 @@ struct App {
     offline: Option<(Instant, Instant)>,
     /// The authoritative Session read required before leaving reconnect mode.
     reconnect_request: Option<(u64, String)>,
+    reconnect_retry_revision: u64,
     reconnect_events: Vec<Event>,
     /// Step mode (`/step`) for the Session on screen, the call waiting
     /// for a decision, and whether the input holds its edited arguments.
@@ -2301,6 +2391,14 @@ struct App {
     last_click: Option<(Click, Instant)>,
     /// The streaming answer's settled prefix: (key, rendered lines).
     stream_cache: std::cell::RefCell<Option<(StreamKey, markdown::Rendered)>>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(dir) = self.attachment_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl App {
@@ -2431,6 +2529,7 @@ impl App {
             editor_generation: 0,
             current: None,
             messages: Vec::new(),
+            canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
             show_thinking: true,
@@ -2495,6 +2594,7 @@ impl App {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
@@ -2601,11 +2701,14 @@ impl App {
             recap_run_id: None,
             run_state_revision: 0,
             run_state_reads: HashMap::new(),
+            retry_activity_revision: 0,
+            retry_activity_reads: HashMap::new(),
             plan: Vec::new(),
             plan_state: None,
             mcp_import_pick: None,
             offline: None,
             reconnect_request: None,
+            reconnect_retry_revision: 0,
             reconnect_events: Vec::new(),
             seen: Seen::default(),
             tour: None,
@@ -2635,8 +2738,8 @@ impl App {
 
     fn connect_daemon(&mut self) -> Result<()> {
         ensure_daemon(&self.paths)?;
-        // An incompatible daemon refuses here, with the fix; another
-        // version of a compatible one is a note (SPEC §9.1).
+        // Incompatible protocol ranges refuse here; stale compatible builds
+        // remain a note (SPEC §9.1).
         if let Some(warning) = client::check_daemon_version(&self.paths)? {
             self.notes
                 .push(format!("Warning: {warning} Or type /restart-daemon."));
@@ -2663,6 +2766,7 @@ impl App {
         self.description_editor_revision = self.description_editor_revision.wrapping_add(1);
         self.pending.clear();
         self.run_state_reads.clear();
+        self.retry_activity_reads.clear();
         self.pending_since.clear();
         self.reconnect_request = None;
         self.reconnect_events.clear();
@@ -2838,6 +2942,7 @@ impl App {
             return;
         };
         self.reconnect_events.clear();
+        self.reconnect_retry_revision = self.retry_activity_revision;
         let subscribe = client.send(Request::Subscribe {
             sessions: Some(vec![session_id.clone()]),
             deltas: true,
@@ -2916,6 +3021,27 @@ impl App {
         }
     }
 
+    fn restore_retry_snapshot(
+        &mut self,
+        result: &serde_json::Value,
+        session_id: &str,
+        completed_compaction_runs: &HashSet<String>,
+    ) {
+        if result["running"] != true {
+            return;
+        }
+        let Ok(event) = serde_json::from_value::<Event>(result["provider_retrying"].clone()) else {
+            return;
+        };
+        if matches!(
+            &event,
+            Event::ProviderRetrying { session_id: sid, run_id, .. }
+                if sid == session_id && !completed_compaction_runs.contains(run_id)
+        ) {
+            self.on_event(event);
+        }
+    }
+
     fn apply_reconnect_snapshot(&mut self, id: u64, result: serde_json::Value) {
         let Some((request, session_id)) = self.reconnect_request.clone() else {
             return;
@@ -2923,6 +3049,7 @@ impl App {
         if request != id {
             return;
         }
+        let restore_retry = self.retry_activity_revision == self.reconnect_retry_revision;
         if self.current.as_deref() != Some(session_id.as_str()) {
             self.reconnect_read_failed(id);
             self.begin_reconnect_snapshot();
@@ -2946,6 +3073,17 @@ impl App {
             return;
         };
         let events = std::mem::take(&mut self.reconnect_events);
+        let completed_compaction_runs: HashSet<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::CompactionNotice {
+                    session_id: sid,
+                    run_id: Some(run_id),
+                    ..
+                } if sid == &session_id => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect();
         let mut plan_state: Option<formless_protocol::PlanState> =
             serde_json::from_value(result["plan_state"].clone()).ok();
         let mut latest_run = result["latest_run"]["run_id"].as_str().map(str::to_string);
@@ -3091,7 +3229,7 @@ impl App {
         self.live_run = latest_run.map(|id| (id, !running));
         self.step_mode = result["step_mode"] == true;
         if running {
-            self.running_sessions.insert(session_id);
+            self.running_sessions.insert(session_id.clone());
         } else {
             self.running_sessions.remove(&session_id);
             self.activity = None;
@@ -3099,6 +3237,9 @@ impl App {
         self.run_banner = if running { None } else { run_banner };
         self.clear_attention();
         self.finish_reconnect();
+        if running && restore_retry {
+            self.restore_retry_snapshot(&result, &session_id, &completed_compaction_runs);
+        }
         if running && self.activity.is_none() {
             self.set_activity("working");
         }
@@ -3200,8 +3341,16 @@ impl App {
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id }
+                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                {
                     Some((id.clone(), self.run_state_revision))
+                }
+                _ => None,
+            };
+            let retry_activity_read = match &req {
+                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                    Some((id.clone(), self.retry_activity_revision, HashSet::new()))
                 }
                 _ => None,
             };
@@ -3216,6 +3365,9 @@ impl App {
             }
             if let Some(read) = state_read {
                 self.run_state_reads.insert(id, read);
+            }
+            if let Some(read) = retry_activity_read {
+                self.retry_activity_reads.insert(id, read);
             }
             self.pending.insert(id, kind);
             self.pending_since.insert(id, Instant::now());
@@ -3239,6 +3391,7 @@ impl App {
             self.failed_search_jump(id);
             self.pending_since.remove(&id);
             self.run_state_reads.remove(&id);
+            self.retry_activity_reads.remove(&id);
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
@@ -3505,6 +3658,7 @@ impl App {
                     }
                     self.pending_since.remove(&id);
                     let state_read = self.run_state_reads.remove(&id);
+                    let retry_activity_read = self.retry_activity_reads.remove(&id);
                     if !ok {
                         self.failed_search_jump(id);
                     }
@@ -3740,6 +3894,100 @@ impl App {
                             }
                         }
                         Pending::SendMessage => {}
+                        Pending::CanvasList { session_id, name } => {
+                            if !self.is_current(&session_id) {
+                                continue;
+                            }
+                            let canvases = serde_json::from_value::<
+                                Vec<formless_protocol::CanvasVersionInfo>,
+                            >(result["canvases"].clone())
+                            .unwrap_or_default();
+                            if canvases.is_empty() {
+                                self.notes
+                                    .push("no Canvas documents in this Session".into());
+                                continue;
+                            }
+                            let selected = if name.is_empty() {
+                                (canvases.len() == 1).then(|| canvases[0].clone())
+                            } else {
+                                canvases
+                                    .iter()
+                                    .find(|canvas| canvas.name.eq_ignore_ascii_case(&name))
+                                    .cloned()
+                            };
+                            let Some(version) = selected else {
+                                let names = canvases
+                                    .iter()
+                                    .map(|canvas| canvas.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.notes.push(if name.is_empty() {
+                                    format!("Canvases: {names} · open one with /canvas <name>")
+                                } else {
+                                    format!("Canvas '{name}' not found · available: {names}")
+                                });
+                                continue;
+                            };
+                            self.request(
+                                Pending::CanvasRead {
+                                    session_id: session_id.clone(),
+                                    version: version.clone(),
+                                },
+                                Request::ReadCanvasVersion {
+                                    session_id,
+                                    canvas_id: version.canvas_id.clone(),
+                                    version_id: version.version_id.clone(),
+                                },
+                            );
+                        }
+                        Pending::CanvasRead {
+                            session_id,
+                            version,
+                        } => {
+                            if !self.is_current(&session_id) {
+                                continue;
+                            }
+                            let content = result["content"].as_str().unwrap_or_default();
+                            let display = match version.kind.as_str() {
+                                "markdown" => content.to_string(),
+                                "code" => format!(
+                                    "```{}\n{}\n```",
+                                    version.language.as_deref().unwrap_or("text"),
+                                    content
+                                ),
+                                "html" => format!("```html\n{content}\n```"),
+                                "mermaid" => format!("```mermaid\n{content}\n```"),
+                                _ => content.to_string(),
+                            };
+                            let rendered =
+                                markdown::render_with_links(&display, self.color, "  ", 100);
+                            let lines = rendered
+                                .lines
+                                .iter()
+                                .map(|line| {
+                                    line.spans
+                                        .iter()
+                                        .map(|span| span.content.as_ref())
+                                        .collect::<Vec<_>>()
+                                        .concat()
+                                })
+                                .collect();
+                            self.canvas_version = Some(version.clone());
+                            self.pager = Some(Pager {
+                                title: format!(
+                                    "Canvas · {} · v{} · {} · {}",
+                                    text::escape_terminal_line(&version.name),
+                                    version.version,
+                                    text::escape_terminal_line(&version.author),
+                                    text::escape_terminal_line(&version.created_at),
+                                ),
+                                lines,
+                                top: 0,
+                                left: 0,
+                                styled: rendered.lines,
+                                viewport: Default::default(),
+                            });
+                        }
                         Pending::QuestionAnswer { .. } => {
                             unreachable!("question answers are handled above")
                         }
@@ -4585,6 +4833,103 @@ impl App {
                                 styled: Vec::new(),
                             });
                         }
+                        Pending::GetAttachment {
+                            session_id,
+                            id,
+                            name,
+                            offset,
+                            total_bytes,
+                            mut data,
+                        } => {
+                            use base64::Engine;
+                            let returned_offset = result["offset"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok());
+                            let total = result["total_bytes"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok());
+                            let chunk = result["data_b64"].as_str().and_then(|encoded| {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(encoded)
+                                    .ok()
+                            });
+                            let Some(chunk) = chunk.filter(|_| {
+                                returned_offset == Some(offset)
+                                    && result["id"] == id
+                                    && total.is_some_and(|size| {
+                                        size <= formless_core::daemon::MAX_ATTACHMENT_BYTES
+                                    })
+                            }) else {
+                                self.notes.push(
+                                    "could not read attachment: invalid daemon response".into(),
+                                );
+                                continue;
+                            };
+                            let total = total.unwrap();
+                            if total_bytes.is_some_and(|previous| previous != total)
+                                || data
+                                    .len()
+                                    .checked_add(chunk.len())
+                                    .is_none_or(|end| end > total)
+                                || chunk.len() > 256 * 1024
+                                || (offset < total && chunk.is_empty())
+                            {
+                                self.notes.push(
+                                    "could not read attachment: invalid attachment range".into(),
+                                );
+                                continue;
+                            }
+                            data.extend_from_slice(&chunk);
+                            if data.len() < total {
+                                let next = data.len();
+                                self.request(
+                                    Pending::GetAttachment {
+                                        session_id: session_id.clone(),
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        offset: next,
+                                        total_bytes: Some(total),
+                                        data,
+                                    },
+                                    Request::GetAttachment {
+                                        session_id,
+                                        id,
+                                        offset: Some(next),
+                                        length: Some(256 * 1024),
+                                    },
+                                );
+                            } else {
+                                let saved = if let Some(dir) = self.attachment_temp_dir.as_deref() {
+                                    write_attachment_file(dir, &name, &data)
+                                } else {
+                                    create_attachment_temp_dir().and_then(|dir| {
+                                        self.attachment_temp_dir = Some(dir);
+                                        write_attachment_file(
+                                            self.attachment_temp_dir.as_deref().unwrap(),
+                                            &name,
+                                            &data,
+                                        )
+                                    })
+                                };
+                                match saved {
+                                    Ok(path) => match links::open_external(&path.to_string_lossy())
+                                    {
+                                        Ok(()) => {
+                                            self.notes.push(format!("opened attachment: {name}"))
+                                        }
+                                        Err(error) => {
+                                            let _ = std::fs::remove_file(path);
+                                            self.notes.push(format!(
+                                                "could not open attachment: {error}"
+                                            ));
+                                        }
+                                    },
+                                    Err(error) => self
+                                        .notes
+                                        .push(format!("could not save attachment: {error}")),
+                                }
+                            }
+                        }
                         Pending::GapUsage { session_id } => {
                             if let Ok(usage) = serde_json::from_value::<formless_protocol::UsageInfo>(
                                 result["last_run"].clone(),
@@ -4843,17 +5188,21 @@ impl App {
                             for f in result["files"].as_array().into_iter().flatten() {
                                 lines.push(format!("  {}", f.as_str().unwrap_or_default()));
                             }
-                            let scripts: Vec<&str> = result["scripts"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|s| s.as_str())
-                                .collect();
-                            if !scripts.is_empty() {
+                            let script_flags: Vec<formless_protocol::SkillScriptFlag> =
+                                serde_json::from_value(result["script_flags"].clone())
+                                    .unwrap_or_default();
+                            if !script_flags.is_empty() {
                                 lines.push(String::new());
-                                lines.push(format!("Scripts: {}", scripts.join(", ")));
+                                lines.push("Flagged executable/script-like files:".into());
+                                for flag in script_flags {
+                                    lines.push(format!(
+                                        "  {}: {}",
+                                        flag.path,
+                                        flag.reasons.join("; ")
+                                    ));
+                                }
                                 lines.push(
-                                    "  Never run on the host: the agent can only port one into a Tool, whose Capabilities you approve."
+                                    "  Never run on the host; use approved sandboxed Tools instead."
                                         .into(),
                                 );
                             }
@@ -4977,9 +5326,22 @@ impl App {
                                     s.loads,
                                     skill_success(&s),
                                     truncate_chars(&s.description, 70),
-                                    if s.has_scripts { " · scripts" } else { "" },
+                                    if s.script_classification_error.is_some() {
+                                        " · executable-content classification unavailable"
+                                    } else if s.has_scripts {
+                                        " · executable content"
+                                    } else {
+                                        ""
+                                    },
                                     if s.author == "auto" { " · auto" } else { "" }
                                 ));
+                                for flag in &s.script_flags {
+                                    self.notes.push(format!(
+                                        "  {}: {}",
+                                        flag.path,
+                                        flag.reasons.join("; ")
+                                    ));
+                                }
                                 if let Some(why) = s.retire_reason.as_deref().filter(|_| s.retired)
                                 {
                                     self.notes.push(format!("  retired: {why}"));
@@ -5214,10 +5576,28 @@ impl App {
                             }
                         }
                         Pending::McpImport => {
-                            let found = result.as_array().cloned().unwrap_or_default();
+                            let safe_import = result["safe_import"] == true;
+                            let mut found = result["candidates"]
+                                .as_array()
+                                .cloned()
+                                .or_else(|| result.as_array().cloned())
+                                .unwrap_or_default();
+                            for candidate in &mut found {
+                                if candidate.get("unresolved").is_none() {
+                                    candidate["unresolved"] = candidate["missing_env"].clone();
+                                }
+                            }
+                            let errors = result["errors"].as_array().cloned().unwrap_or_default();
+                            for error in &errors {
+                                self.notes.push(format!(
+                                    "{}: {}",
+                                    error["source"].as_str().unwrap_or_default(),
+                                    error["message"].as_str().unwrap_or_default()
+                                ));
+                            }
                             match self.mcp_import_pick.take() {
                                 None => {
-                                    if found.is_empty() {
+                                    if found.is_empty() && errors.is_empty() {
                                         self.notes.push(
                                             "no MCP servers found in Claude Desktop, Cursor or VS Code configs".into(),
                                         );
@@ -5238,26 +5618,65 @@ impl App {
                                                 ""
                                             }
                                         ));
+                                        if let Some(unresolved) = c["unresolved"]
+                                            .as_array()
+                                            .filter(|values| !values.is_empty())
+                                        {
+                                            self.notes.push(format!(
+                                                "{} unresolved placeholder(s): {} · use /mcp import {} --allow-unresolved to add explicitly",
+                                                unresolved.len(),
+                                                unresolved.iter().filter_map(|value| value.as_str()).collect::<Vec<_>>().join(", "),
+                                                c["name"].as_str().unwrap_or_default()
+                                            ));
+                                        }
                                     }
                                     for c in &found {
                                         self.notes.push(format!("{} value keys: env {} / headers {}. Default skips values; --copy-secrets stores them in plaintext config.toml.", c["name"], c["env"], c["headers"]));
                                     }
                                     if found.iter().any(|c| c["exists"] != true) {
-                                        self.notes.push(
+                                        self.notes.push(if safe_import {
                                             "/mcp import NAME adds one (check its command first)"
-                                                .into(),
-                                        );
+                                                .into()
+                                        } else {
+                                            "Safe MCP import support is unavailable in this daemon; update it before importing."
+                                                .into()
+                                        });
                                     }
                                 }
+                                Some(_) if !safe_import => self.notes.push(
+                                    "Safe MCP import support is unavailable in this daemon; update it before importing."
+                                        .into(),
+                                ),
                                 Some(pick) => {
-                                    let (name, copy_secrets) = pick
-                                        .strip_suffix(" --copy-secrets")
-                                        .map_or((pick.as_str(), false), |n| (n, true));
-                                    match found.iter().find(|c| c["name"] == name) {
-                                        Some(c) if c["exists"] == true => {
-                                            self.notes.push(format!("{name} is already configured"))
+                                    let McpImportPick {
+                                        name,
+                                        copy_secrets,
+                                        allow_unresolved,
+                                        replace,
+                                    } = pick;
+                                    match found
+                                        .iter()
+                                        .find(|c| c["name"].as_str() == Some(name.as_str()))
+                                    {
+                                        Some(c) if !c["unresolved"].as_array().is_none_or(Vec::is_empty) && !allow_unresolved => {
+                                            self.notes.push(format!(
+                                                "{name} has unresolved placeholders: {}; rerun with --allow-unresolved to explicitly add it",
+                                                c["unresolved"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+                                            ))
+                                        }
+                                        Some(c) if c["exists"] == true && !replace => {
+                                            self.notes.push(format!("{name} is already configured; use --replace to explicitly replace it"))
                                         }
                                         Some(c) => {
+                                            if !c["unresolved"].as_array().is_none_or(Vec::is_empty) {
+                                                self.notes.push(format!(
+                                                    "explicitly adding despite unresolved placeholders: {}",
+                                                    c["unresolved"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+                                                ));
+                                            }
+                                            if c["exists"] == true && replace {
+                                                self.notes.push(format!("explicitly replacing existing server {name}"));
+                                            }
                                             self.notes.push(format!(
                                                 "adding {name}: {}",
                                                 c["target"].as_str().unwrap_or_default()
@@ -5272,6 +5691,8 @@ impl App {
                                                         .unwrap_or_default()
                                                         .into(),
                                                     skip_secrets: !copy_secrets,
+                                                    allow_unresolved,
+                                                    replace,
                                                 },
                                             );
                                         }
@@ -5573,7 +5994,9 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        Pending::GetSession => {
+                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
+                            let preserve_chat_position =
+                                matches!(&kind, Pending::GetSessionMetadataOnly);
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
@@ -5582,8 +6005,25 @@ impl App {
                             let restore_state = state_read
                                 .as_ref()
                                 .is_none_or(|(_, revision)| *revision == self.run_state_revision);
+                            let restore_retry =
+                                retry_activity_read.as_ref().is_none_or(|(_, revision, _)| {
+                                    *revision == self.retry_activity_revision
+                                });
                             if restore_state {
                                 self.restore_run_state(&result);
+                            }
+                            if restore_retry {
+                                let session_id = self.current.clone().unwrap_or_default();
+                                let completed_compaction_runs = retry_activity_read
+                                    .as_ref()
+                                    .map_or_else(HashSet::new, |(_, _, completed)| {
+                                        completed.clone()
+                                    });
+                                self.restore_retry_snapshot(
+                                    &result,
+                                    &session_id,
+                                    &completed_compaction_runs,
+                                );
                             }
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
@@ -5599,7 +6039,9 @@ impl App {
                                         });
                                     }
                                     let search_jump = self.search_jump.take();
-                                    self.follow_chat_bottom();
+                                    if !preserve_chat_position {
+                                        self.follow_chat_bottom();
+                                    }
                                     self.search_jump = search_jump;
                                     self.loaded_search_jump(id);
                                 }
@@ -6103,6 +6545,17 @@ impl App {
         }
     }
 
+    fn expire_retry_activity_at(&mut self, now: Instant) {
+        if self.activity.as_ref().is_some_and(|activity| {
+            activity
+                .retry
+                .as_ref()
+                .is_some_and(|retry| now >= retry.clear_at)
+        }) {
+            self.activity = None;
+        }
+    }
+
     fn spinner(&self) -> &'static str {
         if !self.animations {
             return "●";
@@ -6114,28 +6567,30 @@ impl App {
     /// `⠙ rate limited · retrying in 8s (2/5) · Esc to stop`.
     fn activity_text(&self) -> Option<String> {
         self.activity.as_ref().map(|a| {
-            if let Some((at, count)) = &a.retry {
-                let left = at
+            if let Some(retry) = &a.retry {
+                let left = retry
+                    .at
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64()
                     .ceil();
                 let label = i18n::activity_label(&a.label, a.answering);
                 let stop = i18n::tr("Esc to stop");
+                let label = format!("{} {label}", self.spinner());
+                let count = if retry.model.is_empty() {
+                    std::borrow::Cow::Borrowed(retry.count.as_str())
+                } else {
+                    std::borrow::Cow::Owned(i18n::tr_format(
+                        "{} · failed model {}",
+                        &[&retry.count, &retry.model],
+                    ))
+                };
                 return if left > 0.0 {
                     i18n::tr_format(
                         "{} · retrying in {}s {} · {}",
-                        &[
-                            &format!("{} {}", self.spinner(), label),
-                            &left.to_string(),
-                            count,
-                            stop,
-                        ],
+                        &[&label, &left.to_string(), &count, stop],
                     )
                 } else {
-                    i18n::tr_format(
-                        "{} · retrying {} · {}",
-                        &[&format!("{} {}", self.spinner(), label), count, stop],
-                    )
+                    i18n::tr_format("{} · retrying… {} · {}", &[&label, &count, stop])
                 };
             }
             i18n::tr_format(
@@ -6275,6 +6730,51 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if let Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } = &ev
+        {
+            for (read_session, _, completed_runs) in self.retry_activity_reads.values_mut() {
+                if read_session == session_id {
+                    completed_runs.insert(run_id.clone());
+                }
+            }
+        }
+        let retry_activity_session = match &ev {
+            Event::ProviderRetrying { session_id, .. }
+            | Event::RunStarted { session_id, .. }
+            | Event::RunFinished { session_id, .. }
+            | Event::RunPaused { session_id, .. }
+            | Event::MessageDelta { session_id, .. }
+            | Event::ReasoningDelta { session_id, .. }
+            | Event::MessageComplete { session_id, .. }
+            | Event::StreamRestarted { session_id, .. }
+            | Event::ToolCallStarted { session_id, .. }
+            | Event::ToolCallFinished { session_id, .. } => Some(session_id),
+            Event::CompactionNotice {
+                session_id,
+                run_id: Some(run_id),
+                ..
+            } if self.activity.as_ref().is_some_and(|activity| {
+                activity
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.run_id.as_str() == run_id.as_str())
+            }) =>
+            {
+                Some(session_id)
+            }
+            Event::MessageAppended {
+                session_id,
+                message,
+            } if message.role == "assistant" => Some(session_id),
+            _ => None,
+        };
+        if retry_activity_session.is_some_and(|session_id| self.is_current(session_id)) {
+            self.retry_activity_revision = self.retry_activity_revision.wrapping_add(1);
+        }
         self.observe_tour_event(&ev);
         if let Event::RunFinished {
             session_id,
@@ -6413,7 +6913,13 @@ impl App {
                 ..
             } => {
                 if self.is_current(&session_id) {
-                    self.set_activity("provider stalled");
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_none_or(|activity| activity.retry.is_none())
+                    {
+                        self.set_activity("provider stalled");
+                    }
                     self.notes.push(format!(
                         "no data from the provider for {idle_secs}s; /resend re-sends the request"
                     ));
@@ -6571,26 +7077,40 @@ impl App {
             }
             Event::ProviderRetrying {
                 session_id,
+                run_id,
                 reason,
+                model,
+                retry_at_ms,
                 wait_secs,
                 attempt,
                 max_attempts,
                 ..
             } => {
                 if self.is_current(&session_id) {
+                    let (at, clear_at) = retry_deadlines(retry_at_ms, wait_secs);
                     self.activity = Some(Activity {
                         label: reason,
                         since: Instant::now(),
                         answering: false,
-                        retry: Some((
-                            Instant::now() + Duration::from_secs(wait_secs),
-                            format!("({attempt}/{max_attempts})"),
-                        )),
+                        retry: Some(RetryActivity {
+                            run_id,
+                            at,
+                            clear_at,
+                            count: format!("({attempt}/{max_attempts})"),
+                            model,
+                        }),
                     });
                 }
             }
             Event::StreamRestarted { session_id, .. } => {
                 if self.is_current(&session_id) {
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.retry.is_some())
+                    {
+                        self.activity = None;
+                    }
                     self.streaming.clear();
                     self.thinking.clear();
                     self.notes.push("provider stream dropped; retrying".into());
@@ -6674,6 +7194,13 @@ impl App {
                 }
                 self.streaming.clear();
                 self.thinking.clear();
+                if self
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.retry.is_some())
+                {
+                    self.activity = None;
+                }
                 if !self.messages.iter().any(|m| m.id == message.id) {
                     self.messages.push(message);
                 }
@@ -6754,8 +7281,22 @@ impl App {
                 }
             }
             Event::CompactionNotice {
-                summary_preview, ..
+                session_id,
+                run_id,
+                summary_preview,
             } => {
+                if let Some(run_id) = run_id.as_deref() {
+                    if self.is_current(&session_id)
+                        && self.activity.as_ref().is_some_and(|activity| {
+                            activity
+                                .retry
+                                .as_ref()
+                                .is_some_and(|retry| retry.run_id.as_str() == run_id)
+                        })
+                    {
+                        self.activity = None;
+                    }
+                }
                 self.notes.push(format!("compacted: {summary_preview}"));
             }
             Event::Note { text, .. } => self.notes.push(text),
@@ -7372,9 +7913,17 @@ impl App {
                 }
                 self.restore_session_selection(selected.as_deref());
             }
-            Event::MessagesEdited { session_id, .. } => {
+            Event::MessagesEdited {
+                session_id,
+                metadata_only,
+            } => {
                 if self.current.as_deref() == Some(&session_id) {
-                    self.request(Pending::GetSession, Request::GetSession { id: session_id });
+                    let pending = if metadata_only == Some(true) {
+                        Pending::GetSessionMetadataOnly
+                    } else {
+                        Pending::GetSession
+                    };
+                    self.request(pending, Request::GetSession { id: session_id });
                 }
             }
             Event::SessionDeleted { id } => {
@@ -8089,6 +8638,15 @@ impl App {
     /// Record an answer to open question `i`'s current question; send
     /// them all after the last one.
     fn answer_question(&mut self, i: usize, answer: QuestionAnswer) {
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|client| !client.supports_feature(ASK_USER_FEATURE))
+        {
+            self.notes
+                .push("Update the daemon to answer: ask_user is unavailable.".into());
+            return;
+        }
         let open = &mut self.questions[i];
         self.notes.push(format!("answered: {}", answer.summary()));
         open.answers.push(answer);
@@ -8494,6 +9052,20 @@ impl App {
                 Request::CreateSession { name: None },
             ),
             "sessions" => self.open_view(View::Sessions),
+            cmd if cmd == "canvas" || cmd.starts_with("canvas ") => {
+                let Some(session_id) = self.current.clone() else {
+                    self.notes.push("no current Session".into());
+                    return;
+                };
+                let name = cmd.strip_prefix("canvas").unwrap_or_default().trim().to_string();
+                self.request(
+                    Pending::CanvasList {
+                        session_id: session_id.clone(),
+                        name,
+                    },
+                    Request::ListCanvases { session_id },
+                );
+            }
             "main" | "topics" | "topic" => self.topic_slash(cmd, ""),
             cmd if cmd.starts_with("main ") => self.topic_slash("main", &cmd[5..]),
             cmd if cmd.starts_with("topic ") => self.topic_slash("topic", &cmd[6..]),
@@ -9350,7 +9922,7 @@ impl App {
                 let (a, b) = (words.next(), words.next());
                 let (Some(a), Some(b)) = (a, b) else {
                     self.notes.push(
-                        "usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last message again)".into(),
+                        "usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)".into(),
                     );
                     return;
                 };
@@ -9400,13 +9972,30 @@ impl App {
             "mcp import" => {
                 let cwd = Some(self.work_dir().to_string_lossy().into_owned());
                 self.mcp_import_pick = None;
-                self.request(Pending::McpImport, Request::McpImportCandidates { cwd });
+                self.request(
+                    Pending::McpImport,
+                    Request::McpImportCandidates {
+                        cwd,
+                        include_errors: true,
+                    },
+                );
             }
             cmd if cmd.starts_with("mcp import ") => {
-                let name = cmd["mcp import ".len()..].trim().to_string();
-                let cwd = Some(self.work_dir().to_string_lossy().into_owned());
-                self.mcp_import_pick = Some(name);
-                self.request(Pending::McpImport, Request::McpImportCandidates { cwd });
+                let input = cmd["mcp import ".len()..].trim();
+                match parse_mcp_import_pick(input) {
+                    Ok(pick) => {
+                        let cwd = Some(self.work_dir().to_string_lossy().into_owned());
+                        self.mcp_import_pick = Some(pick);
+                        self.request(
+                            Pending::McpImport,
+                            Request::McpImportCandidates {
+                                cwd,
+                                include_errors: true,
+                            },
+                        );
+                    }
+                    Err(error) => self.notes.push(error),
+                }
             }
             cmd if cmd.starts_with("mcp restart ") => {
                 let name = cmd["mcp restart ".len()..].trim().to_string();
@@ -10526,6 +11115,20 @@ impl App {
         }
         // Reviewing a Proposal: decide from the same screen.
         if self.pager.is_some() {
+            if key.code == KeyCode::Char('a') {
+                if let Some(version) = self.canvas_version.take() {
+                    self.pager = None;
+                    self.view = View::Chat;
+                    self.input.set(&format!(
+                        "Canvas annotation for '{}' at version {}: ",
+                        text::escape_terminal_line(&version.name),
+                        version.version_id,
+                    ));
+                    self.notes
+                        .push("type an annotation and press Enter to send it to the agent".into());
+                    return;
+                }
+            }
             if let Some(id) = self.reviewing.clone() {
                 let decision = match key.code {
                     KeyCode::Char('a') => Some(true),
@@ -10557,6 +11160,7 @@ impl App {
         if let Some(p) = &mut self.pager {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 self.pager = None;
+                self.canvas_version = None;
                 self.branch_summary.clear();
             } else {
                 p.viewport.key(key.code);
@@ -12567,6 +13171,21 @@ impl App {
                             up_to_seq: Some(m.seq - 1),
                         },
                     );
+                }
+            }
+            KeyCode::Char('o') => {
+                let Some(m) = self.focused_user_message().cloned() else {
+                    self.notes
+                        .push("o opens an attachment on your own messages".into());
+                    return true;
+                };
+                let attachments = message_attachment_metadata(&m);
+                if attachments.len() != 1 {
+                    self.notes.push(
+                        "use /open <attachment name or ID prefix> when a message has multiple attachments".into(),
+                    );
+                } else {
+                    self.open_attachment(&m.session_id, &attachments[0]);
                 }
             }
             KeyCode::Char(c @ ('c' | 'C')) => {
@@ -15920,52 +16539,66 @@ struct AttachmentFileState {
 }
 
 struct MessageAttachment {
-    name: Option<String>,
-    mime: Option<String>,
+    name: String,
+    mime: String,
+    id: Option<String>,
+    bytes: Option<u64>,
     path: Option<String>,
     reference: bool,
+    imported: bool,
     expired: bool,
-    exists: bool,
-    is_file: bool,
+    file: Option<AttachmentFileState>,
+}
+
+fn message_attachment_metadata(m: &MessageInfo) -> Vec<serde_json::Value> {
+    m.meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|meta| meta["attachments"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn attachment_file_state(
+    attachment: &serde_json::Value,
+    image_proto: Option<images::Protocol>,
+) -> Option<AttachmentFileState> {
+    if attachment["imported"] == true
+        || attachment["expired"] == true
+        || (attachment["reference"] == true
+            && (image_proto.is_none()
+                || !attachment["mime"]
+                    .as_str()
+                    .is_some_and(formless_core::daemon::is_raster_image)))
+    {
+        return None;
+    }
+    let path = attachment["path"].as_str()?;
+    let file = std::fs::metadata(path).ok();
+    Some(AttachmentFileState {
+        exists: file.is_some(),
+        is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+    })
 }
 
 fn message_attachments(
     m: &MessageInfo,
     image_proto: Option<images::Protocol>,
 ) -> Vec<MessageAttachment> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|attachment| {
-            let reference = attachment["reference"] == true;
-            let mime = attachment["mime"].as_str().map(str::to_string);
-            let path = attachment["path"].as_str().map(str::to_string);
-            let check_path = !reference
-                || (image_proto.is_some()
-                    && mime
-                        .as_deref()
-                        .is_some_and(formless_core::daemon::is_raster_image));
-            let file = check_path
-                .then_some(path.as_deref())
-                .flatten()
-                .and_then(|path| std::fs::metadata(path).ok());
-            MessageAttachment {
-                name: attachment["name"].as_str().map(str::to_string),
-                mime,
-                path,
-                reference,
-                expired: attachment["expired"] == true,
-                exists: file.is_some(),
-                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
-            }
+    message_attachment_metadata(m)
+        .iter()
+        .map(|attachment| MessageAttachment {
+            name: attachment["name"].as_str().unwrap_or("attachment").into(),
+            mime: attachment["mime"].as_str().unwrap_or("unknown type").into(),
+            id: attachment["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            bytes: attachment["bytes"].as_u64(),
+            path: attachment["path"].as_str().map(str::to_string),
+            reference: attachment["reference"] == true,
+            imported: attachment["imported"] == true,
+            expired: attachment["expired"] == true,
+            file: attachment_file_state(attachment, image_proto),
         })
         .collect()
 }
@@ -15974,92 +16607,65 @@ fn attachment_file_states(
     m: &MessageInfo,
     image_proto: Option<images::Protocol>,
 ) -> Vec<AttachmentFileState> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|attachment| {
-            let reference = attachment["reference"] == true;
-            let raster = attachment["mime"]
-                .as_str()
-                .is_some_and(formless_core::daemon::is_raster_image);
-            if reference && (image_proto.is_none() || !raster) {
-                return None;
-            }
-            let path = attachment["path"].as_str()?;
-            let file = std::fs::metadata(path).ok();
-            Some(AttachmentFileState {
-                exists: file.is_some(),
-                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
-            })
-        })
+    message_attachment_metadata(m)
+        .iter()
+        .filter_map(|attachment| attachment_file_state(attachment, image_proto))
         .collect()
 }
 
-/// Fenced code blocks in Markdown text, in order (fence lines dropped).
-/// Image attachments of a message that this machine can read: (name,
-/// path).
-#[cfg(test)]
-fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| {
-            a["mime"]
-                .as_str()
-                .is_some_and(formless_core::daemon::is_raster_image)
-        })
-        .filter_map(|a| {
-            let path = a["path"].as_str()?;
-            std::path::Path::new(path).is_file().then(|| {
-                (
-                    a["name"].as_str().unwrap_or("image").to_string(),
-                    path.to_string(),
-                )
-            })
-        })
-        .collect()
-}
-
-/// Attachments of a message whose stored copy retention has removed:
-/// shown by name as expired rather than silently missing (#858).
-#[cfg(test)]
-fn expired_attachments(m: &MessageInfo) -> Vec<String> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| a["reference"] != true)
-        .filter(|a| {
-            a["expired"] == true
-                || a["path"]
-                    .as_str()
-                    .is_some_and(|p| !std::path::Path::new(p).exists())
-        })
-        .map(|a| a["name"].as_str().unwrap_or("attachment").to_string())
-        .collect()
+fn render_attachments(
+    lines: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<(usize, String)>,
+    attachments: &[MessageAttachment],
+    image_proto: Option<images::Protocol>,
+    color: bool,
+) {
+    for attachment in attachments {
+        let expired = attachment.expired
+            || (!attachment.reference && attachment.file.as_ref().is_some_and(|file| !file.exists));
+        let image = !expired
+            && attachment.file.as_ref().is_some_and(|file| file.is_file)
+            && formless_core::daemon::is_raster_image(&attachment.mime);
+        let path = attachment
+            .path
+            .as_deref()
+            .filter(|path| image && image_proto.is_some_and(|proto| images::drawable(proto, path)));
+        let icon = if path.is_some() { "🖼" } else { "📎" };
+        let status = if expired {
+            " · expired (removed by artifact retention)"
+        } else if attachment.reference {
+            " · referenced file (not stored)"
+        } else if attachment.imported {
+            " · imported file (not stored)"
+        } else {
+            ""
+        };
+        let size = attachment
+            .bytes
+            .map(|bytes| format!("{bytes} bytes"))
+            .unwrap_or_else(|| "size unknown".into());
+        let id = attachment
+            .id
+            .as_ref()
+            .map(|id| format!(" · id {}", id.chars().take(8).collect::<String>()))
+            .unwrap_or_default();
+        let unsupported = if image && image_proto.is_some() && path.is_none() {
+            " · can't be shown in this terminal"
+        } else {
+            ""
+        };
+        lines.push(Line::styled(
+            format!(
+                "  {icon} {}{status} · {} · {size}{id}{unsupported}",
+                attachment.name, attachment.mime
+            ),
+            ui::dim(color),
+        ));
+        if let Some(path) = path {
+            image_lines.push((lines.len(), path.to_string()));
+            lines.extend((0..images::ROWS).map(|_| Line::raw("")));
+        }
+    }
 }
 
 /// `tui.pane_widths` as (left, right), each 0 (hidden) or 10–40%.
@@ -17468,6 +18074,9 @@ impl App {
     /// `/open [id-prefix]`: view a stored output in the pager. Without an
     /// id, the newest one referenced in this Session.
     fn open_artifact(&mut self, prefix: &str) {
+        if !prefix.is_empty() && self.open_attachment_selector(prefix) {
+            return;
+        }
         let refs: Vec<String> = self
             .messages
             .iter()
@@ -17492,9 +18101,126 @@ impl App {
             ),
             None => self
                 .notes
-                .push("no stored output to open in this session".into()),
+                .push("no stored output or matching attachment to open in this session".into()),
         }
     }
+
+    fn open_attachment_selector(&mut self, prefix: &str) -> bool {
+        let mut matches = Vec::new();
+        for message in self
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == "user")
+        {
+            for attachment in message_attachment_metadata(message) {
+                let id = attachment["id"].as_str().unwrap_or_default();
+                let name = attachment["name"].as_str().unwrap_or_default();
+                if !id.is_empty()
+                    && attachment["expired"] != true
+                    && attachment["reference"] != true
+                    && attachment["imported"] != true
+                    && (id.starts_with(prefix) || name.eq_ignore_ascii_case(prefix))
+                {
+                    matches.push((message.session_id.clone(), attachment));
+                }
+            }
+        }
+        match matches.len() {
+            0 => false,
+            1 => {
+                let (session_id, attachment) = matches.pop().unwrap();
+                self.open_attachment(&session_id, &attachment);
+                true
+            }
+            _ => {
+                self.notes
+                    .push("attachment name or ID prefix is ambiguous".into());
+                true
+            }
+        }
+    }
+
+    fn open_attachment(&mut self, session_id: &str, attachment: &serde_json::Value) {
+        if attachment["expired"] == true
+            || attachment["reference"] == true
+            || attachment["imported"] == true
+        {
+            self.notes
+                .push("this attachment is not available to open".into());
+            return;
+        }
+        let (Some(id), name) = (
+            attachment["id"].as_str(),
+            attachment["name"].as_str().unwrap_or("attachment"),
+        ) else {
+            self.notes.push("this attachment has no stored file".into());
+            return;
+        };
+        self.request(
+            Pending::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+                offset: 0,
+                total_bytes: None,
+                data: Vec::new(),
+            },
+            Request::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                offset: Some(0),
+                length: Some(256 * 1024),
+            },
+        );
+    }
+}
+
+fn create_attachment_temp_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("formless-attachments-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn write_attachment_file(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let leaf = std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment");
+    let safe_name: String = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let path = dir.join(format!("formless-{}-{safe_name}", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    file.write_all(data)?;
+    Ok(path)
 }
 
 fn tool_result_failed(result: &MessageInfo) -> bool {
@@ -17590,14 +18316,24 @@ fn welcome_lines(color: bool, height: usize) -> Vec<Line<'static>> {
 }
 
 /// The keys for a focused message, under it.
-fn focus_hint(color: bool, user: bool, generated_instructions: bool) -> Line<'static> {
+fn focus_hint(
+    color: bool,
+    user: bool,
+    generated_instructions: bool,
+    has_attachments: bool,
+) -> Line<'static> {
+    let attachment = if has_attachments {
+        " · o open attachment"
+    } else {
+        ""
+    };
     Line::styled(
         if user {
-            "  ▲ e edit & re-run from here · f fork from here · c copy · C Markdown · [ ] move · Esc"
+            format!("  ▲ e edit & re-run from here · f fork from here · c copy · C Markdown{attachment} · [ ] move · Esc")
         } else if generated_instructions {
-            "  ▲ Enter view raw instructions · c copy · C copy as Markdown · [ ] move · Esc"
+            format!("  ▲ Enter view raw instructions · c copy · C copy as Markdown{attachment} · [ ] move · Esc")
         } else {
-            "  ▲ c copy · C copy as Markdown · [ ] move · Esc"
+            format!("  ▲ c copy · C copy as Markdown{attachment} · [ ] move · Esc")
         },
         bold_fg(color, Color::Yellow),
     )
@@ -18522,73 +19258,20 @@ fn render_message_range(
                     }
                 }
                 let attachments = message_attachments(message, app.image_proto);
-                attachment_files = attachments
-                    .iter()
-                    .filter(|attachment| {
-                        !attachment.reference
-                            || (app.image_proto.is_some()
-                                && attachment
-                                    .mime
-                                    .as_deref()
-                                    .is_some_and(formless_core::daemon::is_raster_image))
-                    })
-                    .filter_map(|attachment| {
-                        attachment.path.as_ref().map(|_| AttachmentFileState {
-                            exists: attachment.exists,
-                            is_file: attachment.is_file,
-                        })
-                    })
-                    .collect();
-                for attachment in &attachments {
-                    if !attachment.reference
-                        && (attachment.expired || (attachment.path.is_some() && !attachment.exists))
-                    {
-                        render.lines.push(Line::styled(
-                            format!(
-                                "  📎 {} · expired (removed by artifact retention)",
-                                attachment.name.as_deref().unwrap_or("attachment")
-                            ),
-                            ui::dim(app.color),
-                        ));
-                    }
-                }
-                if let Some(proto) = app.image_proto {
-                    for attachment in &attachments {
-                        if !attachment
-                            .mime
-                            .as_deref()
-                            .is_some_and(formless_core::daemon::is_raster_image)
-                            || !attachment.is_file
-                        {
-                            continue;
-                        }
-                        let Some(path) = attachment.path.as_deref() else {
-                            continue;
-                        };
-                        let name = attachment.name.as_deref().unwrap_or("image");
-                        if images::drawable(proto, path) {
-                            render
-                                .lines
-                                .push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
-                            render
-                                .image_lines
-                                .push((render.lines.len(), path.to_string()));
-                            render
-                                .lines
-                                .extend((0..images::ROWS).map(|_| Line::raw("")));
-                        } else {
-                            render.lines.push(Line::styled(
-                                format!("  🖼 {name} · can't be shown in this terminal"),
-                                ui::dim(app.color),
-                            ));
-                        }
-                    }
-                }
+                attachment_files = attachments.iter().filter_map(|a| a.file.clone()).collect();
+                render_attachments(
+                    &mut render.lines,
+                    &mut render.image_lines,
+                    &attachments,
+                    app.image_proto,
+                    app.color,
+                );
                 if focused {
                     render.lines.push(focus_hint(
                         app.color,
                         message.generated_by.is_none(),
                         generated_topic_instructions(message.generated_by.as_deref()).is_some(),
+                        message.generated_by.is_none() && !attachments.is_empty(),
                     ));
                 }
             }
@@ -18672,7 +19355,9 @@ fn render_message_range(
                         .push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
-                    render.lines.push(focus_hint(app.color, false, false));
+                    render
+                        .lines
+                        .push(focus_hint(app.color, false, false, false));
                 }
                 if let Some(calls) = data.calls_by_message.get(mi) {
                     for call in calls {
@@ -18832,33 +19517,20 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                         lines.push(mention_line(&truncate_chars(l, 2000), app.color));
                     }
                 }
-                for name in expired_attachments(m) {
-                    lines.push(Line::styled(
-                        format!("  📎 {name} · expired (removed by artifact retention)"),
-                        ui::dim(app.color),
-                    ));
-                }
-                if let Some(proto) = app.image_proto {
-                    for (name, path) in image_attachments(m) {
-                        // Rows only for an image that will be drawn; else
-                        // the reference line says why (#881).
-                        if images::drawable(proto, &path) {
-                            lines.push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
-                            image_lines.push((lines.len(), path));
-                            lines.extend((0..images::ROWS).map(|_| Line::raw("")));
-                        } else {
-                            lines.push(Line::styled(
-                                format!("  🖼 {name} · can't be shown in this terminal"),
-                                ui::dim(app.color),
-                            ));
-                        }
-                    }
-                }
+                let attachments = message_attachments(m, app.image_proto);
+                render_attachments(
+                    &mut lines,
+                    &mut image_lines,
+                    &attachments,
+                    app.image_proto,
+                    app.color,
+                );
                 if focused {
                     lines.push(focus_hint(
                         app.color,
                         m.generated_by.is_none(),
                         generated_topic_instructions(m.generated_by.as_deref()).is_some(),
+                        m.generated_by.is_none() && !attachments.is_empty(),
                     ));
                 }
             }
@@ -18897,7 +19569,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                     lines.push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
-                    lines.push(focus_hint(app.color, false, false));
+                    lines.push(focus_hint(app.color, false, false, false));
                 }
                 if let Some(meta) = &m.meta {
                     for call in persisted_calls(meta) {
@@ -23096,6 +23768,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
         while !app.should_quit {
             painted_links.recover_terminal(&mut stdout())?;
             app.tick = app.tick.wrapping_add(1);
+            app.expire_retry_activity_at(Instant::now());
             app.drain_daemon();
             app.user_commands_tick();
             app.forecast_tick();
@@ -23275,6 +23948,19 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_import_parser_rejects_unknown_flags_and_preserves_known_flags() {
+        let error = parse_mcp_import_pick("docs --replcae").unwrap_err();
+        assert!(error.contains("--replcae"));
+
+        let pick =
+            parse_mcp_import_pick("docs --copy-secrets --allow-unresolved --replace").unwrap();
+        assert_eq!(pick.name, "docs");
+        assert!(pick.copy_secrets);
+        assert!(pick.allow_unresolved);
+        assert!(pick.replace);
+    }
 
     #[test]
     fn mcp_tool_listing_reports_prefix_search_and_delayed_savings() {
@@ -23832,6 +24518,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canvas_pager_can_prefill_a_version_pinned_annotation() {
+        let mut app = test_app();
+        app.canvas_version = Some(formless_protocol::CanvasVersionInfo {
+            version_id: "version-2".into(),
+            canvas_id: "canvas-1".into(),
+            name: "Plan".into(),
+            kind: "markdown".into(),
+            language: None,
+            version: 2,
+            author: "agent".into(),
+            parent_version_id: Some("version-1".into()),
+            restored_from_version_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        });
+        app.pager = Some(Pager {
+            title: "Canvas · Plan · v2".into(),
+            lines: vec!["Plan content".into()],
+            top: 0,
+            left: 0,
+            styled: Vec::new(),
+            viewport: Default::default(),
+        });
+
+        app.key(key(KeyCode::Char('a')));
+
+        assert!(app.pager.is_none());
+        assert!(app.canvas_version.is_none());
+        assert_eq!(
+            app.input.expanded(),
+            "Canvas annotation for 'Plan' at version version-2: "
+        );
+    }
+
     include!("hunk_tests.rs");
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
@@ -23900,6 +24620,7 @@ mod tests {
             editor_generation: 0,
             current: Some("s1".into()),
             messages: Vec::new(),
+            canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
             show_timestamps: true,
@@ -23963,6 +24684,7 @@ mod tests {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
@@ -24069,11 +24791,14 @@ mod tests {
             recap_run_id: None,
             run_state_revision: 0,
             run_state_reads: HashMap::new(),
+            retry_activity_revision: 0,
+            retry_activity_reads: HashMap::new(),
             plan: Vec::new(),
             plan_state: None,
             mcp_import_pick: None,
             offline: None,
             reconnect_request: None,
+            reconnect_retry_revision: 0,
             reconnect_events: Vec::new(),
             seen: Seen::default(),
             tour: None,
@@ -24410,34 +25135,57 @@ mod tests {
             session_id: "s1".into(),
             run_id: "r1".into(),
             reason: "rate limited".into(),
-            wait_secs: 8,
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
             attempt: 2,
             max_attempts: 5,
         });
+        app.on_event(Event::ProviderStalled {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            idle_secs: 30,
+        });
         let text = app.activity_text().unwrap();
+        assert!(text.contains("rate limited · retrying in "), "{text}");
+        let retry_in = app
+            .activity
+            .as_ref()
+            .unwrap()
+            .retry
+            .as_ref()
+            .unwrap()
+            .at
+            .saturating_duration_since(Instant::now());
+        assert!(retry_in < Duration::from_secs(6), "{retry_in:?}");
         assert!(
-            text.contains("rate limited · retrying in 8s (2/5) · Esc to stop"),
+            text.contains("(2/5) · failed model alternate-model · Esc to stop"),
             "{text}"
         );
         i18n::with_lang(i18n::Lang::Th, || {
             let text = app.activity_text().unwrap();
             assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ใน "));
-            assert!(text.contains(" วินาที (2/5) · Esc เพื่อหยุด"));
+            assert!(text.contains(" วินาที (2/5) · โมเดลที่ล้มเหลว alternate-model · Esc เพื่อหยุด"));
         });
-        if let Some((at, _)) = app
+        if let Some(retry) = app
             .activity
             .as_mut()
             .and_then(|activity| activity.retry.as_mut())
         {
-            *at = Instant::now() - Duration::from_secs(1);
+            retry.at = Instant::now() - Duration::from_secs(1);
         }
-        assert!(app
-            .activity_text()
-            .unwrap()
-            .contains("rate limited · retrying (2/5) · Esc to stop"));
+        assert!(app.activity_text().unwrap().contains(
+            "rate limited · retrying… (2/5) · failed model alternate-model · Esc to stop"
+        ));
         i18n::with_lang(i18n::Lang::Th, || {
             let text = app.activity_text().unwrap();
-            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ (2/5) · Esc เพื่อหยุด"));
+            assert!(text.contains(
+                "ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่… (2/5) · โมเดลที่ล้มเหลว alternate-model · Esc เพื่อหยุด"
+            ));
         });
         // The next delta replaces the countdown.
         app.on_event(Event::MessageDelta {
@@ -24446,6 +25194,132 @@ mod tests {
             delta: "hi".into(),
         });
         assert!(app.activity_text().unwrap().contains("responding"));
+
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 5,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        app.on_event(Event::MessageComplete {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            message: msg("assistant", "complete without a delta"),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn compaction_notice_clears_only_its_run_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: None,
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("other-run".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn stream_restart_clears_provider_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::StreamRestarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn expired_provider_retry_activity_clears_without_a_following_delta() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 0,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                - 1_000,
+            model: "alternate-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        assert!(app.activity_text().unwrap().contains("retrying… (1/5)"));
+        let retry_clear_at = app
+            .activity
+            .as_ref()
+            .unwrap()
+            .retry
+            .as_ref()
+            .unwrap()
+            .clear_at;
+
+        app.expire_retry_activity_at(retry_clear_at);
+
+        assert!(app.activity_text().is_none());
     }
 
     #[test]
@@ -24867,6 +25741,171 @@ mod tests {
             "messages": [], "running": running, "pending_events": attention,
             "queued_items": [], "plan": [], "step_mode": false, "unfinished_run": null,
         })
+    }
+
+    #[test]
+    fn reconnect_restores_active_provider_retry_from_the_session_snapshot() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((77, "s1".into()));
+        app.reconnect_retry_revision = app.retry_activity_revision;
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(77, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("retrying in "), "{text}");
+        assert!(text.contains("model alternate-model"), "{text}");
+
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((78, "s1".into()));
+        app.reconnect_retry_revision = app.retry_activity_revision;
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "latest-model".into(),
+            attempt: 3,
+            max_attempts: 5,
+        });
+        let mut stale_snapshot = reconnect_snapshot(true, vec![]);
+        stale_snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(78, stale_snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn reconnect_snapshot_filters_compaction_completed_retry_and_keeps_newer_retry() {
+        let begin_reconnect = |app: &mut App| {
+            let (client, _) = DaemonClient::recording();
+            app.current = Some("s1".into());
+            app.client = Some(client);
+            app.offline = Some((Instant::now(), Instant::now()));
+            app.begin_reconnect_snapshot();
+            app.reconnect_request.as_ref().unwrap().0
+        };
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        assert!(app
+            .activity
+            .as_ref()
+            .is_none_or(|activity| activity.retry.is_none()));
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r2".into(),
+            reason: "temporary error".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "latest-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn compaction_completion_is_retained_for_pending_session_snapshot_reads() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let (client, _) = DaemonClient::recording();
+        app.client = Some(client);
+        app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+        let request_id = *app.retry_activity_reads.keys().next().unwrap();
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let completed_runs = app.retry_activity_reads[&request_id].2.clone();
+        let snapshot = serde_json::json!({
+            "running": true,
+            "provider_retrying": Event::ProviderRetrying {
+                session_id: "s1".into(),
+                run_id: "r1".into(),
+                reason: "rate limited".into(),
+                wait_secs: 20,
+                retry_at_ms: 2_000_000_005_000,
+                model: "alternate-model".into(),
+                attempt: 2,
+                max_attempts: 5,
+            },
+        });
+        app.restore_retry_snapshot(&snapshot, "s1", &completed_runs);
+        assert!(app.activity.is_none());
     }
 
     #[test]
@@ -26196,6 +27235,37 @@ mod tests {
         app.scroll_chat_up(5);
         app.follow_chat_bottom();
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn metadata_only_session_refresh_preserves_chat_position() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.attach_daemon(client, inbox);
+        let _: Vec<_> = sent.try_iter().collect();
+        app.chat_scroll_top = Some(37);
+
+        app.on_event(Event::MessagesEdited {
+            session_id: "s1".into(),
+            metadata_only: Some(true),
+        });
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(&request.request, Request::GetSession { id } if id == "s1"));
+        let mut snapshot = reconnect_snapshot(false, vec![]);
+        snapshot["messages"] = serde_json::json!([msg("user", "attachment expired")]);
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(snapshot),
+            error: None,
+        })
+        .unwrap();
+
+        app.drain_daemon();
+
+        assert_eq!(app.chat_scroll_top, Some(37));
     }
 
     #[test]
@@ -29406,7 +30476,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
         let mut cfg = Config::default();
-        cfg.naming.model = "not-in-catalog".into();
+        cfg.naming.model.clear();
         cfg.save(&app.paths).unwrap();
         app.open_view(View::Settings);
 
@@ -29499,6 +30569,38 @@ mod tests {
         app.key(key(KeyCode::Enter));
         assert!(app.questions.is_empty(), "all answered and sent");
         assert!(app.notes.iter().any(|n| n == "answered: just auth"));
+    }
+
+    #[test]
+    fn question_answers_require_the_advertised_ask_user_feature() {
+        let (client, requests) = DaemonClient::recording_with_features(&[]);
+        let mut app = test_app();
+        app.client = Some(client);
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q".into(),
+            session_id: "s1".into(),
+            question: "Continue?".into(),
+            options: Vec::new(),
+            questions: Vec::new(),
+        });
+
+        app.answer_question(
+            0,
+            QuestionAnswer {
+                selected: Vec::new(),
+                text: Some("yes".into()),
+            },
+        );
+
+        assert_eq!(app.questions[0].answers.len(), 0);
+        assert!(requests.try_iter().next().is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note == "Update the daemon to answer: ask_user is unavailable."));
     }
 
     #[test]
@@ -32883,19 +33985,32 @@ mod tests {
             created_at: String::new(),
             meta: Some(
                 serde_json::json!({"attachments": [
-                    {"name": "shot.png", "mime": "image/png", "path": png.to_string_lossy()},
-                    {"name": "notes.txt", "mime": "text/plain", "path": png.to_string_lossy()}
+                    {"name": "shot.png", "mime": "image/png", "bytes": 1500, "path": png.to_string_lossy()},
+                    {"name": "notes.txt", "mime": "text/plain", "bytes": 500, "path": png.to_string_lossy()},
+                    {"name": "old.bin", "mime": "application/octet-stream", "bytes": 7, "expired": true}
                 ]})
                 .to_string(),
             ),
         }];
         // Without a protocol nothing is reserved.
-        render(&mut app, 100, 40);
+        let plain = render(&mut app, 100, 40);
         assert!(app.image_placed.is_empty());
+        assert!(
+            plain.contains("shot.png · image/png · 1500 bytes"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("notes.txt · text/plain · 500 bytes"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("old.bin · expired (removed by artifact retention) · application/octet-stream · 7 bytes"),
+            "{plain}"
+        );
         for proto in [images::Protocol::ITerm, images::Protocol::Kitty] {
             app.image_proto = Some(proto);
             let screen = render(&mut app, 100, 40);
-            assert!(screen.contains("🖼 shot.png") && !screen.contains("notes.txt"));
+            assert!(screen.contains("🖼 shot.png") && screen.contains("notes.txt"));
             assert_eq!(app.image_placed.len(), 1);
             let p = &app.image_placed[0];
             assert_eq!((p.cols, p.path.as_str()), (40, png.to_str().unwrap()));
@@ -32903,6 +34018,130 @@ mod tests {
             render(&mut app, 100, 12);
             assert!(app.image_placed.is_empty());
         }
+    }
+
+    #[test]
+    fn focused_attachment_open_uses_the_daemon_checked_request() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent a file");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [{
+                "id": "artifact-1", "name": "report.pdf", "mime": "application/pdf", "bytes": 42
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![user];
+        app.call_focus = Some("msg:u1".into());
+        assert!(app.call_focus_key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)));
+        let envelope = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .find(|envelope| matches!(&envelope.request, Request::GetAttachment { .. }))
+            .expect("opening an attachment requests it from the daemon");
+        assert!(
+            matches!(envelope.request, Request::GetAttachment { session_id, id, offset: Some(0), .. }
+            if session_id == "s" && id == "artifact-1")
+        );
+    }
+
+    #[test]
+    fn attachment_open_file_is_private_and_keeps_a_safe_filename() {
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "../fixture/report.pdf", b"local fixture").unwrap();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-report.pdf"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"local fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn attachment_temp_files_are_removed_when_the_app_drops() {
+        let mut app = test_app();
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "report.pdf", b"local fixture").unwrap();
+        app.attachment_temp_dir = Some(dir.clone());
+        drop(app);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn open_selects_attachment_names_with_spaces_and_keeps_tool_artifact_opening() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent files");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"id":"11111111-aaaa-4111-8111-111111111111", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":12},
+                {"id":"22222222-bbbb-4222-8222-222222222222", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":14},
+                {"id":"33333333-cccc-4333-8333-333333333333", "name":"archive report.pdf", "mime":"application/pdf", "bytes":24}
+            ]})
+            .to_string(),
+        );
+        let artifact_id = "10000000-0000-4000-8000-000000000001";
+        let tool = msg(
+            "tool",
+            &format!("full output (3 bytes) stored as artifact {artifact_id}; read it with read_artifact"),
+        );
+        app.messages = vec![user, tool];
+        let screen = render(&mut app, 100, 40);
+        assert!(
+            screen.contains("id 11111111") && screen.contains("id 22222222"),
+            "{screen}"
+        );
+
+        app.slash("open archive report.pdf");
+        let attachment = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("filename with spaces selects the matching attachment");
+        assert!(
+            matches!(attachment.request, Request::GetAttachment { id, session_id, .. }
+            if id == "33333333-cccc-4333-8333-333333333333" && session_id == "s")
+        );
+
+        app.slash("open monthly report.pdf");
+        assert!(app.notes.last().unwrap().contains("ambiguous"));
+        assert_eq!(requests.try_iter().count(), 0);
+
+        app.slash("open 22222222");
+        let selected = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("visible ID prefix selects a same-name attachment");
+        assert!(matches!(selected.request, Request::GetAttachment { id, .. }
+            if id == "22222222-bbbb-4222-8222-222222222222"));
+
+        app.slash("open");
+        let artifact = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("bare /open still selects the latest stored tool artifact");
+        assert!(matches!(artifact.request, Request::GetArtifact { id, .. } if id == artifact_id));
     }
 
     #[test]
