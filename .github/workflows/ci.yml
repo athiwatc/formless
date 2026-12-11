@@ -88,8 +88,16 @@ jobs:
           if [[ "$(id -u)" != 0 ]]; then
             ci_privilege=(sudo -n)
           fi
-          "${ci_privilege[@]}" apt-get update
-          "${ci_privilege[@]}" apt-get install -y --no-install-recommends build-essential fish libdbus-1-dev pkg-config poppler-utils python3 python3-venv
+          # All build dependencies come from Ubuntu. Limit these two commands
+          # to its archive so third-party runner feeds cannot block the build.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$ubuntu_sources" ]]; then
+            ubuntu_sources=/etc/apt/sources.list
+          fi
+          test -s "$ubuntu_sources"
+          archive=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+          "${ci_privilege[@]}" apt-get "${archive[@]}" update
+          "${ci_privilege[@]}" apt-get "${archive[@]}" install -y --no-install-recommends build-essential fish libdbus-1-dev pkg-config poppler-utils python3 python3-venv
 
       - uses: actions/checkout@v7
         with:
