@@ -1,7 +1,9 @@
+import createClient from './web/app.js';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+const client = createClient();
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 const fn = name => {
@@ -92,6 +94,7 @@ test('probe timeout uses only the remaining idle budget after Relay progress', a
     setTimeout: (callback, ms) => { const id = ++timerID; timers.set(id, { callback, ms, at: now + ms }); return id; },
     clearTimeout: id => timers.delete(id),
   });
+  context.encodeRequest = client.encodeRequest;
   vm.runInContext(fn('request'), context);
   const advance = async ms => {
     const target = now + ms;

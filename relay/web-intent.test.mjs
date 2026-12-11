@@ -1,4 +1,4 @@
-import { installEventRenderFixture, installHistoryFixture } from './test-web-render.mjs';
+import { createRenderFixture, installEventRenderFixture, installHistoryFixture } from './test-web-render.mjs';
 // Run with node --test relay/web-intent.test.mjs. Exercise the shipped handlers
 // with controlled daemon replies, without a browser or network dependency.
 import { readFileSync } from 'node:fs';
@@ -1629,10 +1629,7 @@ test('editing a message preserves the draft in that Session', async () => {
 });
 
 test('hostile persisted Markdown has bounded nesting and preserves readable text', () => {
-  const c = setup(['link', 'inline', 'splitRow', 'blocks', 'list', 'markdown'], { h: node });
-  vm.runInContext(source.slice(source.indexOf('  const SAFE_URL'), source.indexOf('  function link')), c);
-  vm.runInContext(source.slice(source.indexOf('  const FENCE'), source.indexOf('  function splitRow')), c);
-  vm.runInContext('const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;', c);
+  const { client: c } = createRenderFixture();
   const corpus = [
     '> '.repeat(5000) + 'quote end',
     Array.from({ length: 1500 }, (_, i) => ' '.repeat(i * 2) + '- item').join('\n'),
