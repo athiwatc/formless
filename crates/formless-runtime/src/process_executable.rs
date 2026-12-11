@@ -204,6 +204,13 @@ fn search(names: &[OsString], cwd: &Path, env: &ChildEnv) -> Result<Option<Progr
     }
     Ok(None)
 }
+/// Resolve a host command in the daemon's current directory and inherited PATH.
+pub fn resolve_host_program(program: &str) -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let env = ChildEnv::capture(&[], &serde_json::Value::Null);
+    Ok(resolve(program, &cwd, &env)?.canonical)
+}
+
 pub(super) fn resolve(program: &str, cwd: &Path, env: &ChildEnv) -> Result<Program, String> {
     if program.is_empty() || program.contains('\0') {
         return Err("process executable must be a nonempty path without NUL".into());

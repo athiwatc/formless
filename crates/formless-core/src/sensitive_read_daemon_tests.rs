@@ -752,15 +752,22 @@ async fn hook_command_once_asks_again_and_live_grants_can_be_revoked() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env, true);
     let mut events = f.events();
+    #[cfg(unix)]
+    let program = {
+        use std::os::unix::fs::PermissionsExt;
+        let program = f.root.join("fixture-hook");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = f.root.join("selected-hook");
+        std::os::unix::fs::symlink(program, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let program = std::path::PathBuf::from("where.exe");
+    let arg = if cfg!(unix) { "--list" } else { "/?" };
     let hook = crate::config::HookCfg {
         event: "pre_tool".into(),
-        command: vec![
-            std::env::current_exe()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-            "--list".into(),
-        ],
+        command: vec![program.to_str().unwrap().into(), arg.into()],
         ..Default::default()
     };
     let cfg = f.daemon().config().unwrap();
@@ -773,8 +780,11 @@ async fn hook_command_once_asks_again_and_live_grants_can_be_revoked() {
     for scope in [ApprovalScope::Once, ApprovalScope::Session] {
         let firing = fire();
         tokio::pin!(firing);
-        assert!(futures_util::poll!(&mut firing).is_pending());
-        let Event::ApprovalRequested { approval_id, .. } = next_approval(&mut events).await else {
+        let event = tokio::select! {
+            result = &mut firing => panic!("expected consent request, got {result:?}"),
+            event = next_approval(&mut events) => event,
+        };
+        let Event::ApprovalRequested { approval_id, .. } = event else {
             unreachable!()
         };
         f.daemon()
@@ -790,13 +800,56 @@ async fn hook_command_once_asks_again_and_live_grants_can_be_revoked() {
         assert!(firing.await.0);
     }
     assert!(fire().await.0);
+    #[cfg(unix)]
+    {
+        let first = std::fs::read_link(&program).unwrap();
+        let second = f.root.join("other-hook");
+        std::fs::copy(&first, &second).unwrap();
+        std::fs::remove_file(&program).unwrap();
+        std::os::unix::fs::symlink(&second, &program).unwrap();
+        let (new_id, _) = crate::hook_grants::identify(&hook).await.unwrap();
+        assert!(!f
+            .daemon()
+            .hook_approvals
+            .locked()
+            .allows(&new_id, &f.session));
+        std::fs::remove_file(&program).unwrap();
+        std::os::unix::fs::symlink(first, &program).unwrap();
+
+        // The same declaration and file name still need fresh consent after an edit.
+        let original = std::fs::read(&program).unwrap();
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+        let changed = fire();
+        tokio::pin!(changed);
+        let event = tokio::select! {
+            result = &mut changed => panic!("changed executable reused consent: {result:?}"),
+            event = next_approval(&mut events) => event,
+        };
+        let Event::ApprovalRequested { approval_id, .. } = event else {
+            unreachable!()
+        };
+        // Changing the file while the prompt is open invalidates that decision too.
+        std::fs::write(&program, &original).unwrap();
+        f.daemon()
+            .handle(Request::ApprovalDecision {
+                approval_id,
+                approved: true,
+                scope: ApprovalScope::Session,
+                paths: Default::default(),
+                remember_denial: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            changed.await,
+            (false, "hook executable changed during approval".into())
+        );
+    }
     let grants: Vec<GrantInfo> =
         serde_json::from_value(f.daemon().handle(Request::ListApprovals).await.unwrap()).unwrap();
-    let grant = grants
-        .iter()
-        .find(|g| g.tool_id == crate::hook_grants::id(&hook))
-        .unwrap();
-    assert!(!grant.capability.contains("--list"));
+    let (id, _) = crate::hook_grants::identify(&hook).await.unwrap();
+    let grant = grants.iter().find(|g| g.tool_id == id).unwrap();
+    assert!(!grant.capability.contains(arg));
     assert_eq!(grant.scope, ApprovalScope::Session);
     assert_eq!(grant.session_id.as_deref(), Some(f.session.as_str()));
     f.daemon()
@@ -810,8 +863,11 @@ async fn hook_command_once_asks_again_and_live_grants_can_be_revoked() {
         .unwrap();
     let firing = fire();
     tokio::pin!(firing);
-    assert!(futures_util::poll!(&mut firing).is_pending());
-    let Event::ApprovalRequested { approval_id, .. } = next_approval(&mut events).await else {
+    let event = tokio::select! {
+        result = &mut firing => panic!("expected consent request, got {result:?}"),
+        event = next_approval(&mut events) => event,
+    };
+    let Event::ApprovalRequested { approval_id, .. } = event else {
         unreachable!()
     };
     f.daemon()

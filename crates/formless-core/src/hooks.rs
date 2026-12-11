@@ -83,11 +83,24 @@ pub async fn run_command(
     payload: &Value,
     timeout: std::time::Duration,
 ) -> (bool, String) {
+    run_resolved_command(cmd, std::path::Path::new(cmd), args, payload, timeout).await
+}
+
+pub(crate) async fn run_resolved_command(
+    cmd: &str,
+    program: &std::path::Path,
+    args: &[String],
+    payload: &Value,
+    timeout: std::time::Duration,
+) -> (bool, String) {
     use formless_runtime::process_group::SupervisedChild;
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut command = tokio::process::Command::new(cmd);
+    let mut command = tokio::process::Command::new(program);
+    // Multicall binaries may dispatch on the configured argv[0].
+    #[cfg(unix)]
+    command.arg0(cmd);
     command
         .args(args)
         .stdin(Stdio::piped())

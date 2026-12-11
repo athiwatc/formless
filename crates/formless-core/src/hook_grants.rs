@@ -4,10 +4,31 @@ use crate::config::HookCfg;
 use chrono::{DateTime, Duration, Utc};
 use formless_protocol::{ApprovalScope, GrantInfo};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
-pub(crate) fn id(hook: &HookCfg) -> String {
+pub(crate) async fn identify(hook: &HookCfg) -> Result<(String, PathBuf), String> {
+    let program = hook.command.first().ok_or("empty hook command")?.clone();
     let definition = serde_json::to_vec(hook).expect("serializable hook configuration");
-    format!("hook:{:x}", Sha256::digest(definition))
+    tokio::task::spawn_blocking(move || {
+        let path = formless_runtime::resolve_host_program(&program)?;
+        let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("hook executable is not a regular file".into());
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+        Ok((id(&definition, &path, &hash.finalize()), path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn id(definition: &[u8], path: &Path, content_hash: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(Sha256::digest(definition));
+    hash.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    hash.update(content_hash);
+    format!("hook:{:x}", hash.finalize())
 }
 
 #[derive(Default)]
@@ -96,6 +117,11 @@ mod tests {
             command: vec!["a b".into(), "c".into()],
             ..Default::default()
         };
+        let definition = serde_json::to_vec(&hook).unwrap();
+        assert_ne!(
+            id(&definition, Path::new("/a/tool"), &[0; 32]),
+            id(&definition, Path::new("/b/tool"), &[0; 32])
+        );
         for other in [
             HookCfg {
                 command: vec!["a".into(), "b c".into()],
@@ -110,7 +136,14 @@ mod tests {
                 ..hook.clone()
             },
         ] {
-            assert_ne!(id(&hook), id(&other));
+            let identity = |hook| {
+                id(
+                    &serde_json::to_vec(hook).unwrap(),
+                    Path::new("/hook"),
+                    &[0; 32],
+                )
+            };
+            assert_ne!(identity(&hook), identity(&other));
         }
     }
 
