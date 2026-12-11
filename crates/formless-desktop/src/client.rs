@@ -3470,14 +3470,28 @@ impl Engine {
                         "Already remembered (disabled); it remains off until you explicitly enable it."
                             .into()
                     }
-                    Ok(value) => match value
-                        .get("warning")
-                        .and_then(Value::as_str)
-                        .filter(|warning| !warning.is_empty())
-                    {
-                        Some(warning) => format!("Done: {label} · Warning: {warning}"),
-                        None => format!("Done: {label}"),
-                    },
+                    Ok(value) => {
+                        let confirmation = value
+                            .get("confirmation")
+                            .and_then(Value::as_str)
+                            .filter(|confirmation| !confirmation.is_empty());
+                        let warning = value
+                            .get("warning")
+                            .and_then(Value::as_str)
+                            .filter(|warning| !warning.is_empty());
+                        match (confirmation, warning) {
+                            (Some(confirmation), Some(warning)) => format!(
+                                "Done: {label} · {confirmation} · Warning: {warning}"
+                            ),
+                            (Some(confirmation), None) => {
+                                format!("Done: {label} · {confirmation}")
+                            }
+                            (None, Some(warning)) => {
+                                format!("Done: {label} · Warning: {warning}")
+                            }
+                            (None, None) => format!("Done: {label}"),
+                        }
+                    }
                     Err(error) => format!("Could not {label}: {error}"),
                 };
                 self.updates.push(Update::ManagementNotice {
@@ -6177,6 +6191,34 @@ mod tests {
             respond(&mut engine, outgoing.id, payload);
             assert!(engine.updates.iter().any(|update| matches!(update, Update::ManagementNotice { notice, .. } if notice == expected)), "{:?}", engine.updates);
         }
+    }
+
+    #[test]
+    fn management_includes_revocation_confirmation_in_receipts() {
+        let mut engine = ready();
+        engine.page = Some(Destination::Skills);
+        engine.command(Command::Manage {
+            destination: Destination::Skills,
+            request: Request::RemoveSkill { name: "foo".into() },
+            label: "remove skill foo".into(),
+        });
+        let request = engine.outgoing.pop_front().unwrap();
+        let confirmation = "Revocation takes effect in 1 active Session now; other Sessions receive the change on their next Session/compaction.";
+        respond(
+            &mut engine,
+            request.id,
+            json!({
+                "removed":"foo",
+                "sessions_notified":1,
+                "confirmation":confirmation,
+            }),
+        );
+        let expected = format!("Done: remove skill foo · {confirmation}");
+        assert!(engine.updates.iter().any(|update| matches!(
+            update,
+            Update::ManagementNotice { destination: Destination::Skills, notice }
+                if notice == &expected
+        )));
     }
 
     #[test]

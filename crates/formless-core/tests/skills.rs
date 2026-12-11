@@ -1,6 +1,8 @@
 //! Skills (SPEC §7.10): SKILL.md parsing, installs from a folder, a zip and
 //! git, versioning, trust (installed disabled) and safe file reads.
 
+mod common;
+
 use formless_core::skills::{install, parse_skill_md, read_file, script_flags, validate_name};
 use formless_core::{Paths, Store};
 
@@ -860,6 +862,773 @@ async fn the_agent_loads_enabled_skills() {
             .unwrap_err();
         assert!(error.to_string().contains(message));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocations_reach_only_sessions_with_affected_snapshots() {
+    use std::sync::Arc;
+
+    let (_fixture, paths) = temp_paths("revocations");
+    formless_core::Config::default().save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let src = paths.data_dir.join("src/revocable-skill");
+    write_skill(&src, "revocable-skill", "Follow the local fixture steps.");
+    install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
+    store.set_skill_enabled("revocable-skill", true).unwrap();
+
+    let session_a = store.create_session(None).unwrap().id;
+    let session_b = store.create_session(None).unwrap().id;
+    let (memory, _) = store
+        .add_memory(
+            "Use tabs in local fixtures",
+            "global",
+            "user",
+            Some(&session_a),
+        )
+        .unwrap();
+    let (forgotten_memory, _) = store
+        .add_memory(
+            "Keep fixture output concise",
+            "global",
+            "user",
+            Some(&session_a),
+        )
+        .unwrap();
+    let skill = store.get_skill("revocable-skill").unwrap().unwrap();
+    let memories = store.list_memories().unwrap();
+    let snapshot_a = format!(
+        "Skills\n{}{}",
+        skill.description,
+        formless_core::memory::prompt_block(&memories)
+    );
+    let snapshot_b = "Untouched Session snapshot".to_string();
+    store
+        .set_session_system_prompt(&session_a, &snapshot_a)
+        .unwrap();
+    store
+        .set_session_system_prompt(&session_b, &snapshot_b)
+        .unwrap();
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(formless_protocol::Request::LoadSkill {
+            session_id: session_a.clone(),
+            name: "revocable-skill".into(),
+            args: None,
+        })
+        .await
+        .unwrap();
+
+    let inherited = store.fork_session(&session_a, None, None).unwrap().unwrap();
+    let prefix = store
+        .fork_session(&session_a, None, Some(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.get_skill("revocable-skill").unwrap().unwrap().loads,
+        1
+    );
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER abort_revocation BEFORE INSERT ON session_revocations
+        BEGIN SELECT RAISE(ABORT, 'fixture revocation write failed'); END;",
+    )
+    .unwrap();
+    assert!(daemon
+        .handle(formless_protocol::Request::SetSkillEnabled {
+            name: "revocable-skill".into(),
+            enabled: false,
+        })
+        .await
+        .is_err());
+    assert!(store.get_skill("revocable-skill").unwrap().unwrap().enabled);
+    assert!(store.session_revocations(&session_a).unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER abort_revocation").unwrap();
+
+    let disabled_skill = daemon
+        .handle(formless_protocol::Request::SetSkillEnabled {
+            name: "revocable-skill".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled_skill["sessions_notified"], 2);
+    assert!(!store.session_revocations(&inherited.id).unwrap().is_empty());
+    assert!(store.session_revocations(&prefix.id).unwrap().is_empty());
+    assert!(disabled_skill["confirmation"]
+        .as_str()
+        .unwrap()
+        .contains("2 active Sessions now"));
+
+    let edited_memory = daemon
+        .handle(formless_protocol::Request::UpsertMemory {
+            id: Some(memory.id.clone()),
+            text: Some("Use spaces in local fixtures".into()),
+            scope: None,
+            enabled: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(edited_memory["sessions_notified"], 1);
+    let disabled_memory = daemon
+        .handle(formless_protocol::Request::UpsertMemory {
+            id: None,
+            text: Some("Use spaces in local fixtures".into()),
+            scope: None,
+            enabled: Some(false),
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled_memory["sessions_notified"], 1);
+    let deleted_memory = daemon
+        .handle(formless_protocol::Request::DeleteMemory {
+            id: memory.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_memory["sessions_notified"], 1);
+
+    let forgotten = daemon
+        .call_tool_direct(
+            &session_a,
+            "forget",
+            serde_json::json!({"id": forgotten_memory.id}),
+        )
+        .await;
+    assert!(forgotten.contains("\"sessions_notified\":1"), "{forgotten}");
+
+    store.set_skill_enabled("revocable-skill", true).unwrap();
+    let removed_skill = daemon
+        .handle(formless_protocol::Request::RemoveSkill {
+            name: "revocable-skill".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed_skill["sessions_notified"], 2);
+
+    let messages = store.list_messages(&session_a).unwrap();
+    let notes: Vec<_> = messages
+        .iter()
+        .filter(|message| message.role == "system-note")
+        .map(|message| message.content.as_str())
+        .collect();
+    assert!(notes.iter().any(|note| note.contains("disabled skill")));
+    assert!(notes.iter().any(|note| note.contains("removed skill")));
+    assert!(notes.iter().any(|note| note.contains("edited memory")));
+    assert!(notes.iter().any(|note| note.contains("disabled memory")));
+    assert!(notes.iter().any(|note| note.contains("removed memory")));
+    assert_eq!(
+        store.session_system_prompt(&session_a).unwrap().as_deref(),
+        Some(snapshot_a.as_str())
+    );
+    assert_eq!(
+        store.session_system_prompt(&session_b).unwrap().as_deref(),
+        Some(snapshot_b.as_str())
+    );
+    assert!(store.list_messages(&session_b).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocations_reach_provider_steps_and_survive_in_flight_compaction() {
+    use formless_protocol::{Request, SendMode};
+    use serde_json::{json, Value};
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_a = scenario.session.clone();
+    let session_b = scenario.new_session();
+    let (_fixture, source_paths) = temp_paths("revocation-provider");
+    let source = source_paths.data_dir.join("src/revocable-skill");
+    write_skill(
+        &source,
+        "revocable-skill",
+        "Follow the local fixture steps.",
+    );
+    scenario
+        .daemon
+        .handle(Request::AddSkill {
+            source: source.to_string_lossy().into_owned(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    scenario
+        .daemon
+        .handle(Request::SetSkillEnabled {
+            name: "revocable-skill".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    scenario
+        .daemon
+        .handle(Request::LoadSkill {
+            session_id: session_a.clone(),
+            name: "revocable-skill".into(),
+            args: None,
+        })
+        .await
+        .unwrap();
+
+    let remembered = scenario
+        .daemon
+        .call_tool_direct(
+            &session_a,
+            "remember",
+            json!({"text":"Use concise steps in local revocation fixtures"}),
+        )
+        .await;
+    let memory_id = serde_json::from_str::<Value>(&remembered).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let skill = scenario
+        .store
+        .get_skill("revocable-skill")
+        .unwrap()
+        .unwrap();
+    let memories = scenario.store.list_memories().unwrap();
+    let snapshot_a = format!(
+        "Skills\n{}{}",
+        skill.description,
+        formless_core::memory::prompt_block(&memories)
+    );
+    let snapshot_b = "Untouched Session snapshot".to_string();
+    scenario
+        .store
+        .set_session_system_prompt(&session_a, &snapshot_a)
+        .unwrap();
+    scenario
+        .store
+        .set_session_system_prompt(&session_b, &snapshot_b)
+        .unwrap();
+
+    let active_run = scenario
+        .send(
+            &session_a,
+            "Continue the local fixture task.",
+            SendMode::Send,
+        )
+        .await;
+    let in_flight_step = scenario.next_call().await;
+    let disabled = scenario
+        .daemon
+        .handle(Request::SetSkillEnabled {
+            name: "revocable-skill".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    let deleted = scenario
+        .daemon
+        .handle(Request::DeleteMemory {
+            id: memory_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled["sessions_notified"], 1);
+    assert_eq!(deleted["sessions_notified"], 1);
+
+    in_flight_step.tool_call("find_tools", json!({"query":"revocation fixture"}));
+    let next_step = scenario.next_call().await;
+    let next_step_body = next_step.body.to_string();
+    assert!(
+        next_step_body.contains("The user disabled skill"),
+        "{next_step_body}"
+    );
+    assert!(
+        next_step_body.contains("revocable-skill"),
+        "{next_step_body}"
+    );
+    assert!(next_step_body.contains(&format!("removed memory [{memory_id}]")));
+    assert!(
+        next_step_body.contains("find_tools"),
+        "the tool step remains in the request"
+    );
+    next_step.text("I will ignore the revoked guidance.");
+    scenario.finish(&session_a, &active_run).await;
+
+    let new_run = scenario
+        .send(&session_a, "Continue after the revocation.", SendMode::Send)
+        .await;
+    let new_run_call = scenario.next_call().await;
+    let new_run_body = new_run_call.body.to_string();
+    assert!(
+        new_run_body.contains("The user disabled skill"),
+        "{new_run_body}"
+    );
+    assert!(new_run_body.contains("revocable-skill"), "{new_run_body}");
+    assert!(new_run_body.contains(&format!("removed memory [{memory_id}]")));
+    new_run_call.text("The revocations remain in effect.");
+    scenario.finish(&session_a, &new_run).await;
+
+    let other_run = scenario
+        .send(&session_b, "Start an unrelated task.", SendMode::Send)
+        .await;
+    let other_call = scenario.next_call().await;
+    let other_body = other_call.body.to_string();
+    assert!(!other_body.contains("The user disabled skill"));
+    assert!(!other_body.contains(&format!("removed memory [{memory_id}]")));
+    other_call.text("The untouched session is unchanged.");
+    scenario.finish(&session_b, &other_run).await;
+    assert_eq!(
+        scenario
+            .store
+            .session_system_prompt(&session_b)
+            .unwrap()
+            .as_deref(),
+        Some(snapshot_b.as_str())
+    );
+
+    let second_memory = scenario
+        .daemon
+        .call_tool_direct(
+            &session_a,
+            "remember",
+            json!({"text":"Keep a stable second local fixture"}),
+        )
+        .await;
+    let second_memory_id = serde_json::from_str::<Value>(&second_memory).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let snapshot_a_with_second_memory = format!("{snapshot_a}\n[{second_memory_id}]");
+    scenario
+        .store
+        .set_session_system_prompt(&session_a, &snapshot_a_with_second_memory)
+        .unwrap();
+
+    let compact_daemon = scenario.daemon.clone();
+    let compact_session = session_a.clone();
+    let compaction = tokio::spawn(async move {
+        compact_daemon
+            .handle(Request::CompactSession {
+                session_id: compact_session,
+                focus: Some("the revocation instructions".into()),
+            })
+            .await
+    });
+    let compaction_call = scenario.next_call().await;
+    let compaction_body = compaction_call.body.to_string();
+    assert!(compaction_body.contains("The user disabled skill"));
+    assert!(compaction_body.contains(&format!("removed memory [{memory_id}]")));
+
+    let deleted_during_compaction = scenario
+        .daemon
+        .handle(Request::DeleteMemory {
+            id: second_memory_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_during_compaction["sessions_notified"], 1);
+    let retained_summary = format!(
+        "Earlier revocations: The user disabled skill \"revocable-skill\"; The user removed memory [{memory_id}]"
+    );
+    compaction_call.text(&retained_summary);
+    assert_eq!(compaction.await.unwrap().unwrap()["started"], true);
+    let (_, compacted_through) = scenario.wait_for_checkpoint(&session_a).await;
+    let during_compaction_note = scenario
+        .store
+        .list_messages(&session_a)
+        .unwrap()
+        .into_iter()
+        .find(|message| {
+            message.role == "system-note" && message.content.contains(&second_memory_id)
+        })
+        .expect("revocation during compaction remains in the transcript");
+    assert!(during_compaction_note.seq > compacted_through);
+
+    let after_compaction_run = scenario
+        .send(&session_a, "Continue after compaction.", SendMode::Send)
+        .await;
+    let after_compaction_call = scenario.next_call().await;
+    let after_compaction_body = after_compaction_call.body.to_string();
+    assert!(after_compaction_body.contains("The user disabled skill"));
+    assert!(after_compaction_body.contains(&format!("removed memory [{second_memory_id}]")));
+    after_compaction_call.text("The compaction retained the revocations.");
+    scenario.finish(&session_a, &after_compaction_run).await;
+    assert_eq!(
+        scenario
+            .store
+            .session_system_prompt(&session_b)
+            .unwrap()
+            .as_deref(),
+        Some(snapshot_b.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_revocation_does_not_split_tool_call_from_result() {
+    use formless_protocol::SendMode;
+    use serde_json::json;
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_id = scenario.session.clone();
+    let stale_guidance = "Always use the frozen archival procedure.";
+    let (memory, _) = scenario
+        .store
+        .add_memory(stale_guidance, "global", "user", Some(&session_id))
+        .unwrap();
+    scenario
+        .store
+        .set_session_system_prompt(
+            &session_id,
+            &format!("Frozen guidance: [{}] {stale_guidance}", memory.id),
+        )
+        .unwrap();
+
+    let run_id = scenario
+        .send(&session_id, "Forget the saved guidance.", SendMode::Send)
+        .await;
+    let forget_call = scenario.next_call().await;
+    forget_call.tool_call("forget", json!({"id": memory.id}));
+    let after_forget = scenario.next_call().await;
+    let messages = after_forget.body["messages"].as_array().unwrap().clone();
+    let forget_index = messages
+        .iter()
+        .position(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"].as_array().is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|call| call["function"]["name"] == "forget")
+                })
+        })
+        .unwrap();
+    let call_id = messages[forget_index]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap();
+    let adjacent_tool_result = messages.get(forget_index + 1).is_some_and(|message| {
+        message["role"] == "tool" && message["tool_call_id"].as_str() == Some(call_id)
+    });
+    let ui_notice_persisted = scenario
+        .store
+        .list_messages(&session_id)
+        .unwrap()
+        .iter()
+        .any(|message| message.role == "system-note" && message.content.contains(&memory.id));
+    let messages_dump = format!("{messages:?}");
+
+    after_forget.text("The saved guidance has been removed.");
+    scenario.finish(&session_id, &run_id).await;
+
+    assert!(
+        adjacent_tool_result,
+        "revocation inserted a non-tool message between the assistant tool call and its result: {messages_dump}"
+    );
+    assert!(
+        ui_notice_persisted,
+        "revocation notice remains visible in the transcript"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_overlay_survives_edit_retry_and_fork() {
+    use formless_protocol::{Request, SendMode};
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_id = scenario.session.clone();
+    let stale_guidance = "Always use the frozen archival procedure.";
+    let (memory, _) = scenario
+        .store
+        .add_memory(stale_guidance, "global", "user", Some(&session_id))
+        .unwrap();
+    let frozen_prompt = format!("Frozen guidance: [{}] {stale_guidance}", memory.id);
+    scenario
+        .store
+        .set_session_system_prompt(&session_id, &frozen_prompt)
+        .unwrap();
+
+    let initial_run = scenario
+        .send(&session_id, "Start a synthetic task.", SendMode::Send)
+        .await;
+    scenario.next_call().await.text("Initial answer.");
+    scenario.finish(&session_id, &initial_run).await;
+    let user_message_id = scenario
+        .store
+        .list_messages(&session_id)
+        .unwrap()
+        .into_iter()
+        .find(|message| message.role == "user")
+        .unwrap()
+        .id;
+
+    scenario
+        .daemon
+        .handle(Request::DeleteMemory {
+            id: memory.id.clone(),
+        })
+        .await
+        .unwrap();
+    scenario
+        .daemon
+        .handle(Request::EditMessage {
+            session_id: session_id.clone(),
+            message_id: user_message_id,
+            content: "Edit the synthetic task after revocation.".into(),
+        })
+        .await
+        .unwrap();
+    let note_was_truncated = !scenario
+        .store
+        .list_messages(&session_id)
+        .unwrap()
+        .iter()
+        .any(|message| message.role == "system-note" && message.content.contains(&memory.id));
+    let edit_call = scenario.next_call().await;
+    let edit_system = edit_call.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let overlay_survived_edit = edit_system.contains(&frozen_prompt)
+        && edit_system.contains("Current user revocations")
+        && edit_system.contains(&format!("removed memory [{}]", memory.id));
+    edit_call.text("Edited answer.");
+    let edit_run = scenario.store.last_run(&session_id).unwrap().unwrap().0;
+    scenario.finish(&session_id, &edit_run).await;
+
+    let retry_result = scenario
+        .daemon
+        .handle(Request::RetryRun {
+            session_id: session_id.clone(),
+            expected_run_id: Some(edit_run),
+            model: None,
+            keep_original: true,
+        })
+        .await
+        .unwrap();
+    let fork_id = retry_result["original_session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let retry_call = scenario.next_call().await;
+    let retry_system = retry_call.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let overlay_survived_retry = retry_system.contains("Current user revocations")
+        && retry_system.contains(&format!("removed memory [{}]", memory.id));
+    retry_call.text("Retried answer.");
+    let retry_run = scenario.store.last_run(&session_id).unwrap().unwrap().0;
+    scenario.finish(&session_id, &retry_run).await;
+
+    let fork_run = scenario
+        .send(
+            &fork_id,
+            "Continue the original answer in its fork.",
+            SendMode::Send,
+        )
+        .await;
+    let fork_call = scenario.next_call().await;
+    let fork_system = fork_call.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let overlay_survived_fork = fork_system.contains("Current user revocations")
+        && fork_system.contains(&format!("removed memory [{}]", memory.id));
+    fork_call.text("The fork respects the revocation.");
+    scenario.finish(&fork_id, &fork_run).await;
+
+    assert!(
+        note_was_truncated,
+        "edit should remove the transcript notice"
+    );
+    assert!(
+        overlay_survived_edit,
+        "the system-level overlay should outrank the frozen prompt after edit; captured system message: {edit_system}"
+    );
+    assert!(
+        overlay_survived_retry,
+        "retry should keep the current Session overlay"
+    );
+    assert!(
+        overlay_survived_fork,
+        "retry's original-answer fork should inherit the overlay"
+    );
+    assert_eq!(
+        scenario
+            .store
+            .session_system_prompt(&session_id)
+            .unwrap()
+            .as_deref(),
+        Some(frozen_prompt.as_str()),
+        "revocation must not rewrite the frozen snapshot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reenabled_memory_clears_only_disabled_guidance_revocations() {
+    use formless_protocol::{Request, SendMode};
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_id = scenario.session.clone();
+    let (reenabled, _) = scenario
+        .store
+        .add_memory(
+            "Current stable guidance.",
+            "global",
+            "user",
+            Some(&session_id),
+        )
+        .unwrap();
+    let (edited, _) = scenario
+        .store
+        .add_memory("Old edited guidance.", "global", "user", Some(&session_id))
+        .unwrap();
+    let frozen = format!(
+        "Frozen guidance: [{}] Current stable guidance. [{}] Old edited guidance.",
+        reenabled.id, edited.id
+    );
+    scenario
+        .store
+        .set_session_system_prompt(&session_id, &frozen)
+        .unwrap();
+
+    for request in [
+        Request::UpsertMemory {
+            id: Some(reenabled.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(false),
+        },
+        Request::UpsertMemory {
+            id: Some(reenabled.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(true),
+        },
+        Request::UpsertMemory {
+            id: Some(edited.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(false),
+        },
+        Request::UpsertMemory {
+            id: Some(edited.id.clone()),
+            text: Some("Latest edited guidance.".into()),
+            scope: None,
+            enabled: Some(true),
+        },
+        Request::UpsertMemory {
+            id: Some(edited.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(true),
+        },
+    ] {
+        scenario.daemon.handle(request).await.unwrap();
+    }
+
+    let run_id = scenario
+        .send(&session_id, "Use the current guidance.", SendMode::Send)
+        .await;
+    let request = scenario.next_call().await;
+    let system = request.body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    request.text("Done.");
+    scenario.finish(&session_id, &run_id).await;
+
+    assert!(system.contains(&frozen));
+    assert!(system.contains(&format!("memory [{}]", edited.id)));
+    assert!(system.contains("Disregard the old version"));
+    assert!(system.contains("if the current text appears after a natural prompt refresh when enabled, it may be followed."));
+    assert!(
+        !system.contains(&format!("The user disabled memory [{}]", reenabled.id)),
+        "explicit re-enable should remove only the disable overlay"
+    );
+    assert!(
+        !system.contains(&format!("The user disabled memory [{}]", edited.id)),
+        "editing and re-enabling together should clear the prior disable overlay"
+    );
+    assert!(
+        !system.contains("Current stable guidance. Disregard it"),
+        "the re-enabled current guidance must not retain its disabled notice"
+    );
+}
+
+#[test]
+fn skill_reenable_clears_disable_overlay_through_shared_store_mutation() {
+    let (_fixture, paths) = temp_paths("skill-reenable-overlay");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let src = paths.data_dir.join("src/reviewed-skill");
+    write_skill(&src, "reviewed-skill", "Reviewed skill guidance.");
+    install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
+    let session = store.create_session(None).unwrap();
+    store
+        .add_session_revocation(
+            &session.id,
+            "skill:disabled:reviewed-skill",
+            "The user disabled skill reviewed-skill.",
+        )
+        .unwrap();
+
+    assert!(store.set_skill_enabled("reviewed-skill", false).unwrap());
+    assert!(store
+        .set_skill_enabled_by_user("reviewed-skill", true)
+        .unwrap());
+    assert!(store.session_revocations(&session.id).unwrap().is_empty());
+}
+
+#[test]
+fn automatic_skill_replacement_preserves_user_disable_and_overlay() {
+    use formless_core::skills::install_text;
+
+    let (_fixture, paths) = temp_paths("auto-skill-disabled-replacement");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let original = install_text(
+        &paths,
+        &store,
+        "---\nname: auto-review\ndescription: \"Review generated reports.\"\n---\n# Auto review\nOld instructions.\n",
+        "auto:run first",
+        "auto",
+    )
+    .unwrap();
+    assert!(original.enabled);
+    let session = store.create_session(None).unwrap();
+    assert!(store.set_skill_enabled("auto-review", false).unwrap());
+    store
+        .add_session_revocation(
+            &session.id,
+            "skill:disabled:auto-review",
+            "The user disabled skill auto-review.",
+        )
+        .unwrap();
+
+    let updated = install_text(
+        &paths,
+        &store,
+        "---\nname: auto-review\ndescription: \"Review generated reports.\"\n---\n# Auto review\nNew instructions.\n",
+        "auto:run second",
+        "auto",
+    )
+    .unwrap();
+
+    assert_eq!(updated.version, original.version + 1);
+    assert!(!updated.enabled);
+    assert_eq!(
+        store.session_revocations(&session.id).unwrap(),
+        vec![(
+            "skill:disabled:auto-review".into(),
+            "The user disabled skill auto-review.".into()
+        )]
+    );
 }
 
 #[test]

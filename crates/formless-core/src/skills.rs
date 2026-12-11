@@ -966,7 +966,8 @@ pub fn prepare_bundle(paths: &Paths, bundle: &serde_json::Value) -> Result<Stage
     result
 }
 
-/// Install a skill from SKILL.md text alone (auto-created skills).
+/// Install a skill from SKILL.md text alone (auto-created skills), keeping
+/// an existing user-disabled skill disabled.
 pub fn install_text(
     paths: &Paths,
     store: &Store,
@@ -984,7 +985,14 @@ pub fn install_text(
         std::fs::write(dir.join("SKILL.md"), skill_md)?;
         let mut staged = prepare_inner(paths, &dir.to_string_lossy(), None, None, false)?;
         staged.source = source.into();
-        commit(paths, store, &staged, author)
+        let was_enabled = store
+            .get_skill(&staged.meta.name)?
+            .map(|skill| skill.enabled);
+        let info = commit(paths, store, &staged, author)?;
+        if author == "auto" && was_enabled.unwrap_or(true) {
+            store.set_skill_enabled(&info.name, true)?;
+        }
+        store.get_skill(&info.name)?.context("skill vanished")
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
