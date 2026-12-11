@@ -178,6 +178,7 @@ fn wav(pcm: &[u8]) -> Result<Vec<u8>> {
 #[derive(Default)]
 pub(super) struct Voice {
     cfg: VoiceCfg,
+    invalid_patterns: bool,
     job: Option<Job>,
     // A held key first arms a draft. Only an actually painted indicator may
     // start the process, and the draft must still match when STT completes.
@@ -188,9 +189,14 @@ pub(super) struct Voice {
 }
 
 impl Voice {
-    pub fn new(cfg: VoiceCfg) -> Self {
+    pub fn new(cfg: VoiceCfg, patterns: &[String]) -> Self {
+        // The client and daemon are separate processes. Install this profile's
+        // redaction rules here too before retaining any answer for playback.
+        let invalid_patterns =
+            configured(&cfg.speak) && !formless_core::secrets::set_patterns(patterns).is_empty();
         Self {
             cfg,
+            invalid_patterns,
             ..Default::default()
         }
     }
@@ -228,12 +234,12 @@ impl Voice {
             Event::MessageComplete {
                 run_id, message, ..
             } if self.run.as_ref() == Some(run_id) => {
-                self.answer = final_text(message, false);
+                self.answer = final_text(message, false, self.invalid_patterns);
             }
             Event::MessageAppended { message, .. }
                 if self.run.is_some() && message.role == "assistant" =>
             {
-                self.answer = final_text(message, true);
+                self.answer = final_text(message, true, self.invalid_patterns);
             }
             Event::RunFinished { run_id, status, .. } if self.run.as_ref() == Some(run_id) => {
                 self.run = None;
@@ -250,6 +256,14 @@ impl Voice {
             _ => {}
         }
         false
+    }
+
+    // Skipping an individual answer is not a fault in the speech helper.
+    pub fn auto_speak(&mut self, enabled: &mut bool) -> Result<()> {
+        if let Some(Err(note)) = self.answer {
+            return Err(note);
+        }
+        self.speak().inspect_err(|_| *enabled = false)
     }
 
     pub fn speak(&mut self) -> Result<()> {
@@ -332,7 +346,11 @@ impl Voice {
     }
 }
 
-fn final_text(message: &MessageInfo, require_harness: bool) -> Option<Result<String>> {
+fn final_text(
+    message: &MessageInfo,
+    require_harness: bool,
+    invalid_patterns: bool,
+) -> Option<Result<String>> {
     if message.role != "assistant" || message.content.trim().is_empty() {
         return None;
     }
@@ -341,6 +359,9 @@ fn final_text(message: &MessageInfo, require_harness: bool) -> Option<Result<Str
     if (require_harness && !meta["harness"].is_string())
         || meta["placeholder"] == true
         || meta["truncated"] == true
+        // A completed Run can still carry nonempty text from an early
+        // provider stop. Ordinary answers have no stored stop reason.
+        || !meta["stop_reason"].is_null()
         || !meta["tool_calls"].is_null()
     {
         return None;
@@ -348,6 +369,10 @@ fn final_text(message: &MessageInfo, require_harness: bool) -> Option<Result<Str
     // A long message is not a reason to keep a second copy of it in the UI.
     Some(if message.content.len() > MAX_TEXT {
         Err("This answer exceeds the 64 KiB speech limit. Ask for a shorter answer.")
+    } else if invalid_patterns {
+        Err("Speech skipped. Fix invalid security.secret_patterns in config.toml and restart.")
+    } else if formless_core::secrets::scan(&message.content).is_some() {
+        Err("Speech skipped. This answer matches a redaction rule.")
     } else {
         Ok(message.content.clone())
     })

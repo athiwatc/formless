@@ -219,7 +219,9 @@ are addressed separately (#889).
 Global flags can appear before or after a subcommand. `--plain`, `--speak`,
 `--continue`/`-c`, and `--new` apply to TUI startup only: use them with `tui`
 or omit the command. `--plain --speak` requires a trusted local reader command
-in `voice.speak` in your profile’s `config.toml`. Type `/speak stop` to interrupt it.
+in `voice.speak` in your profile’s `config.toml`. The reader skips early-stop
+answers and text matching built-in or profile redaction rules. Any submitted line
+interrupts playback; type `/speak stop` to stop without sending a message.
 The separate `run --continue`/`run -c`
 continues the Session used by the previous headless Run.
 

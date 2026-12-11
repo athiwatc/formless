@@ -2517,7 +2517,7 @@ impl App {
             client: None,
             inbox: None,
             clipboard_write: Default::default(),
-            voice: voice::Voice::new(cfg.voice.clone()),
+            voice: voice::Voice::new(cfg.voice.clone(), &cfg.security.secret_patterns),
             sessions: Vec::new(),
             topic: topic::State::default(),
             topic_main_generation: 0,

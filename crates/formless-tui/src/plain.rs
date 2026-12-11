@@ -1375,13 +1375,13 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
         client: Some("TUI (plain)".into()),
     });
 
-    let mut voice = crate::voice::Voice::new(cfg.voice);
+    let mut voice = crate::voice::Voice::new(cfg.voice, &cfg.security.secret_patterns);
     if speak && !voice.configured_to_speak() {
         say("To enable --speak, set [voice].speak to a local executable and arguments in config.toml.");
         speak = false;
     }
     if speak {
-        say("Speech on. Esc stops speech (line mode: Esc then Enter or /speak stop).");
+        say("Speech on. Any submitted line stops speech (Esc then Enter or /speak stop).");
     }
     let (line_tx, lines) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -1465,9 +1465,8 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                 continue;
             }
             if mine && voice.observe(&ev) && speak {
-                if let Err(note) = voice.speak() {
+                if let Err(note) = voice.auto_speak(&mut speak) {
                     say(note);
-                    speak = false;
                 }
             }
             for (kind, request) in gap_requests(&ev) {
@@ -1531,9 +1530,11 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        // A submitted line may enter a synchronous confirmation or RPC
+        // wait. Stop the foreground reader before that wait, not after it.
+        voice.stop();
         let text = line.trim().to_string();
         if text == "\x1b" || text == "/speak stop" {
-            voice.stop();
             continue;
         }
         // A waiting approval or question takes the next line.

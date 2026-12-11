@@ -104,6 +104,9 @@ fn no_start_on_tap_repeat_or_tiny_terminal_and_escape_stops_recording() {
     assert!(!mark.exists() && app.voice.label().is_none());
     start(&mut app, &mark);
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.key(hold(KeyEventKind::Repeat));
+    app.key(hold(KeyEventKind::Press));
+    assert!(app.voice.label().is_none());
     app.key(hold(KeyEventKind::Release));
     app.voice_tick();
     assert!(app.voice.label().is_none() && app.input.is_empty());
@@ -207,6 +210,72 @@ fn voice_commands_are_file_only_and_off_by_default() {
         "redacted"
     );
     assert!(cfg.portable().0.get("voice").is_none());
+}
+
+#[test]
+fn completed_envelope_does_not_make_an_early_stop_speakable() {
+    let (mut app, _) = synthetic();
+    let v = &mut app.voice;
+    for reason in ["content_filter", "pause_turn", "refusal", "max_tokens"] {
+        v.observe(&Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "run".into(),
+        });
+        v.observe(&event("earlier attempt"));
+        let mut partial = event("incomplete answer");
+        let Event::MessageComplete { message, .. } = &mut partial else {
+            unreachable!()
+        };
+        message.meta = Some(serde_json::json!({"stop_reason":reason}).to_string());
+        v.observe(&partial);
+        assert!(!v.observe(&Event::RunFinished {
+            session_id: "s1".into(),
+            run_id: "run".into(),
+            status: "completed".into(),
+        }));
+        assert!(v.answer.is_none() && v.job.is_none());
+    }
+}
+
+#[test]
+fn speech_obeys_builtin_and_profile_rules_without_disabling_the_next_answer() {
+    let (app, mark) = synthetic();
+    let cfg = app.voice.cfg.clone();
+    let mut voice = Voice::new(cfg.clone(), &["fictional-private-[0-9]+".into()]);
+    let start = Event::RunStarted {
+        session_id: "s1".into(),
+        run_id: "run".into(),
+    };
+    let finish = Event::RunFinished {
+        session_id: "s1".into(),
+        run_id: "run".into(),
+        status: "completed".into(),
+    };
+    let mut enabled = true;
+    for text in ["fictional-private-42", "password=example-only-for-testing"] {
+        voice.observe(&start);
+        voice.observe(&event(text));
+        assert!(voice.observe(&finish));
+        assert!(matches!(voice.answer, Some(Err(_))));
+        assert!(voice
+            .auto_speak(&mut enabled)
+            .unwrap_err()
+            .contains("redaction"));
+        assert!(enabled && voice.job.is_none());
+    }
+    voice.observe(&start);
+    voice.observe(&event("ordinary answer"));
+    assert!(voice.observe(&finish));
+    assert_eq!(
+        voice.answer.as_ref().unwrap().as_deref(),
+        Ok("ordinary answer")
+    );
+    let mut invalid = Voice::new(cfg, &["[".into()]);
+    invalid.observe(&start);
+    invalid.observe(&event("ordinary answer"));
+    assert!(invalid.observe(&finish));
+    assert!(invalid.speak().unwrap_err().contains("secret_patterns"));
+    assert!(invalid.job.is_none() && !mark.exists());
 }
 
 #[test]

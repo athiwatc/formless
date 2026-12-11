@@ -5556,12 +5556,19 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   - `/speak` reads a completed answer observed in this Session. In
     `formless --plain --speak` (also `formless tui --plain --speak`),
     successfully completed answers are read automatically. Never speak
-    stream deltas, reasoning or tool calls. Esc stops speech; press Enter
-    after Esc on a line-buffered plain terminal, or type `/speak stop` if
-    the terminal consumes Esc. Plain mode never records.
+    stream deltas, reasoning, tool calls or early-stop responses. Skip
+    answers matching built-in or configured `security.secret_patterns`
+    redaction rules. Invalid patterns prevent speech until fixed and the
+    client restarted. Esc stops speech; in plain mode any submitted line
+    stops playback before handling the line. Use Esc then Enter or
+    `/speak stop` to stop without sending. Plain mode never records.
   - Limits: one minute of PCM, two minutes to transcribe, ten minutes of
     speech and 64 KiB of UTF-8 per transcript or spoken answer. Failure
     leaves the draft intact and reports the helper to check.
+  - Test setup only: the generated voice fixtures use Python 3 (`python3`
+    on Unix, `python` on Windows). Set `FORMLESS_TEST_PYTHON` to select
+    a different interpreter for those tests. The app never reads this
+    variable or uses it to select a voice helper.
 - **Plain mode for screen readers.** `formless --plain` (or
   `tui.screen_reader = true`) runs a line-oriented client instead of the
   full-screen TUI: no alternate screen, redraws, spinners or box drawing.
