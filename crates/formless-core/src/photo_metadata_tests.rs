@@ -40,7 +40,14 @@ fn synthetic_exif(orientation: u8) -> Vec<u8> {
 }
 
 fn photo(format: ImageFormat, orientation: u8) -> Vec<u8> {
-    fn encode(mut encoder: impl ImageEncoder, orientation: u8) {
+    photo_with_profile(format, orientation, None)
+}
+
+fn photo_with_profile(format: ImageFormat, orientation: u8, icc: Option<&[u8]>) -> Vec<u8> {
+    fn encode(mut encoder: impl ImageEncoder, orientation: u8, icc: Option<&[u8]>) {
+        if let Some(profile) = icc {
+            encoder.set_icc_profile(profile.to_vec()).unwrap();
+        }
         encoder
             .set_exif_metadata(synthetic_exif(orientation))
             .unwrap();
@@ -62,11 +69,17 @@ fn photo(format: ImageFormat, orientation: u8) -> Vec<u8> {
         ImageFormat::Jpeg => encode(
             image::codecs::jpeg::JpegEncoder::new(&mut bytes),
             orientation,
+            icc,
         ),
-        ImageFormat::Png => encode(image::codecs::png::PngEncoder::new(&mut bytes), orientation),
+        ImageFormat::Png => encode(
+            image::codecs::png::PngEncoder::new(&mut bytes),
+            orientation,
+            icc,
+        ),
         ImageFormat::WebP => encode(
             image::codecs::webp::WebPEncoder::new_lossless(&mut bytes),
             orientation,
+            icc,
         ),
         _ => unreachable!(),
     }
@@ -88,6 +101,32 @@ fn decoded(bytes: &[u8]) -> (Orientation, Vec<u8>, image::RgbImage) {
             .unwrap()
             .into_rgb8(),
     )
+}
+
+#[test]
+fn display_p3_is_removed_with_jpeg_app2_but_retained_in_png_and_webp() {
+    fn profile(bytes: &[u8]) -> Option<Vec<u8>> {
+        image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap()
+            .icc_profile()
+            .unwrap()
+    }
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    for format in FORMATS {
+        let original = photo_with_profile(format, 6, Some(&p3));
+        assert_eq!(profile(&original).as_ref(), Some(&p3), "{format:?}");
+        let clean = strip(format.to_mime_type(), &original).unwrap().unwrap();
+        let expected = (format != ImageFormat::Jpeg).then_some(&p3);
+        assert_eq!(profile(&clean).as_ref(), expected, "{format:?}");
+        // Decoded samples and orientation, not colour-managed appearance.
+        let (direction, _, pixels) = decoded(&original);
+        let (new_direction, _, new_pixels) = decoded(&clean);
+        assert_eq!(direction, new_direction);
+        assert_eq!(pixels, new_pixels);
+    }
 }
 
 #[test]

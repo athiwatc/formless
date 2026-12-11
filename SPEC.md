@@ -1327,12 +1327,16 @@ pasting paths.
   PNG text/time/EXIF chunks and WebP EXIF/XMP. Only JPEG's Adobe colour
   transform hint is rebuilt when needed for decoding. A fresh orientation
   tag preserves rotation and mirroring without copying other EXIF fields.
+  The encoded image samples are not recompressed. JPEG APP2 colour
+  profiles are removed too, so a wide-gamut JPEG may look different in
+  a colour-managed viewer. PNG iCCP and WebP ICCP profiles are retained.
+  This is not a guarantee that every format-specific field is anonymous.
   An image that cannot be safely parsed is refused. When the copy changes,
   the reply and held attachment include `metadata_notice: "photo metadata stripped"`
   and `source_bytes` for the original size; `bytes` is the stored size.
   This includes CLI `--attach`, clipboard, inline `@path` and finished web
   uploads. It does not change originals, temporary upload staging, existing
-  artifacts, references, other formats, filenames or visible pixel content.
+  artifacts, references, other formats or filenames.
   Web "Keep original" skips browser conversion only. To retain metadata in
   new attachments, explicitly set `strip_photo_metadata = false` under
   `[daemon]` in config.toml; providers may then receive location and device data.

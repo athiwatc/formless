@@ -1450,6 +1450,7 @@ dependencies = [
  "jsonschema",
  "keyring",
  "libc",
+ "moxcms",
  "pulldown-cmark",
  "rand 0.8.8",
  "regex",
