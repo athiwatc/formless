@@ -1644,6 +1644,8 @@ pub struct Daemon {
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
+    /// Each outstanding registry post-hook call holds one additional reference.
+    registry_post_hooks: Arc<()>,
     pipeline_keys: StdMutex<HashMap<SendKey, pipeline_daemon::CachedPipeline>>,
     input_taint: crate::approval_preview::TaintIndex,
     #[cfg(test)]
@@ -1945,6 +1947,7 @@ impl Daemon {
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
+            registry_post_hooks: Arc::new(()),
             pipeline_keys: StdMutex::new(Default::default()),
             input_taint: Arc::new(StdMutex::new(Default::default())),
             #[cfg(test)]
@@ -10739,6 +10742,18 @@ impl Daemon {
                 depth: 0,
             });
         }
+        let has_post_hook = cfg.hooks.iter().any(|hook| {
+            hook.event == "post_tool" && crate::hooks::matches(hook, &tc.name, &hook_caps)
+        });
+        // Acquire both leases before the worker can publish completion and
+        // release its own pipeline policy, including at the soft deadline.
+        let hook_lifetime = (!bootstrap && has_post_hook).then(|| {
+            (
+                self.pipeline_policies.locked().lookup(run_id),
+                self.registry_post_hooks.clone(),
+            )
+        });
+        let mut pending = None;
         let text = match tc.name.as_str() {
             crate::main_topic_suggestions::READ_TOPIC_CONTEXT
             | crate::main_topic_suggestions::PROPOSE_TOPIC => {
@@ -11124,17 +11139,20 @@ impl Daemon {
                 if denied.contains_key(&tc.id) {
                     return call_failed(format!("error: {}", self.denied_text(name)));
                 }
-                self.dispatch_pending(
-                    session_id,
-                    run_id,
-                    name,
-                    args.clone(),
-                    cfg,
-                    cancel_flag,
-                    cancel,
-                    agent_depth,
-                )
-                .await
+                let (text, entry) = self
+                    .dispatch_pending(
+                        session_id,
+                        run_id,
+                        name,
+                        args.clone(),
+                        cfg,
+                        cancel_flag,
+                        cancel,
+                        agent_depth,
+                    )
+                    .await;
+                pending = entry;
+                text
             }
         };
         if bootstrap {
@@ -11158,20 +11176,47 @@ impl Daemon {
                 elapsed_ms,
             });
         }
-        if !cancel.is_cancelled() && cfg.hooks.iter().any(|h| h.event == "post_tool") {
-            let result: String = text.chars().take(4000).collect();
-            self.run_tool_hooks(
-                "post_tool",
-                session_id,
-                run_id,
-                &tc.name,
-                &args,
-                &hook_caps,
-                Some(&result),
-                cfg,
-                cancel,
-            )
-            .await;
+        if !cancel.is_cancelled() && has_post_hook {
+            if let Some(entry) = pending {
+                let daemon = self.clone();
+                let cfg = cfg.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(crate::routing_task_observation::scope(
+                    entry.routing_task.clone(),
+                    async move {
+                        let _lifetime = hook_lifetime;
+                        if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await
+                        {
+                            daemon
+                                .run_tool_hooks(
+                                    "post_tool",
+                                    &entry.session_id,
+                                    &entry.run_id,
+                                    &entry.tool_name,
+                                    &args,
+                                    &hook_caps,
+                                    Some((ok, &result)),
+                                    &cfg,
+                                    &cancel,
+                                )
+                                .await;
+                        }
+                    },
+                ));
+            } else {
+                self.run_tool_hooks(
+                    "post_tool",
+                    session_id,
+                    run_id,
+                    &tc.name,
+                    &args,
+                    &hook_caps,
+                    Some((!text.starts_with("error:"), &text)),
+                    cfg,
+                    cancel,
+                )
+                .await;
+            }
         }
         text
     }
@@ -11213,7 +11258,7 @@ impl Daemon {
         tool: &str,
         args: &Value,
         caps: &[String],
-        result: Option<&str>,
+        result: Option<(bool, &str)>,
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -11226,9 +11271,9 @@ impl Daemon {
             "event": event, "tool": tool, "arguments": args,
             "capabilities": caps, "session_id": session_id, "run_id": run_id,
         });
-        if let Some(r) = result {
-            payload["result"] = json!(r);
-            payload["ok"] = json!(!r.starts_with("error:"));
+        if let Some((ok, text)) = result {
+            payload["result"] = json!(text.chars().take(4000).collect::<String>());
+            payload["ok"] = json!(ok);
         }
         for h in hooks {
             if cancel.is_cancelled() {
@@ -11664,10 +11709,11 @@ impl Daemon {
     ) -> Option<(bool, String)> {
         let wait = async {
             loop {
+                let notified = entry.notify.notified();
                 if let Some(r) = entry.result.locked().clone() {
                     return r;
                 }
-                entry.notify.notified().await;
+                notified.await;
             }
         };
         tokio::select! {
@@ -11694,15 +11740,18 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         agent_depth: usize,
-    ) -> String {
+    ) -> (String, Option<Arc<PendingEntry>>) {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
-                return call_correction(
-                    format!("error: no tool named '{name}'"),
-                    CorrectionClass::UnknownTool,
+                return (
+                    call_correction(
+                        format!("error: no tool named '{name}'"),
+                        CorrectionClass::UnknownTool,
+                    ),
+                    None,
                 )
             }
-            Err(error) => return call_failed(format!("error: {error}")),
+            Err(error) => return (call_failed(format!("error: {error}")), None),
             Ok(Some(_)) => {}
         }
         let handle = uuid::Uuid::new_v4().to_string();
@@ -11793,11 +11842,7 @@ impl Daemon {
             Some((ok, text)) => {
                 entry.delivered.store(true, Ordering::SeqCst);
                 self.forget_pending(&handle);
-                if ok {
-                    text
-                } else {
-                    call_failed(text)
-                }
+                (if ok { text } else { call_failed(text) }, None)
             }
             None => {
                 let _ = self.with_store(|st| st.add_pending_handle(&handle, session_id, name));
@@ -11808,13 +11853,13 @@ impl Daemon {
                     handle: handle.clone(),
                     tool_name: name.to_string(),
                 });
-                json!({
+                (json!({
                     "status": "pending",
                     "invocation_id": handle,
                     "tool": name,
                     "note": format!("still running after {}s; not terminated. Use await_invocation to wait, check_invocation to poll, abandon_invocation to drop it, or continue other work - the result will also be delivered when it completes.", cfg.tools.pending_threshold_secs)
                 })
-                .to_string()
+                .to_string(), Some(entry))
             }
         }
     }
@@ -19279,16 +19324,18 @@ impl Daemon {
         }
     }
 
+    fn pending_work_in_flight(&self) -> bool {
+        self.pending
+            .locked()
+            .values()
+            .any(|entry| entry.result.locked().is_none())
+            || Arc::strong_count(&self.registry_post_hooks) > 1
+    }
+
     /// Would shutting down now interrupt anything? A Run, a held Tool
     /// call, or an attached client (which would see the connection drop).
     fn nothing_in_flight(&self) -> bool {
-        let held = self
-            .pending
-            .lock()
-            .unwrap()
-            .values()
-            .any(|e| e.result.locked().is_none());
-        !held
+        !self.pending_work_in_flight()
             && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
@@ -19354,12 +19401,6 @@ impl Daemon {
             if grace == u64::MAX {
                 continue; // idle-close disabled (used by explicit foreground serve in tests)
             }
-            let pending_running = self
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .any(|e| e.result.locked().is_none());
             let jobs_waiting = self.config().is_ok_and(|c| c.daemon.keep_alive_for_jobs)
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
@@ -19368,7 +19409,7 @@ impl Daemon {
                 self.forecast_admission.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             );
-            let busy = pending_running
+            let busy = self.pending_work_in_flight()
                 || stay
                 || jobs_waiting
                 || maintenance_in_flight

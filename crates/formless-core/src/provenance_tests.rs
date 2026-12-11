@@ -584,7 +584,7 @@ async fn a_real_fork_cannot_steal_live_completed_or_restarted_pending_handles() 
         .unwrap();
     let cancel = CancellationToken::new();
     let _cancel_on_failure = cancel.clone().drop_guard();
-    let placeholder = daemon
+    let (placeholder, _) = daemon
         .dispatch_pending(
             &owner,
             &run,
