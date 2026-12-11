@@ -1364,6 +1364,26 @@ ALTER TABLE run_memories_new RENAME TO run_memories;
 CREATE INDEX idx_run_memories_memory ON run_memories(memory_id);
 ";
 
+// NULL is a valid, deliberately unpinned target. Keep the former target as
+// diagnostic text so a deleted binding can never become an unpinned firing.
+fn migrate_v88(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_V88_RUN_MEMORIES)?;
+    add_column(conn, "jobs", "deleted_target_label TEXT")?;
+    conn.execute_batch(
+        "UPDATE jobs SET deleted_target_label=session_id, session_id=NULL
+           WHERE session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=jobs.session_id);
+         UPDATE job_runs SET session_id=NULL
+           WHERE session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=job_runs.session_id);
+         CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id);
+         CREATE INDEX IF NOT EXISTS idx_job_runs_session ON job_runs(session_id);
+         CREATE TRIGGER IF NOT EXISTS clear_deleted_job_sessions AFTER DELETE ON sessions BEGIN
+           UPDATE jobs SET deleted_target_label=OLD.id, session_id=NULL WHERE session_id=OLD.id;
+           UPDATE job_runs SET session_id=NULL WHERE session_id=OLD.id;
+         END;",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn run_memory_migration_preserves_valid_links_and_cascades_parent_removal() {
@@ -1393,6 +1413,45 @@ fn run_memory_migration_preserves_valid_links_and_cascades_parent_removal() {
     conn.execute("DELETE FROM sessions WHERE id='s'", [])
         .unwrap();
     assert_eq!(count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn job_target_migration_clears_missing_links_and_preserves_unpinned_jobs() {
+    let conn = schema_at(87).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id,name,created_at,updated_at) VALUES('live','fixture','','');
+         INSERT INTO jobs(id,prompt,session_id,created_at) VALUES
+           ('p','pinned','live',''),('g','gone','absent',''),('u','unpinned',NULL,'');
+         INSERT INTO job_runs(id,job_id,session_id,trigger,status,started_at) VALUES
+           ('r','p','live','manual','done',''),('s','g','absent','manual','failed','');",
+    )
+    .unwrap();
+    migrate_v88(&conn).unwrap();
+    let binding = |id| -> (Option<String>, Option<String>) {
+        conn.query_row(
+            "SELECT session_id,deleted_target_label FROM jobs WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let history = |id| -> Option<String> {
+        conn.query_row("SELECT session_id FROM job_runs WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(binding("p"), (Some("live".into()), None));
+    assert_eq!(binding("g"), (None, Some("absent".into())));
+    assert_eq!(binding("u"), (None, None));
+    assert_eq!(history("s"), None);
+    assert_eq!(history("r").as_deref(), Some("live"));
+    conn.execute("DELETE FROM sessions WHERE id='live'", [])
+        .unwrap();
+    assert_eq!(binding("p"), (None, Some("live".into())));
+    assert_eq!(binding("u"), (None, None));
+    assert_eq!(history("r"), None);
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
@@ -2093,7 +2152,7 @@ const MIGRATIONS: [(i64, MigrationStep); 86] = [
             "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
         )
     }),
-    (88, |c| Ok(c.execute_batch(SCHEMA_V88_RUN_MEMORIES)?)),
+    (88, migrate_v88),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -4565,6 +4624,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn deleted_job_target_label(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT deleted_target_label FROM jobs WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Start a row of a job's history; returns its id.
     pub fn job_run_start(
         &self,
@@ -4577,7 +4644,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let finished = (status != "running").then(now);
         self.ex(
-            "INSERT INTO job_runs(id,job_id,session_id,trigger,status,detail,started_at,finished_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO job_runs(id,job_id,session_id,trigger,status,detail,started_at,finished_at) VALUES(?1,?2,(SELECT id FROM sessions WHERE id=?3),?4,?5,?6,?7,?8)",
             params![id, job_id, session_id, trigger, status, detail, now(), finished],
         )?;
         Ok(id)

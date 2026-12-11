@@ -96,7 +96,9 @@ Job. A disabled recurring Job resumes at its next future schedule slot.
 By default each firing starts a new Session. Use `--session SESSION_ID` to
 pin an existing Session, taking its full ID from `formless sessions list`.
 If that Session is busy, its prompt is queued. A deleted target pauses the
-Job and is reported in history.
+Job and is reported in history. When the target is permanently deleted, the Job
+and its history release their Session links. The pause reason identifies the
+former target, including on later manual attempts.
 
 To append a one-shot result to a file, for example:
 

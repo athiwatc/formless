@@ -615,6 +615,8 @@ async fn job_state_deleted_target_never_falls_back_on_repeated_scheduled_or_manu
                 Ok(())
             })
             .unwrap();
+        let job = f.job(&job.id);
+        assert_eq!(job.session_id.as_deref(), soft.then_some(sid.as_str()));
         let before = f
             .daemon()
             .with_store(|st| st.list_sessions())
@@ -630,6 +632,11 @@ async fn job_state_deleted_target_never_falls_back_on_repeated_scheduled_or_manu
             1,
             "second scheduler pass must leave a paused job alone"
         );
+        let history = f
+            .daemon()
+            .with_store(|st| st.job_runs(&job.id, 20))
+            .unwrap();
+        assert_eq!(history[0].session_id, job.session_id);
         f.assert_paused(&job, "job.target_missing", &sid);
         for _ in 0..2 {
             let out = f

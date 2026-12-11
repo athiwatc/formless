@@ -15424,9 +15424,14 @@ impl Daemon {
         } else {
             String::new()
         };
-        if let Err(error) =
-            self.with_store(|st| Self::validate_job_target(st, job.session_id.as_deref()))
-        {
+        if let Err(error) = self.with_store(|st| {
+            if job.session_id.is_none() {
+                if let Some(label) = st.deleted_job_target_label(&job.id)? {
+                    anyhow::bail!("job target Session '{label}' was deleted");
+                }
+            }
+            Self::validate_job_target(st, job.session_id.as_deref())
+        }) {
             return Err(anyhow!(self.pause_job(
                 job,
                 "job.target_missing",
