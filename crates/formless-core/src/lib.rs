@@ -87,6 +87,7 @@ mod rate_limits;
 pub mod relay;
 mod relay_buffers;
 mod relay_input;
+pub mod relay_preflight;
 pub mod restore_references;
 mod review_file_io;
 mod review_journal;

@@ -10,11 +10,15 @@ const endpointPeers=new WeakMap();
 export const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve};};
 export async function server(options={}){
  const env={...process.env,...options.env};if(!options.env){delete env.VAPID_PUBLIC_KEY;delete env.VAPID_PRIVATE_JWK;}
- const child=spawn(process.execPath,[fileURLToPath(new URL('./dev.mjs',import.meta.url)),'--port','0'],{env,stdio:['ignore','pipe','pipe']});
+ const args=[...(options.nodeArgs||[]),fileURLToPath(new URL('./dev.mjs',import.meta.url)),'--port','0'];if(options.allowLocalPush)args.push('--allow-local-push');
+ if(options.database)args.push('--database',options.database);
+ if(options.maxPersistentRooms!==undefined)args.push('--max-persistent-rooms',String(options.maxPersistentRooms));
+ const child=spawn(process.execPath,args,{env,stdio:['ignore','pipe','pipe']});
  const peers=[];
  const port=await new Promise((resolve,reject)=>{let out='';const timeout=setTimeout(()=>reject(Error('owned relay listener deadline')),3000);child.stdout.on('data',bytes=>{out+=bytes;if(out.length>4096)out=out.slice(-4096);const m=out.match(/relay on http:\/\/127\.0\.0\.1:(\d+)/);if(m){clearTimeout(timeout);resolve(Number(m[1]));}});child.once('error',reject);child.once('exit',()=>{clearTimeout(timeout);reject(Error('owned relay exited'));});});
- const key=Uint8Array.from({length:32},(_,i)=>i),claim=await daemonClaim(key),room=await claimRoom(claim),authorization=claimAuthorization(claim),base=`ws://127.0.0.1:${port}/relay/${room}`;
- return{base,authorization,async open(role,auth=role==='daemon'?authorization:undefined){const p=await wireOpen(base+`?role=${role}&mux=1&transport=1`,auth);peers.push(p);return p;},async close(){const wrappers=peers.map(p=>endpointPeers.get(p)).filter(Boolean);for(const wrapper of wrappers)wrapper.dispose();for(const p of peers)p.terminate();try{await Promise.all(wrappers.map(wrapper=>wrapper.settled()));}finally{if(child.exitCode===null){child.kill();await once(child,'exit');}}}};
+ const key=options.roomKey||Uint8Array.from({length:32},(_,i)=>i),claim=await daemonClaim(key),room=await claimRoom(claim),authorization=claimAuthorization(claim),base=`ws://127.0.0.1:${port}/relay/${room}`;
+ async function openRoom(roomID,role,auth=role==='daemon'?authorization:undefined){const p=await wireOpen(`ws://127.0.0.1:${port}/relay/${roomID}?role=${role}&mux=1&transport=1`,auth);peers.push(p);return p;}
+ return{base,authorization,openRoom,async open(role,auth=role==='daemon'?authorization:undefined){return openRoom(room,role,auth);},async close(){const wrappers=peers.map(p=>endpointPeers.get(p)).filter(Boolean);for(const wrapper of wrappers)wrapper.dispose();for(const p of peers)p.terminate();try{await Promise.all(wrappers.map(wrapper=>wrapper.settled()));}finally{if(child.exitCode===null){child.kill();await once(child,'exit');}}}};
 }
 export class EndpointPeer {
  constructor(peer,role,consume=()=>{}) {
@@ -92,4 +96,3 @@ export class EndpointPeer {
 }
 export async function endpoints(s,consume){const daemon=new EndpointPeer(await s.open('daemon'),'daemon',consume);await daemon.waitFor(()=>daemon.g);const browser=new EndpointPeer(await s.open('client'),'client');await browser.waitFor(()=>browser.cid);const channel=await daemon.waitChannel(browser.cid);daemon.peer.send(JSON.stringify({relay:'ready',cid:browser.cid,g:channel.generation}));await Promise.all([daemon.waitReady(browser.cid),browser.waitReady(browser.cid)]);return{daemon,browser};}
 export const deadline=(work,name,ms=10000)=>{let timer;return Promise.race([work,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error(name+' deadline')),ms))]).finally(()=>clearTimeout(timer));};
-

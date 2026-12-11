@@ -72,7 +72,7 @@ impl Fixture {
 #[test]
 fn relay_enable_keeps_environment_overrides_out_of_config_file() {
     let fixture = Fixture::new(false);
-    let output = fixture.command(&["relay", "enable", "--url", "wss://relay.example.invalid"]);
+    let output = fixture.command(&["relay", "enable"]);
     assert!(
         output.status.success(),
         "{}",

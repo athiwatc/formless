@@ -112,7 +112,8 @@ See [room-budget-design.md](room-budget-design.md) and
 |---|---|
 | `worker.js` | Worker entry: `/relay/<room>` → Durable Object room, `/health`, assets + `SECURITY_HEADERS` |
 | `web/` | The browser app (no build step; one vendored file, `web/vendor/mermaid.min.js`) |
-| `dev.mjs`, `dev-storage.mjs` | Local native-socket adapter and real Node SQLite storage |
+| `dev.mjs`, `persistent-storage.mjs` | Node adapter, Docker entrypoint, and per-room SQLite storage; default local database is in-memory |
+| `Dockerfile` | Standalone Node relay image |
 | `room-budget.mjs` | Bounded durable metadata-only lifecycle and credit authority |
 | `room-budget.test.mjs`, `room-bounds.test.mjs`, `room-bounds-wire.test.mjs` | SQLite/Worker state transitions and actual private dev-socket resource proofs |
 | `push.mjs` | Payload-free Web Push signed with VAPID (shared by the Worker and `dev.mjs`) |
@@ -259,49 +260,115 @@ code, diff, and Mermaid flowchart/sequence/pie).
 node relay/dev.mjs --port 8797 --mock-provider
 ```
 
+The local dev server binds only to `127.0.0.1` and keeps its database in memory
+by default; use `--database /path/to/relay.sqlite` for restart persistence. Use
+`--allow-local-push` only with synthetic subscriptions served on `127.0.0.1`.
+
 Point a throwaway profile at it (`provider.base_url =
 "http://127.0.0.1:8797/mock/v1"`, `relay.enabled = true`, `relay.url =
 "ws://127.0.0.1:8797"`), start its daemon with `FORMLESS_API_KEY=mock`
 and `FORMLESS_RELAY_SECRET=<32 random bytes, base64url>`, and open
 `http://127.0.0.1:8797/#k=<that secret>`.
 
-## Deploy changes
+## Self-hosting
+
+Both deployment options serve the web app and WebSocket relay from one origin.
+The daemon and browser therefore use the same host, and the browser URL's
+`#k=` pairing secret stays in the fragment. `GET /health` reports `version: 2`,
+`mux: 1`, and push readiness; `formless relay enable --url` checks this local
+or self-hosted endpoint before saving it. Missing or invalid VAPID setup is a
+warning, not a blocker for relay use.
+
+### Cloudflare Worker
+
+The checked-in `wrangler.toml` uses the account's `workers.dev` subdomain by
+default; it has no account-specific route. Authenticate Wrangler once, create
+VAPID secrets as described below, then deploy from the repository root:
 
 ```sh
-cd relay
-npx wrangler deploy
+npx wrangler login
+npx wrangler secret bulk --config relay/wrangler.toml "$HOME/formless-relay-secrets.json"
+npx wrangler deploy --config relay/wrangler.toml
 ```
 
-Requires `npx wrangler login` once. The custom domain, Durable Object
-binding, and migration are all declared in `wrangler.toml`.
+Wrangler prints the generated `https://<worker>.<account>.workers.dev` URL;
+use its `wss://` origin with `formless relay enable --url`. To attach a
+Cloudflare-managed custom domain instead, pass `--domain relay.example.com`
+to the same deploy command. No source edits are required for either route.
+
+### Node container behind a TLS reverse proxy
+
+The Node adapter runs the Worker's `RelayRoom` and HTTP handler over a
+persistent SQLite file per room. It admits up to 1024 persistent rooms by
+default (`--max-persistent-rooms` adjusts the limit); full storage rejects new
+rooms without evicting existing subscriptions. At the cap, it reclaims orphaned
+room databases only when they have no stored data or unexpired transport/alarm
+state. Orphan scans run at most once every second to prevent repeated
+rejected upgrades from repeatedly sweeping every room database. Empty rooms are
+also removed after their last socket and transport state
+are gone. Keep the `/data` volume across container replacements and run one
+instance; this adapter does not coordinate sockets across replicas. It binds
+inside the container, while the published host port is loopback-only:
+
+```sh
+docker build -f relay/Dockerfile -t formless-relay .
+docker run -d --name formless-relay --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 -v formless-relay-data:/data \
+  --env-file "$HOME/formless-relay.env" formless-relay
+```
+
+For a host-installed Caddy, terminate TLS and proxy the same hostname to the
+local container port:
+
+```caddyfile
+relay.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+Caddy handles WebSocket upgrades. Do not expose the container's plain HTTP
+port publicly; configure Formless with
+`formless relay enable --url wss://relay.example.com`.
+
+### VAPID secrets for notifications
+
+Push is optional, but a self-hosted relay needs its own VAPID key pair. Keep
+the private JWK secret and do not reuse a pair from another relay. Generate a
+private env file for the Node container with:
+
+```sh
+umask 077
+node relay/vapid-keys.mjs > "$HOME/formless-relay.env"
+printf 'VAPID_SUBJECT=mailto:relay-admin@example.com\n' >> "$HOME/formless-relay.env"
+chmod 600 "$HOME/formless-relay.env"
+```
+
+For Cloudflare, create a JSON secret file:
+
+```sh
+umask 077
+node relay/vapid-keys.mjs --json > "$HOME/formless-relay-secrets.json"
+```
+
+Add `"VAPID_SUBJECT": "mailto:relay-admin@example.com"` to that JSON object, then
+use `wrangler secret bulk` as shown above and delete the local file. The
+subject must be a `mailto:` or `https:` URL. Keep both local secret files out
+of version control. Set `PUSH_HOSTS` only when a trusted push service needs an
+additional, narrowly scoped hostname; local HTTP push endpoints are disabled
+unless the loopback-only development flag is explicitly used.
 
 ### Notifications (Web Push)
 
-Optional. Without keys, `/push/key` answers 404 and the web app says the
-relay hasn't set up notifications. To turn it on:
-
-```sh
-# Generate once so both secrets belong to the same pair.
-umask 077
-node relay/vapid-keys.mjs --json > vapid-keys.json
-node relay/vapid-keys.mjs --public vapid-keys.json | npx wrangler secret put VAPID_PUBLIC_KEY
-node relay/vapid-keys.mjs --private vapid-keys.json | npx wrangler secret put VAPID_PRIVATE_JWK
-rm vapid-keys.json
-npx wrangler secret put VAPID_SUBJECT   # optional, e.g. mailto:you@example.com
-```
-
-The saved JSON contains the private key; keep it private and out of version
-control, then delete it after setup. The default `node relay/vapid-keys.mjs`
-output remains `NAME=value` for `dev.mjs` environment variables. When copying
-into a Wrangler prompt by hand, paste **only the part after the first `=`**,
-without `VAPID_PUBLIC_KEY=` or `VAPID_PRIVATE_JWK=`. Do not generate a new pair
-between setting the public and private secrets.
+Optional. Without keys, `/push/key` answers 404 and `/health` reports push as
+`off`. The Node env file and Cloudflare secret bulk setup above provide the
+two keys from one generated pair. Do not generate a new pair between setting
+the public and private values.
 
 Browsers opt in from Settings → This browser. The room keeps their
 subscriptions (at most 10). Pushes carry no payload at all, so the relay
 and the push service learn nothing about any Session; the notification
 just says something is waiting. `dev.mjs` reads the same variables from
-its environment.
+its environment. Use the container recipe above for a long-running host.
 
 #### Push endpoint allowlist
 
@@ -331,13 +398,12 @@ For local development, pass it in the process environment:
 PUSH_HOSTS='push.example.com,.push.example.com' node relay/dev.mjs --port 8797
 ```
 
-The Worker also recognizes `ALLOW_LOCAL_PUSH=1`, which permits HTTP endpoints
-only when the parsed hostname is the literal `127.0.0.1`; `localhost` and
-`[::1]` do not qualify. This exception bypasses the host allowlist for that
-loopback HTTP endpoint. Reserve it for local fixtures/development and leave it
-unset in production. `dev.mjs` already sets `ALLOW_LOCAL_PUSH` to `"1"` for its
-local test push service, regardless of the process environment. Subscription
-key validation and size limits still apply.
+The Worker recognizes `ALLOW_LOCAL_PUSH=1` only for HTTP endpoints whose
+hostname is the literal `127.0.0.1`; `localhost` and `[::1]` do not qualify.
+`dev.mjs` keeps this disabled unless the explicit `--allow-local-push` flag is
+used, and refuses that flag unless it binds to `127.0.0.1`. This exception is
+for isolated local push fixtures only; leave it disabled in production.
+Subscription key validation and size limits still apply.
 
 ## Vendored Mermaid
 
