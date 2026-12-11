@@ -2200,7 +2200,7 @@ pub struct ComparisonResult {
     pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
-    /// completed, paused or interrupted.
+    /// completed, paused, interrupted, or not_started when the fork could not launch.
     pub status: String,
     pub answer: String,
     pub duration_ms: i64,

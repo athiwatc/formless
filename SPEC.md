@@ -1992,7 +1992,11 @@ pasting paths.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the
-  fork's id to continue there. The TUI opens a pager with the figures and
+  fork's id to continue there. Each result captures its admitted Run at finish,
+  even if the user continues chatting in that fork before the other models
+  finish. If a prepared Run cannot launch, its fork entry in the response
+  carries the launch error and its result has status `not_started`.
+  The TUI opens a pager with the figures and
   the answers in columns (stacked when narrow); the web a dialog with one
   column per model and "Continue in this Session".
 
