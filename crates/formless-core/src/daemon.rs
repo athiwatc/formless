@@ -364,9 +364,9 @@ fn droppable_scope(ev: &Event) -> Option<(GapScope, DroppedEventKind)> {
             None,
             K::InvocationActivity,
         ),
-        Event::ModelPullProgress { model, .. } => {
-            ("", "", None, Some(model.clone()), K::ModelPullProgress)
-        }
+        Event::ModelPullProgress {
+            model, done: false, ..
+        } => ("", "", None, Some(model.clone()), K::ModelPullProgress),
         _ => return None,
     };
     Some((
@@ -6735,16 +6735,9 @@ impl Daemon {
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| crate::config::DEFAULT_PROVIDER.into());
                 let requester = current_client().map(|(conn, _)| conn);
-                let (pull_id, attached, event, cancel) =
+                let (pull_id, attached, cancel) =
                     self.register_ollama_pull(&provider_name, &model, &requested_model, requester);
-                if attached {
-                    if let Some(conn) = requester {
-                        send_selected(&self.subs, event, Some(&BTreeSet::from([conn])));
-                    } else {
-                        self.broadcast(event);
-                    }
-                } else {
-                    self.publish_ollama_pull(event);
+                if !attached {
                     let this = self.clone();
                     let pull_id_for_task = pull_id.clone();
                     let provider_for_task = provider_name.clone();
@@ -10032,15 +10025,19 @@ impl Daemon {
         model: &str,
         requested_model: &str,
         requester: Option<u64>,
-    ) -> (String, bool, Event, CancellationToken) {
+    ) -> (String, bool, CancellationToken) {
         let key = (provider.to_string(), canonical_ollama_model(model));
         let mut pulls = self.ollama_pulls.lock().unwrap_or_else(|e| e.into_inner());
+        // Enqueue the snapshot before releasing the lock used by progress and
+        // completion. A newly attached subscriber must see them in that order.
+        let recipient = requester.map(|conn| BTreeSet::from([conn]));
         if let Some(pull_id) = pulls.active.get(&key).cloned() {
             if let Some(record) = pulls.records.get_mut(&pull_id) {
                 if let Some(conn) = requester {
                     record.clients.insert(conn);
                 }
-                return (pull_id, true, record.last.clone(), record.cancel.clone());
+                send_selected(&self.subs, record.last.clone(), recipient.as_ref());
+                return (pull_id, true, record.cancel.clone());
             }
         }
 
@@ -10077,7 +10074,8 @@ impl Daemon {
                 last: event.clone(),
             },
         );
-        (pull_id, false, event, cancel)
+        send_selected(&self.subs, event, recipient.as_ref());
+        (pull_id, false, cancel)
     }
 
     fn publish_ollama_pull(&self, mut event: Event) {
@@ -10093,8 +10091,8 @@ impl Daemon {
                 return;
             }
         };
+        let mut pulls = self.ollama_pulls.lock().unwrap_or_else(|e| e.into_inner());
         let clients = {
-            let mut pulls = self.ollama_pulls.lock().unwrap_or_else(|e| e.into_inner());
             let Some(record) = pulls.records.get_mut(&pull_id) else {
                 self.broadcast(event);
                 return;
@@ -22284,6 +22282,7 @@ fn is_control(req: &Request) -> bool {
             // Un-sticking a stalled Run can't wait behind a slow request (#891).
             | Request::RetryProviderRequest { .. }
             | Request::CancelInvocation { .. }
+            | Request::CancelOllamaPull { .. }
             | Request::AbandonInvocation { .. }
             | Request::ApprovalDecision { .. }
             | Request::PromotionDecision { .. }
@@ -26661,15 +26660,14 @@ mod ollama_pull_tests {
                 gaps: BTreeMap::new(),
             });
         }
-        let (pull_id, attached, event, cancel) =
+        let (pull_id, attached, cancel) =
             daemon.register_ollama_pull("local", "model", "model", Some(1));
         assert!(!attached);
-        daemon.publish_ollama_pull(event);
-        let (same_id, attached, event, _) =
+        let (same_id, attached, _) =
             daemon.register_ollama_pull("local", "model:latest", "model:latest", Some(2));
         assert!(attached);
         assert_eq!(same_id, pull_id);
-        send_selected(&daemon.subs, event, Some(&BTreeSet::from([2])));
+
         let update = Event::ModelPullProgress {
             model: "model".into(),
             requested_model: None,
@@ -26683,21 +26681,31 @@ mod ollama_pull_tests {
             expected_size: Some(2),
             warning: None,
         };
+        assert!(droppable_scope(&update).is_some());
+        let mut terminal = update.clone();
+        if let Event::ModelPullProgress { done, .. } = &mut terminal {
+            *done = true;
+        }
+        assert!(droppable_scope(&terminal).is_none());
+        assert!(is_control(&Request::CancelOllamaPull {
+            pull_id: pull_id.clone()
+        }));
         daemon.publish_ollama_pull(update);
-        assert!(matches!(
-            rx1.try_recv(),
-            Ok(ServerMessage::Event(Event::ModelPullProgress { .. }))
-        ));
-        assert!(matches!(
-            rx2.try_recv(),
-            Ok(ServerMessage::Event(Event::ModelPullProgress { .. }))
-        ));
+        for receiver in [&mut rx1, &mut rx2] {
+            for expected in ["checking", "pulling"] {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Ok(ServerMessage::Event(Event::ModelPullProgress { status, .. }))
+                        if status == expected
+                ));
+            }
+        }
         assert!(rx3.try_recv().is_err());
 
-        let (alias_pull_id, attached, alias_event, alias_cancel) =
+        let (alias_pull_id, attached, alias_cancel) =
             daemon.register_ollama_pull("local", "B", "A", Some(3));
         assert!(!attached);
-        daemon.publish_ollama_pull(alias_event);
+
         assert!(matches!(
             rx3.try_recv(),
             Ok(ServerMessage::Event(Event::ModelPullProgress {

@@ -965,7 +965,7 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                             .filter(|name| *name != formless_core::config::DEFAULT_PROVIDER)
                             .map(|name| format!(" --provider {name}"))
                             .unwrap_or_default();
-                        format!("{}Pull for {model} is incomplete: {error}; rerun `formless pull {}{provider}` to resume.", end_stream(streaming), requested_model.as_deref().unwrap_or(model))
+                        format!("{}Pull for {model} is incomplete: {error}; rerun `/pull {}{provider}` to resume.", end_stream(streaming), requested_model.as_deref().unwrap_or(model))
                     }
                     (_, Some(error)) => format!("{}Pull for {model} failed: {error}.", end_stream(streaming)),
                     _ => format!("{}Pull for {model} ended in state {status}.", end_stream(streaming)),
@@ -3040,10 +3040,7 @@ mod tests {
         };
         let output = format_event(&incomplete, &mut streaming, "").unwrap();
         assert!(output.contains("is incomplete"), "{output}");
-        assert!(
-            output.contains("formless pull A --provider local"),
-            "{output}"
-        );
+        assert!(output.contains("`/pull A --provider local`"), "{output}");
     }
 }
 
