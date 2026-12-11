@@ -368,7 +368,7 @@ enum Pending {
     Gc,
     Backup,
     /// `/mcp:SERVER:PROMPT`: the rendered prompt is sent as a message.
-    SendMcpPrompt,
+    ReviewMcpPrompt(Option<String>),
     McpLog,
     McpTools,
     McpToolToggle,
@@ -475,7 +475,6 @@ enum Pending {
     GetSubagent,
     ListMcpServers,
     ListMcpPrompts,
-    GetMcpPrompt,
     ListSkills,
     LoadSkill,
     ListMemories,
@@ -5369,19 +5368,6 @@ impl App {
                                 ));
                             }
                         }
-                        Pending::SendMcpPrompt => {
-                            if self.cancel_pending_bulk_for_mcp_prompt() {
-                                continue;
-                            }
-                            let text = result["text"].as_str().unwrap_or_default().to_string();
-                            if text.trim().is_empty() {
-                                self.notes.push("the prompt came back empty".into());
-                            } else {
-                                self.input.set(&text);
-                                self.input.set_literal(true);
-                                self.submit_chat(false);
-                            }
-                        }
                         Pending::DaemonStatus => {
                             self.pager = Some(Pager {
                                 title: "Daemon".into(),
@@ -5703,13 +5689,23 @@ impl App {
                                 }
                             }
                         }
-                        Pending::GetMcpPrompt => {
+                        Pending::ReviewMcpPrompt(session) => {
                             if self.cancel_pending_bulk_for_mcp_prompt() {
                                 continue;
                             }
-                            self.input.set(result["text"].as_str().unwrap_or_default());
-                            self.notes
-                                .push("prompt loaded into the input; edit it, then Enter".into());
+                            if self.current != session || !self.input.is_empty() {
+                                self.notes.push("MCP prompt was not inserted because the active chat or draft changed.".into());
+                                continue;
+                            }
+                            if let Some(text) =
+                                result["text"].as_str().filter(|s| !s.trim().is_empty())
+                            {
+                                self.input.set(text);
+                                self.input.set_literal(true);
+                                self.notes.push(
+                                    "Review the MCP prompt, then press Enter to send.".into(),
+                                );
+                            }
                         }
                         Pending::GetSubagent => {
                             let lines: Vec<String> = result["messages"]
@@ -9733,59 +9729,17 @@ impl App {
                         .push("usage: /memory [rm|on|off ID | edit ID TEXT]".into()),
                 }
             }
-            cmd if cmd.starts_with("prompt ") => {
-                let mut words = cmd["prompt ".len()..].split_whitespace();
-                let target = words.next().unwrap_or_default();
-                match target.split_once(':') {
-                    Some((server, name)) => {
-                        let arguments = words
-                            .filter_map(|w| w.split_once('='))
-                            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
-                            .collect();
-                        self.request(
-                            Pending::GetMcpPrompt,
-                            Request::GetMcpPrompt {
-                                server: server.into(),
-                                name: name.into(),
-                                arguments,
-                                positional: Vec::new(),
-                            },
-                        );
-                    }
-                    None => self
-                        .notes
-                        .push("usage: /prompt SERVER:NAME [key=value …] (see /prompts)".into()),
-                }
-            }
-            cmd if cmd.starts_with("mcp:") => {
-                // `/mcp:SERVER:PROMPT [ARG …] [key=value …]`: the rendered
-                // prompt is sent as your message (SPEC §7.9).
-                let rest = &cmd["mcp:".len()..];
-                let (target, args) = rest.split_once(' ').unwrap_or((rest, ""));
-                let Some((server, name)) = target.split_once(':').filter(|(s, n)| !s.is_empty() && !n.is_empty())
-                else {
+            cmd if cmd.starts_with("prompt ") || cmd.starts_with("mcp:") => {
+                let raw = cmd.strip_prefix("prompt ").or_else(|| cmd.strip_prefix("mcp:")).unwrap_or_default().trim_start();
+                let (target, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+                let Some((server, name)) = target.split_once(':').filter(|(s,n)| !s.is_empty() && !n.is_empty()) else {
                     self.request(Pending::ListMcpPrompts, Request::ListMcpPrompts);
                     self.notes.push("usage: /mcp:SERVER:PROMPT [ARGS] — prompts:".into());
                     return;
                 };
-                let (mut arguments, mut positional) = (serde_json::Map::new(), Vec::new());
-                for w in shell_words(args) {
-                    match w.split_once('=') {
-                        Some((k, v)) if !k.is_empty() && !k.contains(' ') => {
-                            arguments.insert(k.to_string(), serde_json::Value::String(v.to_string()));
-                        }
-                        _ => positional.push(w),
-                    }
-                }
-                self.request(
-                    Pending::SendMcpPrompt,
-                    Request::GetMcpPrompt {
-                        server: server.into(),
-                        name: name.into(),
-                        arguments,
-                        positional,
-                    },
-                );
+                self.request(Pending::ReviewMcpPrompt(self.current.clone()), Request::PrepareMcpPrompt {
+                    server: server.into(), name: name.into(), raw_arguments: args.into()
+                });
             }
             cmd if cmd.starts_with("mcp log ") => {
                 let name = cmd["mcp log ".len()..].trim().to_string();
@@ -16305,29 +16259,6 @@ fn pretty_json(text: &str) -> String {
         .unwrap_or_else(|_| text.to_string())
 }
 
-/// Words with simple quoting: `a "b c" d` → [a, b c, d].
-fn shell_words(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quote) = (Vec::new(), String::new(), None);
-    for c in s.chars() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, '"' | '\'') => quote = Some(c),
-            (None, c) if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            (None, c) => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// The provider turn whose request context first included this steering message.
 fn steer_step(m: &MessageInfo) -> Option<i64> {
     let meta: serde_json::Value = serde_json::from_str(m.meta.as_deref()?).ok()?;
     (meta["steer"]["context_included"] == true)

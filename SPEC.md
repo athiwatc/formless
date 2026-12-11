@@ -2949,13 +2949,16 @@ None ship by default (principle 1).
   with the built-ins `list_mcp_resources {server?, query?}` and
   `read_mcp_resource {server, uri}` (server approval applies; large
   contents become an artifact with a preview; contents are labelled as
-  untrusted data). Prompts are for the user: `ListMcpPrompts` /
-  `GetMcpPrompt {server, name, arguments, positional?}`, surfaced as
-  `/prompts` and `/prompt SERVER:NAME key=value …` in the TUI and web,
-  which load the rendered prompt into the composer, and as slash commands
-  `/mcp:SERVER:PROMPT [ARG …] [key=value …]`, which send it as the user's
-  message. `positional` values fill the prompt's declared arguments in
-  order (named ones first); too many is an error that lists them.
+  untrusted data). Prompts are for the user. `ListMcpPrompts` lists choices and
+  `PrepareMcpPrompt {server, name, raw_arguments}` prepares an editable draft
+  for `/prompt SERVER:NAME` and `/mcp:SERVER:PROMPT`. Both clients send the
+  original argument string. Quoted values retain internal spaces, empty
+  quoted strings are valid, and quoting a whole `a=b` makes it positional.
+  Named arguments fill their declarations before positional arguments. The
+  daemon reports missing required names before requesting the prompt.
+  Drafts identify the server and prompt, retain message roles, and mark
+  omitted non-text parts by type. Sending requires a separate user action.
+  The CLI and existing integrations retain `GetMcpPrompt`.
 - **Approval** (MCP tools are not sandboxed, so approval is the gate):
   each server is approved once on first use (the modal shows its command
   or URL; "Always" remembers it); then each tool is approved like a Tool,

@@ -2589,13 +2589,13 @@ test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespa
   const prefs = memoryPrefs(), set = prefs.set.bind(prefs), calls = [];
   prefs.set = (key, value) => key.startsWith('draft:') ? false : set(key, value);
   const enqueueStarted = deferred(), enqueueGate = deferred();
-  const c = setup(['slash', 'submit'], {
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
     prefs,
     crypto: { randomUUID: () => 'mcp-crlf-prompt' },
     askNotifyPermission() {}, closeMentions() {}, mentionsIn: () => [], renderOutbox() {},
     act: async request => {
       calls.push(request);
-      return request.type === 'get_mcp_prompt' ? { text: prompt } : null;
+      return request.type === 'prepare_mcp_prompt' ? { text: prompt } : null;
     },
     request: async request => {
       calls.push(request);
@@ -2618,15 +2618,19 @@ test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespa
     await enqueueGate.promise;
     return enqueue(...args);
   };
+  await c.submit(false);
+  assert.deepEqual(calls.filter(request => request.type === 'prepare_mcp_prompt').map(request => request.raw_arguments), ['']);
+  assert.equal(input.value, textareaPrompt);
+  assert.equal(c.S.outbox.length, 0);
   const submitting = c.submit(false);
   await enqueueStarted.promise;
   assert.equal(input.value, textareaPrompt);
-  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), prompt);
+  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), textareaPrompt);
   c.S.daemonOnline = false;
   c.S.channel = null;
   enqueueGate.resolve();
   await submitting;
-  assert.equal(calls.some(request => request.type === 'get_mcp_prompt'), true);
+  assert.equal(calls.some(request => request.type === 'prepare_mcp_prompt'), true);
   assert.equal(c.S.outbox[0].content, textareaPrompt.trim());
   assert.match(c.S.outbox[0].content, /  preserve  these spaces/);
   assert.equal(input.value, '');

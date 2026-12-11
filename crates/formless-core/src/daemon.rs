@@ -5587,6 +5587,26 @@ impl Daemon {
                 }
                 Ok(Value::Array(out))
             }
+            Request::PrepareMcpPrompt {
+                server,
+                name,
+                raw_arguments,
+            } => {
+                let cfg = self.config()?;
+                let conn = self.mcp.connection(&self.paths, &cfg.mcp, &server).await?;
+                let prompts = conn.list_all("prompts/list", "prompts").await?;
+                let prompt = prompts
+                    .iter()
+                    .find(|prompt| prompt["name"] == name.as_str())
+                    .with_context(|| {
+                        RequestFailure::not_found(format!("{server} has no prompt '{name}'"))
+                    })?;
+                let arguments = crate::mcp_prompt::arguments(&raw_arguments, prompt)?;
+                let result = conn
+                    .request("prompts/get", json!({"name":name,"arguments":arguments}))
+                    .await?;
+                Ok(json!({"text":crate::mcp_prompt::preview(&server,&name,&result)?}))
+            }
             Request::GetMcpPrompt {
                 server,
                 name,
