@@ -2011,9 +2011,13 @@ pasting paths.
   surviving fork receives its notice. A restart recovers interrupted Runs
   without starting them again; their results say interrupted, not completed.
   Removing the answer from the transcript removes its text from the report.
-  Each comparison has one durable notification, claimed once when a subscriber
-  is available. A disconnect during delivery can lose the live popup; it
-  does not remove the report or trigger another model request.
+  Each comparison has one durable notification. A failed result write is
+  retried before delivery, never reported as a completed, empty answer.
+  If no matching subscriber queue accepts the notification, it remains
+  pending for reconnect. A queue handoff is not a client acknowledgement:
+  disconnecting afterwards can lose the popup, and a crash before committing
+  the handoff can replay the same group ID. Neither removes the report or
+  triggers another model request.
 - Comparison forks record the originating Session and a shared
   `comparison:<id>` tag. The Sessions list marks these forks, and normal
   searches omit them. Use `in:comparisons QUERY` to search just these forks.

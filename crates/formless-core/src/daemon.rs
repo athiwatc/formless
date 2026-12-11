@@ -1354,6 +1354,13 @@ pub(crate) struct PendingEntry {
 /// Never waits: a full queue drops live deltas, and disconnects the client
 /// for anything else (SPEC §9.3).
 fn send_all(subs: &Subs, ev: Event) {
+    try_send_all(subs, ev);
+}
+
+/// Only successful queue handoffs count, not matching filters or an open
+/// connection observed before dispatch. No I/O while holding the lock.
+fn try_send_all(subs: &Subs, ev: Event) -> bool {
+    let mut enqueued = false;
     subs.lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain_mut(|sub| {
@@ -1367,7 +1374,10 @@ fn send_all(subs: &Subs, ev: Event) {
             }
             flush_gaps(sub);
             match sub.tx.try_send(ServerMessage::Event(ev.clone())) {
-                Ok(()) => true,
+                Ok(()) => {
+                    enqueued = true;
+                    true
+                },
                 Err(mpsc::error::TrySendError::Full(_)) if droppable_scope(&ev).is_some() => {
                     let (scope, kind) = droppable_scope(&ev).expect("classified droppable update");
                     if sub.gaps.len() == CLIENT_QUEUE && !sub.gaps.contains_key(&scope) {
@@ -1389,6 +1399,7 @@ fn send_all(subs: &Subs, ev: Event) {
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
+    enqueued
 }
 
 /// The line a JS error points at (`eval_script:3:13`, `<eval>:3`, `line
@@ -1622,6 +1633,22 @@ struct ComparedRun {
     model: String,
     prompt_seq: i64,
     settled: bool,
+    retry: Option<ComparisonReceipt>,
+}
+
+/// On a failed write keep only the frozen metadata and the answer's ID.
+/// Neither a follow-up turn nor a configuration change can replace them.
+#[derive(Clone)]
+struct ComparisonReceipt {
+    run_id: String,
+    result: ComparisonResult,
+    answer_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct ComparisonNotice {
+    origin: String,
+    retries: Vec<ComparisonReceipt>,
 }
 
 struct PendingComparison {
@@ -1695,8 +1722,8 @@ pub struct Daemon {
     model_listing_health: StdMutex<model_listing_health::State>,
     /// Only the exact Runs admitted by a comparison can complete its slots.
     comparisons: StdMutex<HashMap<String, PendingComparison>>,
-    /// Unannounced groups retain only their ID and target, never answer text.
-    comparison_notices: StdMutex<BTreeMap<String, String>>,
+    /// Pending notices and any uncommitted receipts, never answer text.
+    comparison_notices: StdMutex<BTreeMap<String, ComparisonNotice>>,
     branch_summary_state: Arc<StdMutex<branch_summary::BranchSummaryState>>,
     hunk_reviews: StdMutex<review_daemon::ReviewState>,
     run_file_post_images: StdMutex<HashMap<(String, String), String>>,
@@ -1996,7 +2023,20 @@ impl Daemon {
             step_limits: StdMutex::new(Default::default()),
             next_run_model: StdMutex::new(Default::default()),
             comparisons: StdMutex::new(Default::default()),
-            comparison_notices: StdMutex::new(comparison_notices),
+            comparison_notices: StdMutex::new(
+                comparison_notices
+                    .into_iter()
+                    .map(|(id, origin)| {
+                        (
+                            id,
+                            ComparisonNotice {
+                                origin,
+                                retries: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
             branch_summary_state: Arc::new(StdMutex::new(Default::default())),
             hunk_reviews: StdMutex::new(Default::default()),
             run_file_post_images: StdMutex::new(Default::default()),
@@ -10184,6 +10224,7 @@ impl Daemon {
                 run_id: control.run_id.clone(),
                 prompt_seq: message.seq,
                 settled: false,
+                retry: None,
             })
             .collect();
         self.comparisons.locked().insert(
@@ -10306,25 +10347,49 @@ impl Daemon {
             cost,
             steps: metrics.as_ref().map_or(0, |r| r.steps),
         };
-        if let Err(error) =
-            self.with_store(|st| st.record_comparison_result(run_id, &result, answer_id.as_deref()))
+        let retry = match self
+            .with_store(|st| st.record_comparison_result(run_id, &result, answer_id.as_deref()))
         {
-            tracing::warn!(%run_id, "could not persist comparison result: {error:#}");
-        }
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%run_id, "could not persist comparison result, will retry before delivery: {error:#}");
+                Some(ComparisonReceipt {
+                    run_id: run_id.to_owned(),
+                    result: ComparisonResult {
+                        answer: String::new(),
+                        ..result
+                    },
+                    answer_id,
+                })
+            }
+        };
         let completed = {
             let mut all = self.comparisons.locked();
             let Some(comparison) = all.get_mut(&comparison_id) else {
                 return;
             };
-            comparison.forks[index].settled = true;
+            let fork = &mut comparison.forks[index];
+            if fork.settled {
+                return;
+            }
+            fork.retry = retry;
+            fork.settled = true;
             if comparison.forks.iter().any(|fork| !fork.settled) {
                 return;
             }
             all.remove(&comparison_id).expect("comparison is locked")
         };
-        self.comparison_notices
-            .locked()
-            .insert(comparison_id, completed.origin);
+        self.comparison_notices.locked().insert(
+            comparison_id,
+            ComparisonNotice {
+                origin: completed.origin,
+                retries: completed
+                    .forks
+                    .into_iter()
+                    .filter_map(|fork| fork.retry)
+                    .collect(),
+            },
+        );
         self.deliver_comparison_notices();
     }
 
@@ -10332,7 +10397,25 @@ impl Daemon {
     /// after a reconnect. Do not hold the subscription lock during database I/O.
     fn deliver_comparison_notices(&self) {
         let pending = self.comparison_notices.locked().clone();
-        for (id, origin) in pending {
+        for (id, ComparisonNotice { origin, retries }) in pending {
+            if !retries.is_empty() {
+                if let Err(error) = self.with_store(|st| {
+                    for receipt in &retries {
+                        st.record_comparison_result(
+                            &receipt.run_id,
+                            &receipt.result,
+                            receipt.answer_id.as_deref(),
+                        )?;
+                    }
+                    Ok(())
+                }) {
+                    tracing::warn!(%id, "comparison results not yet durable: {error:#}");
+                    continue;
+                }
+                if let Some(notice) = self.comparison_notices.locked().get_mut(&id) {
+                    notice.retries.clear();
+                }
+            }
             let target = match self.with_reader(|st| st.comparison_notice_target(&origin, &id)) {
                 Ok(Some(target)) => target,
                 Ok(None) => {
@@ -10358,24 +10441,36 @@ impl Daemon {
             // The live map is only a hint. The durable claim below arbitrates
             // concurrent subscribers and survives another daemon restart.
             let event = match self.with_reader(|st| st.comparison_group(&id)) {
-                Ok(Some(group)) => Self::comparison_event(&target, &id, group),
+                Ok(Some(group)) => match Self::comparison_event(&target, &id, group) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        tracing::warn!(%id, "comparison results not ready: {error:#}");
+                        continue;
+                    }
+                },
                 Ok(None) => {
                     self.comparison_notices.locked().remove(&id);
                     continue;
                 }
-                Err(error) => Err(error),
-            }.unwrap_or_else(|error| Event::Note {
-                session_id: Some(target),
-                text: format!("Comparison {id} could not be displayed: {error}. Reopen with formless sessions comparison {id}."),
-            });
-            match self.with_store(|st| st.claim_comparison_notice(&id)) {
-                Ok(claimed) => {
-                    self.comparison_notices.locked().remove(&id);
-                    if claimed {
-                        self.broadcast(event);
-                    }
+                Err(error) if error.is::<rusqlite::Error>() => {
+                    tracing::warn!(%id, "could not read comparison results: {error:#}");
+                    continue;
                 }
-                Err(error) => tracing::warn!("could not claim comparison notification: {error:#}"),
+                Err(error) => Event::Note {
+                    session_id: Some(target),
+                    text: format!("Comparison {id} could not be displayed: {error}. Reopen with formless sessions comparison {id}."),
+                },
+            };
+            match self.with_store(|st| {
+                st.dispatch_comparison_notice(&id, || try_send_all(&self.subs, event))
+            }) {
+                Ok(true) => {
+                    self.comparison_notices.locked().remove(&id);
+                }
+                Ok(false) => {} // No queue accepted it; leave pending for reconnect.
+                Err(error) => {
+                    tracing::warn!("could not dispatch comparison notification: {error:#}")
+                }
             }
         }
     }
@@ -10387,13 +10482,14 @@ impl Daemon {
             .context("missing comparison members")?
         {
             if member["result"].is_null() {
+                anyhow::ensure!(
+                    member["run_status"] == "unavailable",
+                    "missing comparison receipt"
+                );
                 results.push(ComparisonResult {
                     model: member["model"].as_str().unwrap_or_default().to_owned(),
                     session_id: member["session_id"].as_str().unwrap_or_default().to_owned(),
-                    status: member["run_status"]
-                        .as_str()
-                        .unwrap_or("unavailable")
-                        .to_owned(),
+                    status: "unavailable".to_owned(),
                     served_model: None,
                     answer: String::new(),
                     duration_ms: 0,

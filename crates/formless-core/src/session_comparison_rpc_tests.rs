@@ -352,9 +352,17 @@ fn comparison_context_preserves_confirmed_branch_summary_notes() {
     assert_eq!(prompt, Some((latest_user.seq, "next prompt".to_owned())));
 }
 
-#[test]
-fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
-    let store = Store::open_in_memory().unwrap();
+fn comparison_subscriber(tx: mpsc::Sender<ServerMessage>) -> Subscriber {
+    Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    }
+}
+
+fn admitted_comparison(store: &Store) -> (String, PendingComparison) {
     let origin = store.create_session(Some("Origin".into())).unwrap();
     let fork = || {
         let session = store.fork_session(&origin.id, None, None).unwrap().unwrap();
@@ -386,12 +394,44 @@ fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
             )
             .unwrap();
     }
+    let forks = [
+        (first, prompt1, run1, "alpha"),
+        (second, prompt2, run2, "beta"),
+    ]
+    .into_iter()
+    .map(|(session, prompt, run, model)| ComparedRun {
+        run_id: run,
+        session_id: session.id,
+        model: model.into(),
+        prompt_seq: prompt.seq,
+        settled: false,
+        retry: None,
+    })
+    .collect();
+    (
+        id,
+        PendingComparison {
+            origin: origin.id,
+            forks,
+        },
+    )
+}
+
+#[test]
+fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, comparison) = admitted_comparison(&store);
+    let first = &comparison.forks[0];
+    let second = &comparison.forks[1];
 
     store
-        .set_session_tags(&first.id, &["edited".into()])
+        .set_session_tags(&first.session_id, &["edited".into()])
         .unwrap();
-    assert!(store.is_comparison_fork(&first.id).unwrap());
-    let ordinary = store.fork_session(&origin.id, None, None).unwrap().unwrap();
+    assert!(store.is_comparison_fork(&first.session_id).unwrap());
+    let ordinary = store
+        .fork_session(&comparison.origin, None, None)
+        .unwrap()
+        .unwrap();
     store
         .set_session_tags(&ordinary.id, &[format!("comparison:{id}")])
         .unwrap();
@@ -411,27 +451,27 @@ fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
     // A crash between Run completion and publication must recover only the
     // comparison answer, not follow-up messages in that same fork.
     store
-        .append_message(&first.id, "assistant", "first answer")
+        .append_message(&first.session_id, "assistant", "first answer")
         .unwrap();
-    store.set_run_status(&run1, "completed").unwrap();
+    store.set_run_status(&first.run_id, "completed").unwrap();
     store
-        .append_message(&first.id, "assistant", "later answer")
+        .append_message(&first.session_id, "assistant", "later answer")
         .unwrap();
-    assert!(store.delete_session(&origin.id).unwrap());
+    assert!(store.delete_session(&comparison.origin).unwrap());
     assert_eq!(store.mark_orphan_runs_interrupted().unwrap(), 1);
     let pending = store.recover_comparison_notices().unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending.get(&id), Some(&first.id));
+    assert_eq!(pending.get(&id), Some(&first.session_id));
     let group = store.comparison_group(&id).unwrap().unwrap();
     let Event::ComparisonReady {
         session_id,
         comparison_id,
         results,
-    } = Daemon::comparison_event(&first.id, &id, group).unwrap()
+    } = Daemon::comparison_event(&first.session_id, &id, group).unwrap()
     else {
         panic!("missing recovered comparison")
     };
-    assert_eq!(session_id, first.id);
+    assert_eq!(session_id, first.session_id);
     assert_eq!(comparison_id, id);
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].answer, "first answer");
@@ -441,16 +481,135 @@ fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
 
     // Pending notices remain recoverable until consumed, even if the
     // initially elected successor has been deleted in the meantime.
-    assert!(store.delete_session(&first.id).unwrap());
+    assert!(store.delete_session(&first.session_id).unwrap());
     assert_eq!(
         store.recover_comparison_notices().unwrap().get(&id),
-        Some(&second.id)
+        Some(&second.session_id)
     );
     let group = store.comparison_group(&id).unwrap().unwrap();
     assert_eq!(group["forks"][0]["run_status"], "unavailable");
-    assert!(store.claim_comparison_notice(&id).unwrap());
-    assert!(!store.claim_comparison_notice(&id).unwrap());
+    let event = Daemon::comparison_event(&second.session_id, &id, group).unwrap();
+    let (tx, rx) = mpsc::channel::<ServerMessage>(1);
+    let subs: Subs = Arc::new(StdMutex::new(vec![comparison_subscriber(tx)]));
+    drop(rx); // disconnect between selecting the subscriber and trying to enqueue
+    assert!(!store
+        .dispatch_comparison_notice(&id, || try_send_all(&subs, event.clone()))
+        .unwrap());
+    assert_eq!(
+        store.recover_comparison_notices().unwrap().get(&id),
+        Some(&second.session_id)
+    );
+    let (tx, mut rx) = mpsc::channel(1);
+    subs.locked().push(comparison_subscriber(tx));
+    assert!(store
+        .dispatch_comparison_notice(&id, || try_send_all(&subs, event))
+        .unwrap());
+    assert!(
+        matches!(rx.try_recv(), Ok(ServerMessage::Event(Event::ComparisonReady {comparison_id, ..})) if comparison_id==id)
+    );
+    assert!(store
+        .dispatch_comparison_notice(&id, || panic!("duplicate announcement"))
+        .unwrap());
     assert!(store.recover_comparison_notices().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn comparison_recovery_retries_failed_receipt_and_rejected_handoff_before_notifying() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-compare-retry-{}", uuid::Uuid::new_v4())));
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let db = paths.db_file();
+    let daemon = Daemon::new(paths).unwrap();
+    let (id, comparison) = daemon.with_store(|st| Ok(admitted_comparison(st))).unwrap();
+    let first = &comparison.forks[0];
+    let run1 = first.run_id.clone();
+    let first_id = first.session_id.clone();
+    let run2 = comparison.forks[1].run_id.clone();
+    daemon
+        .with_store(|st| {
+            st.append_message(&first_id, "assistant", "frozen answer")?;
+            st.set_run_status(&run1, "completed")?;
+            st.set_run_status(&run2, "paused")
+        })
+        .unwrap();
+    daemon.comparisons.locked().insert(id.clone(), comparison);
+    let (tx, mut rx) = mpsc::channel(1);
+    daemon.subs.locked().push(comparison_subscriber(tx.clone()));
+
+    // Keep just the first fork's receipt unavailable through both finishes.
+    let db = rusqlite::Connection::open(db).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER block_receipt BEFORE UPDATE OF meta ON messages
+         WHEN json_extract(NEW.meta,'$.comparison.run_id')='{run1}'
+         BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;"
+    ))
+    .unwrap();
+    daemon.comparison_run_ended(&run1, "completed");
+    daemon
+        .with_store(|st| {
+            st.append_message(&first_id, "assistant", "a later turn")?;
+            Ok(())
+        })
+        .unwrap();
+    daemon.comparison_run_ended(&run2, "paused");
+    let group = daemon
+        .with_reader(|st| st.comparison_group(&id))
+        .unwrap()
+        .unwrap();
+    assert!(group["forks"][0]["result"].is_null());
+    assert!(Daemon::comparison_event(&first_id, &id, group).is_err());
+    assert!(daemon.comparison_notices.locked()[&id].retries[0]
+        .result
+        .answer
+        .is_empty());
+    assert!(
+        rx.try_recv().is_err(),
+        "do not announce a completed, empty answer"
+    );
+
+    // The receipt can now be saved, but this client stopped reading.
+    db.execute_batch("DROP TRIGGER block_receipt").unwrap();
+    tx.try_send(ServerMessage::Event(Event::Note {
+        session_id: None,
+        text: "queued".into(),
+    }))
+    .unwrap();
+    daemon.deliver_comparison_notices();
+    assert!(daemon.subs.locked().is_empty());
+    assert!(daemon.comparison_notices.locked().contains_key(&id));
+    let group = daemon
+        .with_reader(|st| st.comparison_group(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(group["forks"][0]["result"]["answer"], "frozen answer");
+
+    let (tx, mut receiver) = mpsc::channel(2);
+    daemon.subs.locked().push(comparison_subscriber(tx));
+    daemon.deliver_comparison_notices();
+    daemon.deliver_comparison_notices();
+    let ServerMessage::Event(Event::ComparisonReady {
+        comparison_id,
+        results,
+        ..
+    }) = receiver.try_recv().unwrap()
+    else {
+        panic!("missing comparison result")
+    };
+    assert_eq!(comparison_id, id);
+    assert_eq!(results[0].answer, "frozen answer");
+    assert_eq!(results[0].status, "completed");
+    assert_eq!(results[1].status, "paused");
+    assert!(
+        receiver.try_recv().is_err(),
+        "one notice per accepted group"
+    );
+    assert!(daemon.comparison_notices.locked().is_empty());
+    assert!(daemon
+        .with_store(|st| st.recover_comparison_notices())
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

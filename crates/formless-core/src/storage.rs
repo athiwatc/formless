@@ -4263,23 +4263,32 @@ impl Store {
         Ok(None)
     }
 
-    /// Consume all surviving copies of the one group notice in a single
-    /// transaction. A second subscription or restart cannot claim it again.
-    pub(crate) fn claim_comparison_notice(&self, group: &str) -> Result<bool> {
-        self.transaction(|st| {
-            let mut claimed = false;
-            for run in group.trim_start_matches("cmp1:").split('.').take(4) {
-                claimed |= st.ex(
-                    "UPDATE messages SET meta=json_remove(meta,'$.comparison.notice_pending')
+    /// Serialize competing dispatches. Roll back the provisional claim if
+    /// all eligible clients disappeared or stopped reading before enqueue.
+    /// True means this or an earlier dispatch consumed the group notice.
+    pub(crate) fn dispatch_comparison_notice(
+        &self,
+        group: &str,
+        enqueue: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut claimed = false;
+        for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+            claimed |= self.ex(
+                "UPDATE messages SET meta=json_remove(meta,'$.comparison.notice_pending')
                      WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
                        AND json_extract(meta,'$.comparison.run_id')=?1
                        AND json_extract(meta,'$.comparison.comparison_id')=?2
                        AND json_extract(meta,'$.comparison.notice_pending')=1",
-                    params![run, group],
-                )? > 0;
-            }
-            Ok(claimed)
-        })
+                params![run, group],
+            )? > 0;
+        }
+        if claimed && !enqueue() {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The opaque group ID contains the original ordered Run keys. It remains
@@ -4418,13 +4427,22 @@ impl Store {
             .as_object_mut()
             .context("comparison result is not an object")?
             .remove("answer");
-        self.ex(
+        let changed = self.ex(
             "UPDATE messages SET meta=json_set(meta,'$.comparison.result',json(?2),'$.comparison.answer_message_id',?3)
              WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
              AND json_extract(meta,'$.comparison.run_id')=?1
              AND json_extract(meta,'$.comparison.result') IS NULL",
             params![run_id, summary.to_string(), answer_id],
         )?;
+        // An already saved result or a removed fork is an idempotent retry.
+        if changed == 0 {
+            if let Some(receipt) = self.comparison_fork(run_id)? {
+                anyhow::ensure!(
+                    !receipt["result"].is_null(),
+                    "comparison result not persisted"
+                );
+            }
+        }
         Ok(())
     }
 
