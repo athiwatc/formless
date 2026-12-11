@@ -1695,7 +1695,11 @@ fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
                     .collect()
             } else {
                 let tool = tool.ok_or_else(|| usage("name a Tool, or pass --all"))?;
-                let id = find_tool(paths, &tool)?.id;
+                let id = if tool.starts_with("hook:") {
+                    tool
+                } else {
+                    find_tool(paths, &tool)?.id
+                };
                 vec![(id, capability, scope_of(&scope)?, session)]
             };
             let mut seen = std::collections::HashSet::new();

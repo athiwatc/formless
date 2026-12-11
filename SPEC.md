@@ -4323,8 +4323,11 @@ run_tool = "network_policy"     # a registry Tool, or…
     command runs without asking like any Tool, logged as
     `hook.run_unasked`. With them on, a command runs without asking only
     when `trusted = true`. Otherwise
-    the user approves it once per daemon lifetime, and an unapproved
-    pre_tool command fails closed by denying its call.
+    the user chooses one firing, the current Session, one hour, or the
+    remaining daemon lifetime (Always). Grants identify the full configured
+    hook, including event, filters and exact argument boundaries. The
+    Approvals list shows live hook grants; revoke them by their hook ID.
+    An unapproved pre_tool command denies its call.
   - Hooks run outside model turns, so they never trigger themselves, and
     every denial is audit-logged.
 

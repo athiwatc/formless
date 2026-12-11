@@ -787,7 +787,7 @@ pub struct HookCfg {
     /// Command (no shell) run with the event as JSON on stdin.
     pub command: Vec<String>,
     /// Run `command` without asking: you wrote it. Unset, it is approved
-    /// once per daemon lifetime by the user.
+    /// for the scope selected by the user (at most this daemon lifetime).
     pub trusted: bool,
     pub timeout_secs: Option<u64>,
 }

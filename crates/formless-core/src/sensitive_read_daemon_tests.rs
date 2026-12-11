@@ -748,6 +748,86 @@ async fn acknowledged_always_grant_survives_both_ready_cancel_without_dispatch()
 }
 
 #[tokio::test]
+async fn hook_command_once_asks_again_and_live_grants_can_be_revoked() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, true);
+    let mut events = f.events();
+    let hook = crate::config::HookCfg {
+        event: "pre_tool".into(),
+        command: vec![
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            "--list".into(),
+        ],
+        ..Default::default()
+    };
+    let cfg = f.daemon().config().unwrap();
+    let payload = json!({"event":"pre_tool"});
+    let cancel = CancellationToken::new();
+    let fire = || {
+        f.daemon()
+            .run_hook(&hook, &payload, &f.session, "fixture", &cfg, &cancel)
+    };
+    for scope in [ApprovalScope::Once, ApprovalScope::Session] {
+        let firing = fire();
+        tokio::pin!(firing);
+        assert!(futures_util::poll!(&mut firing).is_pending());
+        let Event::ApprovalRequested { approval_id, .. } = next_approval(&mut events).await else {
+            unreachable!()
+        };
+        f.daemon()
+            .handle(Request::ApprovalDecision {
+                approval_id,
+                approved: true,
+                scope,
+                paths: Default::default(),
+                remember_denial: false,
+            })
+            .await
+            .unwrap();
+        assert!(firing.await.0);
+    }
+    assert!(fire().await.0);
+    let grants: Vec<GrantInfo> =
+        serde_json::from_value(f.daemon().handle(Request::ListApprovals).await.unwrap()).unwrap();
+    let grant = grants
+        .iter()
+        .find(|g| g.tool_id == crate::hook_grants::id(&hook))
+        .unwrap();
+    assert!(!grant.capability.contains("--list"));
+    assert_eq!(grant.scope, ApprovalScope::Session);
+    assert_eq!(grant.session_id.as_deref(), Some(f.session.as_str()));
+    f.daemon()
+        .handle(Request::RevokeGrant {
+            tool_id: grant.tool_id.clone(),
+            capability: Some(grant.capability.clone()),
+            scope: grant.scope,
+            session_id: grant.session_id.clone(),
+        })
+        .await
+        .unwrap();
+    let firing = fire();
+    tokio::pin!(firing);
+    assert!(futures_util::poll!(&mut firing).is_pending());
+    let Event::ApprovalRequested { approval_id, .. } = next_approval(&mut events).await else {
+        unreachable!()
+    };
+    f.daemon()
+        .handle(Request::ApprovalDecision {
+            approval_id,
+            approved: false,
+            scope: ApprovalScope::Always,
+            paths: Default::default(),
+            remember_denial: false,
+        })
+        .await
+        .unwrap();
+    assert!(!firing.await.0);
+}
+
+#[tokio::test]
 async fn hook_timeout_closes_unanswered_consent_without_denial_or_orphan() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env, true);

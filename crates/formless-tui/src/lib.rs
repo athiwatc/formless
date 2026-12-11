@@ -9531,6 +9531,11 @@ impl App {
                 let mut words = cmd.split_whitespace().skip(1);
                 let name = words.next().unwrap_or_default();
                 let capability = words.next().map(str::to_string);
+                if name.starts_with("hook:") {
+                    self.revoking = format!("hook grant {name}");
+                    self.request(Pending::Revoked, Request::RevokeApproval { tool_id: name.to_owned(), capability });
+                    return;
+                }
                 match self.tools.iter().find(|t| t.name == name).map(|t| t.id.clone()) {
                     Some(tool_id) => {
                         self.revoking = format!(
