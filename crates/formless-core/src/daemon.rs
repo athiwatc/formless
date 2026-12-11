@@ -10740,6 +10740,7 @@ impl Daemon {
                 depth: 0,
             });
         }
+        let mut pending = None;
         let text = match tc.name.as_str() {
             crate::main_topic_suggestions::READ_TOPIC_CONTEXT
             | crate::main_topic_suggestions::PROPOSE_TOPIC => {
@@ -11125,17 +11126,20 @@ impl Daemon {
                 if denied.contains_key(&tc.id) {
                     return call_failed(format!("error: {}", self.denied_text(name)));
                 }
-                self.dispatch_pending(
-                    session_id,
-                    run_id,
-                    name,
-                    args.clone(),
-                    cfg,
-                    cancel_flag,
-                    cancel,
-                    agent_depth,
-                )
-                .await
+                let (text, entry) = self
+                    .dispatch_pending(
+                        session_id,
+                        run_id,
+                        name,
+                        args.clone(),
+                        cfg,
+                        cancel_flag,
+                        cancel,
+                        agent_depth,
+                    )
+                    .await;
+                pending = entry;
+                text
             }
         };
         if bootstrap {
@@ -11160,19 +11164,41 @@ impl Daemon {
             });
         }
         if !cancel.is_cancelled() && cfg.hooks.iter().any(|h| h.event == "post_tool") {
-            let result: String = text.chars().take(4000).collect();
-            self.run_tool_hooks(
-                "post_tool",
-                session_id,
-                run_id,
-                &tc.name,
-                &args,
-                &hook_caps,
-                Some(&result),
-                cfg,
-                cancel,
-            )
-            .await;
+            if let Some(entry) = pending {
+                let daemon = self.clone();
+                let cfg = cfg.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await {
+                        daemon
+                            .run_tool_hooks(
+                                "post_tool",
+                                &entry.session_id,
+                                &entry.run_id,
+                                &entry.tool_name,
+                                &args,
+                                &hook_caps,
+                                Some((ok, &result)),
+                                &cfg,
+                                &cancel,
+                            )
+                            .await;
+                    }
+                });
+            } else {
+                self.run_tool_hooks(
+                    "post_tool",
+                    session_id,
+                    run_id,
+                    &tc.name,
+                    &args,
+                    &hook_caps,
+                    Some((!text.starts_with("error:"), &text)),
+                    cfg,
+                    cancel,
+                )
+                .await;
+            }
         }
         text
     }
@@ -11214,7 +11240,7 @@ impl Daemon {
         tool: &str,
         args: &Value,
         caps: &[String],
-        result: Option<&str>,
+        result: Option<(bool, &str)>,
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -11227,9 +11253,9 @@ impl Daemon {
             "event": event, "tool": tool, "arguments": args,
             "capabilities": caps, "session_id": session_id, "run_id": run_id,
         });
-        if let Some(r) = result {
-            payload["result"] = json!(r);
-            payload["ok"] = json!(!r.starts_with("error:"));
+        if let Some((ok, text)) = result {
+            payload["result"] = json!(text.chars().take(4000).collect::<String>());
+            payload["ok"] = json!(ok);
         }
         for h in hooks {
             if cancel.is_cancelled() {
@@ -11665,10 +11691,11 @@ impl Daemon {
     ) -> Option<(bool, String)> {
         let wait = async {
             loop {
+                let notified = entry.notify.notified();
                 if let Some(r) = entry.result.locked().clone() {
                     return r;
                 }
-                entry.notify.notified().await;
+                notified.await;
             }
         };
         tokio::select! {
@@ -11695,15 +11722,18 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         agent_depth: usize,
-    ) -> String {
+    ) -> (String, Option<Arc<PendingEntry>>) {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
-                return call_correction(
-                    format!("error: no tool named '{name}'"),
-                    CorrectionClass::UnknownTool,
+                return (
+                    call_correction(
+                        format!("error: no tool named '{name}'"),
+                        CorrectionClass::UnknownTool,
+                    ),
+                    None,
                 )
             }
-            Err(error) => return call_failed(format!("error: {error}")),
+            Err(error) => return (call_failed(format!("error: {error}")), None),
             Ok(Some(_)) => {}
         }
         let handle = uuid::Uuid::new_v4().to_string();
@@ -11794,11 +11824,7 @@ impl Daemon {
             Some((ok, text)) => {
                 entry.delivered.store(true, Ordering::SeqCst);
                 self.forget_pending(&handle);
-                if ok {
-                    text
-                } else {
-                    call_failed(text)
-                }
+                (if ok { text } else { call_failed(text) }, None)
             }
             None => {
                 let _ = self.with_store(|st| st.add_pending_handle(&handle, session_id, name));
@@ -11809,13 +11835,13 @@ impl Daemon {
                     handle: handle.clone(),
                     tool_name: name.to_string(),
                 });
-                json!({
+                (json!({
                     "status": "pending",
                     "invocation_id": handle,
                     "tool": name,
                     "note": format!("still running after {}s; not terminated. Use await_invocation to wait, check_invocation to poll, abandon_invocation to drop it, or continue other work - the result will also be delivered when it completes.", cfg.tools.pending_threshold_secs)
                 })
-                .to_string()
+                .to_string(), Some(entry))
             }
         }
     }
