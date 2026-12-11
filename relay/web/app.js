@@ -2017,12 +2017,28 @@
     }
     return rows;
   }
-  function resolveSessionRef(query) {
-    const exact = S.sessions.find(session => session.id === query);
+  function resolveSessionRef(query, sessions = S.sessions) {
+    const exact = sessions.find(session => session.id === query);
     if (exact) return exact.id;
-    const matches = S.sessions.filter(session => query && (session.id.startsWith(query) || session.name === query));
+    const matches = sessions.filter(session => query && (session.id.startsWith(query) || session.name === query));
     if (matches.length !== 1) throw new Error(matches.length ? "Ambiguous Session; use its full ID." : "No matching Session; refresh the Sessions list and use an ID. Paid model comparison is /compare-models.");
     return matches[0].id;
+  }
+  async function resolveCatalogRef(query) {
+    const exact = S.sessions.find(s => s.id === query);
+    if (exact) return exact.id;
+    const owner = sessionCatalog(), matches = new Map();
+    let cursor = null;
+    do {
+      const page = await sessionPage(owner, { query, cursor });
+      if (owner !== sessionCatalog()) throw new Error("Session catalog connection changed");
+      for (const session of page.sessions) {
+        if (session.id === query) return session.id;
+        if (session.id.startsWith(query) || session.name === query) matches.set(session.id, session);
+      }
+      cursor = page.next_cursor;
+    } while (cursor);
+    return resolveSessionRef(query, [...matches.values()]);
   }
   function sessionComparisonText(comparison) {
     const lines = ["Stored Session comparison — no model request", "Common ancestor: " + (comparison.common_ancestor || "unknown") + " · fork point: " + (comparison.fork_point_seq ?? "unknown") + " · diff after seq " + comparison.diff_from_seq];
@@ -2063,7 +2079,11 @@
     const words = (arg || "").trim().split(/\s+/);
     if (words.length !== 2 || !words[0]) return note("usage: /compare SESSION_A SESSION_B (stored history only); /compare-models starts paid model comparisons", true);
     let left, right;
-    try { left = resolveSessionRef(words[0]); right = resolveSessionRef(words[1]); }
+    try {
+      [left, right] = S.catalog?.cursor
+        ? await Promise.all(words.map(resolveCatalogRef))
+        : words.map(word => resolveSessionRef(word));
+    }
     catch (error) { return note(error.message, true); }
     const channel = S.channel, conn = S.conn;
     const result = await act({ type: "compare_sessions", left, right });
@@ -2133,7 +2153,7 @@
     if (!S.current) return note("Open the target Session first.", true);
     if (!globalThis.crypto?.subtle) return note("This browser cannot verify a summary candidate; use the TUI.", true);
     let source;
-    try { source = resolveSessionRef(ref); } catch (error) { return note(error.message, true); }
+    try { source = S.catalog?.cursor ? await resolveCatalogRef(ref) : resolveSessionRef(ref); } catch (error) { return note(error.message, true); }
     if (source === S.current) return note("Choose another source branch for this target Session.", true);
     const stamp = { generation: S.branchSummaryGeneration, source, target: S.current, channel: S.channel, conn: S.conn, ws: S.ws };
     stamp.generateTag = "branch-summary:generate:" + stamp.generation;
@@ -2290,6 +2310,9 @@
       (S.showArchived ? "▾ " : "▸ ") + "Archived (" + archived.length + ")"));
       if (S.showArchived) appendRows(archived);
     }
+    if (S.catalog?.cursor && S.catalog.ws === S.ws && S.catalog.channel === S.channel) list.append(h("li", null, h("button", {
+      type: "button", class: "btn small", onclick: () => refreshSessions(true),
+    }, "Load more Sessions")));
     if (replacementMenu) {
       const { menu, session } = replacementMenu;
       anchorPopover(menu);
@@ -8212,12 +8235,71 @@
   }
 
   // ============================================================ actions
-  async function refreshSessions() {
-    const list = await act({ type: "list_sessions" });
-    if (list) S.sessions = list;
+  function sessionCatalog() {
+    if (!S.catalog || S.catalog.ws !== S.ws || S.catalog.channel !== S.channel) {
+      if (S.catalog) S.sessions = [];
+      S.catalog = { ws: S.ws, channel: S.channel, cursor: null, legacy: false, loaded: false, request: null };
+    }
+    return S.catalog;
+  }
+  async function sessionPage(owner, filter) {
+    if (!owner.legacy) {
+      try {
+        const page = await request({ type: "list_sessions_page", limit: 50, ...filter });
+        if (!Array.isArray(page?.sessions)) throw new Error("Invalid Session catalog response");
+        return page;
+      } catch (error) {
+        if (error.code !== "unsupported") throw error;
+        owner.legacy = true;
+      }
+    }
+    const sessions = await request({ type: "list_sessions" });
+    if (!Array.isArray(sessions)) throw new Error("Invalid Session catalog response");
+    return { sessions, next_cursor: null };
+  }
+  async function refreshSessions(more = false) {
+    const owner = sessionCatalog();
+    if (more && (!owner.cursor || owner.request)) return;
+    const stamp = owner.request = new Map();
+    try {
+      const page = await sessionPage(owner, { cursor: more ? owner.cursor : null });
+      if (owner !== sessionCatalog() || stamp !== owner.request) return;
+      const keep = more ? S.sessions : S.sessions.filter(s => owner.loaded && (s.id === S.current || S.marked?.has(s.id)));
+      const rows = new Map([...keep, ...page.sessions].map(s => [s.id, s]));
+      for (const [id, session] of stamp) {
+        if (session) rows.set(id, session); else rows.delete(id);
+      }
+      S.sessions = [...rows.values()];
+      owner.cursor = page.next_cursor;
+      owner.loaded = true;
+    } catch (error) {
+      if (owner === sessionCatalog() && stamp === owner.request) {
+        toast(error.message, true); note(error.message, true);
+      }
+    } finally {
+      if (owner.request === stamp) owner.request = null;
+    }
     renderSessions();
     renderComposer();
     renderStatus();
+  }
+  async function catalogSession(id) {
+    if (!id) return null;
+    const owner = sessionCatalog();
+    const known = S.sessions.find(s => s.id === id);
+    if (known || owner.legacy) return known || null;
+    let cursor = null;
+    do {
+      const page = await sessionPage(owner, { query: id, cursor });
+      if (owner !== sessionCatalog()) return null;
+      const found = page.sessions.find(s => s.id === id);
+      if (found) {
+        if (!S.sessions.some(s => s.id === id)) S.sessions.push(found);
+        return found;
+      }
+      cursor = page.next_cursor;
+    } while (cursor);
+    return null;
   }
   async function refreshTools() {
     const list = await act({ type: "list_tools" });
@@ -9132,7 +9214,10 @@
         renderStep();
       }
       const i = S.sessions.findIndex((s) => s.id === id);
-      if (i >= 0 && r.session) S.sessions[i] = r.session;
+      if (r.session) {
+        if (i >= 0) S.sessions[i] = r.session;
+        else S.sessions.push(r.session);
+      }
     }
     if (!isRunning()) S.activity = null;
     renderAll();
@@ -9191,10 +9276,13 @@
       h("div", { class: "modal picker" }, h("h2", null, "Switch Session"), input, list,
         h("div", { class: "modal-actions" }, status)));
     let matches = [], sel = 0;
-    const close = () => closeDialog(dialog);
+    let found = [], searchTimer, searching = false, failed = false;
+    const owner = sessionCatalog();
+    const close = () => { clearTimeout(searchTimer); closeDialog(dialog); };
     function draw() {
       const q = input.value;
-      matches = S.sessions.filter((s) => !s.archived).map((s) => {
+      const candidates = new Map([...S.sessions, ...found].map(s => [s.id, s]));
+      matches = [...candidates.values()].filter((s) => !s.archived).map((s) => {
         // The name counts most, then tags, then the preview.
         const fields = [s.name, (s.tags || []).map((t) => "#" + t).join(" "), s.preview || ""];
         const scores = fields.map((f, k) => { const m = fuzzyMatch(q, f || ""); return m && m[0] - 20 * k; }).filter((x) => x !== null);
@@ -9211,13 +9299,15 @@
         li.onclick = () => { sel = i; finish(false); };
         return li;
       }));
-      if (!matches.length && q.trim()) list.replaceChildren(h("li", { class: "muted" }, "no match · Ctrl/⌘+Enter starts “" + q.trim() + "”"));
+      if (!matches.length && q.trim()) list.replaceChildren(h("li", { class: "muted" },
+        searching ? "Searching Sessions…" : failed ? "Session search failed" : "no match · Ctrl/⌘+Enter starts “" + q.trim() + "”"));
       const selNode = list.children[sel];
       if (selNode) selNode.scrollIntoView({ block: "nearest" });
     }
     async function finish(create) {
       const q = input.value.trim();
       const hit = matches[sel];
+      if (!create && !hit && (searching || failed)) return;
       close();
       if (create || !hit) {
         const s = await act({ type: "create_session", name: q || null });
@@ -9227,7 +9317,25 @@
       }
       openSession(hit.s.id);
     }
-    input.oninput = () => { sel = 0; draw(); };
+    input.oninput = () => {
+      const query = input.value.trim();
+      clearTimeout(searchTimer);
+      found = []; sel = 0; failed = false;
+      searching = !!(query && owner.cursor && !owner.legacy);
+      draw();
+      if (!searching) return;
+      searchTimer = setTimeout(async () => {
+        const current = () => dialog.isConnected && input.value.trim() === query && sessionCatalog() === owner;
+        try {
+          const page = await sessionPage(owner, { query, archived: false });
+          if (current()) found = page.sessions;
+        } catch (error) {
+          if (current()) { failed = true; note(error.message, true); }
+        } finally {
+          if (current()) { searching = false; draw(); }
+        }
+      }, 150);
+    };
     dialog.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") { e.preventDefault(); sel = Math.min(sel + 1, matches.length - 1); draw(); }
       else if (e.key === "ArrowUp") { e.preventDefault(); sel = Math.max(sel - 1, 0); draw(); }
@@ -10098,9 +10206,10 @@
       S.linkedSession = session;
       return;
     }
-    if (!S.sessions.some((item) => item.id === session)) await refreshSessions();
-    if (S.sessions.some((item) => item.id === session)) await openSession(session);
-    else note("That Session link points to a Session that no longer exists.", true);
+    try {
+      if (S.sessions.some(s => s.id === session) || await catalogSession(session)) await openSession(session);
+      else note("That Session link points to a Session that no longer exists.", true);
+    } catch (error) { note(error.message, true); }
   }
   async function showChatNotification(title, body, kind, session) {
     const options = {
@@ -10440,6 +10549,7 @@
         scheduleEventRender({ status: true });
         break;
       case "session_updated": {
+        S.catalog?.request?.set(ev.session.id, ev.session);
         const i = S.sessions.findIndex((s) => s.id === ev.session.id);
         if (i >= 0) S.sessions[i] = ev.session; else S.sessions.unshift(ev.session);
         renderSessions();
@@ -10447,6 +10557,7 @@
         break;
       }
       case "session_deleted":
+        S.catalog?.request?.set(ev.id, null);
         S.sessions = S.sessions.filter((s) => s.id !== ev.id);
         if (S.current === ev.id) {
           S.current = null;
@@ -10740,7 +10851,7 @@
           note("The selected Session changed while the share was loading; reload to apply it safely.", true);
           return false;
         }
-        if (!S.sessions.some((session) => session.id === record.draftSessionId)) await refreshSessions();
+        if (!S.sessions.some(session => session.id === record.draftSessionId)) await catalogSession(record.draftSessionId);
         if (!selectionIsCurrent()) {
           note("The selected Session changed while the share was loading; reload to apply it safely.", true);
           return false;
@@ -10898,10 +11009,14 @@
     await refreshSessions();
     await refreshTopics(true);
     const saved = prefs.get(sessionStorageKey(S.storageScope), null);
-    const linked = S.linkedSession && S.sessions.find((s) => s.id === S.linkedSession);
-    if (S.linkedSession && !linked) note("That Session link points to a Session that no longer exists.", true);
+    const owner = sessionCatalog();
+    const lookup = id => catalogSession(id).catch(error => { note(error.message, true); return undefined; });
+    const linked = await lookup(S.linkedSession);
+    if (owner !== sessionCatalog()) return;
+    if (S.linkedSession && linked === null) note("That Session link points to a Session that no longer exists.", true);
     S.linkedSession = null;
-    const target = linked || S.sessions.find((s) => s.id === S.current) || S.sessions.find((s) => s.id === saved) || S.mainChat || S.sessions[0];
+    const target = linked || await lookup(S.current) || await lookup(saved) || S.mainChat || S.sessions[0];
+    if (owner !== sessionCatalog()) return;
     if (target) await openSession(target.id, true);
     else renderAll();
     if (S.view !== "chat") setView(S.view);
@@ -11527,7 +11642,14 @@
       const list = S.sessions;
       if (!list.length) return;
       const i = list.findIndex((s) => s.id === S.current);
-      openSession(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
+      if (delta > 0 && i === list.length - 1 && S.catalog?.cursor) {
+        const id = S.current, owner = sessionCatalog();
+        refreshSessions(true).then(() => {
+          if (S.view !== "chat" || S.current !== id || owner !== sessionCatalog()) return;
+          const index = S.sessions.findIndex(s => s.id === id);
+          if (index >= 0 && S.sessions[index + 1]) openSession(S.sessions[index + 1].id);
+        });
+      } else openSession(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
     }
   }
   const SHORTCUTS = [
@@ -11624,8 +11746,7 @@
           roomFor(bytes).then((room) => {
             bytes.fill(0);
             if (room !== S.room) return note("That link is for another daemon: open it in a new tab.", true);
-            if (S.sessions.some((x) => x.id === frag.s)) openSession(frag.s);
-            else note("That Session link points to a Session that no longer exists.", true);
+            openNotificationSession(frag.s);
           });
         }
       }
@@ -11633,8 +11754,7 @@
     }
     if (frag.s && !frag.local && S.channel) {
       history.replaceState(null, "", location.pathname);
-      if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
-      else note("That Session link points to a Session that no longer exists.", true);
+      openNotificationSession(frag.s);
       return;
     }
     if (!document.querySelector('meta[name="formless-local"]') || !frag.local) return;
