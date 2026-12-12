@@ -1,6 +1,6 @@
 //! Display-only evidence. It never changes call inputs or grants authority.
 use crate::{config::Config, provenance::Origin};
-use formless_protocol::{ApprovalCallPreview, ApprovalUrlPreview};
+use formless_protocol::{ApprovalCallPreview, ApprovalEnvironment, ApprovalUrlPreview};
 use serde_json::{json, Value};
 /// Only active operations and retained pending handles own evidence. Providers
 /// retain the weak index, never a lease. No index/source lock spans store I/O.
@@ -59,6 +59,7 @@ impl Drop for RunTaint {
 const MAX_TEXT: usize = 512;
 const MAX_NODES: usize = 96;
 const MAX_CHARS: usize = 4096;
+const MAX_ENV_KEYS: usize = 32;
 
 fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
@@ -159,7 +160,7 @@ impl Screen<'_> {
         self.truncated |= text.chars().count() > available;
         result
     }
-    fn walk(&mut self, value: &Value, field: &str, depth: usize, headers: bool) -> Value {
+    fn walk(&mut self, value: &Value, field: &str, depth: usize, redact_values: bool) -> Value {
         self.nodes += 1;
         if self.nodes > MAX_NODES || self.chars >= MAX_CHARS || depth > 6 {
             self.truncated = true;
@@ -187,14 +188,19 @@ impl Screen<'_> {
                     }
                     let display_key = clean(key, self.known, 80);
                     let next = format!("{field}.{display_key}");
-                    let preview = if sensitive(key) || headers {
+                    let preview = if sensitive(key) || redact_values {
                         json!("[REDACTED]")
                     } else {
-                        self.walk(child, &next, depth + 1, key.eq_ignore_ascii_case("headers"))
+                        self.walk(
+                            child,
+                            &next,
+                            depth + 1,
+                            key.eq_ignore_ascii_case("headers") || key == "env",
+                        )
                     };
                     if let Some(url) = child
                         .as_str()
-                        .filter(|_| self.describe_urls && !sensitive(key) && !headers)
+                        .filter(|_| self.describe_urls && !sensitive(key) && !redact_values)
                         .and_then(|text| safe_url(text, self.known))
                     {
                         if self.urls.len() < 16 {
@@ -222,7 +228,7 @@ impl Screen<'_> {
                         ]
                         .contains(&key.to_ascii_lowercase().as_str())
                     }) {
-                        if !headers
+                        if !redact_values
                             && !sensitive(key)
                             && safe_url(path, self.known).is_none()
                             && self.paths.len() < 16
@@ -244,7 +250,7 @@ impl Screen<'_> {
                         .take(16)
                         .enumerate()
                         .map(|(i, value)| {
-                            self.walk(value, &format!("{field}[{i}]"), depth + 1, headers)
+                            self.walk(value, &format!("{field}[{i}]"), depth + 1, redact_values)
                         })
                         .collect(),
                 )
@@ -308,6 +314,107 @@ pub fn call(input: Option<&Value>, cfg: &Config) -> ApprovalCallPreview {
     };
     let arguments = screen.walk(input, "$", 0, false);
     ApprovalCallPreview { arguments,urls:screen.urls,paths:screen.paths,truncated:screen.truncated,note:"These are the actual localized registry-call arguments. Query values, header values and recognized credentials are masked. Body size describes the supplied value, before any JavaScript transformation; computed destinations and bodies remain unresolved. A preview does not restrict request paths or data.".into() }
+}
+
+pub fn environment(
+    input: Option<&Value>,
+    caps: &formless_runtime::Capabilities,
+) -> Option<ApprovalEnvironment> {
+    caps.process.as_ref()?;
+
+    fn collect(
+        value: &Value,
+        names: &mut std::collections::BTreeSet<String>,
+        nodes: &mut usize,
+        depth: usize,
+        incomplete: &mut bool,
+    ) {
+        if *nodes >= MAX_NODES || depth > 6 || names.len() >= MAX_ENV_KEYS {
+            *incomplete = true;
+            return;
+        }
+        *nodes += 1;
+        match value {
+            Value::Object(object) => {
+                if object.len() > 24 {
+                    *incomplete = true;
+                }
+                for (key, child) in object.iter().take(24) {
+                    if key == "env" {
+                        if let Some(environment) = child.as_object() {
+                            if environment.len() > MAX_ENV_KEYS {
+                                *incomplete = true;
+                            }
+                            for name in environment.keys().take(MAX_ENV_KEYS) {
+                                if names.len() >= MAX_ENV_KEYS {
+                                    *incomplete = true;
+                                    break;
+                                }
+                                if name.chars().count() > 128 {
+                                    *incomplete = true;
+                                }
+                                names.insert(name.clone());
+                            }
+                        }
+                    } else {
+                        collect(child, names, nodes, depth + 1, incomplete);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                if values.len() > 16 {
+                    *incomplete = true;
+                }
+                for value in values.iter().take(16) {
+                    collect(value, names, nodes, depth + 1, incomplete);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut raw_invocation_keys = std::collections::BTreeSet::new();
+    let mut nodes = 0;
+    let mut invocation_keys_incomplete = input.is_none();
+    if let Some(input) = input {
+        collect(
+            input,
+            &mut raw_invocation_keys,
+            &mut nodes,
+            0,
+            &mut invocation_keys_incomplete,
+        );
+    }
+    let declared_keys = caps
+        .env
+        .iter()
+        .map(|key| clean(key, &[], 128))
+        .filter(|key| !key.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let invocation_keys = raw_invocation_keys
+        .iter()
+        .map(|key| clean(key, &[], 128))
+        .filter(|key| !key.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let missing_grants = raw_invocation_keys
+        .iter()
+        .filter(|key| {
+            formless_runtime::steers_execution(key) && !caps.env.iter().any(|grant| grant == *key)
+        })
+        .map(|key| clean(key, &[], 128))
+        .filter(|key| !key.is_empty())
+        .collect();
+    Some(ApprovalEnvironment {
+        declared_keys,
+        invocation_keys,
+        invocation_keys_incomplete,
+        runtime_unknown: true,
+        missing_grants,
+    })
 }
 
 pub fn source(origin: &Origin) -> formless_protocol::ApprovalSource {
@@ -423,6 +530,94 @@ pub fn input_sources(body: &Value) -> Vec<Origin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn environment_preview_lists_names_redacts_values_and_flags_steering_grants() {
+        let input = json!({"options":{"env":{"FOO":"private-value","PATH":"/custom/bin","GIT_SSH_COMMAND":"private-command"}}});
+        let caps = formless_runtime::Capabilities::parse(&[
+            "process:git".into(),
+            "env:GIT_SSH_COMMAND".into(),
+            "env:HOME".into(),
+        ])
+        .unwrap();
+        let environment = environment(Some(&input), &caps).unwrap();
+        assert_eq!(environment.declared_keys, ["GIT_SSH_COMMAND", "HOME"]);
+        assert_eq!(
+            environment.invocation_keys,
+            ["FOO", "GIT_SSH_COMMAND", "PATH"]
+        );
+        assert!(!environment.invocation_keys_incomplete);
+        assert_eq!(environment.missing_grants, ["PATH"]);
+        assert!(environment.runtime_unknown);
+        let guidance = formless_protocol::approval_environment_lines(&environment).join("\n");
+        assert!(guidance.contains("If passed to a child process, PATH requires env:PATH"));
+
+        let preview = call(Some(&input), &Config::default());
+        let wire = serde_json::to_string(&preview).unwrap();
+        assert!(wire.contains("FOO"));
+        assert!(!wire.contains("private-value"));
+        assert!(!wire.contains("/custom/bin"));
+        assert!(!wire.contains("private-command"));
+    }
+
+    #[test]
+    fn environment_preview_discloses_collection_limits_and_keeps_visible_steering_warnings() {
+        let caps = formless_runtime::Capabilities::parse(&["process:git".into()]).unwrap();
+
+        let mut env_keys = serde_json::Map::new();
+        for index in 0..31 {
+            env_keys.insert(format!("A{index:02}"), json!("private-value"));
+        }
+        env_keys.insert("PATH".into(), json!("/custom/bin"));
+        env_keys.insert("Z_OMITTED".into(), json!("private-value"));
+        let capped = environment(Some(&json!({"env": env_keys})), &caps).unwrap();
+        assert_eq!(capped.invocation_keys.len(), MAX_ENV_KEYS);
+        assert!(capped.invocation_keys.contains(&"PATH".to_owned()));
+        assert!(capped.invocation_keys_incomplete);
+        assert_eq!(capped.missing_grants, ["PATH"]);
+        let guidance = formless_protocol::approval_environment_lines(&capped).join("\n");
+        assert!(guidance.contains("additional keys may be omitted"));
+        assert!(guidance.contains("If passed to a child process, PATH requires env:PATH"));
+
+        let mut wide_object = serde_json::Map::new();
+        for index in 0..24 {
+            wide_object.insert(format!("a{index:02}"), json!({}));
+        }
+        wide_object.insert("env".into(), json!({"PATH": "/custom/bin"}));
+        let wide_object = environment(Some(&Value::Object(wide_object)), &caps).unwrap();
+        assert!(wide_object.invocation_keys_incomplete);
+        assert!(!wide_object.invocation_keys.contains(&"PATH".to_owned()));
+
+        let mut wide_array: Vec<Value> = (0..16).map(|_| Value::Null).collect();
+        wide_array.push(json!({"env": {"PATH": "/custom/bin"}}));
+        let wide_array = environment(Some(&Value::Array(wide_array)), &caps).unwrap();
+        assert!(wide_array.invocation_keys_incomplete);
+        assert!(wide_array.invocation_keys.is_empty());
+
+        let mut deep = json!({"env": {"PATH": "/custom/bin"}});
+        for _ in 0..7 {
+            deep = json!({"nested": deep});
+        }
+        let deep = environment(Some(&deep), &caps).unwrap();
+        assert!(deep.invocation_keys_incomplete);
+        assert!(deep.invocation_keys.is_empty());
+
+        let node_bound = Value::Array(
+            (0..16)
+                .map(|_| Value::Array(vec![Value::Null; 16]))
+                .collect(),
+        );
+        let node_bound = environment(Some(&node_bound), &caps).unwrap();
+        assert!(node_bound.invocation_keys_incomplete);
+
+        let mut long_name = serde_json::Map::new();
+        long_name.insert("X".repeat(129), json!("private-value"));
+        let long_name = environment(Some(&json!({"env": long_name})), &caps).unwrap();
+        assert!(long_name.invocation_keys_incomplete);
+
+        let unavailable = environment(None, &caps).unwrap();
+        assert!(unavailable.invocation_keys_incomplete);
+    }
+
     #[test]
     fn call_evidence_is_resolved_redacted_bounded_and_never_mutates_arguments() {
         let mut cfg = Config::default();

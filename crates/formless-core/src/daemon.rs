@@ -2533,6 +2533,7 @@ impl Daemon {
         formless_protocol::ApprovalContext {
             run_id: (!run.is_empty() && run != "direct").then(|| run.to_string()),
             call: Some(crate::approval_preview::call(input, cfg)),
+            environment: crate::approval_preview::environment(input, caps).map(Box::new),
             sources: sources
                 .iter()
                 .map(crate::approval_preview::source)

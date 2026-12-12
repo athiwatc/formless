@@ -2430,10 +2430,25 @@ pub struct ApprovalSource {
     pub kind: String,
     pub origin: String,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalEnvironment {
+    #[serde(default)]
+    pub declared_keys: Vec<String>,
+    #[serde(default)]
+    pub invocation_keys: Vec<String>,
+    #[serde(default)]
+    pub invocation_keys_incomplete: bool,
+    #[serde(default)]
+    pub runtime_unknown: bool,
+    #[serde(default)]
+    pub missing_grants: Vec<String>,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApprovalContext {
     pub run_id: Option<String>,
     pub call: Option<ApprovalCallPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Box<ApprovalEnvironment>>,
     #[serde(default)]
     pub sources: Vec<ApprovalSource>,
     #[serde(default)]
@@ -2455,6 +2470,9 @@ pub fn approval_context_lines(context: &ApprovalContext) -> Vec<String> {
                 source.tool, source.kind, source.origin
             ));
         }
+    }
+    if let Some(environment) = &context.environment {
+        lines.extend(approval_environment_lines(environment));
     }
     if let Some(call) = &context.call {
         lines.push("Resolved call arguments (redacted):".into());
@@ -2485,6 +2503,38 @@ pub fn approval_context_lines(context: &ApprovalContext) -> Vec<String> {
             lines.push("Preview truncated; omitted values remain unresolved here.".into());
         }
         lines.push(call.note.clone());
+    }
+    lines
+}
+
+pub fn approval_environment_lines(environment: &ApprovalEnvironment) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !environment.declared_keys.is_empty() {
+        lines.push(format!(
+            "Environment names declared for this Tool (values hidden): {}",
+            environment.declared_keys.join(", ")
+        ));
+    }
+    if !environment.invocation_keys.is_empty() {
+        lines.push(format!(
+            "Environment names in this invocation preview (values hidden): {}",
+            environment.invocation_keys.join(", ")
+        ));
+    }
+    if environment.invocation_keys_incomplete {
+        lines.push("⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.".into());
+    }
+    for key in &environment.missing_grants {
+        lines.push(format!(
+            "⚠ If passed to a child process, {key} requires env:{key}; otherwise that process call is denied."
+        ));
+    }
+    if environment.runtime_unknown {
+        lines.push("This Tool may set child environment variables at run time.".into());
+        lines.push("Names computed by its code are not known before execution.".into());
+        lines.push(
+            "When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.".into(),
+        );
     }
     lines
 }
@@ -5728,6 +5778,38 @@ mod tests {
         assert_eq!(note.session_id(), None);
         let global = Event::ToolDeleted { id: "t".into() };
         assert_eq!(global.session_id(), None);
+    }
+
+    #[test]
+    fn approval_context_names_environment_keys_without_values_and_explains_runtime_grants() {
+        let context = ApprovalContext {
+            environment: Some(Box::new(ApprovalEnvironment {
+                declared_keys: vec!["HOME".into()],
+                invocation_keys: vec!["FOO".into(), "PATH".into()],
+                invocation_keys_incomplete: true,
+                runtime_unknown: true,
+                missing_grants: vec!["PATH".into()],
+            })),
+            ..Default::default()
+        };
+        let lines = approval_context_lines(&context).join("\n");
+        assert!(lines.contains("HOME") && lines.contains("FOO") && lines.contains("PATH"));
+        assert!(lines.contains("Invocation environment-name preview is incomplete"));
+        assert!(lines.contains("additional keys may be omitted"));
+        assert!(lines.contains("If passed to a child process, PATH requires env:PATH"));
+        assert!(lines.contains("otherwise that process call is denied"));
+        assert!(lines.contains(
+            "When passed to a child process, steering keys need matching env:<KEY> grants"
+        ));
+        assert!(lines.contains("not known before execution"));
+        assert!(lines.contains("values hidden"));
+        assert!(!lines.contains("private-value"));
+
+        let old_payload: ApprovalEnvironment = serde_json::from_value(serde_json::json!({
+            "invocation_keys": ["PATH"]
+        }))
+        .unwrap();
+        assert!(!old_payload.invocation_keys_incomplete);
     }
 
     #[test]

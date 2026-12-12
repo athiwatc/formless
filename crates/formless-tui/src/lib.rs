@@ -22723,6 +22723,16 @@ fn draw_approval(
                 bold_fg(color, Color::Yellow),
             ));
         }
+        if let Some(environment) = &context.environment {
+            for line in formless_protocol::approval_environment_lines(environment) {
+                let line = approval_text(&line).into_owned();
+                if line.starts_with('⚠') {
+                    lines.push(Line::styled(line, bold_fg(color, Color::Yellow)));
+                } else {
+                    lines.push(Line::raw(line));
+                }
+            }
+        }
         if !context.sources.is_empty() {
             lines.push(Line::styled(
                 "This Run read external content:",
@@ -34812,7 +34822,16 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
         app.approvals.push_back(ApprovalReq {
-            context: None,
+            context: Some(formless_protocol::ApprovalContext {
+                environment: Some(Box::new(formless_protocol::ApprovalEnvironment {
+                    declared_keys: vec!["HOME".into()],
+                    invocation_keys: vec!["FOO".into(), "PATH".into()],
+                    invocation_keys_incomplete: true,
+                    runtime_unknown: true,
+                    missing_grants: vec!["PATH".into()],
+                })),
+                ..Default::default()
+            }),
             approval_id: "a".into(),
             tool_name: "save_report".into(),
             version: 3,
@@ -34830,6 +34849,14 @@ mod tests {
             screen.contains("can create, overwrite or delete files under /Users/x/out"),
             "{screen}"
         );
+        assert!(screen.contains("Environment names declared for this Tool (values hidden): HOME"));
+        assert!(screen.contains("FOO") && screen.contains("env:PATH"));
+        assert!(
+            screen.contains("Invocation environment-name preview is incomplete"),
+            "{screen}"
+        );
+        assert!(screen.contains("If passed to a child process"), "{screen}");
+        assert!(screen.contains("not known before execution"), "{screen}");
         assert_eq!(app.approvals.len(), 1, "? doesn't decide");
         app.key(key(KeyCode::Char('v')));
         assert_eq!(app.approval_code, Some(3), "asks for v3's code");
@@ -39499,6 +39526,7 @@ mod tests {
                 truncated: false,
                 note: "Actual attempted read, not a directory grant".into(),
             }),
+            environment: None,
             sources: vec![formless_protocol::ApprovalSource {
                 tool: "page_reader".into(),
                 kind: "url".into(),
@@ -39662,6 +39690,7 @@ mod tests {
                 truncated: false,
                 note: "Computed JavaScript destinations remain unresolved".into(),
             }),
+            environment: None,
             sources: vec![formless_protocol::ApprovalSource {
                 tool: "fetch_page".into(),
                 kind: "url".into(),
