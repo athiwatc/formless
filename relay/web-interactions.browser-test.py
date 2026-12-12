@@ -616,7 +616,7 @@ def run():
                 page.set_default_timeout(5000)
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
-                page.route("**/app.js", lambda route: route.fulfill(
+                page.route("**/app.js*", lambda route: route.fulfill(
                     status=200, content_type="text/javascript", body=source[:end] + HOOK + source[end:]))
                 page.goto(f"http://127.0.0.1:{server.server_port}/")
                 page.wait_for_function("window.__interaction !== undefined")

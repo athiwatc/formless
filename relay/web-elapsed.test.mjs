@@ -1,3 +1,4 @@
+import createClient from './web/app.js';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -11,6 +12,7 @@ function fn(name) {
 function fixture(language) {
   const FixedDate = class extends Date { static now() { return 2000000000000; } };
   const context = vm.createContext({
+    reduceMessage: createClient().reduceMessage,
     S: { settings: { tui: { language } } },
     navigator: { language: 'en-US' },
     Date: FixedDate,
