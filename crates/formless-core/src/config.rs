@@ -1503,6 +1503,8 @@ pub struct DaemonCfg {
     pub context_cache_entries: usize,
     /// LRU capacity for cached @-mention file indexes; 0 disables index caching.
     pub file_index_cache_entries: usize,
+    /// Remove photo metadata from newly attached images before storing them.
+    pub strip_photo_metadata: bool,
 }
 fn deserialize_log_keep<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -1530,6 +1532,7 @@ impl Default for DaemonCfg {
             backup_restore_drill: false,
             context_cache_entries: 32,
             file_index_cache_entries: 8,
+            strip_photo_metadata: true,
         }
     }
 }

@@ -736,6 +736,9 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .attach-chip { display: inline-flex; align-items: center; gap: 0.25rem; min-width: 0; max-width: 100%; }
 .attach-chip .attach-name { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .attach-chip .attach-icon { flex-shrink: 0; }
+.attach-chip:has(.attach-metadata) { flex-wrap: wrap; }
+.attach-chip:has(.attach-metadata) .attach-name { flex: 1 1 6rem; }
+.attach-metadata { order: 1; flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .attach-preview { width: 2.25rem; height: 2.25rem; flex-shrink: 0; border-radius: 0.25rem; object-fit: cover; }
 .attach-progress { max-width: 14rem; overflow-wrap: anywhere; font-size: 0.75rem; }
 .attach-chip-error { border-color: var(--err); }
