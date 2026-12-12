@@ -3557,15 +3557,23 @@ wanted. Each Run therefore records:
 - the user's own **rating** (schema v50, `runs.rating` /
   `rating_comment`): `RateRun {session_id, run_id?, rating, comment?}`
   with `good`, `bad` or `""` to clear, on the latest finished Run by
-  default. The TUI has `/good [comment]`, `/bad [comment]` and `/unrate`;
+  default. Default selection also includes a newer unfinished Run if it has
+  an existing legacy rating, regardless of the requested rating; new ratings
+  on that Run are refused rather than targeting an older finished Run. Running,
+  paused and resumed Runs cannot receive new ratings, but an existing legacy
+  rating on one may be cleared. The TUI has
+  `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
   comment).
 
 A Run's **outcome** is `rated_bad` after a 👎 (an explicit verdict
 outranks inferred ones), else its follow-up when it has one, otherwise
 its status. A 👎 also marks the primary role's `task_stats` row
-`rated_bad`, so routing stops counting it as a success (§4.6); clearing
-it restores `completed`. The summary includes the 👍 / 👎 shares. The
+`rated_bad`, so routing stops counting it as a success (§4.6), even when
+the rating arrives before task insertion. Clearing it restores the
+outcome without the rating, including a later `edited` or `corrected`
+follow-up. The summary includes 👍 as a non-additive rating annotation and
+👎 as an outcome share. The
 outcomes are used in three places:
 
 - `RunMetrics` returns the recent Runs and a summary: outcome shares and

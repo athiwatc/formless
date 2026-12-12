@@ -13717,7 +13717,7 @@ impl Daemon {
             return;
         };
         let _ = self.with_store(|st| {
-            st.record_task_with_id(
+            st.record_primary_task_with_id(
                 task.id(),
                 role,
                 &model,
