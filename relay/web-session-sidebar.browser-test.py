@@ -203,7 +203,7 @@ def exercise(browser, url, app, check):
     page.set_default_timeout(5000)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    page.route("**/app.js", lambda route: expose(route, app))
+    page.route("**/app.js*", lambda route: expose(route, app))
     page.clock.install(time=datetime(2026, 11, 18, 18, 0, 30, tzinfo=timezone.utc))
     page.goto(url)
     page.wait_for_function("!!window.__sessionSidebarFixture")
