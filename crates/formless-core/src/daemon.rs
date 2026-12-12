@@ -11303,7 +11303,7 @@ impl Daemon {
             };
         }
         let Some((cmd, args)) = h.command.split_first() else {
-            return (true, String::new());
+            return (false, format!("{} hook has no configured action", h.event));
         };
         let key = h.command.join(" ");
         // With approvals off a hook command runs unasked like any Tool

@@ -512,6 +512,7 @@ model = "LFM2.5-350M"
 
 [[hooks]]
 event = "PRE_TOOL"
+run_tool = "policy"
 
 [mcp.servers.fixture]
 transport = "HTTP"
@@ -566,6 +567,36 @@ transport = "HTTP"
     ] {
         let error = load_handwritten_config(text).unwrap_err();
         assert_config_error(error, key, bad_value, choices);
+    }
+}
+
+#[test]
+fn hook_load_errors_identify_the_invalid_entry() {
+    let _env = credential_env::EnvGuard::isolated();
+    let first = "[[hooks]]\nevent = 'pre_tool'\nrun_tool = 'policy'\n";
+    for (entry, reason) in [
+        ("event = 'pre_tool'", "exactly one"),
+        (
+            "event = 'post_tool'\nrun_tool = 'policy'\ncommand = ['helper']",
+            "exactly one",
+        ),
+        ("event = 'pre_tool'\nrun_tool = ' '", "must name a Tool"),
+        ("event = 'pre_tool'\ncommand = ['', 'arg']", "program name"),
+        (
+            "event = 'run_end'\nrun_tool = 'policy'\ntool = '*'",
+            "filters",
+        ),
+        (
+            "event = 'run_end'\ncommand = ['helper']\ncapability = 'net'",
+            "filters",
+        ),
+    ] {
+        let text = format!("{first}[[hooks]]\n{entry}\n");
+        let error = format!("{:#}", load_handwritten_config(&text).unwrap_err());
+        assert!(
+            error.contains("hooks[1]") && error.contains(reason),
+            "{error}"
+        );
     }
 }
 
