@@ -17,7 +17,7 @@ function fixture(language) {
   });
   const catalog = source.slice(source.indexOf('  const I18N ='), source.indexOf('  function uiLang()'));
   vm.runInContext(catalog, context);
-  vm.runInContext('const RETRY_OUTCOME_GRACE_MS = 30000;\n' + ['uiLang', 'tr', 'trFormat', 'uiLocale', 'uiFormat', 'elapsed', 'relTime', 'activityLabel', 'expireRetryActivity', 'activityText', 'subagentStepText'].map(fn).join('\n'), context);
+  vm.runInContext('const RETRY_OUTCOME_GRACE_MS = 30000;\n' + ['uiLocaleTag', 'uiLang', 'tr', 'trFormat', 'uiLocale', 'uiFormat', 'elapsed', 'relTime', 'activityLabel', 'expireRetryActivity', 'activityText', 'subagentStepText'].map(fn).join('\n'), context);
   return context;
 }
 
@@ -26,7 +26,7 @@ function languageFixture(language, browserLanguage) {
     S: { settings: { tui: { language } } },
     navigator: { language: browserLanguage },
   });
-  vm.runInContext(fn('uiLang'), context);
+  vm.runInContext(['uiLocaleTag', 'uiLang'].map(fn).join('\n'), context);
   return context;
 }
 

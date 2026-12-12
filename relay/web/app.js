@@ -892,6 +892,7 @@
       "sub-agent step {}: {}": "ตัวแทนย่อย ขั้นที่ {}: {}",
       "Full arguments are unavailable; this preview cannot be edited.": "ไม่มีอาร์กิวเมนต์ทั้งหมด จึงแก้ไขตัวอย่างนี้ไม่ได้",
       "Session": "เซสชัน", "Run control": "ควบคุมการทำงาน", "Tools": "เครื่องมือ",
+      "Sort by name": "เรียงตามชื่อ",
       "Integrations": "การเชื่อมต่อ", "Settings": "การตั้งค่า", "App": "แอป",
       "start a new Session, optionally from a template": "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
@@ -903,10 +904,13 @@
     },
   };
   function uiLang() {
-    const set = S.settings && S.settings.tui && S.settings.tui.language;
-    const l = set && set !== "auto" ? set : (navigator.language || "en");
-    const language = String(l).trim().toLowerCase().split(/[._@-]/, 1)[0];
-    return language === "th" ? "th" : "en";
+    return uiLocaleTag() === "th-TH" ? "th" : "en";
+  }
+  function uiLocaleTag() {
+    const setting = (S.settings?.tui?.language || "auto").trim().toLowerCase();
+    const selected = setting === "auto" || !setting ? navigator.language || "" : setting;
+    const language = selected.trim().toLowerCase().split(/[._@-]/, 1)[0];
+    return language === "th" ? "th-TH" : language === "de" && (setting === "auto" || !setting) ? "de-DE" : "en-US";
   }
   /** `s` in the UI language (English when there is no translation). */
   function tr(s) {
@@ -919,7 +923,7 @@
   }
   /** Match the TUI/ISO calendar and digits, independently of browser defaults. */
   function uiLocale() {
-    return uiLang() === "th" ? "th-TH-u-ca-gregory-nu-latn" : "en-US-u-ca-gregory-nu-latn";
+    return uiLocaleTag() + "-u-ca-gregory-nu-latn";
   }
   /** The sole localized date/number formatter; machine values stay ASCII. */
   function uiFormat(value, options = {}) {
@@ -929,12 +933,19 @@
   function uiFixed(value, digits) {
     return uiFormat(value, { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false });
   }
-  function uiMoney(value, digits = 3) {
-    return uiFormat(value, { style: "currency", currency: "USD", minimumFractionDigits: digits ?? 0, maximumFractionDigits: digits ?? 20 });
+  function uiMoney(value, context = "usage") {
+    const [min, max] = globalThis.formlessMoney[context];
+    return uiFormat(value, { style: "currency", currency: "USD", minimumFractionDigits: min, maximumFractionDigits: max });
+  }
+  function compareListNames(a, b) {
+    const locale = uiLocaleTag();
+    if (S.collation?.locale !== locale) S.collation = { locale, compare: new Intl.Collator(locale).compare };
+    return S.collation.compare(a.name, b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
   function applyLanguage() {
-    const language = uiLang(), changed = document.documentElement.lang !== language;
-    document.documentElement.lang = language;
+    const locale = uiLocaleTag(), changed = S.appliedLocale !== locale;
+    S.appliedLocale = locale;
+    document.documentElement.lang = uiLang();
     return changed;
   }
   applyLanguage();
@@ -1802,6 +1813,20 @@
       else if (rect.bottom < bottom) container.scrollTop += rect.bottom - bottom;
     }
   }
+  function focusSessionControl(control) {
+    // A rebuilt inactive menu is hidden until its row has focus. Expose it
+    // for the focus call itself; :focus-within keeps it visible afterwards.
+    const menu = control.classList.contains("menu");
+    if (menu) control.setAttribute("data-restoring-focus", "");
+    try {
+      if (focusVisible(control)) control.focus({ preventScroll: true });
+    } finally {
+      if (menu) control.removeAttribute("data-restoring-focus");
+    }
+    if (document.activeElement !== control) return false;
+    revealSessionControl(control);
+    return true;
+  }
   function revealSessionControl(control) {
     const list = $("sessions");
     if (list.contains(control) && focusVisible(control)) revealViewportControl(control, list, safeViewportBounds());
@@ -2163,11 +2188,11 @@
     for (const [label, side] of [["LEFT", comparison.left], ["RIGHT", comparison.right]]) {
       const usage = side.usage;
       lines.push(label + ": " + side.session.name + " (" + side.session.id + ")", "  " + usage.scope,
-        "  Recorded: " + usage.recorded_prompt_tokens + " input / " + usage.recorded_completion_tokens + " output tokens · " + usage.recorded_cached_tokens + " cached / " + usage.recorded_cache_write_tokens + " cache-write · " + usage.requests + " requests",
-        "  Usage coverage: " + (usage.usage_complete ? "complete" : "incomplete; missing usage is not zero") + " · " + usage.unallocated_requests + " unallocated requests (" + usage.unallocated_prompt_tokens + " input / " + usage.unallocated_completion_tokens + " output) · " + usage.unknown_runs + " unknown Runs",
-        usage.cost != null ? "  Recorded branch cost: " + uiMoney(usage.cost, 6) : "  Total cost: unknown · priced allocated subtotal only: " + uiMoney(usage.priced_cost_subtotal, 6));
-      if (usage.known_records_cost_range) lines.push("  Observed priced rows allocation range only: " + usage.known_records_cost_range.map(value => uiMoney(value, 6)).join("–") + "; excludes missing usage and unpriced rows");
-      if (usage.unallocated_requests) lines.push("  Unallocated priced subtotal only: " + uiMoney(usage.unallocated_priced_cost_subtotal, 6));
+        "  Recorded: " + uiFormat(usage.recorded_prompt_tokens) + " input / " + uiFormat(usage.recorded_completion_tokens) + " output tokens · " + uiFormat(usage.recorded_cached_tokens) + " cached / " + uiFormat(usage.recorded_cache_write_tokens) + " cache-write · " + usage.requests + " requests",
+        "  Usage coverage: " + (usage.usage_complete ? "complete" : "incomplete; missing usage is not zero") + " · " + usage.unallocated_requests + " unallocated requests (" + uiFormat(usage.unallocated_prompt_tokens) + " input / " + uiFormat(usage.unallocated_completion_tokens) + " output) · " + usage.unknown_runs + " unknown Runs",
+        usage.cost != null ? "  Recorded branch cost: " + uiMoney(usage.cost, "report") : "  Total cost: unknown · priced allocated subtotal only: " + uiMoney(usage.priced_cost_subtotal, "report"));
+      if (usage.known_records_cost_range) lines.push("  Observed priced rows allocation range only: " + usage.known_records_cost_range.map(value => uiMoney(value, "report")).join("–") + "; excludes missing usage and unpriced rows");
+      if (usage.unallocated_requests) lines.push("  Unallocated priced subtotal only: " + uiMoney(usage.unallocated_priced_cost_subtotal, "report"));
       if (usage.estimated_requests) lines.push("  " + usage.estimated_requests + " request prices estimated from local prices");
       if ((usage.unpriced || []).length) lines.push("  Unpriced: " + usage.unpriced.join(", "));
       lines.push(...(usage.warnings || []).map(warning => "  Warning: " + warning));
@@ -2253,9 +2278,9 @@
     const lines = [approvalText("Source: " + basis.source_name + " (" + preview.source_id + ")"),
       approvalText("Target: " + basis.target_name + " (" + preview.target_id + ")"),
       approvalText("Provider: " + (preview.provider || "unknown") + " · requested model: " + (preview.requested_model || "unknown") + " · served model: " + (preview.served_model || "unknown")),
-      "Reported usage: " + usage.reported_prompt_tokens + " input / " + usage.reported_completion_tokens + " output tokens · " + usage.reported_cached_tokens + " cached / " + usage.reported_cache_write_tokens + " cache-write · " + usage.reported_requests + "/" + usage.requests + " requests reported",
+      "Reported usage: " + uiFormat(usage.reported_prompt_tokens) + " input / " + uiFormat(usage.reported_completion_tokens) + " output tokens · " + uiFormat(usage.reported_cached_tokens) + " cached / " + uiFormat(usage.reported_cache_write_tokens) + " cache-write · " + usage.reported_requests + "/" + usage.requests + " requests reported",
       usage.usage_complete ? "Usage coverage: complete" : "Usage coverage: incomplete or unknown; missing usage is not zero",
-      usage.cost != null ? "Recorded cost: " + uiMoney(usage.cost, 6) : "Total cost: unknown · priced subtotal only: " + uiMoney(usage.priced_cost_subtotal, 6),
+      usage.cost != null ? "Recorded cost: " + uiMoney(usage.cost, "report") : "Total cost: unknown · priced subtotal only: " + uiMoney(usage.priced_cost_subtotal, "report"),
       "Source projection: " + projection.included_messages + "/" + projection.total_messages + " messages and " + projection.included_bytes + "/" + projection.total_bytes + " bytes; " + projection.omitted_messages + " messages and " + projection.omitted_bytes + " bytes omitted; " + projection.truncated_messages + " messages truncated"];
     if (projection.metadata_omitted) lines.push("Source metadata omitted from generation.");
     if (projection.attachment_bodies_omitted) lines.push("Attachment bodies omitted from generation.");
@@ -2314,10 +2339,11 @@
     note(applied.already_applied ? "This summary note was already inserted; no duplicate was added." : "Inserted one branch summary note; no Run was started.");
   }
 
-  function compareSessions(a, b) {
+  function compareSessions(a, b, byName = false) {
     // Match the daemon's ORDER BY archived, pinned DESC, updated_at DESC.
     const group = Number(!!a.archived) - Number(!!b.archived) || Number(!!b.pinned) - Number(!!a.pinned);
     if (group) return group;
+    if (byName) return compareListNames(a, b);
     const first = a.updated_at ?? "", second = b.updated_at ?? "";
     return first < second ? 1 : first > second ? -1 : 0;
   }
@@ -2378,7 +2404,14 @@
       return;
     }
     S.sessions.sort(compareSessions);
-    list.append(h("li", null, h("button", { type: "button", class: "btn small", "aria-pressed": String(!!S.sessionTree), onclick: () => { S.sessionTree = !S.sessionTree; renderSessions(); } }, S.sessionTree ? "Tree on" : "Tree off")));
+    const ordered = S.sessionSortByName ? [...S.sessions].sort((a, b) => compareSessions(a, b, true)) : S.sessions;
+    list.append(h("li", { class: "session-list-controls" },
+      h("button", { type: "button", class: "btn small", "aria-pressed": String(!!S.sessionTree), onclick: () => { S.sessionTree = !S.sessionTree; renderSessions(); } }, S.sessionTree ? "Tree on" : "Tree off"),
+      h("button", { type: "button", id: "session-name-sort", class: "btn small", "aria-pressed": String(!!S.sessionSortByName), onclick: () => {
+        S.sessionSortByName = !S.sessionSortByName;
+        renderSessions();
+        $("session-name-sort").focus();
+      } }, tr("Sort by name"))));
     // Tag chips filter the list (SPEC §10.4).
     const tags = [...new Set(S.sessions.flatMap((s) => s.tags || []))].sort();
     if (S.tagFilter && !tags.includes(S.tagFilter)) S.tagFilter = null;
@@ -2391,8 +2424,8 @@
     const tagged = (s) => !S.tagFilter || (s.tags || []).includes(S.tagFilter);
     // Archived Sessions sit in their own collapsible group at the end.
     const topicSessions = topicSessionIds();
-    const archived = S.sessions.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && s.archived && tagged(s));
-    const active = S.sessions.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && !s.archived && tagged(s));
+    const archived = ordered.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && s.archived && tagged(s));
+    const active = ordered.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && !s.archived && tagged(s));
     const appendRows = (visible) => {
       for (const row of sessionRows(S.sessions, visible, !!S.sessionTree)) {
         const s = row.session;
@@ -2454,9 +2487,7 @@
     } else if (menuSession) closePopover();
     if (replacementFocus) {
       const control = replacementFocus.querySelector("." + focusedControl);
-      if (focusedControl === "menu" && !focusVisible(control)) replacementFocus.querySelector(".session-open").focus({ preventScroll: true });
-      control.focus({ preventScroll: true });
-      revealSessionControl(document.activeElement);
+      focusSessionControl(control);
     }
   }
 
@@ -5089,7 +5120,7 @@
     const inferred = (field) => Array.isArray(m.inferred) && m.inferred.includes(field);
     const context = modelContextLabel(m.context);
     if (context !== null) parts.push(context);
-    if (m.input_price != null && m.output_price != null) parts.push(uiMoney(m.input_price, null) + "/" + uiMoney(m.output_price, null) + " per M");
+    if (m.input_price != null && m.output_price != null) parts.push(uiMoney(m.input_price, "price") + "/" + uiMoney(m.output_price, "price") + " per M");
     if (typeof m.vision === "boolean") parts.push((inferred("vision") ? "~" : "") + (m.vision ? "vision" : "no vision"));
     if (typeof m.tools === "boolean") parts.push((inferred("tools") ? "~" : "") + (m.tools ? "tools" : "no tools"));
     if (inferred("efforts")) parts.push(Array.isArray(m.efforts) && m.efforts.length === 0 ? "~no effort effect" : "~effort choices");
@@ -6829,7 +6860,7 @@
         groups.set(key,group);
       }
       for (const [key,g] of groups) box.append(h("p",null,key+": "+g.n+" completed comparisons · mean token error "+(g.n ? uiFormat(Math.round(g.error/g.n)) : "unknown")+" · p50–p90 coverage "+(g.n ? uiFormat(g.covered/g.n,{style:"percent",maximumFractionDigits:0}) : "unknown")+" · "+g.unknown+" excluded/interrupted/unknown/no-history"));
-      for (const row of rows) box.append(h("details",null,h("summary",null,row.model+" · "+row.status+" · "+row.comparable_runs+" comparable Runs · actual "+(row.actual.tokens == null ? "unknown" : row.actual.tokens)+" tokens · error "+(row.token_error == null ? "unknown" : uiFormat(Math.round(row.token_error)))),h("pre",null,JSON.stringify({forecast:row.forecast,actual:row.actual},null,2))));
+      for (const row of rows) box.append(h("details",null,h("summary",null,row.model+" · "+row.status+" · "+row.comparable_runs+" comparable Runs · actual "+(row.actual.tokens == null ? "unknown" : uiFormat(row.actual.tokens))+" tokens · error "+(row.token_error == null ? "unknown" : uiFormat(Math.round(row.token_error)))),h("pre",null,JSON.stringify({forecast:row.forecast,actual:row.actual},null,2))));
     } catch (_) { /* Metrics are read-only and optional on older daemons. */ }
   }
 
@@ -7018,7 +7049,7 @@
             h("td", null, r.trigger),
             h("td", { class: r.status === "failed" ? "error" : r.status === "skipped" ? "warn" : "" }, r.status),
             h("td", { class: "muted" }, secs(r)),
-            h("td", { class: "muted" }, r.cost != null ? uiMoney(r.cost, 3) : "—"),
+            h("td", { class: "muted" }, r.cost != null ? uiMoney(r.cost) : "—"),
             h("td", null, r.session_id ? h("button", { class: "btn ghost small", type: "button", onclick: () => openSession(r.session_id) }, "Open") : null),
             h("td", { class: "muted" }, r.detail || "")))))));
       }
@@ -7317,16 +7348,10 @@
     const sessionRow = el?.closest("#sessions [data-session-id]");
     const sessionControl = sessionRow && ["mark", "session-open", "menu"].find((name) => el.classList.contains(name));
     const allowed = !top || dialogAllows(top, el);
-    if (allowed && sessionControl === "menu" && !focusVisible(el)) {
-      const sessionOpen = sessionRow.querySelector(".session-open");
-      if (focusVisible(sessionOpen)) sessionOpen.focus({ preventScroll: true });
-    }
-    if (allowed && focusVisible(el)) {
+    if (allowed && sessionControl && focusSessionControl(el)) return;
+    if (allowed && !sessionControl && focusVisible(el)) {
       el.focus({ preventScroll: true });
-      if (document.activeElement === el) {
-        if (sessionControl) revealSessionControl(el);
-        return;
-      }
+      if (document.activeElement === el) return;
     }
     if (top) return focusDialog(top);
     // A re-render or view change can remove/hide the original control.
@@ -7639,7 +7664,7 @@
     // Each column's natural order (names A→Z, numbers and dates biggest
     // first); a second click on the header reverses it.
     const by = {
-      name: (a, b) => a.name.localeCompare(b.name),
+      name: compareListNames,
       version: (a, b) => a.current_version - b.current_version,
       rate: (a, b) => (b.success_rate ?? -1) - (a.success_rate ?? -1),
       calls: (a, b) => b.invocations - a.invocations,
@@ -7653,7 +7678,7 @@
         const order = left < right ? -1 : left > right ? 1 : 0;
         return Number(!left) - Number(!right) ||
           (sort.reverse ? order : -order) ||
-          a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+          compareListNames(a, b);
       });
     }
     const cmp = by[sort.key];
@@ -7850,7 +7875,7 @@
       h("dt", null, "Cost per success"), h("dd", null, m.ms_per_success == null ? "-" : uiFixed(m.ms_per_success / 1000, 1) + "s · " + uiFormat(Math.round(m.tokens_per_success || 0)) + " tokens"),
       // The Tool's own model use (llm / agent), per call (SPEC §10.4).
       m.model_tokens_per_call == null ? null : [h("dt", null, "Model use"), h("dd", null, uiFormat(Math.round(m.model_tokens_per_call)) + " tokens" +
-        (m.model_cost_per_call == null ? " per call (unpriced)" : " · " + uiMoney(m.model_cost_per_call, 4) + " per call"))]);
+        (m.model_cost_per_call == null ? " per call (unpriced)" : " · " + uiMoney(m.model_cost_per_call, "estimate") + " per call"))]);
   }
 
   /** "Try it": a form from the Tool's input schema; runs it through the
@@ -8061,7 +8086,7 @@
       t.current_version > 1 ? h("button", { class: "btn small", type: "button", onclick: () => rollbackTool(t, t.current_version - 1) }, "Roll back") : null,
       t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => act({ type: "set_tool_disabled", id: t.id, disabled: !t.disabled }, (t.disabled ? "Switched on " : "Switched off ") + t.name) }, t.disabled ? "Switch on" : "Switch off"),
       h("button", { class: "btn small", type: "button", title: "Pinned Tools are listed to the agent in every Session (from its next listing)", onclick: () => act({ type: "set_tool_pinned", id: t.id, pinned: !t.pinned }, (t.pinned ? "Unpinned " : "Pinned ") + t.name) },
-        t.pinned ? "Unpin" : "Pin (~" + (d.listing_tokens || 0) + " tokens/request)"),
+        t.pinned ? "Unpin" : "Pin (~" + uiFormat(d.listing_tokens ?? 0) + " tokens/request)"),
       h("button", { class: "btn small", type: "button", onclick: () => exportTool(t) }, "Export"),
       h("button", { class: "btn small danger", type: "button", onclick: () => purgeTool(t) }, "Purge")));
     if (d.optimiser_attempts && d.optimiser_attempts.length) {
@@ -8298,7 +8323,7 @@
             h("span", { class: p.candidate_score > p.baseline_score ? "rate-good" : "rate-bad" }, pct(p.candidate_score)),
             h("span", { class: "muted" }, " vs " + pct(p.baseline_score) + " baseline · " + p.eval_total + " evals")) : h("span", { class: "muted score" }, "unmeasured"),
           h("span", { class: "spacer" }),
-          h("span", { class: "muted score" }, "~" + p.est_tokens + " tokens · " + relTime(p.created_at))),
+          h("span", { class: "muted score" }, "~" + uiFormat(p.est_tokens) + " tokens · " + relTime(p.created_at))),
         h("div", { class: "content" }, p.content),
         p.rationale ? h("p", { class: "muted", style: "margin:0.5rem 0 0" }, p.rationale) : null,
         actions.length ? h("div", { class: "actions" }, actions) : null));
@@ -9362,8 +9387,8 @@
   }
   function mcpToolCostSummary(listing) {
     if (!mcpToolListingReported(listing)) return "MCP prefix and find_tools token totals: not reported by this daemon.";
-    return "Fresh Session MCP prefix: ~" + listing.enabled_tokens
-      + " tokens; ~" + listing.find_tools_tokens
+    return "Fresh Session MCP prefix: ~" + uiFormat(listing.enabled_tokens)
+      + " tokens; ~" + uiFormat(listing.find_tools_tokens)
       + " tokens are reachable via find_tools but not listed in that prefix.";
   }
   function mcpToolCostBasis(listing) {
@@ -9382,7 +9407,7 @@
     return sessions.map((session) => {
       const name = session.name || "unnamed";
       const id = session.id || "unknown";
-      const tokens = Number.isFinite(session.tokens) ? session.tokens : 0;
+      const tokens = uiFormat(Number.isFinite(session.tokens) ? session.tokens : 0);
       return result.sync_pending
         ? "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
         : "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change.";
@@ -9445,7 +9470,7 @@
           h("td", null, box),
           h("td", null, h("code", null, t.name), h("div", { class: "muted" }, t.description || ""), descriptionReviewCard(t.description_review, t.description_reviews)),
           h("td", { class: "muted" }, mcpToolAccessLabel(t)),
-          h("td", { class: "num" }, "~" + t.tokens));
+          h("td", { class: "num" }, "~" + uiFormat(t.tokens)));
       });
       const table = h("table", { class: "table" },
         h("thead", null, h("tr", null,
@@ -9869,9 +9894,9 @@
     const k = (n) => (n >= 1000 ? uiFixed(n / 1000, 1) + "k" : uiFormat(n));
     let s = u.steps + " step" + (u.steps === 1 ? "" : "s") + " · " + k(u.prompt_tokens) + " in / " + k(u.completion_tokens) + " out";
     if (u.prompt_tokens > 0 && u.cached_tokens > 0) s += " · " + uiFormat(u.cached_tokens / u.prompt_tokens, { style: "percent", maximumFractionDigits: 0 }) + " cached";
-    if (u.cache_write_tokens > 0) s += " · " + u.cache_write_tokens + " written to cache";
+    if (u.cache_write_tokens > 0) s += " · " + uiFormat(u.cache_write_tokens) + " written to cache";
     if (u.cost == null && (u.unpriced || []).length) s += " · no price for " + u.unpriced.join(", ");
-    if (u.cost != null) s += " · " + uiMoney(u.cost, 3);
+    if (u.cost != null) s += " · " + uiMoney(u.cost);
     if (u.memories > 0) s += " · used " + u.memories + (u.memories === 1 ? " memory" : " memories");
     return s;
   }
@@ -10752,8 +10777,8 @@
     const pct = r.context_tokens ? Math.floor(r.used_tokens * 100 / r.context_tokens) : 0;
     // Where the window size came from (#770).
     const source = { configured: "from provider.model_context_tokens", endpoint: "reported by the endpoint" }[r.context_source] || "provider.context_tokens (not reported by the endpoint)";
-    note("context: " + r.used_tokens + " of " + r.context_tokens + " tokens (" + pct + "%" + (r.measured ? "" : ", estimated") + ") on " + r.model + " · window " + source);
-    note("≈ system prompt " + b.system_prompt + " · Tool schemas " + b.tool_schemas + " · history " + b.history + " tokens · " + b.attachments + " attachment(s)");
+    note("context: " + uiFormat(r.used_tokens) + " of " + uiFormat(r.context_tokens) + " tokens (" + pct + "%" + (r.measured ? "" : ", estimated") + ") on " + r.model + " · window " + source);
+    note("≈ system prompt " + uiFormat(b.system_prompt) + " · Tool schemas " + uiFormat(b.tool_schemas) + " · history " + uiFormat(b.history) + " tokens · " + b.attachments + " attachment(s)");
   }
   async function slash(cmd) {
     // `/mcp:SERVER:PROMPT [ARGS]`: send the rendered MCP prompt (SPEC §7.9).
@@ -11454,7 +11479,7 @@
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
-            h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
+            h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + uiFormat(r.tokens) + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, "estimate") : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
             h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
@@ -13117,10 +13142,12 @@
       const i = list.findIndex((t) => t.id === S.selectedTool);
       selectTool(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
     } else {
-      const list = S.sessions;
-      if (!list.length) return;
-      const i = list.findIndex((s) => s.id === S.current);
-      openSession(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
+      const ids = S.sessionSortByName
+        ? Array.from($("sessions").querySelectorAll("[data-session-id]"), (row) => row.dataset.sessionId)
+        : S.sessions.map((s) => s.id);
+      if (!ids.length) return;
+      const i = ids.indexOf(S.current);
+      openSession(ids[Math.max(0, Math.min(ids.length - 1, (i < 0 ? 0 : i + delta)))]);
     }
   }
   const SHORTCUTS = [

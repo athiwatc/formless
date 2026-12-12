@@ -3209,6 +3209,25 @@ test('Session sidebar ordering matches daemon archive, pin and timestamp columns
   assert.equal(compareSessions(values[0], {...values[0], id: 'equal-timestamp'}), 0);
 });
 
+test('deleting the current Session opens the newest remaining Session in the leading group, not the first by name', () => {
+  const opened = [], list = node('ul');
+  const c = setup(['onEvent', 'renderSessions', 'compareSessions', 'compareListNames', 'sessionRows', 'renderSessionBulkBar'], {
+    $: () => list, h: node, relTime: () => '', openSession: id => opened.push(id), notifyFor() {}, renderAll() {},
+  });
+  c.S.settings = { tui: { language: 'en' } };
+  c.S.sessionSortByName = true;
+  c.S.sessions = [
+    { id: 'newer-pin', name: 'Zebra', pinned: true, updated_at: '2026-11-16' },
+    { id: 'older-pin', name: 'Apple', pinned: true, updated_at: '2026-11-15' },
+    { id: 'regular', name: 'Banana', updated_at: '2026-11-17' },
+    { id: 'A', name: 'Current' },
+  ];
+  c.renderSessions();
+  assert.deepEqual(list.children.filter(row => row.attrs?.['data-session-id']).map(row => row.attrs['data-session-id']), ['older-pin', 'newer-pin', 'regular', 'A']);
+  c.onEvent({ type: 'session_deleted', id: 'A' });
+  assert.deepEqual(opened, ['newer-pin']);
+});
+
 function storedComparisonFixture() {
   const usage={scope:'whole Runs after fork boundary; straddling usage unallocated',recorded_prompt_tokens:21,recorded_completion_tokens:8,recorded_cached_tokens:3,recorded_cache_write_tokens:2,requests:1,unallocated_requests:1,unallocated_prompt_tokens:9,unallocated_completion_tokens:4,unknown_runs:1,usage_complete:false,cost:null,priced_cost_subtotal:0.25,unallocated_priced_cost_subtotal:0.5,known_records_cost_range:[0.25,0.75],estimated_requests:1,unpriced:['private/model'],warnings:['Missing provider usage']};
   return {left:{session:{id:'left',name:'Left'},usage},right:{session:{id:'right',name:'Right'},usage},common_ancestor:'parent',fork_point_seq:3,diff_from_seq:0,prefix_changed:true,warnings:['Prefix edited'],messages:[{kind:'left_only',left:{id:'m1',seq:4,role:'assistant',content:'private answer\n<script>data only</script>'},right:null}]};

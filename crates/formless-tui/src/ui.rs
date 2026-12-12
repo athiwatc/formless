@@ -341,6 +341,23 @@ mod tests {
     }
 
     #[test]
+    fn thai_three_day_stamp_uses_the_local_weekday_and_translated_age() {
+        let ts = "2026-03-03T09:00:00Z";
+        let now = DateTime::parse_from_rfc3339("2026-03-06T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        crate::i18n::with_system_locale("th-TH", || {
+            let stamp = message_stamp(ts, now).unwrap();
+            assert!(
+                stamp.chars().any(|c| ('\u{e00}'..='\u{e7f}').contains(&c)),
+                "{stamp}"
+            );
+            assert!(!stamp.chars().any(|c| c.is_ascii_alphabetic()), "{stamp}");
+            assert_eq!(relative_time(ts, now), "3 วันที่แล้ว");
+        });
+    }
+
+    #[test]
     fn relative_time_templates_translate_the_complete_message() {
         let now = DateTime::parse_from_rfc3339("2026-10-21T12:00:00Z")
             .unwrap()

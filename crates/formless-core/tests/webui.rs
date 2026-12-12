@@ -45,6 +45,7 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
     for (path, kind) in [
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "text/javascript"),
+        ("/locale-policy.js", "text/javascript"),
         ("/transport.mjs", "text/javascript"),
         ("/icon-192.png", "image/png"),
         ("/icon-maskable-192.png", "image/png"),

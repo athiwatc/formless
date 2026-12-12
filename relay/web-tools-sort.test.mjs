@@ -86,6 +86,7 @@ function fixture() {
   const context = vm.createContext({
     Node,
     document: { createElement: (tag) => new Node(tag) },
+    navigator: { language: 'en-US' },
     S: { tools, modules: [], toolSort: { key: 'name', reverse: false }, selectedTool: null },
     $: (id) => controls[id],
     uiFormat: (value) => String(value),
@@ -98,7 +99,7 @@ function fixture() {
   });
   vm.runInContext([
     constStatement('TOOL_COLS'),
-    ...['configureTextInput', 'h', 'fuzzyMatch', 'toolStatusDot', 'toolLabel', 'recentCalls', 'toolRecent', 'toolsTable', 'visibleTools', 'renderToolsTable', 'renderTools'].map(fn),
+    ...['configureTextInput', 'h', 'fuzzyMatch', 'toolStatusDot', 'toolLabel', 'recentCalls', 'toolRecent', 'toolsTable', 'visibleTools', 'renderToolsTable', 'renderTools', 'uiLocaleTag', 'compareListNames'].map(fn),
   ].join('\n'), context);
   return { context, controls };
 }

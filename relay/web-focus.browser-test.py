@@ -591,8 +591,14 @@ def run():
             page.evaluate('__focus817.renderSessions()')
             check(page.locator('[aria-label="Inactive session fixture"]').get_by_role('button',name='Close',exact=True).evaluate('(e)=>e===document.activeElement'),'inactive session rerender preserves modal focus')
             check(page.locator(inactive_session_menu).evaluate('(e)=>getComputedStyle(e).visibility==="hidden"'),'inactive replacement menu is hidden while modal owns focus')
+            page.evaluate("""() => {
+              const list = document.querySelector("#sessions");
+              window.returnedSessionFocus = [];
+              list.addEventListener("focusin", e => window.returnedSessionFocus.push(e.target.className), {once:true});
+            }""")
             page.locator('[aria-label="Inactive session fixture"]').get_by_role('button',name='Close',exact=True).click()
             check(page.locator(inactive_session_menu).evaluate('(e)=>e===document.activeElement && getComputedStyle(e).visibility==="visible"'),'modal close restores keyboard focus to inactive session menu')
+            check(page.evaluate('window.returnedSessionFocus.length===1 && window.returnedSessionFocus[0].split(" ").includes("menu")'),'modal close returns directly to the inactive menu without focusing its neighbor')
             page.evaluate('''() => {const d=__focus817;d.scrollFocusFixture={sessions:d.S.sessions.slice(),current:d.S.current};d.S.sessions=Array.from({length:16},(_,i)=>({id:'scroll-'+i,name:'Scroll '+i,tags:[],updated_at:new Date(Date.UTC(2026,10,20-i,12)).toISOString()}));d.S.current='scroll-15';d.renderSessions();const list=document.querySelector('#sessions');list.scrollTop=list.scrollHeight;document.querySelector('#sessions .session.active .menu').focus({preventScroll:true});}''')
             check(page.evaluate('''() => {const list=document.querySelector('#sessions'),e=document.querySelector('#sessions .session.active .menu'),r=e.getBoundingClientRect(),b=list.getBoundingClientRect();return e===document.activeElement&&r.top>=b.top&&r.bottom<=b.bottom;}'''),'scroll fixture starts with the target session visible')
             page.evaluate('() => {__focus817.modal("Reordered session fixture",__focus817.h("p",null,"Scroll focus return"));}')

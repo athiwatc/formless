@@ -18,6 +18,7 @@ from browser_fixture import artifact_dir, browser_engines, chromium_executable
 ROOT = pathlib.Path(__file__).resolve().parent
 PASSES = 0
 STAMP = '2026-12-31T20:04:05Z'
+LOCALE_FIXTURE = json.loads((ROOT / 'locale-fixture.json').read_text())
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -39,7 +40,7 @@ def expose(route):
     hooks = r'''
     const fixture1040={S,h,renderAll,uiLang,uiLocale,uiFormat,uiFixed,uiMoney,clock,relTime,onEvent,viewportVariable,next:'auto',calls:[]};
     request=async req=>{
-      fixture1040.calls.push(req.type);
+      fixture1040.calls.push(req);
       if(req.type==='get_settings')return {tui:{language:fixture1040.next,animations:false},provider:{model:'fixture'},limits:{}};
       return null;
     };
@@ -48,9 +49,9 @@ def expose(route):
     route.fulfill(status=200, content_type='text/javascript', body=source[:end]+hooks+source[end:])
 
 
-def snapshot(page):
-    return page.evaluate(r'''stamp=>{
-      const d=__locale1040,language=d.uiLang(),locale=language==='th'?'th-TH-u-ca-gregory-nu-latn':'en-US-u-ca-gregory-nu-latn';
+def snapshot(page, tag):
+    return page.evaluate(r'''([stamp,tag])=>{
+      const d=__locale1040,language=d.uiLang(),locale=tag+'-u-ca-gregory-nu-latn';
       const date=new Date(stamp),options={year:'numeric',month:'long',day:'numeric'};
       const renderedTime={hour:'2-digit',minute:'2-digit'};
       if(date.toDateString()!==new Date().toDateString())Object.assign(renderedTime,{year:'numeric',month:'short',day:'numeric'});
@@ -65,21 +66,22 @@ def snapshot(page):
         transcript:document.querySelector('#transcript time [aria-hidden="true"]')?.textContent,
         expectedTranscript:date.toLocaleString(locale,renderedTime),
         number:d.uiFormat(1234567.89),expectedNumber:new Intl.NumberFormat(locale).format(1234567.89),
-        money:d.uiMoney(1234.5678,4),expectedMoney:new Intl.NumberFormat(locale,{style:'currency',currency:'USD',minimumFractionDigits:4,maximumFractionDigits:4}).format(1234.5678),
+        money:d.uiMoney(1234.5678,'estimate'),expectedMoney:new Intl.NumberFormat(locale,{style:'currency',currency:'USD',minimumFractionDigits:4,maximumFractionDigits:4}).format(1234.5678),
         fixed:d.uiFixed(1234.5,2),expectedFixed:new Intl.NumberFormat(locale,{minimumFractionDigits:2,maximumFractionDigits:2,useGrouping:false}).format(1234.5),
-        small:d.uiMoney(.000001,null),optionValue:option.value,optionLabel:option.textContent,
+        small:d.uiMoney(.000001,'price'),optionValue:option.value,optionLabel:option.textContent,
         expectedLabel:new Intl.NumberFormat(locale).format(12345.67),
         css:document.documentElement.style.getPropertyValue('--locale-machine'),
         raw:document.querySelector('#transcript .bubble')?.textContent,
         iso:date.toISOString(),invalid:d.uiFormat(new Date('invalid'))};
-    }''', STAMP)
+    }''', [STAMP, tag])
 
 
-def assert_locale(page, expected, label):
+def assert_locale(page, tag, label):
+    expected = 'th' if tag == 'th-TH' else 'en'
     page.wait_for_function('(expected)=>document.documentElement.lang===expected', arg=expected)
-    s = snapshot(page)
+    s = snapshot(page, tag)
     check(s['language'] == expected and s['html'] == expected, label+' language metadata')
-    check(s['locale'] == ('th-TH' if expected == 'th' else 'en-US')+'-u-ca-gregory-nu-latn', label+' explicit locale/calendar/digits')
+    check(s['locale'] == tag+'-u-ca-gregory-nu-latn', label+' explicit locale/calendar/digits')
     check(s['date'] == s['expectedDate'], label+' localized date')
     check(s['year'] in s['date'] and str(int(s['year'])+543) not in s['date'], label+' Gregorian year')
     check(s['full'] == s['expectedFull'], label+' localized full timestamp')
@@ -88,7 +90,7 @@ def assert_locale(page, expected, label):
     check(s['transcript'] == s['expectedTranscript'], label+' rendered transcript timestamp refreshed')
     check(s['number'] == s['expectedNumber'], label+' grouped numeric display')
     check(s['money'] == s['expectedMoney'], label+' localized USD and precision')
-    check(s['fixed'] == s['expectedFixed'] and '0.000001' in s['small'], label+' decimals and small prices preserved')
+    check(s['fixed'] == s['expectedFixed'] and ('0,000001' if tag == 'de-DE' else '0.000001') in s['small'], label+' decimals and small prices preserved')
     check(s['optionValue'] == '12345.67' and s['optionLabel'] == s['expectedLabel'], label+' machine form value remains ASCII')
     check(s['css'] == '12.125px' and s['iso'] == STAMP.replace('Z','.000Z'), label+' CSS/ISO serialization stays machine-readable')
     check('Raw source 12345.67' in s['raw'] and s['invalid'] == '—', label+' source text and invalid-date fallback')
@@ -98,7 +100,7 @@ def run_engine(p, engine, url, out):
     start = PASSES
     browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox']) if engine == 'chromium' else p.webkit.launch(executable_path=p.webkit.executable_path, headless=True)
     contexts = []
-    for native, zone in [('en-US','UTC'), ('th-TH','Asia/Bangkok')]:
+    for native, zone in [('en-US','UTC'), ('th-TH','Asia/Bangkok'), ('de-DE','Europe/Berlin')]:
         context = browser.new_context(locale=native, timezone_id=zone, reduced_motion='reduce', viewport={'width':1100,'height':800})
         context.route('**/app.js', expose)
         page = context.new_page()
@@ -119,11 +121,34 @@ def run_engine(p, engine, url, out):
         for setting in ['en','th','auto']:
             page.evaluate('(setting)=>{__locale1040.next=setting;__locale1040.onEvent({type:"settings_changed"})}', setting)
             page.wait_for_function('(setting)=>__locale1040.S.settings?.tui?.language===setting', arg=setting)
-            effective = ('th' if native.startswith('th') else 'en') if setting == 'auto' else setting
+            effective = native if setting == 'auto' else {'en': 'en-US', 'th': 'th-TH'}[setting]
             assert_locale(page, effective, f'{engine} {native}/{zone} setting={setting}')
+        page.evaluate(r'''([stamp,names])=>{
+          const d=__locale1040;
+          d.S.current='0';
+          d.S.sessions=names.map((name,id)=>({name,id:String(id),updated_at:stamp}));
+          d.renderAll();
+        }''', [STAMP, LOCALE_FIXTURE['names']])
+        sorter = page.locator('#session-name-sort')
+        sorter.click()
+        rows = page.locator('#sessions [data-session-id]')
+        check(sorter.get_attribute('aria-pressed') == 'true', engine+' enabled name order')
+        check(rows.evaluate_all('(nodes)=>nodes.map(node=>Number(node.dataset.sessionId))') ==
+              LOCALE_FIXTURE['locales'][native]['order'], engine+' rendered name order '+native)
+        check(sorter.evaluate('(button)=>document.activeElement===button'), engine+' sort retains keyboard focus')
         changed = 'en-US' if native.startswith('th') else 'th-TH'
         page.evaluate('(language)=>{Object.defineProperty(navigator,"language",{configurable:true,get:()=>language});window.dispatchEvent(new Event("languagechange"));}', changed)
-        assert_locale(page, 'th' if changed.startswith('th') else 'en', engine+' Auto languagechange')
+        assert_locale(page, changed, engine+' Auto languagechange')
+        check(rows.evaluate_all('(nodes)=>nodes.map(node=>Number(node.dataset.sessionId))') ==
+              LOCALE_FIXTURE['locales'][changed]['order'], engine+' live name order '+changed)
+        for key, target in [('k', '3'), ('j', '0')]:
+            page.keyboard.press(key)
+            opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session").at(-1)?.id')
+            check(opened == target, f'{engine} {key} opens the adjacent Session in live name order')
+        sorter.click()
+        page.keyboard.press('j')
+        opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session").at(-1)?.id')
+        check(opened == '1', engine+' j follows recent order when name sorting is off')
         out.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(out / f'{native}.png'))
         check(not errors, engine+' no page errors '+repr(errors))
