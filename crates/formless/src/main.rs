@@ -8809,6 +8809,9 @@ mod mcp_import_compat_tests {
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
@@ -9411,7 +9414,16 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 tool: tool.clone(),
                 enabled: on,
             })?;
-            println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            println!(
+                "{name}: {tool} is {}",
+                if on && r["sync_pending"] == true {
+                    "pending server sync"
+                } else if on {
+                    "allowed"
+                } else {
+                    "off"
+                }
+            );
             if !on {
                 for message in mcp_tool_disable_messages(&r) {
                     println!("{message}");

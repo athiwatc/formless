@@ -221,6 +221,7 @@ pub struct Connection {
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
     active_requests: StdMutex<usize>,
+    offered_tools: StdMutex<Option<std::collections::HashSet<String>>>,
     http_cleanup_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
@@ -393,6 +394,7 @@ impl Connection {
             alive,
             last_used: AtomicU64::new(now_secs()),
             active_requests: StdMutex::new(0),
+            offered_tools: StdMutex::new(None),
             http_cleanup_tasks: StdMutex::new(Vec::new()),
             tools_changed: changed,
         })
@@ -1014,6 +1016,7 @@ impl Connection {
             }
             cursor = page["nextCursor"].as_str().map(str::to_string);
             if cursor.is_none() {
+                *self.offered_tools.locked() = Some(out.iter().map(|t| t.name.clone()).collect());
                 return Ok(out);
             }
         }
@@ -1313,6 +1316,17 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
     }
 }
 
+pub(crate) fn check_tool_enabled(cfg: &McpCfg, server: &str, tool: &str) -> Result<()> {
+    if cfg
+        .servers
+        .get(server)
+        .is_some_and(|s| s.disabled_tools.iter().any(|name| name == tool))
+    {
+        anyhow::bail!("MCP tool '{server}/{tool}' is switched off by the user");
+    }
+    Ok(())
+}
+
 /// Running servers, started on first use and stopped when idle.
 #[derive(Default)]
 pub struct Manager {
@@ -1355,6 +1369,23 @@ impl Manager {
         }
     }
 
+    pub(crate) async fn missing_disabled_tools(
+        &self,
+        server: &str,
+        disabled: &[String],
+    ) -> Vec<String> {
+        let conns = self.conns.lock().await;
+        let Some(conn) = conns.get(server) else {
+            return Vec::new();
+        };
+        let offered = conn.offered_tools.locked();
+        disabled
+            .iter()
+            .filter(|name| offered.as_ref().is_some_and(|tools| !tools.contains(*name)))
+            .cloned()
+            .collect()
+    }
+
     pub async fn call(
         &self,
         paths: &Paths,
@@ -1363,6 +1394,7 @@ impl Manager {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
+        check_tool_enabled(cfg, server, tool)?;
         let conn = self.connection(paths, cfg, server).await?;
         conn.request("tools/call", json!({"name": tool, "arguments": arguments}))
             .await

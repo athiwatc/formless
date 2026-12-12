@@ -5484,7 +5484,13 @@ impl App {
                             let enabled = result["enabled"] == true;
                             self.notes.push(format!(
                                 "{name}: {tool} is {}",
-                                if enabled { "on" } else { "off" }
+                                if enabled && result["sync_pending"] == true {
+                                    "pending server sync"
+                                } else if enabled {
+                                    "allowed"
+                                } else {
+                                    "off"
+                                }
                             ));
                             if !enabled {
                                 self.notes.extend(mcp_tool_disable_messages(&result));
@@ -15985,6 +15991,9 @@ fn files_pager_lines(files: &[formless_protocol::RunFileInfo], untracked: bool) 
 }
 
 fn mcp_tool_access_label(tool: &serde_json::Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
