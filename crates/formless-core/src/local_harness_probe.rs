@@ -1,6 +1,7 @@
 use super::HarnessKind;
 use anyhow::{bail, Context, Result};
 use formless_protocol::HarnessAvailability;
+use formless_runtime::process_group::SupervisedChild;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -51,22 +52,6 @@ impl Drop for ProbeDirectory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-struct ProbeGroup(u32);
-impl Drop for ProbeGroup {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.0 as i32), libc::SIGKILL);
-        }
-        #[cfg(windows)]
-        {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &self.0.to_string(), "/T", "/F"])
-                .output();
-        }
-    }
-}
-
 fn executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -160,26 +145,15 @@ fn command(ctx: &ProbeContext, args: &[&str], cwd: &Path) -> tokio::process::Com
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+        .stderr(Stdio::piped());
     cmd
 }
 async fn output(ctx: &ProbeContext, args: &[&str], cwd: &Path) -> Result<(bool, Vec<u8>, Vec<u8>)> {
-    let mut child = command(ctx, args, cwd).spawn()?;
-    let _group = ProbeGroup(child.id().context("probe has no pid")?);
-    drop(child.stdin.take());
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("probe stdout missing")?
-        .take(65536);
-    let mut stderr = child
-        .stderr
-        .take()
-        .context("probe stderr missing")?
-        .take(65536);
+    let mut child = SupervisedChild::spawn(command(ctx, args, cwd)).map_err(anyhow::Error::msg)?;
+    let (stdin, stdout, stderr) = child.take_pipes();
+    drop(stdin);
+    let mut stdout = stdout.context("probe stdout missing")?.take(65536);
+    let mut stderr = stderr.context("probe stderr missing")?.take(65536);
     let read_out = async move {
         let mut data = Vec::new();
         stdout.read_to_end(&mut data).await?;
@@ -190,7 +164,8 @@ async fn output(ctx: &ProbeContext, args: &[&str], cwd: &Path) -> Result<(bool, 
         stderr.read_to_end(&mut data).await?;
         Ok::<_, std::io::Error>(data)
     };
-    let (status, out, err) = tokio::try_join!(child.wait(), read_out, read_err)?;
+    let ((), out, err) = tokio::try_join!(child.exited(), read_out, read_err)?;
+    let status = child.finish().await?;
     Ok((status.success(), out, err))
 }
 fn version(value: &(bool, Vec<u8>, Vec<u8>)) -> Option<String> {
@@ -567,16 +542,10 @@ pub async fn acp_probe(
         }
         let mut cmd = command(ctx, acp_args, &cwd.0);
         cmd.stderr(Stdio::null());
-        let mut child = cmd.spawn()?;
-        let _group = ProbeGroup(child.id().context("ACP probe has no pid")?);
-        let mut stdin = child.stdin.take().context("ACP stdin missing")?;
-        let mut stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .context("ACP stdout missing")?
-                .take(65536),
-        );
+        let mut child = SupervisedChild::spawn(cmd).map_err(anyhow::Error::msg)?;
+        let (stdin, stdout, _) = child.take_pipes();
+        let mut stdin = stdin.context("ACP stdin missing")?;
+        let mut stdout = BufReader::new(stdout.context("ACP stdout missing")?.take(65536));
         for (id, method, params) in [
             (
                 1,
