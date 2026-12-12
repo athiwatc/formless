@@ -1982,13 +1982,47 @@ pasting paths.
   excluding an unfinished turn and everything after it.
   Each fork starts a full Run with tools against the original Session's
   shared working directory, so tool side effects can happen once per model.
-  The original Session is left as it was.
+  Compare checks the selected models against their providers’ listings before
+  launching any Run. A missing model or unavailable listing leaves no forks.
+  Before launching the Runs, the daemon reports their count, the configured
+  dollar thresholds across all forks, and the per-fork step limit. Unpriced
+  usage is excluded from dollar limits. Each fork inherits the originating
+  Session’s current `/limit` override for its comparison Run. The originating
+  Session keeps its override for its own next Run.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the
-  fork's id to continue there. The TUI opens a pager with the figures and
+  fork's id to continue there. Each result captures its admitted Run at finish,
+  even if the user continues chatting in that fork before the other models
+  finish. All fallible Run preparation and launch checks run inside one
+  transaction. If any fails, the caller receives the error, the batch rolls back
+  and no fork, Run, or partial comparison is published.
+  The TUI opens a pager with the figures and
   the answers in columns (stacked when narrow); the web a dialog with one
-  column per model and "Continue in this Session".
+  column per model and "Continue in this Session". Both clients let the user
+  keep one fork and confirm soft deletion of the others.
+  `formless sessions comparison COMPARISON_ID` retrieves the group in model
+  order. Forks whose receipts were removed appear as unavailable while at least
+  one member survives. The group ID in the admission response is opaque.
+  Each accepted fork's comparison prompt records the origin and sibling Run IDs.
+  `formless sessions comparison-result RUN_ID` reads its current Run status and
+  the result saved at completion. A surviving fork remains readable after
+  origin deletion or daemon restart. If the origin is deleted, the first
+  surviving fork receives its notice. A restart recovers interrupted Runs
+  without starting them again; their results say interrupted, not completed.
+  Removing the answer from the transcript removes its text from the report.
+  Each comparison has one durable notification. A failed result write is
+  retried before delivery, never reported as a completed, empty answer.
+  If no matching subscriber queue accepts the notification, it remains
+  pending for reconnect. A queue handoff is not a client acknowledgement:
+  disconnecting afterwards can lose the popup, and a crash before committing
+  the handoff can replay the same group ID. Neither removes the report or
+  triggers another model request.
+- Comparison forks record the originating Session and a shared
+  `comparison:<id>` tag. The Sessions list marks these forks, and normal
+  searches omit them. Use `in:comparisons QUERY` to search just these forks.
+  Their Runs retain ordinary usage accounting and are excluded from routing
+  observations and task statistics.
 
 ## 6. Invocations: async by design
 

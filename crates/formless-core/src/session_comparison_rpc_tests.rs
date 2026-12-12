@@ -137,11 +137,11 @@ fn comparison_attribution_tracks_the_displayed_answer_after_the_fork_prompt() {
         message(3, "assistant", "displayed answer", "answer-model"),
         message(4, "assistant", "", "later-tool-call-model"),
     ];
-    let (answer, served_model) = Daemon::comparison_answer(&messages, 2);
+    let (answer, served_model, _) = Daemon::comparison_answer(&messages, 2);
     assert_eq!(answer, "displayed answer");
     assert_eq!(served_model.unwrap().name, "answer-model");
 
-    let (answer, served_model) = Daemon::comparison_answer(&messages[..1], 2);
+    let (answer, served_model, _) = Daemon::comparison_answer(&messages[..1], 2);
     assert!(answer.is_empty());
     assert!(served_model.is_none());
 }
@@ -350,4 +350,281 @@ fn comparison_context_preserves_confirmed_branch_summary_notes() {
     assert_eq!(snapshot_up_to, summary.seq);
     assert!(snapshot_up_to > completed_answer.seq);
     assert_eq!(prompt, Some((latest_user.seq, "next prompt".to_owned())));
+}
+
+fn comparison_subscriber(tx: mpsc::Sender<ServerMessage>) -> Subscriber {
+    Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    }
+}
+
+fn admitted_comparison(store: &Store) -> (String, PendingComparison) {
+    let origin = store.create_session(Some("Origin".into())).unwrap();
+    let fork = || {
+        let session = store.fork_session(&origin.id, None, None).unwrap().unwrap();
+        let prompt = store
+            .append_message(&session.id, "user", "adoptedprompt")
+            .unwrap();
+        let run = store.create_run(&session.id).unwrap();
+        (session, prompt, run)
+    };
+    let (first, mut prompt1, run1) = fork();
+    let (second, mut prompt2, run2) = fork();
+    let id = format!("cmp1:{run1}.{run2}");
+    let members = json!([
+        {"session_id":first.id,"run_id":run1,"model":"alpha"},
+        {"session_id":second.id,"run_id":run2,"model":"beta"}
+    ]);
+    for (session, prompt, run) in [
+        (&first, &mut prompt1, &run1),
+        (&second, &mut prompt2, &run2),
+    ] {
+        store.mark_comparison_fork(&session.id, &id).unwrap();
+        store
+            .record_comparison_prompt(
+                prompt,
+                &json!({
+                    "comparison_id":id, "origin":origin.id, "run_id":run,"forks":members,
+                    "result":null,"notice_pending":true
+                }),
+            )
+            .unwrap();
+    }
+    let forks = [
+        (first, prompt1, run1, "alpha"),
+        (second, prompt2, run2, "beta"),
+    ]
+    .into_iter()
+    .map(|(session, prompt, run, model)| ComparedRun {
+        run_id: run,
+        session_id: session.id,
+        model: model.into(),
+        prompt_seq: prompt.seq,
+        settled: false,
+        retry: None,
+    })
+    .collect();
+    (
+        id,
+        PendingComparison {
+            origin: origin.id,
+            forks,
+        },
+    )
+}
+
+#[test]
+fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
+    let store = Store::open_in_memory().unwrap();
+    let (id, comparison) = admitted_comparison(&store);
+    let first = &comparison.forks[0];
+    let second = &comparison.forks[1];
+
+    store
+        .set_session_tags(&first.session_id, &["edited".into()])
+        .unwrap();
+    assert!(store.is_comparison_fork(&first.session_id).unwrap());
+    let ordinary = store
+        .fork_session(&comparison.origin, None, None)
+        .unwrap()
+        .unwrap();
+    store
+        .set_session_tags(&ordinary.id, &[format!("comparison:{id}")])
+        .unwrap();
+    assert!(!store.is_comparison_fork(&ordinary.id).unwrap());
+    assert!(store
+        .search_sessions("adoptedprompt", 5)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .search_sessions("in:comparisons adoptedprompt", 5)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A crash between Run completion and publication must recover only the
+    // comparison answer, not follow-up messages in that same fork.
+    store
+        .append_message(&first.session_id, "assistant", "first answer")
+        .unwrap();
+    store.set_run_status(&first.run_id, "completed").unwrap();
+    store
+        .append_message(&first.session_id, "assistant", "later answer")
+        .unwrap();
+    assert!(store.delete_session(&comparison.origin).unwrap());
+    assert_eq!(store.mark_orphan_runs_interrupted().unwrap(), 1);
+    let pending = store.recover_comparison_notices().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.get(&id), Some(&first.session_id));
+    let group = store.comparison_group(&id).unwrap().unwrap();
+    let Event::ComparisonReady {
+        session_id,
+        comparison_id,
+        results,
+    } = Daemon::comparison_event(&first.session_id, &id, group).unwrap()
+    else {
+        panic!("missing recovered comparison")
+    };
+    assert_eq!(session_id, first.session_id);
+    assert_eq!(comparison_id, id);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].answer, "first answer");
+    assert_eq!(results[0].status, "completed");
+    assert_eq!(results[1].status, "interrupted");
+    assert!(results[1].answer.is_empty());
+
+    // Pending notices remain recoverable until consumed, even if the
+    // initially elected successor has been deleted in the meantime.
+    assert!(store.delete_session(&first.session_id).unwrap());
+    assert_eq!(
+        store.recover_comparison_notices().unwrap().get(&id),
+        Some(&second.session_id)
+    );
+    let group = store.comparison_group(&id).unwrap().unwrap();
+    assert_eq!(group["forks"][0]["run_status"], "unavailable");
+    let event = Daemon::comparison_event(&second.session_id, &id, group).unwrap();
+    let (tx, rx) = mpsc::channel::<ServerMessage>(1);
+    let subs: Subs = Arc::new(StdMutex::new(vec![comparison_subscriber(tx)]));
+    drop(rx); // disconnect between selecting the subscriber and trying to enqueue
+    assert!(!store
+        .dispatch_comparison_notice(&id, || try_send_all(&subs, event.clone()))
+        .unwrap());
+    assert_eq!(
+        store.recover_comparison_notices().unwrap().get(&id),
+        Some(&second.session_id)
+    );
+    let (tx, mut rx) = mpsc::channel(1);
+    subs.locked().push(comparison_subscriber(tx));
+    assert!(store
+        .dispatch_comparison_notice(&id, || try_send_all(&subs, event))
+        .unwrap());
+    assert!(
+        matches!(rx.try_recv(), Ok(ServerMessage::Event(Event::ComparisonReady {comparison_id, ..})) if comparison_id==id)
+    );
+    assert!(store
+        .dispatch_comparison_notice(&id, || panic!("duplicate announcement"))
+        .unwrap());
+    assert!(store.recover_comparison_notices().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn comparison_recovery_retries_failed_receipt_and_rejected_handoff_before_notifying() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-compare-retry-{}", uuid::Uuid::new_v4())));
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let db = paths.db_file();
+    let daemon = Daemon::new(paths).unwrap();
+    let (id, comparison) = daemon.with_store(|st| Ok(admitted_comparison(st))).unwrap();
+    let first = &comparison.forks[0];
+    let run1 = first.run_id.clone();
+    let first_id = first.session_id.clone();
+    let run2 = comparison.forks[1].run_id.clone();
+    daemon
+        .with_store(|st| {
+            st.append_message(&first_id, "assistant", "frozen answer")?;
+            st.set_run_status(&run1, "completed")?;
+            st.set_run_status(&run2, "paused")
+        })
+        .unwrap();
+    daemon.comparisons.locked().insert(id.clone(), comparison);
+    let (tx, mut rx) = mpsc::channel(1);
+    daemon.subs.locked().push(comparison_subscriber(tx.clone()));
+
+    // Keep just the first fork's receipt unavailable through both finishes.
+    let db = rusqlite::Connection::open(db).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER block_receipt BEFORE UPDATE OF meta ON messages
+         WHEN json_extract(NEW.meta,'$.comparison.run_id')='{run1}'
+         BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;"
+    ))
+    .unwrap();
+    daemon.comparison_run_ended(&run1, "completed");
+    daemon
+        .with_store(|st| {
+            st.append_message(&first_id, "assistant", "a later turn")?;
+            Ok(())
+        })
+        .unwrap();
+    daemon.comparison_run_ended(&run2, "paused");
+    let group = daemon
+        .with_reader(|st| st.comparison_group(&id))
+        .unwrap()
+        .unwrap();
+    assert!(group["forks"][0]["result"].is_null());
+    assert!(Daemon::comparison_event(&first_id, &id, group).is_err());
+    assert!(daemon.comparison_notices.locked()[&id].retries[0]
+        .result
+        .answer
+        .is_empty());
+    assert!(
+        rx.try_recv().is_err(),
+        "do not announce a completed, empty answer"
+    );
+
+    // The receipt can now be saved, but this client stopped reading.
+    db.execute_batch("DROP TRIGGER block_receipt").unwrap();
+    tx.try_send(ServerMessage::Event(Event::Note {
+        session_id: None,
+        text: "queued".into(),
+    }))
+    .unwrap();
+    daemon.deliver_comparison_notices();
+    assert!(daemon.subs.locked().is_empty());
+    assert!(daemon.comparison_notices.locked().contains_key(&id));
+    let group = daemon
+        .with_reader(|st| st.comparison_group(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(group["forks"][0]["result"]["answer"], "frozen answer");
+
+    let (tx, mut receiver) = mpsc::channel(2);
+    daemon.subs.locked().push(comparison_subscriber(tx));
+    daemon.deliver_comparison_notices();
+    daemon.deliver_comparison_notices();
+    let ServerMessage::Event(Event::ComparisonReady {
+        comparison_id,
+        results,
+        ..
+    }) = receiver.try_recv().unwrap()
+    else {
+        panic!("missing comparison result")
+    };
+    assert_eq!(comparison_id, id);
+    assert_eq!(results[0].answer, "frozen answer");
+    assert_eq!(results[0].status, "completed");
+    assert_eq!(results[1].status, "paused");
+    assert!(
+        receiver.try_recv().is_err(),
+        "one notice per accepted group"
+    );
+    assert!(daemon.comparison_notices.locked().is_empty());
+    assert!(daemon
+        .with_store(|st| st.recover_comparison_notices())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn comparison_selections_name_an_invalid_role_and_local_alternatives() {
+    let store = Store::open_in_memory().unwrap();
+    let mut config = Config::default();
+    config.provider.model = "beta".into();
+    let models = ["alpha".to_owned(), "role:missing".to_owned()];
+    let error = Daemon::comparison_selections(&store, &config, &models)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("role:missing") && error.contains("alpha") && error.contains("beta"),
+        "{error}"
+    );
+    assert!(store.list_sessions().unwrap().is_empty());
 }

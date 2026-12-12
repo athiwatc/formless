@@ -7045,6 +7045,17 @@ enum SessionsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Print a stored model comparison and its fork results in model order as JSON
+    Comparison {
+        /// Comparison ID returned when starting the model comparison
+        comparison_id: String,
+    },
+    /// Print one stored model comparison result and its sibling Run IDs as JSON
+    ComparisonResult {
+        /// Original Run ID of the comparison fork
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run_id: String,
+    },
     /// Compare stored branch messages and recorded local usage (no model call)
     Compare {
         /// First Session ID or unambiguous prefix, in comparison order
@@ -7255,6 +7266,20 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |r| formless_tui::client::request_once(&paths, r);
     match action {
+        SessionsAction::Comparison { comparison_id } => {
+            let result = daemon(Request::GetComparison { comparison_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
+        SessionsAction::ComparisonResult { run_id } => {
+            let result = daemon(Request::GetComparisonFork { run_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
         SessionsAction::Usage { id, json } => {
             let session = find_session(&paths, &id)?;
             cli_session_usage::write_report(
