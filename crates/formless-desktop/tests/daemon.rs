@@ -367,6 +367,9 @@ async fn until(client: &Client, stage: &'static str, mut predicate: impl FnMut(U
                 ),
                 Update::PreparationReady { .. } => "forecast consent acknowledged".into(),
                 Update::PreparationFailed { error, .. } => format!("forecast error {error}"),
+                Update::JobSchedulePreview {
+                    schedule, result, ..
+                } => format!("job schedule preview {schedule}: ok={}", result.is_ok()),
             };
             eprintln!("{stage}: {summary}");
             // This headless fixture has no editable GUI state. It commits a

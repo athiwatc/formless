@@ -5,7 +5,7 @@ use formless_protocol::{
     TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -372,7 +372,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -432,6 +432,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        assert!(has_col("runs", "run_usd_parent_id"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1067,6 +1068,38 @@ CREATE TABLE IF NOT EXISTS tool_kv (
   updated_at TEXT NOT NULL, PRIMARY KEY (namespace, key));
 ";
 
+// Count existing data once and keep the profile admission check independent
+// of the number of keys. A rollback reverts both the payload and its charge.
+const SCHEMA_V85_TOOL_STORE_USAGE: &str = "
+CREATE TABLE IF NOT EXISTS tool_store_profile_usage (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  bytes INTEGER NOT NULL CHECK(bytes>=0));
+INSERT OR IGNORE INTO tool_store_profile_usage
+  SELECT 1, COALESCE(SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)),0)
+  FROM tool_kv WHERE namespace NOT GLOB 'harness:*';
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_insert AFTER INSERT ON tool_kv
+WHEN new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes+formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_delete AFTER DELETE ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes-formless_utf8_bytes(old.namespace)-formless_utf8_bytes(old.key)-formless_utf8_bytes(old.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_update AFTER UPDATE OF namespace, key, value ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*' OR new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage SET bytes=bytes
+    - CASE WHEN old.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(old.namespace)+formless_utf8_bytes(old.key)+formless_utf8_bytes(old.value) ELSE 0 END
+    + CASE WHEN new.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value) ELSE 0 END;
+END;
+";
+
 /// Full-text index over message content (SPEC §5.1 search), kept in step
 /// with `messages` by triggers and backfilled once.
 /// Orchestration scripts (SPEC §7.12). Nested Invocations link to theirs
@@ -1100,6 +1133,7 @@ INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 /// Largest stored value (JSON bytes) and namespace total.
 pub const KV_MAX_VALUE: usize = 64 * 1024;
 pub const KV_MAX_NAMESPACE: i64 = 5 * 1024 * 1024;
+const KV_MAX_PROFILE: i64 = 50 * 1024 * 1024;
 
 /// Token use of one model: (model, prompt, completion, cached,
 /// provider-reported USD when every request reported one).
@@ -1320,8 +1354,112 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
     }
 }
 
+/// Preserve only links whose two endpoints still exist on upgrade.
+const SCHEMA_V88_RUN_MEMORIES: &str = "
+CREATE TABLE run_memories_new (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  PRIMARY KEY (run_id, memory_id));
+INSERT INTO run_memories_new(run_id,memory_id)
+  SELECT rm.run_id, rm.memory_id FROM run_memories rm
+  JOIN runs r ON r.id=rm.run_id JOIN memories m ON m.id=rm.memory_id;
+DROP TABLE run_memories;
+ALTER TABLE run_memories_new RENAME TO run_memories;
+CREATE INDEX idx_run_memories_memory ON run_memories(memory_id);
+";
+
+// NULL is a valid, deliberately unpinned target. Keep the former target as
+// diagnostic text so a deleted binding can never become an unpinned firing.
+fn migrate_v88(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_V88_RUN_MEMORIES)?;
+    add_column(conn, "jobs", "deleted_target_label TEXT")?;
+    conn.execute_batch(
+        "UPDATE jobs SET deleted_target_label=session_id, session_id=NULL
+           WHERE session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=jobs.session_id);
+         UPDATE job_runs SET session_id=NULL
+           WHERE session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=job_runs.session_id);
+         CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id);
+         CREATE INDEX IF NOT EXISTS idx_job_runs_session ON job_runs(session_id);
+         CREATE TRIGGER IF NOT EXISTS clear_deleted_job_sessions AFTER DELETE ON sessions BEGIN
+           UPDATE jobs SET deleted_target_label=OLD.id, session_id=NULL WHERE session_id=OLD.id;
+           UPDATE job_runs SET session_id=NULL WHERE session_id=OLD.id;
+         END;",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn run_memory_migration_preserves_valid_links_and_cascades_parent_removal() {
+    let conn = schema_at(87).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         INSERT INTO sessions(id,name,created_at,updated_at) VALUES('s','fixture','','');
+         INSERT INTO runs(id,session_id,status,created_at,updated_at) VALUES('r','s','completed','','');
+         INSERT INTO memories(id,text,dedup_key,created_at,updated_at)
+           VALUES('m','note','note','',''),('m2','another note','another','','');
+         INSERT INTO run_memories VALUES('r','m'),('r','m2'),('r','gone'),('orphan','m');",
+    ).unwrap();
+    conn.execute_batch(SCHEMA_V88_RUN_MEMORIES).unwrap();
+    let count = || {
+        conn.query_row("SELECT COUNT(*) FROM run_memories", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 2);
+    assert!(conn
+        .execute("INSERT INTO run_memories VALUES('orphan','m')", [])
+        .is_err());
+    conn.execute("DELETE FROM memories WHERE id='m'", [])
+        .unwrap();
+    assert_eq!(count(), 1);
+    conn.execute("DELETE FROM sessions WHERE id='s'", [])
+        .unwrap();
+    assert_eq!(count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn job_target_migration_clears_missing_links_and_preserves_unpinned_jobs() {
+    let conn = schema_at(87).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id,name,created_at,updated_at) VALUES('live','fixture','','');
+         INSERT INTO jobs(id,prompt,session_id,created_at) VALUES
+           ('p','pinned','live',''),('g','gone','absent',''),('u','unpinned',NULL,'');
+         INSERT INTO job_runs(id,job_id,session_id,trigger,status,started_at) VALUES
+           ('r','p','live','manual','done',''),('s','g','absent','manual','failed','');",
+    )
+    .unwrap();
+    migrate_v88(&conn).unwrap();
+    let binding = |id| -> (Option<String>, Option<String>) {
+        conn.query_row(
+            "SELECT session_id,deleted_target_label FROM jobs WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let history = |id| -> Option<String> {
+        conn.query_row("SELECT session_id FROM job_runs WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(binding("p"), (Some("live".into()), None));
+    assert_eq!(binding("g"), (None, Some("absent".into())));
+    assert_eq!(binding("u"), (None, None));
+    assert_eq!(history("s"), None);
+    assert_eq!(history("r").as_deref(), Some("live"));
+    conn.execute("DELETE FROM sessions WHERE id='live'", [])
+        .unwrap();
+    assert_eq!(binding("p"), (None, Some("live".into())));
+    assert_eq!(binding("u"), (None, None));
+    assert_eq!(history("r"), None);
+}
+
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 88;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1629,7 +1767,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 86] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2002,6 +2140,23 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| Ok(c.execute_batch(SCHEMA_V85_TOOL_STORE_USAGE)?)),
+    (86, |c| {
+        add_column(c, "jobs", "schedule_text TEXT")?;
+        c.execute(
+            "UPDATE jobs SET schedule_text=cron WHERE schedule_text IS NULL AND cron IS NOT NULL",
+            [],
+        )?;
+        Ok(())
+    }),
+    (87, |c| {
+        add_column(
+            c,
+            "runs",
+            "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
+        )
+    }),
+    (88, migrate_v88),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2011,6 +2166,7 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
         return Err(anyhow!("unsupported backup schema v{version}"));
     }
     let conn = Connection::open_in_memory()?;
+    register_utf8_bytes(&conn)?;
     for (target, step) in MIGRATIONS {
         if target <= version {
             step(&conn)?;
@@ -2019,11 +2175,34 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
     Ok(conn)
 }
 
+fn register_utf8_bytes(conn: &Connection) -> Result<()> {
+    // SQLite's octet_length counts bytes in the database encoding. Rusqlite
+    // exposes TEXT as UTF-8, so this uses the same units as Rust's str::len
+    // even for restored UTF-16 profiles, including embedded NULs.
+    conn.create_scalar_function(
+        "formless_utf8_bytes",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Null => Ok(None),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Some(bytes.len() as i64)),
+            value => Err(rusqlite::Error::InvalidFunctionParameterType(
+                0,
+                value.data_type(),
+            )),
+        },
+    )?;
+    Ok(())
+}
+
 /// Bring the schema to [`SCHEMA_VERSION`] (SPEC §9.4). An existing
 /// database is backed up first; each step runs in its own transaction
 /// together with its version bump, so a failure leaves the database at
 /// the last completed version.
 fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
+    register_utf8_bytes(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
         return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
@@ -2467,6 +2646,7 @@ impl Store {
     pub fn open_reader(file: &Path) -> Result<Self> {
         let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
+        register_utf8_bytes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
             conn,
@@ -4124,6 +4304,30 @@ impl Store {
             )
             .ok())
     }
+    pub(crate) fn run_usd_parent(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run_usd_parent_id FROM runs WHERE id=?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+    pub(crate) fn set_run_usd_parent(&self, run_id: &str, parent: &str) -> Result<()> {
+        if run_id == parent {
+            return Err(anyhow!("a Run cannot carry its own prior spend"));
+        }
+        let changed = self.conn.execute(
+            "UPDATE runs SET run_usd_parent_id=?2 WHERE id=?1 AND session_id=(SELECT session_id FROM runs WHERE id=?2)",
+            params![run_id, parent],
+        )?;
+        if changed != 1 {
+            return Err(anyhow!("could not associate resumed Run with prior spend"));
+        }
+        Ok(())
+    }
 
     pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self
@@ -4382,6 +4586,7 @@ impl Store {
             session_id: r.get("session_id")?,
             source_session_id: r.get("source_session_id")?,
             cron: r.get("cron")?,
+            schedule_text: r.get("schedule_text")?,
             next_run: r.get("next_run")?,
             last_run: r.get("last_run")?,
             last_status: r.get("last_status")?,
@@ -4423,6 +4628,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn deleted_job_target_label(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT deleted_target_label FROM jobs WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Start a row of a job's history; returns its id.
     pub fn job_run_start(
         &self,
@@ -4435,7 +4648,7 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let finished = (status != "running").then(now);
         self.ex(
-            "INSERT INTO job_runs(id,job_id,session_id,trigger,status,detail,started_at,finished_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO job_runs(id,job_id,session_id,trigger,status,detail,started_at,finished_at) VALUES(?1,?2,(SELECT id FROM sessions WHERE id=?3),?4,?5,?6,?7,?8)",
             params![id, job_id, session_id, trigger, status, detail, now(), finished],
         )?;
         Ok(id)
@@ -4501,15 +4714,51 @@ impl Store {
         approved: bool,
         author: &str,
     ) -> Result<formless_protocol::JobInfo> {
+        self.create_job_with_schedule(prompt, session_id, cron, next_run, approved, author, cron)
+    }
+
+    pub fn create_job_with_schedule(
+        &self,
+        prompt: &str,
+        session_id: Option<&str>,
+        cron: Option<&str>,
+        next_run: &str,
+        approved: bool,
+        author: &str,
+        schedule_text: Option<&str>,
+    ) -> Result<formless_protocol::JobInfo> {
         let created = now();
         let id = insert_short_id('j', "job", uuid::Uuid::new_v4, |id| {
             self.ex(
-                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)
+                "INSERT INTO jobs(id,prompt,session_id,cron,schedule_text,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, prompt, session_id, cron, next_run, approved, author, created],
+                params![
+                    id,
+                    prompt,
+                    session_id,
+                    cron,
+                    schedule_text.or(cron),
+                    next_run,
+                    approved,
+                    author,
+                    created
+                ],
             )
         })?;
         self.get_job(&id)?.context("job vanished")
+    }
+
+    pub fn update_job_schedule(
+        &self,
+        id: &str,
+        schedule_text: &str,
+        cron: &str,
+        next_run: &str,
+    ) -> Result<bool> {
+        Ok(self.ex(
+            "UPDATE jobs SET schedule_text=?2,cron=?3,next_run=?4 WHERE id=?1 AND cron IS NOT NULL",
+            params![id, schedule_text, cron, next_run],
+        )? > 0)
     }
 
     pub fn get_job(&self, id: &str) -> Result<Option<formless_protocol::JobInfo>> {
@@ -4590,12 +4839,19 @@ impl Store {
         })
     }
 
-    /// Record a job's run; `next_run` None ends a one-shot job.
-    pub fn job_ran(&self, id: &str, status: &str, next_run: Option<&str>) -> Result<()> {
+    /// Record a firing and advance its schedule only if the snapshot is current.
+    pub fn job_ran(
+        &self,
+        job: &formless_protocol::JobInfo,
+        status: &str,
+        next_run: Option<&str>,
+    ) -> Result<()> {
         self.ex(
-            "UPDATE jobs SET last_run=?2, last_status=?3, next_run=?4,
-               enabled=CASE WHEN ?4 IS NULL THEN 0 ELSE enabled END WHERE id=?1",
-            params![id, now(), status, next_run],
+            "UPDATE jobs SET last_run=?2, last_status=?3,
+               next_run=CASE WHEN cron IS ?4 AND next_run IS ?5 THEN ?6 ELSE next_run END,
+               enabled=CASE WHEN cron IS ?4 AND next_run IS ?5 AND ?6 IS NULL THEN 0 ELSE enabled END
+             WHERE id=?1",
+            params![job.id, now(), status, job.cron, job.next_run, next_run],
         )?;
         Ok(())
     }
@@ -4707,6 +4963,31 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok((rows, steps))
+    }
+
+    pub(crate) fn run_usd_ancestor_ids(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE ancestors(id) AS (
+               SELECT run_usd_parent_id FROM runs WHERE id=?1 AND run_usd_parent_id IS NOT NULL
+               UNION ALL
+               SELECT runs.run_usd_parent_id FROM runs JOIN ancestors ON runs.id=ancestors.id
+                 WHERE runs.run_usd_parent_id IS NOT NULL
+             )
+             SELECT id FROM ancestors",
+        )?;
+        let ancestors = stmt
+            .query_map(params![run_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ancestors)
+    }
+
+    pub(crate) fn run_usd_usage_rows(&self, run_id: &str) -> Result<Vec<ModelUsage>> {
+        let (mut rows, _) = self.usage_rows(None, Some(run_id))?;
+        for ancestor in self.run_usd_ancestor_ids(run_id)? {
+            let (mut ancestor_rows, _) = self.usage_rows(None, Some(&ancestor))?;
+            rows.append(&mut ancestor_rows);
+        }
+        Ok(rows)
     }
 
     /// Error of the immediately preceding Run only when it was explicitly
@@ -5064,9 +5345,9 @@ impl Store {
                 .unwrap_or(0))
         };
         Ok(serde_json::json!({
-            "messages": sum("SELECT SUM(length(content) + COALESCE(length(meta),0)) FROM messages")?,
-            "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
-            "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
+            "messages": sum("SELECT SUM(formless_utf8_bytes(content) + COALESCE(formless_utf8_bytes(meta),0)) FROM messages")?,
+            "invocations": sum("SELECT SUM(formless_utf8_bytes(input) + formless_utf8_bytes(output) + formless_utf8_bytes(error) + formless_utf8_bytes(served_models)) FROM invocations")?,
+            "tool_versions": sum("SELECT SUM(formless_utf8_bytes(code) + formless_utf8_bytes(input_schema) + formless_utf8_bytes(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
             "routing": self.routing_receipt_usage()?,
         }))
@@ -7586,29 +7867,87 @@ impl Store {
     /// Store a JSON value, within the size caps.
     pub fn kv_set(&self, namespace: &str, key: &str, value: &Value) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
-            anyhow::bail!("store keys must be 1-256 characters");
+            anyhow::bail!("store keys must be 1-256 UTF-8 bytes");
         }
         let text = value.to_string();
         if text.len() > KV_MAX_VALUE {
-            anyhow::bail!("store value is larger than {} KB", KV_MAX_VALUE / 1024);
+            anyhow::bail!("store value is larger than {} KiB", KV_MAX_VALUE / 1024);
         }
-        let used: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(length(value)+length(key)),0) FROM tool_kv WHERE namespace=?1 AND key!=?2",
-            params![namespace, key],
-            |r| r.get(0),
-        )?;
-        if used + (text.len() + key.len()) as i64 > KV_MAX_NAMESPACE {
-            anyhow::bail!(
-                "store namespace is full ({} MB); delete keys first",
-                KV_MAX_NAMESPACE / 1024 / 1024
-            );
-        }
-        self.ex(
-            "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            params![namespace, key, text, now()],
-        )?;
-        Ok(())
+        let new_bytes = (text.len() + key.len()) as i64;
+        // Keep admission and the write under the same SQLite writer lock.
+        self.transaction(|st| {
+            let used: i64 = st.ps(
+                "SELECT COALESCE(SUM(formless_utf8_bytes(value)+formless_utf8_bytes(key)),0)
+                 FROM tool_kv WHERE namespace=?1 AND key!=?2",
+            )?.query_row(params![namespace, key], |r| r.get(0))?;
+            if used + new_bytes > KV_MAX_NAMESPACE {
+                anyhow::bail!(
+                    "store namespace is full ({} MiB); delete keys first",
+                    KV_MAX_NAMESPACE / 1024 / 1024
+                );
+            }
+            // Tool data has its own budget so filling it cannot block harness
+            // bookkeeping such as saving a registry Undo receipt.
+            if !namespace.starts_with("harness:") {
+                let used: i64 = st.ps(
+                    "SELECT bytes - COALESCE((
+                       SELECT formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)
+                       FROM tool_kv WHERE namespace=?1 AND key=?2
+                     ),0) FROM tool_store_profile_usage WHERE singleton=1",
+                )?.query_row(params![namespace, key], |r| r.get(0))?;
+                if used + new_bytes + namespace.len() as i64 > KV_MAX_PROFILE {
+                    anyhow::bail!(
+                        "profile Tool store is full ({} MiB); delete keys first",
+                        KV_MAX_PROFILE / 1024 / 1024
+                    );
+                }
+            }
+            st.ex(
+                "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                params![namespace, key, text, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Logical Tool payload bytes, orphaned shared namespace count and bytes.
+    pub(crate) fn tool_store_usage(&self) -> Result<(i64, usize, i64)> {
+        self.read_transaction(|st| {
+            let mut specs = st.ps(
+                "SELECT DISTINCT cap.value FROM tool_versions v,
+                 json_each(CASE WHEN json_valid(v.capabilities) THEN v.capabilities ELSE '[]' END) cap
+                 WHERE cap.type='text'",
+            )?;
+            let declared: std::collections::HashSet<String> = specs
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| match row {
+                    Ok(spec) => spec.trim().strip_prefix("store:").map(|ns| Ok(ns.to_owned())),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut usage = st.ps(
+                "SELECT namespace, SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value))
+                 FROM tool_kv WHERE namespace NOT GLOB 'harness:*'
+                 GROUP BY namespace",
+            )?;
+            let mut rows = usage.query([])?;
+            let (mut total_bytes, mut orphaned_count, mut orphaned_bytes) = (0, 0, 0);
+            while let Some(row) = rows.next()? {
+                let namespace: String = row.get(0)?;
+                let bytes: i64 = row.get(1)?;
+                total_bytes += bytes;
+                if namespace
+                    .strip_prefix("shared:")
+                    .is_some_and(|shared| !declared.contains(shared))
+                {
+                    orphaned_count += 1;
+                    orphaned_bytes += bytes;
+                }
+            }
+            Ok((total_bytes, orphaned_count, orphaned_bytes))
+        })
     }
 
     pub fn kv_delete(&self, namespace: &str, key: &str) -> Result<bool> {
@@ -8521,7 +8860,8 @@ impl Store {
     pub fn set_run_memories(&self, run_id: &str, ids: &[String]) -> Result<()> {
         for id in ids {
             self.ex(
-                "INSERT OR IGNORE INTO run_memories(run_id, memory_id) VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO run_memories(run_id, memory_id)
+                 SELECT ?1,id FROM memories WHERE id=?2 AND EXISTS(SELECT 1 FROM runs WHERE id=?1)",
                 params![run_id, id],
             )?;
         }
@@ -12355,3 +12695,167 @@ mod preview_schema_compat_tests;
 
 #[path = "session_selection_store.rs"]
 mod session_selection_store;
+
+#[cfg(test)]
+mod job_schedule_migration_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_text_migration_backfills_existing_cron() {
+        let conn = schema_at(85).unwrap();
+        conn.execute(
+            "INSERT INTO jobs(id,prompt,cron,next_run,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                "legacy-job",
+                "synthetic prompt",
+                "0 9 * * 1-5",
+                "2026-12-07T09:00:00Z",
+                "2026-12-01T00:00:00Z"
+            ],
+        )
+        .unwrap();
+        let (_, migration) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == 86)
+            .unwrap();
+        migration(&conn).unwrap();
+        let schedule_text: String = conn
+            .query_row(
+                "SELECT schedule_text FROM jobs WHERE id='legacy-job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(schedule_text, "0 9 * * 1-5");
+    }
+
+    #[test]
+    fn v84_upgrade_preserves_sessions_messages_jobs_and_options() {
+        let dir = std::env::temp_dir().join(format!("fl-v84-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v84.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (target, step) in MIGRATIONS {
+                if target <= 84 {
+                    step(&conn).unwrap();
+                }
+            }
+            conn.execute_batch("PRAGMA user_version=84;").unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id,name,model,reasoning_effort,created_at,updated_at) VALUES('s1','kept session','synthetic-model','high','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(id,session_id,seq,role,content,created_at) VALUES('m1','s1',1,'user','kept message','2026-12-01T00:00:01Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at,overlap,deliver) VALUES('j1','kept job','s1','0 9 * * 1-5','2026-12-07T09:00:00Z',1,1,'user','2026-12-01T00:00:00Z','queue','{\"notify\":true}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let backup = newest_backup(&path).expect("pre-migration backup was retained");
+        let backup_conn =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let backup_version: i64 = backup_conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backup_version, 84);
+        let integrity: String = backup_conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let backup_data: (String, String, String) = backup_conn
+            .query_row(
+                "SELECT sessions.name, messages.content, jobs.cron
+                 FROM sessions
+                 JOIN messages ON messages.session_id = sessions.id
+                 JOIN jobs ON jobs.session_id = sessions.id
+                 WHERE sessions.id = 's1' AND messages.id = 'm1' AND jobs.id = 'j1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            backup_data,
+            (
+                "kept session".into(),
+                "kept message".into(),
+                "0 9 * * 1-5".into()
+            )
+        );
+        drop(backup_conn);
+
+        let session: (String, Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT name,model,reasoning_effort FROM sessions WHERE id='s1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            session,
+            (
+                "kept session".into(),
+                Some("synthetic-model".into()),
+                Some("high".into())
+            )
+        );
+
+        let message: (String, i64, String) = store
+            .conn
+            .query_row(
+                "SELECT session_id,seq,content FROM messages WHERE id='m1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(message, ("s1".into(), 1, "kept message".into()));
+
+        let job: (String, String, String, String, String, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT prompt,cron,schedule_text,next_run,overlap,deliver FROM jobs WHERE id='j1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            job,
+            (
+                "kept job".into(),
+                "0 9 * * 1-5".into(),
+                "0 9 * * 1-5".into(),
+                "2026-12-07T09:00:00Z".into(),
+                "queue".into(),
+                Some("{\"notify\":true}".into())
+            )
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -132,6 +132,318 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn natural_schedule_source_is_retained_and_can_be_edited() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let created = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "synthetic schedule fixture".into(),
+            session_id: None,
+            cron: Some("weekly".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created["schedule_text"], "weekly");
+    assert_eq!(created["cron"], "0 0 * * 1");
+
+    let id = created["id"].as_str().unwrap().to_string();
+    let updated = f
+        .daemon()
+        .handle(Request::UpdateJobSchedule {
+            id: id.clone(),
+            schedule: "every weekday evening".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated["schedule_text"], "every weekday evening");
+    assert_eq!(updated["cron"], "0 18 * * 1-5");
+    let next = chrono::DateTime::parse_from_rfc3339(updated["next_run"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(next > chrono::Utc::now());
+    let stored = f.job(&id);
+    assert_eq!(
+        stored.schedule_text.as_deref(),
+        Some("every weekday evening")
+    );
+    assert_eq!(stored.cron.as_deref(), Some("0 18 * * 1-5"));
+}
+
+#[tokio::test]
+async fn export_all_preserves_original_job_schedule_text() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    f.daemon()
+        .handle(Request::AddJob {
+            prompt: "synthetic export fixture".into(),
+            session_id: None,
+            cron: Some("every weekday at 9am".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+
+    let bundle = f
+        .daemon()
+        .handle(Request::ExportAll { sessions: false })
+        .await
+        .unwrap();
+    assert_eq!(bundle["jobs"][0]["schedule_text"], "every weekday at 9am");
+}
+
+#[tokio::test]
+async fn import_all_round_trips_schedule_text_and_accepts_legacy_bundles() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let created = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "synthetic import fixture".into(),
+            session_id: None,
+            cron: Some("every weekday at 9am".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let mut bundle = f
+        .daemon()
+        .handle(Request::ExportAll { sessions: false })
+        .await
+        .unwrap();
+    bundle["jobs"][0]["schedule_text"] = serde_json::Value::String("every weekday at 9am".into());
+    f.daemon().handle(Request::DeleteJob { id }).await.unwrap();
+
+    f.daemon()
+        .handle(Request::ImportAll {
+            bundle: bundle.clone(),
+        })
+        .await
+        .unwrap();
+    let imported = f.daemon().with_store(|st| st.list_jobs()).unwrap();
+    assert_eq!(
+        imported[0].schedule_text.as_deref(),
+        Some("every weekday at 9am")
+    );
+
+    f.daemon()
+        .handle(Request::DeleteJob {
+            id: imported[0].id.clone(),
+        })
+        .await
+        .unwrap();
+    bundle["jobs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("schedule_text");
+    f.daemon()
+        .handle(Request::ImportAll { bundle })
+        .await
+        .unwrap();
+    let legacy = f.daemon().with_store(|st| st.list_jobs()).unwrap();
+    assert_eq!(legacy[0].schedule_text.as_deref(), Some("0 9 * * 1-5"));
+}
+
+#[tokio::test]
+async fn schedule_preview_and_rejected_edits_leave_jobs_unchanged() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let preview = f
+        .daemon()
+        .handle(Request::PreviewSchedule {
+            schedule: "weekly".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview["cron"], "0 0 * * 1");
+    assert!(f
+        .daemon()
+        .with_store(|st| st.list_jobs())
+        .unwrap()
+        .is_empty());
+
+    let recurring = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "recurring fixture".into(),
+            session_id: None,
+            cron: Some("weekly".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    let one_shot = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "one-shot fixture".into(),
+            session_id: None,
+            cron: None,
+            at: Some("in 1h".into()),
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+
+    let recurring_id = recurring["id"].as_str().unwrap();
+    let one_shot_id = one_shot["id"].as_str().unwrap();
+    let recurring_before = f.job(recurring_id);
+    let one_shot_before = f.job(one_shot_id);
+    let invalid = f
+        .daemon()
+        .handle(Request::UpdateJobSchedule {
+            id: recurring_id.into(),
+            schedule: "daily at 25:00".into(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(invalid.contains("time:"), "{invalid}");
+
+    for id in [one_shot_id, "missing-job"] {
+        let error = f
+            .daemon()
+            .handle(Request::UpdateJobSchedule {
+                id: id.into(),
+                schedule: "daily".into(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no recurring job"), "{error}");
+    }
+
+    let recurring_after = f.job(recurring_id);
+    let one_shot_after = f.job(one_shot_id);
+    assert_eq!(
+        recurring_after.schedule_text,
+        recurring_before.schedule_text
+    );
+    assert_eq!(recurring_after.cron, recurring_before.cron);
+    assert_eq!(recurring_after.next_run, recurring_before.next_run);
+    assert_eq!(one_shot_after.schedule_text, one_shot_before.schedule_text);
+    assert_eq!(one_shot_after.cron, None);
+    assert_eq!(one_shot_after.next_run, one_shot_before.next_run);
+    assert_eq!(f.daemon().with_store(|st| st.list_jobs()).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn scheduler_completion_after_schedule_edit_keeps_edited_next_run() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let job = f.due(None, Some("0 9 * * *"));
+    let stale_next = crate::jobs::Cron::parse(job.cron.as_deref().unwrap())
+        .unwrap()
+        .next_after(chrono::Local::now())
+        .unwrap()
+        .to_rfc3339();
+
+    let updated = f
+        .daemon()
+        .handle(Request::UpdateJobSchedule {
+            id: job.id.clone(),
+            schedule: "daily at 10am".into(),
+        })
+        .await
+        .unwrap();
+    let edited_next = updated["next_run"].as_str().unwrap().to_string();
+    assert_ne!(edited_next, stale_next);
+
+    f.daemon()
+        .with_store(|st| st.job_ran(&job, "started", Some(&stale_next)))
+        .unwrap();
+
+    assert_eq!(
+        f.job(&job.id).next_run.as_deref(),
+        Some(edited_next.as_str())
+    );
+}
+
+#[tokio::test]
+async fn queued_due_jobs_are_revalidated_after_an_earlier_dispatch_awaits() {
+    for mutation in ["edit", "disable", "delete"] {
+        let env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new(&env);
+        f.due(None, Some("* * * * *"));
+        f.due(None, Some("* * * * *"));
+        let due = f
+            .daemon()
+            .with_store(|st| st.due_jobs(chrono::Utc::now()))
+            .unwrap();
+        assert_eq!(due.len(), 2);
+        let first = due[0].clone();
+        let queued = due[1].clone();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let daemon = Arc::clone(f.daemon());
+        let calls_in_dispatch = Arc::clone(&calls);
+        let entered_in_dispatch = Arc::clone(&entered);
+        let release_in_dispatch = Arc::clone(&release);
+        let first_id = first.id.clone();
+        let run = tokio::spawn(async move {
+            daemon
+                .run_due_jobs_with(move |job, _missed| {
+                    let calls = Arc::clone(&calls_in_dispatch);
+                    let entered = Arc::clone(&entered_in_dispatch);
+                    let release = Arc::clone(&release_in_dispatch);
+                    let first_id = first_id.clone();
+                    async move {
+                        calls.lock().unwrap().push(job.id.clone());
+                        if job.id == first_id {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok("started".to_string())
+                    }
+                })
+                .await;
+        });
+        entered.notified().await;
+        match mutation {
+            "edit" => {
+                f.daemon()
+                    .handle(Request::UpdateJobSchedule {
+                        id: queued.id.clone(),
+                        schedule: "daily at 10am".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            "disable" => {
+                f.daemon()
+                    .with_store(|st| st.set_job_enabled(&queued.id, false))
+                    .unwrap();
+            }
+            "delete" => {
+                f.daemon()
+                    .with_store(|st| st.delete_job(&queued.id))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        release.notify_one();
+        run.await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![first.id]);
+        assert!(f
+            .daemon()
+            .with_store(|st| st.job_runs(&queued.id, 20))
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
 async fn job_state_creation_checks_both_entry_points_and_current_target() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);
@@ -303,6 +615,8 @@ async fn job_state_deleted_target_never_falls_back_on_repeated_scheduled_or_manu
                 Ok(())
             })
             .unwrap();
+        let job = f.job(&job.id);
+        assert_eq!(job.session_id.as_deref(), soft.then_some(sid.as_str()));
         let before = f
             .daemon()
             .with_store(|st| st.list_sessions())
@@ -318,6 +632,11 @@ async fn job_state_deleted_target_never_falls_back_on_repeated_scheduled_or_manu
             1,
             "second scheduler pass must leave a paused job alone"
         );
+        let history = f
+            .daemon()
+            .with_store(|st| st.job_runs(&job.id, 20))
+            .unwrap();
+        assert_eq!(history[0].session_id, job.session_id);
         f.assert_paused(&job, "job.target_missing", &sid);
         for _ in 0..2 {
             let out = f
@@ -467,7 +786,7 @@ async fn job_state_late_completion_cannot_erase_pause_but_normal_or_resumed_jobs
     let once = f.due(None, None);
     f.daemon()
         .with_store(|st| {
-            st.job_ran(&once.id, "started", None)?;
+            st.job_ran(&once, "started", None)?;
             st.job_ran_status(&once.id, "completed")
         })
         .unwrap();

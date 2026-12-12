@@ -43,8 +43,41 @@ formless jobs add "Summarize this project's open work" --cron "0 9 * * 1-5"
 ```
 
 These are alternatives: create the one you want. Recurring schedules use
-the daemon host's local time. Creation prints the stored next run; check it
-before relying on the schedule.
+the daemon host's local time. Check the next firings printed before the
+schedule is stored. After saving, check the next run returned with the Job.
+
+Plain-English defaults are explicit: `weekly` means Monday at 00:00,
+`monthly` means day 1 at 00:00, `yearly`/`annually` means January 1 at
+00:00, an omitted time means 00:00, `morning` means 09:00, `evening` means
+18:00, and `night` means 00:00. The cron alias `@weekly` remains Sunday at
+00:00. When a schedule uses a default, `jobs add` echoes the original phrase,
+the assumption, its cron expression and projected times before saving, then
+asks for confirmation. `--yes` confirms non-interactively while still
+printing that interpretation.
+
+Desktop and browser recurring-job forms also show the daemon's resolved cron,
+assumptions and next runs before storing a Job. Canceling that confirmation
+does not create a Job. Agent-created recurring Jobs show the original phrase,
+resolved cron and assumptions in the approval request.
+
+Intervals of 60 minutes and 24 hours mean hourly and daily. Sixty minutes
+means minute 0 of each hour; 24 hours means 00:00 unless a time is stated.
+Other minute intervals restart at minute 0 each hour, and other hour
+intervals shorter than 24 hours are anchored at 00:00. Other minute and
+hour intervals must divide their respective clock cycles evenly. An interval
+such as every 2 days or every 2 weeks is rejected with an interval-specific
+error rather than silently changed into a calendar schedule. Invalid times
+and weekdays identify the failing component.
+
+The original schedule text is retained and shown alongside cron by
+`formless jobs list`. To change a recurring schedule:
+
+```sh
+formless jobs edit-schedule JOB_ID "every weekday at 9am"
+```
+
+If the replacement uses a default, the command shows the interpretation and
+asks before saving it. `--yes` confirms explicitly without prompting.
 
 CLI-created Jobs are approved by your explicit command. When the agent
 proposes a recurring Job, Formless asks for approval; if nobody is connected,
@@ -63,7 +96,9 @@ Job. A disabled recurring Job resumes at its next future schedule slot.
 By default each firing starts a new Session. Use `--session SESSION_ID` to
 pin an existing Session, taking its full ID from `formless sessions list`.
 If that Session is busy, its prompt is queued. A deleted target pauses the
-Job and is reported in history.
+Job and is reported in history. When the target is permanently deleted, the Job
+and its history release their Session links. The pause reason identifies the
+former target, including on later manual attempts.
 
 To append a one-shot result to a file, for example:
 
