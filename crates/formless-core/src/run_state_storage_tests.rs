@@ -140,7 +140,7 @@ fn genuine_schema66_upgrade_preserves_unknown_plan_and_recovery_and_replay_evide
                 .schema_version,
             66
         );
-        let backup = fixture.0.join("upgraded67.db");
+        let backup = fixture.0.join("upgraded-current.db");
         store.backup_into(&backup).unwrap();
         let report = crate::backup_verification::inspect(&backup).unwrap();
         assert_eq!(report.schema_version, SCHEMA_VERSION);
