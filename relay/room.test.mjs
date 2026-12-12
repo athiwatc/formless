@@ -25,7 +25,7 @@ try{
 
 function assertFrontendHeaders(response, https = true) {
   assert.equal(response.headers.get('strict-transport-security'), https ? 'max-age=31536000; includeSubDomains' : null);
-  assert.equal(response.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  assert.equal(response.headers.get('permissions-policy'), 'camera=(self), microphone=(self), geolocation=(), payment=(), usb=()');
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.match(response.headers.get('content-security-policy'), /connect-src 'self';/);
