@@ -118,8 +118,25 @@
     const marked = sharedSlashDraftValue(scope, sessionId);
     return marked !== null && normalizeTextareaValue(marked) === normalizeTextareaValue(value);
   }
+  // Scans are literal drafts, not commands, forecasts or file searches.
+  // Keep that intent across edits, Session switches and reloads.
+  function markCaptureText(scope, sessionId) {
+    const key = draftStorageKey(scope, sessionId);
+    if (!prefs.set("local-capture:" + key, true)) {
+      // Don't persist captured text without its marker if storage is full.
+      (S.memoryOnlyCaptureKeys ||= new Set()).add(key);
+    }
+  }
+  function hasCaptureText(scope, sessionId) {
+    if (!scope || !sessionId) return false;
+    const key = draftStorageKey(scope, sessionId);
+    return S.memoryOnlyCaptureKeys?.has(key) || prefs.get("local-capture:" + key, false) === true;
+  }
+  function clearCaptureText(key) {
+    S.memoryOnlyCaptureKeys?.delete(key);
+    prefs.remove?.("local-capture:" + key);
+  }
   function clearSubmittedDraft(scope, sessionId, snapshot) {
-    clearSharedSlashDraft(scope, sessionId);
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const fallbacks = S.unpersistedDrafts || (S.unpersistedDrafts = new Map());
     const sharedValues = S.unpersistedDraftSharedValues || (S.unpersistedDraftSharedValues = new Map());
@@ -133,6 +150,7 @@
     if (fallbackIsSubmitted) {
       fallbacks.delete(fallbackKey);
       sharedValues.delete(fallbackKey);
+      S.memoryOnlyCaptureKeys?.delete(key);
     }
     const sharedMatchesSnapshot = typeof shared === "string" && normalizeTextareaValue(shared) === snapshot;
     const sharedIsUnchanged = hasSharedBaseline && typeof shared === "string" && Object.is(shared, sharedBaseline);
@@ -145,6 +163,8 @@
       }
     }
     const latest = loadDraft(scope, sessionId);
+    if (!latest || !isSharedSlashDraft(scope, sessionId, latest)) clearSharedSlashDraft(scope, sessionId);
+    if (!latest && hasCaptureText(scope, sessionId)) clearCaptureText(key);
     if (scope === S.storageScope) {
       if (latest) S.drafts[sessionId] = latest;
       else delete S.drafts[sessionId];
@@ -280,9 +300,23 @@
     S.unpersistedDraftSharedValues = S.unpersistedDraftSharedValues || new Map();
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const hasFallback = S.unpersistedDrafts.has(fallbackKey);
+    if (!value && hasFallback && hasCaptureText(scope, sessionId)) {
+      // Clearing a tab-only capture must not erase a newer draft in another
+      // tab. Apply the same compare-and-clear rule as an outbox submission.
+      const snapshot = normalizeTextareaValue(S.unpersistedDrafts.get(fallbackKey));
+      const latest = clearSubmittedDraft(scope, sessionId, snapshot);
+      if (latest && scope === S.storageScope && S.current === sessionId && !S.editMessageId && !$("input").value) {
+        $("input").value = latest;
+        autosize();
+        note("The local capture was cleared. A newer draft from another tab was restored.");
+      }
+      return !S.unpersistedDrafts.has(fallbackKey);
+    }
     const sharedValue = hasFallback ? null : prefs.get(key, null);
-    const saved = value ? prefs.set(key, value) : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
+    const saved = value ? !S.memoryOnlyCaptureKeys?.has(key) && prefs.set(key, value)
+      : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
     if (saved) {
+      if (!value && hasCaptureText(scope, sessionId)) clearCaptureText(key);
       S.unpersistedDrafts.delete(fallbackKey);
       S.unpersistedDraftSharedValues.delete(fallbackKey);
     } else {
@@ -1886,6 +1920,7 @@
       const rect = popup.getBoundingClientRect();
       const top = preferAbove ? anchor.top - fontSize * .25 - rect.height : anchor.bottom + fontSize * .25;
       positionFixedBox(popup, Math.max(bounds.left, Math.min(anchor.left, bounds.right - rect.width)), Math.max(bounds.top, Math.min(top, bounds.bottom - rect.height)));
+      popup.style.visibility = "visible";
       const selected = popup.querySelector(".sel");
       if (selected) revealViewportControl(selected, popup, bounds);
     }
@@ -4923,6 +4958,7 @@
     return m && !t.value.startsWith("/") ? { query: m[2], start: before.length - m[2].length - 1 } : null;
   }
   async function updateMentions() {
+    if (!S.editMessageId && hasCaptureText(S.storageScope, S.current)) return closeMentions();
     const at = mentionAtCaret();
     if (!at) return closeMentions();
     if (at.query === mention.query) return;
@@ -4999,7 +5035,7 @@
    * typed, nothing once its arguments start. */
   function paletteItems() {
     const v = $("input").value;
-    if (!v.startsWith("/") || v === palette.hidden || S.editMessageId) return [];
+    if (!v.startsWith("/") || v === palette.hidden || S.editMessageId || hasCaptureText(S.storageScope, S.current)) return [];
     const q = v.slice(1);
     if (/\s/.test(q) && !COMMANDS.some((c) => c.name.startsWith(q.trimEnd()))) return [];
     return matchCommands(q.trimEnd());
@@ -6833,12 +6869,14 @@
     if (!warnings.length) disclosure.open = false;
   }
   function scheduleForecast() {
-    const stamp = forecastStamp();
+    const local = !S.editMessageId && hasCaptureText(S.storageScope, S.current);
+    const stamp = local ? "local-capture" : forecastStamp();
     if (stamp === forecastStampLast) return;
     forecastStampLast = stamp;
     const sequence = ++forecastSequence;
     clearTimeout(forecastTimer);
     renderForecastPreview(null);
+    if (local) return;
     const draft = $("input").value.trim();
     if (!S.daemonOnline || !S.current || !draft || draft.startsWith("/") || isRunning() || currentTopicAttempt()) return;
     const sid = S.current;
@@ -6948,6 +6986,8 @@
     $("input").disabled = !!attempt;
     $("send-btn").disabled = !!attempt || shareSendBlocked();
     $("attach-btn").disabled = !!attempt;
+    $("capture-btn").disabled = !S.current || !!attempt || !!S.editMessageId;
+    if (S.captureDrafts) drawCaptureDrafts();
     $("fork-btn").disabled = !!attempt;
     $("status-model").disabled = !!attempt;
     $("propose-topic").hidden = !S.topicsAvailable || !S.current || !!attempt;
@@ -10867,10 +10907,18 @@
       return;
     }
     const input = $("input");
-    const draftSnapshot = normalizeTextareaValue(input.value);
-    const text = input.value.trim();
+    const captures = !S.editMessageId && S.captureDrafts?.get(sessionCacheKey(S.storageScope, S.current));
+    if (queued && captures?.length) {
+      note("Queue cannot include local captures. Use Send or remove the captures first.", true);
+      return;
+    }
+    let draftSnapshot = normalizeTextareaValue(input.value);
+    // Files live only in this tab. Do not persist a filename as a shared
+    // draft when staging a capture that may be removed or lost on reload.
+    const text = input.value.trim() || captures?.[0]?.file.name;
     if (!text) return;
-    if (text.startsWith("/") && !S.editMessageId && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
+    if (text.startsWith("/") && !S.editMessageId && !hasCaptureText(S.storageScope, S.current)
+        && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
       input.value = "";
       saveDraft(S.current, "");
       autosize();
@@ -10913,6 +10961,19 @@
       closeMentions();
       const toolNames = new Set((S.tools || []).map((tool) => tool.name));
       const sessionKey = sessionCacheKey(scope, sid);
+      if (captures?.length) {
+        if (!await uploadCaptureDrafts(sessionKey, sid, scope, draftSnapshot)) return;
+        if (!draftSnapshot.trim()) {
+          // Only now are these pending attachments on the daemon. Preserve
+          // a retryable caption if forecast approval or outbox storage fails.
+          // A newer shared draft can land before its storage event.
+          // Never overwrite it with a generated filename.
+          const shared = prefs.get(draftStorageKey(scope, sid), null);
+          if (shared === null || normalizeTextareaValue(shared) === draftSnapshot) saveCurrentDraft(text);
+          draftSnapshot = input.value = text;
+          autosize();
+        }
+      }
       const already = mentionAttached[sessionKey] || new Set();
       const fresh = [];
       let attachmentError = "";
@@ -12841,11 +12902,15 @@
     return accepted ? { preserveOriginal } : null;
   }
   /** Upload `file` in pieces (#909), reporting acknowledged bytes after each chunk. */
-  async function uploadFile(sessionId, file, onProgress) {
+  async function uploadFile(sessionId, file, onProgress, stillPaired = () => true) {
+    const send = frame => {
+      if (!stillPaired()) throw new Error("pairing changed during the upload");
+      return request(frame);
+    };
     const name = file.name || "attachment";
     let begun;
     try {
-      begun = await request({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
+      begun = await send({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
       const step = Number(begun && begun.chunk_bytes);
       if (!Number.isFinite(step) || step < 1) throw new Error("the daemon returned an invalid upload chunk size");
       if (onProgress) onProgress(0);
@@ -12853,20 +12918,20 @@
         const piece = new Uint8Array(await file.slice(at, at + step).arrayBuffer());
         let bin = "";
         for (let i = 0; i < piece.length; i += 0x8000) bin += String.fromCharCode.apply(null, piece.subarray(i, i + 0x8000));
-        await request({ type: "attach_chunk", upload_id: begun.upload_id, index, data_b64: btoa(bin) });
+        await send({ type: "attach_chunk", upload_id: begun.upload_id, index, data_b64: btoa(bin) });
         if (onProgress) onProgress(file.size ? Math.min(100, Math.round((at + piece.length) / file.size * 100)) : 100);
       }
-      const attachment = await request({ type: "attach_finish", upload_id: begun.upload_id });
+      const attachment = await send({ type: "attach_finish", upload_id: begun.upload_id });
       if (!attachment) throw new Error("the daemon did not confirm the upload");
       if (onProgress) onProgress(100);
       return attachment;
     } catch (error) {
-      if (begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
+      if (stillPaired() && begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
       if (error.message.startsWith("attachment budget exceeded:")) throw error;
       throw new Error((name || "Attachment") + " wasn't attached: " + error.message);
     }
   }
-  async function attachFiles(files, sessionId = S.current, storageScope = S.storageScope) {
+  async function attachFiles(files, sessionId = S.current, storageScope = S.storageScope, stillPaired) {
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
@@ -13017,7 +13082,7 @@
         const attachment = await uploadFile(sid, prepared, (progress) => {
           transfer.progress = progress;
           if (S.current === sid) renderChips();
-        });
+        }, stillPaired);
         (S.chips[sid] = S.chips[sid] || []).push(attachment);
         if (attachment.warning) note(file.name + ": " + attachment.warning);
         if (attachment.inline_warning) note(file.name + ": " + attachment.inline_warning);
@@ -13177,6 +13242,454 @@
       attachFiles([...e.dataTransfer.files]);
     });
   }
+  // Page images are already JPEGs. PDF offsets count bytes, including the
+  // binary image streams, so file size and page order survive serialization.
+  async function scanPdf(pages, limit) {
+    if (!pages.length) throw new Error("Add a page before creating the scan.");
+    const chunks = [],
+      offsets = [0],
+      encoder = new TextEncoder();
+    let length = 0;
+    const append = part => {
+      const bytes = typeof part === "string" ? encoder.encode(part) : part;
+      length += bytes.byteLength;
+      if (length > limit)
+        throw new Error("The scan exceeds the attachment size limit. Remove a page and try again.");
+      chunks.push(bytes);
+    };
+    const object = (id, ...parts) => {
+      offsets[id] = length;
+      append(id + " 0 obj\n");
+      for (const part of parts) append(part);
+      append("\nendobj\n");
+    };
+    append("%PDF-1.4\n");
+    object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    object(
+      2,
+      "<< /Type /Pages /Count " +
+        pages.length +
+        " /Kids [" +
+        pages.map((_, i) => 3 + 3 * i + " 0 R").join(" ") +
+        "] >>"
+    );
+    for (const [i, page] of pages.entries()) {
+      const id = 3 + 3 * i,
+        width = page.width,
+        height = page.height;
+      const commands = "q " + width + " 0 0 " + height + " 0 0 cm /Image Do Q";
+      const jpg = new Uint8Array(await page.file.arrayBuffer());
+      object(
+        id,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " +
+          width +
+          " " +
+          height +
+          "] /Resources << /XObject << /Image " +
+          (id + 1) +
+          " 0 R >> >> /Contents " +
+          (id + 2) +
+          " 0 R >>"
+      );
+      object(
+        id + 1,
+        "<< /Type /XObject /Subtype /Image /Width " +
+          width +
+          " /Height " +
+          height +
+          " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " +
+          jpg.length +
+          " >>\nstream\n",
+        jpg,
+        "\nendstream"
+      );
+      object(id + 2, "<< /Length " + commands.length + " >>\nstream\n" + commands + "\nendstream");
+    }
+    const xref = length;
+    append("xref\n0 " + offsets.length + "\n0000000000 65535 f \n");
+    for (const offset of offsets.slice(1)) append(String(offset).padStart(10, "0") + " 00000 n \n");
+    append("trailer\n<< /Size " + offsets.length + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
+    return new File(chunks, "scan.pdf", { type: "application/pdf" });
+  }
+
+  // Providers accept WAV. Convert the browser recorder's native container
+  // locally to 16 kHz mono PCM, including on devices that record only AAC.
+  async function voiceWav(blob, limit) {
+    const audio = new AudioContext();
+    let decoded;
+    try {
+      decoded = await audio.decodeAudioData(await blob.arrayBuffer());
+    } finally {
+      await audio.close();
+    }
+    const rate = 16000,
+      count = Math.ceil(decoded.duration * rate);
+    if (!count || 44 + count * 2 > limit)
+      throw new Error("Voice note exceeds the attachment size limit or has no audio.");
+    const offline = new OfflineAudioContext(1, count, rate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const samples = (await offline.startRendering()).getChannelData(0);
+    const buffer = new ArrayBuffer(44 + count * 2),
+      view = new DataView(buffer);
+    const tag = (offset, value) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+    tag(0, "RIFF");
+    view.setUint32(4, buffer.byteLength - 8, true);
+    tag(8, "WAVE");
+    tag(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    tag(36, "data");
+    view.setUint32(40, count * 2, true);
+    for (let i = 0; i < count; i++) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(44 + i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+    }
+    return { file: new File([buffer], "voice-note.wav", { type: "audio/wav" }), duration: decoded.duration };
+  }
+
+  function drawCaptureDrafts() {
+    const box = $("capture-drafts");
+    const key = sessionCacheKey(S.storageScope, S.current);
+    const items = S.editMessageId ? null : S.captureDrafts?.get(key);
+    if (box.captureKey === key && box.captureItems === items) return;
+    box.captureKey = key;
+    box.captureItems = items;
+    box.replaceChildren();
+    if (items?.length) box.append(h("div", { class: "muted" }, "Optional caption: Send uses the first file name if left blank."));
+    for (const item of items || []) {
+      const label = item.file.name + (item.duration ? " · " + Math.ceil(item.duration) + "s" : "");
+      box.append(
+        h(
+          "div",
+          { class: "capture-draft" },
+          h("span", null, label),
+          item.url ? h("audio", { controls: true, src: item.url, "aria-label": "Play voice note" }) : null,
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn ghost small",
+              "aria-label": "Remove " + label,
+              onclick: () => {
+                if (S.submitting.size) return;
+                const index = items.indexOf(item);
+                discardCaptureDraft(key, item);
+                drawCaptureDrafts();
+                const remaining = box.querySelectorAll("button");
+                (remaining[Math.min(index, remaining.length - 1)] || $("input")).focus();
+              }
+            },
+            "Remove"
+          )
+        )
+      );
+    }
+    box.hidden = !box.childElementCount;
+  }
+  function discardCaptureDraft(key, item) {
+    const entries = S.captureDrafts.get(key) || [];
+    if (item.url) URL.revokeObjectURL(item.url);
+    const rest = entries.filter(other => other !== item);
+    if (rest.length) S.captureDrafts.set(key, rest);
+    else S.captureDrafts.delete(key);
+  }
+  async function uploadCaptureDrafts(key, sid, scope, draftSnapshot) {
+    const entries = [...S.captureDrafts.get(key)];
+    if (!S.daemonOnline || !S.channel) {
+      note("Reconnect to send the captured files. They are still in this tab.", true);
+      return false;
+    }
+    const channel = S.channel;
+    const failed = await attachFiles(
+      entries.map(item => item.file),
+      sid,
+      scope,
+      () => scope === S.storageScope && channel === S.channel
+    );
+    discardAttachmentTransfers(sid, failed);
+    if (sid === S.current) renderChips();
+    for (const item of entries) if (!failed.includes(item.file)) discardCaptureDraft(key, item);
+    drawCaptureDrafts();
+    if (failed.length) {
+      note("Some captures were not attached. Review the draft before sending.", true);
+      return false;
+    }
+    return scope === S.storageScope && channel === S.channel && sid === S.current && !S.editMessageId
+      && normalizeTextareaValue($("input").value) === draftSnapshot;
+  }
+
+  function openCaptureSheet() {
+    const sid = S.current,
+      scope = S.storageScope,
+      key = sessionCacheKey(scope, sid);
+    if (S.submitting.size) return note("Wait for the current message before adding a capture.", true);
+    if (!sid || currentTopicAttempt() || S.editMessageId) {
+      note("Open an editable Session composer first.", true);
+      return;
+    }
+    const pages = [],
+      input = $("input");
+    const cursor = [input.selectionStart, input.selectionEnd],
+      draft = input.value;
+    let closed = false,
+      recording = null,
+      stream = null,
+      timer = null,
+      busy = false;
+    const limit = MAX_HISTORY_ATTACHMENT_BYTES;
+    const status = h("p", { role: "status" }, "Captures stay in this tab until you send the message.");
+    const message = value => {
+      if (!closed) status.textContent = value;
+    };
+    const button = (name, run) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: "btn small",
+          onclick: () => {
+            Promise.resolve()
+              .then(run)
+              .catch(error =>
+                message(
+                  error.name === "NotAllowedError"
+                    ? "Permission denied. Allow microphone or camera access in this site's browser settings."
+                    : error.message
+                )
+              );
+          }
+        },
+        name
+      );
+    const stillHere = () =>
+      !closed && sid === S.current && scope === S.storageScope && !currentTopicAttempt() && !S.editMessageId;
+    const cleanup = () => {
+      closed = true;
+      clearTimeout(timer);
+      if (recording?.state === "recording") recording.stop();
+      stream?.getTracks().forEach(track => track.stop());
+      for (const page of pages) URL.revokeObjectURL(page.url);
+      closeDialog(dialog);
+    };
+    const stage = (file, duration) => {
+      if (!stillHere()) return;
+      S.captureDrafts ||= new Map();
+      const items = S.captureDrafts.get(key) || [];
+      S.captureDrafts.set(key, [
+        ...items,
+        { file, duration, url: duration ? URL.createObjectURL(file) : null }
+      ]);
+      drawCaptureDrafts();
+      cleanup();
+    };
+    const microphone = button("Record voice note", async () => {
+      if (recording?.state === "recording") {
+        recording.stop();
+        return;
+      }
+      if (busy) return;
+      if (
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof MediaRecorder !== "function" ||
+        typeof AudioContext !== "function" ||
+        typeof OfflineAudioContext !== "function"
+      ) {
+        message("Voice recording is unavailable in this browser. Attach an existing WAV or MP3 file.");
+        return;
+      }
+      busy = true;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!stillHere()) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        const parts = [];
+        recording = new MediaRecorder(stream);
+        recording.ondataavailable = event => {
+          if (event.data.size) parts.push(event.data);
+        };
+        recording.onstop = async () => {
+          clearTimeout(timer);
+          stream.getTracks().forEach(track => track.stop());
+          microphone.textContent = "Record voice note";
+          if (!stillHere()) return;
+          message("Preparing voice note…");
+          try {
+            const voice = await voiceWav(new Blob(parts, { type: recording.mimeType }), limit);
+            stage(voice.file, voice.duration);
+          } catch (error) {
+            message(error.message);
+          } finally {
+            busy = false;
+          }
+        };
+        recording.start();
+        microphone.textContent = "Stop recording";
+        message("Recording voice note. Press Stop recording to review it.");
+        timer = setTimeout(
+          () => {
+            if (recording.state === "recording") recording.stop();
+          },
+          (1000 * (limit - 44)) / 32000 - 1000
+        );
+      } catch (error) {
+        stream?.getTracks().forEach(track => track.stop());
+        busy = false;
+        throw error;
+      }
+    });
+    const list = h("ol", { "aria-label": "Scan page order" });
+    const drawPages = (focusIndex, focusAction) => {
+      list.replaceChildren(
+        ...pages.map((page, i) => {
+          const move = delta => {
+            const j = i + delta;
+            if (j >= 0 && j < pages.length) {
+              [pages[i], pages[j]] = [pages[j], pages[i]];
+              drawPages(j, delta < 0 ? 0 : 1);
+              message("Moved page to position " + (j + 1) + " of " + pages.length + ".");
+            }
+          };
+          return h(
+            "li",
+            { "aria-label": "Page " + (i + 1) + ": " + page.name },
+            h("img", { src: page.url, alt: "Page " + (i + 1), width: 48 }),
+            h("span", null, page.name),
+            button("Move up", () => move(-1)),
+            button("Move down", () => move(1)),
+            button("Remove page", () => {
+              URL.revokeObjectURL(page.url);
+              pages.splice(i, 1);
+              drawPages(Math.min(i, pages.length - 1), 2);
+              message("Removed page. " + pages.length + " remaining.");
+            })
+          );
+        })
+      );
+      if (focusIndex !== undefined) {
+        const action = list.children[focusIndex]?.querySelectorAll("button")[focusAction];
+        (action || scan).focus();
+      }
+    };
+    const picker = (multiple, read) =>
+      h("input", {
+        type: "file",
+        accept: "image/*",
+        capture: "environment",
+        multiple,
+        onchange: async event => {
+          const files = [...event.currentTarget.files];
+          event.currentTarget.value = "";
+          if (busy || !stillHere()) return;
+          busy = true;
+          try {
+            for (const file of files) {
+              if (!stillHere()) break;
+              if (file.size > limit) throw new Error("This image exceeds the attachment size limit.");
+              await read(file);
+            }
+          } catch (error) {
+            message(error.message);
+          } finally {
+            busy = false;
+          }
+        }
+      });
+    const scan = picker(true, async file => {
+      const jpeg = await prepareImageAttachment(file);
+      if (pages.reduce((sum, page) => sum + page.file.size, jpeg.size) > limit)
+        throw new Error("The scan exceeds the attachment size limit.");
+      const image = await decodeAttachmentImage(jpeg);
+      if (stillHere())
+        pages.push({
+          file: jpeg,
+          name: file.name,
+          width: image.width,
+          height: image.height,
+          url: URL.createObjectURL(jpeg)
+        });
+      image.close?.();
+      drawPages();
+    });
+    const codes = h("div", { "aria-live": "polite" });
+    const barcode = picker(false, async file => {
+      if (typeof BarcodeDetector !== "function")
+        throw new Error("Barcode scanning is unavailable in this browser.");
+      const image = await decodeAttachmentImage(file);
+      let results;
+      try {
+        results = await new BarcodeDetector().detect(image);
+      } finally {
+        image.close?.();
+      }
+      if (!stillHere()) return;
+      codes.replaceChildren();
+      if (!results.length) {
+        message("No barcode found. Try another photo.");
+        return;
+      }
+      for (const { rawValue } of results)
+        if (rawValue)
+          codes.append(
+            h(
+              "div",
+              null,
+              h("code", null, rawValue),
+              button("Insert barcode", () => {
+                if (!stillHere()) return;
+                if (input.value !== draft) {
+                  message("The draft changed. Reopen Capture to choose the insertion point.");
+                  return;
+                }
+                input.setRangeText(rawValue, ...cursor, "end");
+                // A barcode is captured text, including when it starts with a slash.
+                markCaptureText(scope, sid);
+                input.dispatchEvent(new Event("input", { bubbles: true }));
+                cleanup();
+                input.focus();
+              }),
+              button("Attach as note", () => stage(new File([rawValue], "barcode.txt", { type: "text/plain" })))
+            )
+          );
+    });
+    const close = button("Close", cleanup);
+    const body = h(
+      "div",
+      { class: "modal help capture-sheet" },
+      h("h2", null, "Capture"),
+      status,
+      microphone,
+      h("h3", null, "Document scan"),
+      h("label", null, "Add page photos ", scan),
+      list,
+      button("Attach ordered PDF", async () => {
+        if (!busy) stage(await scanPdf([...pages], limit));
+      }),
+      h("h3", null, "Barcode or QR"),
+      typeof BarcodeDetector === "function"
+        ? h("label", null, "Scan a code from a photo ", barcode)
+        : h("p", null, "Barcode scanning is unavailable in this browser."),
+      codes,
+      close
+    );
+    const dialog = h(
+      "div",
+      { class: "backdrop", role: "dialog", "aria-modal": "true", "aria-label": "Capture" },
+      body
+    );
+    openDialog(dialog, { trigger: $("capture-btn"), initialFocus: microphone, onDismiss: cleanup });
+  }
+
+  $("capture-btn").addEventListener("click", openCaptureSheet);
   // A real button so Tab, Enter and Space reach it (#1740); its click is
   // the user gesture that opens the hidden file picker.
   $("attach-btn").addEventListener("click", () => $("attach-input").click());

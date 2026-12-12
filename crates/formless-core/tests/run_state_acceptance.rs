@@ -259,8 +259,16 @@ async fn provider_observes_valid_plan_and_restart_restores_exact_terminal_recap(
             "user",
         )
         .unwrap();
-    daemon.handle(Request::Shutdown).await.unwrap();
+    // The terminal snapshot is durable before the task drops its daemon handle.
+    daemon.request_shutdown();
     drop(daemon);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while formless_core::profile_lock::owner_held(&fixture.paths).unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old daemon did not release the profile for restart");
     let restarted = Arc::new(Daemon::new(fixture.paths.clone()).unwrap());
     let restored = snapshot(&restarted, &session).await;
     assert_eq!(

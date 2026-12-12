@@ -116,9 +116,11 @@
             <ul id="forecast-warning-list"></ul>
           </details>
           <div id="compose-mode" class="compose-mode hidden"></div>
+          <div id="capture-drafts" hidden role="region" aria-label="Local captures for your next message"></div>
           <div id="attach-chips" class="attach-chips hidden" aria-label="Attachments for your next message"></div>
           <div class="compose-row">
             <button class="btn ghost" id="attach-btn" type="button" aria-label="Attach a file" title="Attach a file (or paste an image)"><span aria-hidden="true">📎</span></button>
+            <button class="btn ghost" id="capture-btn" type="button" aria-label="Capture voice, document or barcode" title="Capture voice, document or barcode"><span aria-hidden="true">📷</span></button>
             <input id="attach-input" type="file" accept="image/*,.heic,.heif,.pdf,.txt,.md,.json,.csv,audio/wav,audio/x-wav,audio/mpeg,.wav,.mp3" multiple hidden>
             <textarea id="input" rows="1" placeholder="Message Formless…" aria-label="Message" aria-describedby="compose-hint" enterkeyhint="enter" inputmode="text"></textarea>
             <button class="btn danger" id="stop-btn" type="button" hidden>Stop</button>
