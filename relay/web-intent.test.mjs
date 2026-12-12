@@ -4473,3 +4473,33 @@ test('removed attachment rows do not allocate late playback object URLs', async 
   assert.deepEqual(created, []);
   assert.equal(row.children.some(child => child.tag === 'audio'), false);
 });
+
+test('Approvals forgets only the selected denial after confirmation and reloads the security report', async () => {
+  const requests = [], rows = [];
+  let confirmed = false, denied = true;
+  const c = setup(['refreshDenialOverview'], {
+    denialOverviewSeq: 0, S: { view: 'approvals', storageScope: 'local', ws: {} },
+    request: async req => {
+      requests.push({...req});
+      if (req.type === 'list_denials') return denied ? [{capability:'fs:read:/fixture',tool_name:'Reader'}] : [];
+      if (req.type === 'security_status') return {report: denied ? 'Always denied: 1' : 'Always denied: 0'};
+      assert.equal(req.type, 'forget_denial');
+      denied = false;
+      return {forgotten:1};
+    },
+    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    ask: async () => confirmed,
+  });
+  c.$('denial-overview').open = true;
+  c.$('remembered-denials').append = node => rows.push(node);
+  await c.refreshDenialOverview();
+  const forget = rows[0].children.find(node => node.tag === 'button').attrs.onclick;
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 1');
+  await forget();
+  assert.equal(requests.length, 2);
+  confirmed = true;
+  await forget();
+  assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
+  assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
+});

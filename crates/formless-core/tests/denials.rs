@@ -67,6 +67,10 @@ async fn a_remembered_denial_refuses_without_asking_and_says_why() {
     let listed = daemon.handle(Request::ListDenials).await.unwrap();
     assert_eq!(listed[0]["capability"], "net:*.example.com");
     let status = daemon.handle(Request::SecurityStatus).await.unwrap();
+    assert_eq!(
+        status["report"].as_str(),
+        Some(formless_protocol::security_report(&status).as_str())
+    );
     assert_eq!(status["denials"], 1);
     assert!(formless_protocol::security_report(&status).contains("Always denied: 1"));
     let forgot = daemon

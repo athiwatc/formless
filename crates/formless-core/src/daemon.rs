@@ -4537,7 +4537,7 @@ impl Daemon {
                     .map(|h| json!({"event": h.event, "command": h.command.join(" ")}))
                     .collect();
                 let web = self.web.lock().await.as_ref().map(|w| w.port);
-                Ok(json!({
+                let mut status = json!({
                     "grants_total": grants.len(),
                     "grants": families,
                     "broad_grants": broad,
@@ -4549,7 +4549,9 @@ impl Daemon {
                     "trusted_hooks": hooks,
                     "relay": {"enabled": cfg.relay.enabled, "url": cfg.relay.url},
                     "web_ui": {"port": web},
-                }))
+                });
+                status["report"] = json!(formless_protocol::security_report(&status));
+                Ok(status)
             }
             Request::RunMemories { run_id, session_id } => {
                 let run = match (run_id, session_id) {
@@ -16670,6 +16672,10 @@ impl Daemon {
                     "tool.deny_remembered",
                     &format!("{}: {}", info.name, denied.join(", ")),
                 )
+            });
+            self.broadcast(Event::Note {
+                session_id: Some(session_id.to_string()),
+                text: format!("A remembered denial blocked {}. Review it in Approvals on the web or with /approvals in the TUI.", info.name),
             });
             self.denial_notes.locked().insert(
                 info.name.clone(),
