@@ -15,6 +15,7 @@
 
 (function () {
   const PROTOCOL = 1;
+  const BUILD_ID = document.querySelector('meta[name="formless-build"]')?.content || "unknown";
   const $ = (id) => document.getElementById(id);
 
   /** Tiny DOM builder: h("div", {class, onclick, ...attrs}, ...children). */
@@ -1613,8 +1614,56 @@
   }
 
   // Installable app shell (SPEC §12): the page opens offline and says so.
+  let serviceWorkerRegistration = null;
+  let activatedServiceWorkerBuild = null;
+  let reloadForServiceWorkerUpdate = false;
+  function showServiceWorkerUpdate(registration, activated = false) {
+    if (!activated && (!navigator.serviceWorker.controller || !registration.waiting)) return;
+    $("update-banner").classList.remove("hidden");
+    $("update-reload").onclick = () => {
+      const waiting = registration.waiting;
+      if (!waiting) {
+        window.location.reload();
+        return;
+      }
+      reloadForServiceWorkerUpdate = true;
+      const reloadWhenActivated = () => {
+        if (waiting.state !== "activated") return;
+        waiting.removeEventListener("statechange", reloadWhenActivated);
+        reloadAfterServiceWorkerUpdate();
+      };
+      waiting.addEventListener("statechange", reloadWhenActivated);
+      waiting.postMessage({ type: "formless-activate-update" });
+    };
+  }
+  function watchServiceWorkerUpdates(registration) {
+    serviceWorkerRegistration = registration;
+    const watchInstalling = () => {
+      const installing = registration.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed") showServiceWorkerUpdate(registration);
+      });
+    };
+    registration.addEventListener("updatefound", watchInstalling);
+    watchInstalling();
+    showServiceWorkerUpdate(registration);
+    if (activatedServiceWorkerBuild && activatedServiceWorkerBuild !== BUILD_ID) {
+      showServiceWorkerUpdate(registration, true);
+    }
+  }
+  function reloadAfterServiceWorkerUpdate() {
+    if (!reloadForServiceWorkerUpdate) return;
+    reloadForServiceWorkerUpdate = false;
+    window.location.reload();
+  }
   function handleServiceWorkerMessage(event) {
-    if (event.data?.type === "formless-open-notification-session") {
+    if (event.data?.type === "formless-update-activated") {
+      activatedServiceWorkerBuild = event.data.buildId;
+      if (activatedServiceWorkerBuild !== BUILD_ID && serviceWorkerRegistration) {
+        showServiceWorkerUpdate(serviceWorkerRegistration, true);
+      }
+    } else if (event.data?.type === "formless-open-notification-session") {
       openNotificationSession(event.data.session).catch(() => {});
     } else if (event.data?.type === "formless-focus-pending") {
       focusPending();
@@ -1629,7 +1678,8 @@
     }
   }
   if ("serviceWorker" in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register("sw.js").catch(() => {});
+    navigator.serviceWorker.addEventListener("controllerchange", reloadAfterServiceWorkerUpdate);
+    navigator.serviceWorker.register("sw.js").then(watchServiceWorkerUpdates).catch(() => {});
     navigator.serviceWorker.addEventListener("message", handleServiceWorkerMessage);
   }
   window.addEventListener("offline", () => renderAll());
@@ -3877,7 +3927,7 @@
   // Mermaid measures text in a live off-screen copy whose inline styles the
   // CSP blocks (console noise only); .mermaid-measure supplies the same font
   // from app.css so the measured boxes match the final image.
-  const MERMAID_SRC = "vendor/mermaid.min.js";
+  const MERMAID_SRC = "/vendor/mermaid.min.js?v=" + BUILD_ID;
   const MERMAID_FONT = "ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"; // = .mermaid-measure
   const mermaidCache = new Map();
   let mermaidReady = null;
@@ -8388,6 +8438,7 @@
         help(key))])));
     const grid = h("div", { class: "settings-grid" });
     const c = S.settings;
+    grid.append(clientVersionInfo());
     if (c && !c.error) {
       const groups = new Map();
       for (const row of settingsRows(c)) {
@@ -8550,6 +8601,30 @@
       const target = focusVisible(replacement) ? replacement : $("settings-filter");
       if (focusVisible(target)) target.focus({ preventScroll: true });
     }
+  }
+
+  function clientVersionInfo() {
+    return h("section", null, h("h3", null, "Web client"), h("dl", { class: "kv" },
+      h("dt", null, "build"), h("dd", null, BUILD_ID === "unknown" ? BUILD_ID : BUILD_ID.slice(0, 12)),
+      h("dt", null, "protocol"), h("dd", null, String(PROTOCOL))));
+  }
+
+  function protocolMismatchMessage(error) {
+    return "This web client uses protocol " + PROTOCOL + " and cannot communicate with the daemon or relay. "
+      + (error.message || "The client and daemon protocols differ.")
+      + " Reload the page; if the mismatch continues, update or restart Formless.";
+  }
+
+  function reportVersionMismatchFrame(value, expected, layer) {
+    if (!value || !Number.isSafeInteger(value.v) || value.v === expected) return false;
+    showProtocolMismatch(new Error(layer + " frame version " + value.v + " is incompatible; this client requires version " + expected + "."));
+    return true;
+  }
+
+  function showProtocolMismatch(error) {
+    const banner = $("protocol-mismatch");
+    banner.textContent = protocolMismatchMessage(error);
+    banner.classList.remove("hidden");
   }
   /** The Settings filter: rows whose label, key, value or description
    * contain the words stay (matches marked); sections with none left hide,
@@ -10237,9 +10312,9 @@
     draw();
   }
   /** "+ New session": with templates saved, pick one (or blank) first. */
-  async function pickNewSession() {
+  async function pickNewSession({ confirmBlank = false } = {}) {
     const list = (await request({ type: "list_session_templates" }).catch(() => [])) || [];
-    if (!list.length) return newSession();
+    if (!list.length && !confirmBlank) return newSession();
     const opts = ["", ...list.map((t) => t.name)];
     const body = h("div", { class: "questions" }, opts.map((name, i) => h("label", { class: "q-option" },
       h("input", { type: "radio", name: "tpl", value: name, checked: i === 0 }),
@@ -12086,6 +12161,10 @@
       stripLaunchParams(["view"]);
     }
     if (shareLaunchActive) setView("chat");
+    if (launchAction === "new-session") {
+      stripLaunchParams(["action"]);
+      if (!shareToken && !launchShareError) await pickNewSession({ confirmBlank: true });
+    }
     if (launchAction === "focus-pending") {
       focusPending();
       stripLaunchParams(["action"]);
@@ -12149,7 +12228,7 @@
     S.local = false;
     activateStorageScope();
     keyBytes.fill(0);
-    S.relayModule = await import("./transport.mjs");
+    S.relayModule = await import("./transport.mjs?v=" + BUILD_ID);
     // This bound covers retained byte-backed transport copies; rendered
     // application data/DOM and platform-native buffers are separate owners.
     if (!S.relayMemory) S.relayMemory = new S.relayModule.MemoryBudget(512 * 1024 * 1024);
@@ -12218,10 +12297,22 @@
       try {
         const frame = String(event.data);
         S.relayModule.wireBytes(frame);
+        let incoming;
+        try { incoming = JSON.parse(frame); } catch (_) {}
+        if (incoming?.relay === "delivery"
+          && reportVersionMismatchFrame(incoming.fragment, S.relayModule.LIMITS.version, "Relay transport")) {
+          try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+          return;
+        }
         if (!S.relayLink) {
-          const packet = JSON.parse(frame);
+          const packet = incoming || JSON.parse(frame);
           const welcome = packet.relay === "control" && typeof packet.f === "string" && JSON.parse(packet.f);
-          if (!welcome || welcome.relay !== "transport" || welcome.v !== 1 || welcome.g !== packet.g || !/^[a-f0-9]{32}$/.test(packet.g)) throw new Error("bounded relay transport required");
+          if (welcome && welcome.relay === "transport"
+            && reportVersionMismatchFrame(welcome, S.relayModule.LIMITS.version, "Relay transport")) {
+            try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+            return;
+          }
+          if (!welcome || welcome.relay !== "transport" || welcome.v !== S.relayModule.LIMITS.version || welcome.g !== packet.g || !/^[a-f0-9]{32}$/.test(packet.g)) throw new Error("bounded relay transport required");
           const endpoint = new S.relayModule.WireEndpoint({
             generation: packet.g,
             memory: S.relayMemory,
@@ -12272,11 +12363,20 @@
         renderHistory();
         return;
       }
-      let hs = null;
-      try {
-        const v = JSON.parse(frame);
-        if (v.v === FRAME_VERSION && typeof v.hello === "string") hs = v;
-      } catch (_) {}
+      let value = null;
+      try { value = JSON.parse(frame); } catch (_) {}
+      const handshakeFrame = value && (value.hello !== undefined || value.confirm !== undefined);
+      const encryptedFrame = value && (value.seq !== undefined || value.iv !== undefined || value.ct !== undefined);
+      if (!S.channel && (handshakeFrame || encryptedFrame)
+        && reportVersionMismatchFrame(value, FRAME_VERSION, "Relay handshake")) {
+        try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+        return;
+      }
+      if (S.channel && encryptedFrame && reportVersionMismatchFrame(value, FRAME_VERSION, "Encrypted relay")) {
+        try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+        return;
+      }
+      const hs = value && value.v === FRAME_VERSION && typeof value.hello === "string" ? value : null;
       // With a channel up, a hello is a stray or replayed one: ignored, so
       // it can neither rekey one side nor break the channel (#904).
       if (S.channel) {
@@ -12328,6 +12428,7 @@
       }
       resetRelayConnection(ws, "relay connection closed", true);
       if (!$("app").classList.contains("hidden")) renderAll();
+      if (ev && ev.code === 4004) return;
       if (S.userClosed) return;
       // Reconnect with backoff; the relay and daemon are both stateless here.
       scheduleReconnect(() => { if (!S.userClosed && S.ws === ws) openRelay(); });
@@ -12345,6 +12446,7 @@
         const err = new Error(msg.error || "daemon error");
         err.code = (msg.result && msg.result.code) || null;
         err.daemonResponse = true;
+        if (err.code === "protocol_mismatch") showProtocolMismatch(err);
         p.reject(err);
       }
     } else if (msg.kind === "event") onEvent(msg);
@@ -12426,7 +12528,7 @@
       try { msg = JSON.parse(String(e.data)); } catch (_) { return; }
       onMessage(msg);
     };
-    ws.onclose = (e) => {
+    ws.onclose = async (e) => {
       if (S.ws !== ws) return;
       clearTimeout(S.stableTimer);
       const wasOpen = S.channel != null;
@@ -12436,9 +12538,19 @@
       for (const p of S.pending.values()) p.reject(new Error("local daemon connection closed"));
       S.pending.clear();
       if (S.userClosed) return;
-      if (e.code === 1008 || (!wasOpen && !S.localConnected)) {
-        if (e.code === 1008) setLocalSession(null);
+      if (e.code === 1008) {
+        setLocalSession(null);
         $("pair-error").textContent = LOCAL_SIGN_IN_REQUIRED;
+        showPair();
+        return;
+      }
+      if (!wasOpen && !S.localConnected) {
+        const reachable = await fetch(new URL("/auth", location.origin), { method: "GET", credentials: "omit", redirect: "error", cache: "no-store" })
+          .then(() => true, () => false);
+        if (S.ws !== ws || S.userClosed) return;
+        $("pair-error").textContent = reachable
+          ? LOCAL_SIGN_IN_REQUIRED
+          : "Could not reach the local daemon.";
         showPair();
         return;
       }
@@ -12715,6 +12827,7 @@
           : (images.length === 1 ? "Attach optimized image" : "Attach optimized images");
       } });
       children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
+      children.push(h("p", null, "The daemon strips photo metadata from JPEG, PNG and WebP by default, even when you keep the original format."));
       children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
         h("span", null, "Upload original image bytes unchanged instead (some providers may not support them).")));
     }
@@ -12795,8 +12908,12 @@
       note("The daemon did not advertise attachment limits.", true);
       return rejectBatch();
     }
-    const pendingBytes = attachments.reduce((total, attachment) =>
-      Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+    const pendingBytes = attachments.reduce((total, attachment) => {
+      const source = attachment.source_bytes === undefined ? attachment.bytes : attachment.source_bytes;
+      if (!Number.isSafeInteger(attachment.bytes) || attachment.bytes < 0
+        || !Number.isSafeInteger(source) || source < 0) return NaN;
+      return total + Math.max(attachment.bytes, source);
+    }, 0);
     if (!Number.isSafeInteger(pendingBytes)
       || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
       note("Could not determine attachment sizes.", true);
@@ -13018,6 +13135,7 @@
         previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
         h("span", { class: "attach-name" }, name, warning ? " · ⚠ name and size only" : ""),
+        a.metadata_notice === "photo metadata stripped" ? h("span", { class: "attach-metadata muted", role: "status" }, "photo metadata stripped") : null,
         uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
         h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
           const sid = S.current;
