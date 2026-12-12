@@ -13,21 +13,21 @@
       "short_name": "New Session",
       "description": "Create a blank or templated Session in Formless.",
       "url": "/?action=new-session",
-      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+      "icons": [{ "src": "icon-192.png?v=__FORMLESS_BUILD_ID__", "sizes": "192x192", "type": "image/png" }]
     },
     {
       "name": "Main Chat",
       "short_name": "Main Chat",
       "description": "Open Main Chat in Formless.",
       "url": "/?action=main-chat",
-      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+      "icons": [{ "src": "icon-192.png?v=__FORMLESS_BUILD_ID__", "sizes": "192x192", "type": "image/png" }]
     },
     {
       "name": "Approvals",
       "short_name": "Approvals",
       "description": "Manage tool grants in Formless.",
       "url": "/?view=approvals",
-      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+      "icons": [{ "src": "icon-192.png?v=__FORMLESS_BUILD_ID__", "sizes": "192x192", "type": "image/png" }]
     }
   ],
   "share_target": {
@@ -44,9 +44,9 @@
   "background_color": "#0f1211",
   "theme_color": "#0f1211",
   "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    { "src": "icon-192.png?v=__FORMLESS_BUILD_ID__", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png?v=__FORMLESS_BUILD_ID__", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-192.png?v=__FORMLESS_BUILD_ID__", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "icon-maskable-512.png?v=__FORMLESS_BUILD_ID__", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

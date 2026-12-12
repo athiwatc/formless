@@ -1299,7 +1299,11 @@ pub(crate) fn question_text(q: &Question, n: usize, total: usize) -> String {
 }
 
 pub fn run(paths: Paths) -> Result<()> {
-    run_with(paths, ChatStart::Recent, "plain mode")
+    run_with_speech(paths, false)
+}
+
+pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
+    run_inner(paths, ChatStart::Recent, "plain mode", speak)
 }
 
 fn plain_mcp_command_message(command: &str) -> Option<&'static str> {
@@ -1321,6 +1325,10 @@ pub enum ChatStart {
 /// The line-oriented client: the TUI's `--plain`/screen-reader mode and
 /// `formless chat` (SPEC §10.5).
 pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
+    run_inner(paths, start, label, false)
+}
+
+fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Result<()> {
     let _ = Config::persist_naming_download_migration(&paths);
     let cfg = Config::load(&paths)?;
     if !cfg.provider.is_configured() {
@@ -1375,6 +1383,14 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         client: Some("TUI (plain)".into()),
     });
 
+    let mut voice = crate::voice::Voice::new(cfg.voice, &cfg.security.secret_patterns);
+    if speak && !voice.configured_to_speak() {
+        say("To enable --speak, set [voice].speak to a local executable and arguments in config.toml.");
+        speak = false;
+    }
+    if speak {
+        say("Speech on. Any submitted line stops speech (Esc then Enter or /speak stop).");
+    }
     let (line_tx, lines) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -1456,6 +1472,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             if !run_state.accept(&ev) {
                 continue;
             }
+            if mine && voice.observe(&ev) && speak {
+                if let Err(note) = voice.auto_speak(&mut speak) {
+                    say(note);
+                }
+            }
             for (kind, request) in gap_requests(&ev) {
                 if !gap_refreshes.values().any(|pending| *pending == kind) {
                     gap_refreshes.insert(client.send(request), kind);
@@ -1507,12 +1528,23 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 _ => {}
             }
         }
+        if let Err(note) = voice.poll() {
+            voice.stop();
+            say(note);
+            speak = false;
+        }
         let line = match lines.recv_timeout(Duration::from_millis(50)) {
             Ok(l) => l,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        // A submitted line may enter a synchronous confirmation or RPC
+        // wait. Stop the foreground reader before that wait, not after it.
+        voice.stop();
         let text = line.trim().to_string();
+        if text == "\x1b" || text == "/speak stop" {
+            continue;
+        }
         // A waiting approval or question takes the next line.
         if let Some(p) = prompts.front_mut() {
             match p {
@@ -1602,7 +1634,25 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             say(&note);
         }
         match templates::expand(&templates, &text) {
-            Ok(Some(expanded)) => {
+            Ok(Some((source, expanded))) => {
+                if source == formless_core::user_commands::Source::Project {
+                    say(&format!(
+                        "Project command draft:\n{}",
+                        expanded
+                            .split('\n')
+                            .map(|line| crate::text::escape_terminal_line(
+                                &escape_approval_controls(line)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                    say("Send this project command? [y/N]");
+                    if !lines.recv().is_ok_and(|line| {
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }) {
+                        continue;
+                    }
+                }
                 // Do not redispatch a body beginning with slash or shell syntax.
                 send_plain_text(&sends, &client, session.id.clone(), expanded);
                 continue;
@@ -1690,10 +1740,16 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                 }
             }
+            "/speak" => {
+                if let Err(note) = voice.speak() {
+                    say(note);
+                }
+            }
             "/quit" | "/exit" => break,
             "/help" => {
                 say(PLAIN_HELP);
                 say(PLAIN_CONTROL_HELP);
+                say("/speak reads the latest completed answer. To stop, use Esc then Enter or /speak stop.");
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
                 }
@@ -1743,6 +1799,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 let s: SessionInfo = serde_json::from_value(wait(
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
+                voice.reset();
                 switch_plain_session(
                     &client,
                     &mut session,
@@ -1773,6 +1830,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .and_then(|n| list.get(n.wrapping_sub(1)))
                 {
                     Some(s) => {
+                        voice.reset();
                         switch_plain_session(
                             &client,
                             &mut session,

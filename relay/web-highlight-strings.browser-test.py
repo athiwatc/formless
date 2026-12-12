@@ -145,7 +145,7 @@ def main():
                 page = browser.new_page()
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
-                page.route('**/app.js', lambda route: expose(route, args.app))
+                page.route('**/app.js*', lambda route: expose(route, args.app))
                 page.set_default_timeout(5000)
                 page.goto(f'http://127.0.0.1:{server.server_port}/')
                 page.wait_for_function('!!window.__literalFixture')
