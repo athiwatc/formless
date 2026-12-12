@@ -153,6 +153,7 @@ test("unsuccessful responses and non-shell requests do not write to the cache", 
 
 test("installed app shortcuts route to Main Chat and approvals", () => {
   assert.deepEqual(manifest.shortcuts.map(shortcut => [shortcut.name, shortcut.url, shortcut.description]), [
+    ["New Session", "/?action=new-session", "Create a blank or templated Session in Formless."],
     ["Main Chat", "/?action=main-chat", "Open Main Chat in Formless."],
     ["Approvals", "/?view=approvals", "Manage tool grants in Formless."],
   ]);

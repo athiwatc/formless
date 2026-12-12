@@ -678,6 +678,34 @@ test('app shortcut launch opens Main Chat and approvals', async () => {
   assert.equal(c.launchRouteHandled, true);
 });
 
+test('New Session shortcut opens the creation picker once and requires a choice even with no templates', async () => {
+  const calls = [];
+  const c = setup(['handleLaunchRoute'], {
+    launchRouteHandled: false,
+    launchAction: 'new-session', launchShareError: false, launchShareToken: null, launchView: null,
+    stripLaunchParams: keys => calls.push(['strip', ...keys]),
+    pickNewSession: async options => calls.push(['pick', options.confirmBlank]),
+  });
+  await c.handleLaunchRoute();
+  await c.handleLaunchRoute();
+  assert.deepEqual(calls, [['strip', 'action'], ['pick', true]]);
+});
+
+test('cancelling a blank Session shortcut leaves the registry untouched', async () => {
+  let asked = 0, created = 0;
+  const c = setup(['pickNewSession'], {
+    request: async () => [],
+    h: () => ({}),
+    ask: async () => { asked++; return false; },
+    newSession: async () => { created++; },
+  });
+  await c.pickNewSession({ confirmBlank: true });
+  assert.equal(asked, 1);
+  assert.equal(created, 0);
+  await c.pickNewSession();
+  assert.equal(created, 1);
+});
+
 test('incoming share overrides a restored Approvals view and opens Chat', async () => {
   const views = [];
   const c = setup([
