@@ -9639,7 +9639,7 @@ impl Daemon {
             }
             // Step mode (SPEC §5.9): the user sees each call first.
             let mut result = result;
-            let skipped = self
+            let (skipped, decisions, step_interrupted) = self
                 .step_gate(session_id, run_id, &mut result.tool_calls, cancel)
                 .await?;
             // Persist the assistant tool-call turn, execute calls, persist results.
@@ -9681,6 +9681,19 @@ impl Daemon {
                 session_id: session_id.to_string(),
                 message: call_msg,
             });
+            if step_interrupted || cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+                if !decisions.is_empty() {
+                    self.append_interrupted_step_results(
+                        session_id,
+                        run_id,
+                        &result.tool_calls,
+                        &skipped,
+                        &decisions,
+                    )?;
+                    bail!("interrupted");
+                }
+                bail!("interrupted");
+            }
             if result.truncated {
                 // The arguments are cut off: running them (or treating them as
                 // a malformed call) would only repeat the failure. Say why.
@@ -9692,7 +9705,13 @@ impl Daemon {
                             session_id,
                             "tool",
                             &truncated_call_message(&tc.name),
-                            Some(tool_result_meta(&tc.id, &tc.name, true, None)),
+                            Some(Self::tool_result_meta_with_status(
+                                &tc.id,
+                                &tc.name,
+                                true,
+                                None,
+                                "not_run_truncated",
+                            )?),
                         )
                     })?;
                     self.broadcast(Event::MessageAppended {
@@ -9711,10 +9730,7 @@ impl Daemon {
                 }
                 continue;
             }
-            if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
-                bail!("interrupted");
-            }
-            let (denied, approved_calls) = self
+            let approvals = self
                 .approve_calls(
                     &cfg,
                     session_id,
@@ -9723,8 +9739,33 @@ impl Daemon {
                     Some(&skipped),
                     cancel,
                 )
-                .await?;
+                .await;
+            let (denied, approved_calls) = match approvals {
+                Ok(approvals) => approvals,
+                Err(_) if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) => {
+                    if !decisions.is_empty() {
+                        self.append_interrupted_step_results(
+                            session_id,
+                            run_id,
+                            &result.tool_calls,
+                            &skipped,
+                            &decisions,
+                        )?;
+                    }
+                    bail!("interrupted");
+                }
+                Err(error) => return Err(error),
+            };
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+                if !decisions.is_empty() {
+                    self.append_interrupted_step_results(
+                        session_id,
+                        run_id,
+                        &result.tool_calls,
+                        &skipped,
+                        &decisions,
+                    )?;
+                }
                 bail!("interrupted");
             }
             // Execute the batch in parallel (isolated sandboxes).
@@ -9798,6 +9839,7 @@ impl Daemon {
                             &tc.name,
                             is_error,
                             Some(elapsed_ms),
+                            skipped.contains(&tc.id).then_some("skipped"),
                         )?),
                     )
                 })?;
@@ -10155,16 +10197,77 @@ impl Daemon {
         Ok(())
     }
 
+    fn append_interrupted_step_results(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        calls: &[ToolCall],
+        skipped: &std::collections::HashSet<String>,
+        decisions: &HashMap<String, String>,
+    ) -> Result<()> {
+        for tc in calls {
+            let (text, result_status) = if skipped.contains(&tc.id) {
+                (
+                    "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.",
+                    "skipped",
+                )
+            } else if decisions.contains_key(&tc.id) {
+                (
+                    "not run (interrupted): the Run was interrupted before this decided call started.",
+                    "not_run_interrupted",
+                )
+            } else {
+                (
+                    "not run (interrupted before a decision): the Run stopped before this call was decided.",
+                    "interrupted_before_decision",
+                )
+            };
+            let msg = self.with_store(|st| {
+                st.append_message_meta(
+                    session_id,
+                    "tool",
+                    text,
+                    Some(Self::data_meta(
+                        st,
+                        session_id,
+                        run_id,
+                        &tc.id,
+                        &tc.name,
+                        true,
+                        None,
+                        Some(result_status),
+                    )?),
+                )
+            })?;
+            self.broadcast(Event::MessageAppended {
+                session_id: session_id.to_string(),
+                message: msg,
+            });
+        }
+        Ok(())
+    }
+
     async fn step_gate(
         &self,
         session_id: &str,
         run_id: &str,
         calls: &mut [ToolCall],
         cancel: &CancellationToken,
-    ) -> Result<std::collections::HashSet<String>> {
+    ) -> Result<(
+        std::collections::HashSet<String>,
+        HashMap<String, String>,
+        bool,
+    )> {
         let mut skipped = std::collections::HashSet::new();
+        let mut decisions = HashMap::new();
+        let mut interrupted = false;
+        let mut all = false;
         let count = calls.len();
         for (index, tc) in calls.iter_mut().enumerate() {
+            if all {
+                decisions.insert(tc.id.clone(), "all".to_string());
+                continue;
+            }
             let mode_on = self.step_sessions.locked().contains(session_id);
             if !mode_on || self.subscriber_count() == 0 {
                 break;
@@ -10192,20 +10295,30 @@ impl Daemon {
                     .insert(step_id.clone(), step_inventory::Waiter::new(&prompt, tx));
                 (step_id, prompt, rx)
             };
-            let waiting = step_inventory::Waiting {
+            let mut waiting = step_inventory::Waiting {
                 daemon: self,
                 session: session_id,
                 id: &step_id,
+                outcome: "interrupted".into(),
             };
             self.broadcast(prompt);
             let decision = tokio::select! {
-                _ = cancel.cancelled() => None,
+                biased;
                 d = rx => d.ok(),
+                _ = cancel.cancelled() => None,
             };
+            if let Some((action, _)) = &decision {
+                waiting.outcome = action.clone();
+            }
             drop(waiting);
             let Some((action, arguments)) = decision else {
-                return Err(anyhow!("interrupted"));
+                if decisions.is_empty() {
+                    return Err(anyhow!("interrupted"));
+                }
+                interrupted = true;
+                break;
             };
+            decisions.insert(tc.id.clone(), action.clone());
             match action.as_str() {
                 "skip" => {
                     skipped.insert(tc.id.clone());
@@ -10217,11 +10330,12 @@ impl Daemon {
                 }
                 "all" => {
                     self.step_sessions.locked().remove(session_id);
+                    all = true;
                 }
                 _ => {}
             }
         }
-        Ok(skipped)
+        Ok((skipped, decisions, interrupted))
     }
 
     /// Approval pre-pass (SPEC §5.2/§10.3): one prompt per unapproved
@@ -17498,12 +17612,29 @@ impl Daemon {
         name: &str,
         error: bool,
         elapsed_ms: Option<u64>,
+        result_status: Option<&str>,
     ) -> Result<String> {
         let mut meta: Value =
             serde_json::from_str(&tool_result_meta(call, name, error, elapsed_ms))?;
+        if let Some(result_status) = result_status {
+            meta["result_status"] = json!(result_status);
+        }
         let (source, origins) = Self::result_sources(st, session, run, call, name)?;
         meta["data_source_tool"] = json!(source);
         meta["data_origins"] = json!(origins);
+        Ok(meta.to_string())
+    }
+
+    fn tool_result_meta_with_status(
+        call: &str,
+        name: &str,
+        error: bool,
+        elapsed_ms: Option<u64>,
+        result_status: &str,
+    ) -> Result<String> {
+        let mut meta: Value =
+            serde_json::from_str(&tool_result_meta(call, name, error, elapsed_ms))?;
+        meta["result_status"] = json!(result_status);
         Ok(meta.to_string())
     }
 

@@ -3326,8 +3326,8 @@ pub enum Request {
         #[serde(default)]
         prompt: Option<String>,
     },
-    /// Step mode (`/step`): pause before each Tool call of this Session's
-    /// Runs until the user decides (SPEC §5.9).
+    /// Step mode (`/step`): pause before each Tool call from the main Run;
+    /// calls made within a Tool are not separately paused (SPEC §5.9).
     SetStepMode {
         session_id: String,
         on: bool,
@@ -4321,6 +4321,9 @@ pub enum Event {
     StepResolved {
         session_id: String,
         step_id: String,
+        /// The accepted action, or "interrupted" if no decision was received.
+        #[serde(default)]
+        outcome: String,
     },
     /// A Session's queue of messages waiting for the current Run changed
     /// (queued, sent, edited, removed or reordered).

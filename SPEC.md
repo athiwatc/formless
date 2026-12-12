@@ -1971,7 +1971,9 @@ pasting paths.
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
-  the Session's Runs stop before each Tool call. The daemon broadcasts
+  each Run stop before dispatching each Tool call returned by the main model
+  loop. Calls made within a Tool's execution are not separately paused. The
+  daemon broadcasts
   `StepPending {step_id, tool_name, arguments, index, count}` and waits
   for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
   `edit` runs it with new arguments (a JSON object, also stored on the
@@ -1980,12 +1982,27 @@ pasting paths.
   dispatching the edit. `skip` answers the model that the user chose not to
   run it, and `all` runs it and the rest of the Run without stopping (step
   mode off).
-  `StepResolved` tells every client the step was decided. Esc interrupts
-  the Run as usual; with no client connected the Run does not wait.
+  `StepResolved` tells every client the step outcome: its action, or
+  `interrupted` if no decision was received. If a later call is interrupted
+  after earlier calls were decided, the assistant tool-call turn is persisted
+  with results: approved calls say `not run (interrupted)`, skipped calls keep
+  their skip result, and calls not yet decided say they were interrupted
+  before a decision. The Run does not dispatch those calls. Esc interrupts the
+  Run, including while editing arguments; with no client connected the Run
+  does not wait. Persisted tool-result `meta.result_status` is optional and
+  records non-execution outcomes: `skipped` (the user declined to run the
+  call), `not_run_interrupted` (a decided call was interrupted before dispatch),
+  `interrupted_before_decision` (the call was not decided before interruption),
+  or `not_run_truncated` (the tool call was not run because its arguments were
+  truncated). This is distinct from `meta.is_error`, which remains the
+  provider-facing result flag; a non-execution result may have
+  `is_error: true` so the model knows it has no successful tool result. Clients
+  use a recognized `result_status` for the displayed outcome; `is_error` alone
+  does not establish that tool execution began.
 - The TUI shows the call and its arguments at the end of the chat: Enter
   runs it, `e` puts the arguments in the input to edit (Enter runs, Esc
-  cancels), `s` skips, `a` runs the rest; the keys work while the input is
-  empty. The web shows a banner with Run, Edit, Skip and Run the rest.
+  interrupts the Run), `s` skips, `a` runs the rest; the keys work while
+  the input is empty. The web shows a banner with Run, Edit, Skip and Run the rest.
   If a restored prompt only has a bounded arguments preview, the web disables
   Edit with an explanation while keeping Run and Skip available.
 

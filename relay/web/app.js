@@ -932,7 +932,7 @@
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
-      "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
+      "step mode: pause before top-level Tool calls only": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น",
       "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
@@ -4390,19 +4390,33 @@
       payload(f.arguments || ""));
   }
   function toolResultChip(content, meta) {
-    // The daemon stores the error outcome separately from arbitrary output.
-    // Older or incomplete transcripts may not carry a recorded failure.
-    let failed = false;
+    // The daemon records non-execution outcomes separately from output.
+    // Older or incomplete transcripts may only carry is_error.
     let resultMeta = {};
     try {
       const parsed = JSON.parse(meta || "{}");
       if (parsed && typeof parsed === "object") resultMeta = parsed;
-      failed = resultMeta.is_error === true;
     } catch (_) {}
+    const legacyStatus = !resultMeta.result_status && resultMeta.is_error === true
+      ? ({
+        "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.": "skipped",
+        "not run (interrupted): the Run was interrupted before this decided call started.": "not_run_interrupted",
+        "not run (interrupted before a decision): the Run stopped before this call was decided.": "interrupted_before_decision",
+      })[content]
+      : undefined;
+    const resultStatus = ({
+      completed: "done",
+      failed: "failed",
+      skipped: "skipped",
+      not_run_interrupted: "not run (interrupted)",
+      interrupted_before_decision: "not decided (interrupted)",
+      not_run_truncated: "not run (truncated arguments)",
+    })[resultMeta.result_status || legacyStatus];
+    const failed = resultStatus === "failed" || (!resultStatus && resultMeta.is_error === true);
     const name = typeof resultMeta.name === "string" ? resultMeta.name : "";
     const duration = Number.isFinite(resultMeta.elapsed_ms) && resultMeta.elapsed_ms >= 0
       ? recordedDuration(resultMeta.elapsed_ms) : "";
-    const status = failed ? "failed" : "done";
+    const status = resultStatus || (failed ? "failed" : "done");
     const label = [name || "Tool", status, duration && "duration " + duration].filter(Boolean).join(" · ");
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
@@ -10667,9 +10681,9 @@
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
     { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
-    { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
+    { name: "step", group: "Run control", desc: "step mode: pause before top-level Tool calls only", run: async () => {
       S.stepMode = !S.stepMode;
-      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
+      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused" : "step mode off");
     } },
     { name: "files", group: "Run control", desc: "the files the last Run changed, with diffs", run: () => showRunFiles() },
     { name: "rewind", args: "[PATH]", group: "Run control", desc: "put the last Run's file changes back (one file, or all)", run: async (arg) => {
@@ -11600,7 +11614,11 @@
         if (here) { S.step = ev; renderStep(); }
         break;
       case "step_resolved":
-        if (here && S.step && S.step.step_id === ev.step_id) { S.step = null; renderStep(); }
+        if (here && S.step && S.step.step_id === ev.step_id) {
+          S.step = null;
+          if (ev.outcome === "interrupted") note("Run interrupted before this step was decided");
+          renderStep();
+        }
         break;
       case "plan_updated":
         if (here) {

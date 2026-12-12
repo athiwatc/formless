@@ -2784,6 +2784,20 @@ impl Engine {
                     // neither a preview nor an event authorizes a decision.
                     self.updates.push(Update::Notice(format!("Step review requested for Session {}. Review the complete arguments using Review Step; oversized or unsupported prompts require Formless TUI.",questions::preview(session_id,200))));
                 }
+                if let Event::StepResolved {
+                    session_id,
+                    outcome,
+                    ..
+                } = &event
+                {
+                    if outcome == "interrupted"
+                        && Some(session_id.as_str()) == self.active.as_deref()
+                    {
+                        self.updates.push(Update::Notice(
+                            "Run interrupted before the pending call was decided.".into(),
+                        ));
+                    }
+                }
                 if matches!(
                     event,
                     Event::UserQuestion { .. }
@@ -4469,6 +4483,7 @@ mod tests {
             .receive(ServerMessage::Event(Event::StepResolved {
                 session_id: "a".into(),
                 step_id: "step".into(),
+                outcome: "continue".into(),
             }))
             .unwrap();
         respond(
