@@ -269,12 +269,13 @@ async fn imported_paths_cannot_cross_artifact_authority_on_any_api() {
         .unwrap();
     let fork = fork["id"].as_str().unwrap();
     let positives = [messages(&st, &original), messages(&st, fork)];
-    let verified_for_legacy = register(
-        &st,
-        &legacy_scope,
-        Path::new(held[0]["path"].as_str().unwrap()),
-        &bytes,
-    );
+    // Intake strips the generated PNG's trailer. Re-register the actual
+    // stored copy, not the original submitted size, in these fixtures.
+    let stored_path = Path::new(held[0]["path"].as_str().unwrap());
+    let stored_bytes = std::fs::read(stored_path).unwrap();
+    assert_eq!(held[0]["bytes"], stored_bytes.len());
+    assert!(stored_bytes.len() < bytes.len());
+    let verified_for_legacy = register(&st, &legacy_scope, stored_path, &stored_bytes);
     let mut bad_hash = verified_for_legacy.clone();
     bad_hash["sha256"] = json!("00");
     denied.push(legacy_message(&st, &legacy_scope, &bad_hash));
@@ -315,23 +316,13 @@ async fn imported_paths_cannot_cross_artifact_authority_on_any_api() {
     // A copied direct-parent edge remains sufficient when that parent row is
     // no longer present. This does not delete the separately registered file.
     let detached = st.create_session(None).unwrap().id;
-    let a = register(
-        &st,
-        &detached,
-        Path::new(held[0]["path"].as_str().unwrap()),
-        &bytes,
-    );
+    let a = register(&st, &detached, stored_path, &stored_bytes);
     legacy_message(&st, &detached, &a);
     let detached_fork = st.fork_session(&detached, None, None).unwrap().unwrap().id;
     st.delete_session(&detached).unwrap();
     let deleted_parent_positive = messages(&st, &detached_fork);
     let aggregate = st.create_session(None).unwrap().id;
-    let aggregate_artifact = register(
-        &st,
-        &aggregate,
-        Path::new(held[0]["path"].as_str().unwrap()),
-        &bytes,
-    );
+    let aggregate_artifact = register(&st, &aggregate, stored_path, &stored_bytes);
     for count in [8, 20, 1] {
         st.append_message_meta(
             &aggregate,
