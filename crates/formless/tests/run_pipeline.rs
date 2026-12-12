@@ -753,6 +753,102 @@ fn documented_environment_variables_run_headless_without_saved_setup() {
 }
 
 #[test]
+fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
+    use formless_protocol::Request;
+    use formless_runtime::Capabilities;
+    use formless_tui::client::DaemonClient;
+    use std::io::{BufRead, BufReader};
+
+    let mut f = Fixture::new();
+    let folder = f.root.join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("one.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let store = Store::open(&f.paths.db_file()).unwrap();
+    let session = store
+        .create_session(Some("Plain approval fixture".into()))
+        .unwrap()
+        .id;
+    let spec = format!("fs:write:{}", file.display());
+    let (tool, _) = store
+        .create_tool_version(
+            "plain_scope",
+            "Write fixture",
+            "{}",
+            "{}",
+            "function run(){return {};}",
+            &Capabilities::parse(&[spec]).unwrap(),
+            32,
+            "user",
+        )
+        .unwrap();
+    drop(store);
+    f.start();
+    let mut command = f.command(&["chat", "--session", &session]);
+    command.stdin(Stdio::piped());
+    let mut child = Owned(Some(command.spawn().unwrap()));
+    let child_process = child.0.as_mut().unwrap();
+    let mut input = child_process.stdin.take().unwrap();
+    let output = child_process.stdout.take().unwrap();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let line = lines_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("waiting for {needle}: {error}"));
+            if line.contains(needle) {
+                break;
+            }
+        }
+    };
+    wait_for("Formless, chat.");
+    writeln!(input, "/security").unwrap();
+    wait_for("Approvals:");
+    let (client, events) = DaemonClient::connect(&f.paths).unwrap();
+    let request = client.send(Request::RunTool {
+        id: tool.id.clone(),
+        input: json!({}),
+        session_id: session,
+    });
+    wait_for("offers folder scope");
+    writeln!(input, "y folder").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let formless_protocol::ServerMessage::Response {
+            id, error, result, ..
+        } = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            if id == request {
+                assert!(error.is_none(), "{error:?}");
+                let result = result.expect("direct tool response");
+                assert_eq!(result["ok"], true, "{result}");
+                break;
+            }
+        }
+    }
+    let store = Store::open(&f.paths.db_file()).unwrap();
+    let (granted, _) = store.get_approval(&tool.id).unwrap().unwrap();
+    assert_eq!(
+        granted.to_specs(),
+        [format!(
+            "fs:write:{}",
+            folder.canonicalize().unwrap().display()
+        )]
+    );
+    writeln!(input, "/quit").unwrap();
+}
+
+#[test]
 fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics() {
     let mut f = Fixture::new();
     let project = f.root.join("template-project");
