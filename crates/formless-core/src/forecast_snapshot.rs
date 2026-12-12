@@ -56,8 +56,10 @@ impl NativeLock {
         )?;
         let journal = CString::new(format!("{}-journal", source.display()))?;
         let wal = CString::new(format!("{}-wal", source.display()))?;
-        // SAFETY: SQLite initialization/VFS lookup have no source-file access.
-        // The default VFS is process-global and remains registered by SQLite.
+        // SAFETY: registered VFS tables have a NUL-terminated name and live callbacks.
+        // xOpen receives SQLite-aligned storage of szOsFile bytes and a SQLite
+        // filename retained by the guard through xClose. All callback outputs
+        // below point to writable locals.
         unsafe {
             check(ffi::sqlite3_initialize(), "initialize SQLite VFS")?;
             let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
@@ -180,6 +182,8 @@ impl NativeLock {
         // Do not std::fs::open/read the main source here. On POSIX, closing
         // *any* same-process descriptor for its inode releases fcntl locks.
         // Read through the still-locked native VFS handle instead.
+        // SAFETY: self owns the open file and its method table throughout.
+        // xFileSize writes one i64 and xRead receives at most buffer.len() bytes.
         unsafe {
             let methods = self.methods()?;
             let size = methods
