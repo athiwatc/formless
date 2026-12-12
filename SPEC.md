@@ -4917,7 +4917,9 @@ run_tool = "network_policy"     # a registry Tool, or…
   `/rename auto` (web: "Suggest name") re-runs the namer on the last few
   user messages and offers its name for editing before it's applied;
   `/rename NAME` sets it directly.
-- **Automatic names.** After each Run an "Untitled" Session is named from
+- **Automatic names.** Release binaries include the embedded naming model runtime.
+  Local Cargo builds use heuristic titles by default. Enable the binary crate's
+  `embedded-llm` feature to use a configured naming model. After each Run an "Untitled" Session is named from
   its first substantive user message (a trivial opener such as "hi" is
   skipped once something follows it; a long message contributes its head
   and its tail). Names record their source (schema v56

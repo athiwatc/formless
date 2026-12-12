@@ -83,12 +83,12 @@ jobs:
         shell: bash
         # Inventory all native test targets after a fixture failure; Cargo
         # still exits nonzero, so failed tests cannot reach release packaging.
-        run: time -p cargo test --workspace --locked --no-fail-fast
+        run: time -p cargo test --workspace --locked --features formless-bin/embedded-llm --no-fail-fast
       - name: Reclaim completed workspace test artifacts
         run: bash scripts/ci-storage-budget.sh clean-debug
       - name: Release build
         shell: bash
-        run: time -p cargo build --workspace --release --locked --target "$TARGET"
+        run: time -p cargo build --workspace --release --locked --features formless-bin/embedded-llm --target "$TARGET"
       - name: Storage after release build
         run: bash scripts/ci-storage-budget.sh snapshot release-built
       - name: Package and smoke extracted archive (Unix, private files only)
@@ -215,11 +215,11 @@ jobs:
       - name: Storage before workspace tests
         run: bash scripts/ci-storage-budget.sh snapshot before-tests
       - name: Workspace tests (Cargo-cold)
-        run: time -p cargo test --workspace --locked
+        run: time -p cargo test --workspace --locked --features formless-bin/embedded-llm
       - name: Reclaim completed workspace test artifacts
         run: bash scripts/ci-storage-budget.sh clean-debug
       - name: Release build
-        run: time -p cargo build --release --locked --bin formless
+        run: time -p cargo build --release --locked --features formless-bin/embedded-llm --bin formless
       - name: Storage after release build
         run: bash scripts/ci-storage-budget.sh snapshot release-built
       - run: target/release/formless man > target/formless.1

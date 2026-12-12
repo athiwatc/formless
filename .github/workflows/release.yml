@@ -89,7 +89,7 @@ jobs:
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot before-tests
       - if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features formless-bin/embedded-llm
       - name: Windows release smoke tests
         if: runner.os == 'Windows'
         run: |
@@ -99,7 +99,7 @@ jobs:
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - run: cargo build --workspace --release --locked --features formless-bin/embedded-llm --target ${{ matrix.target }}
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
@@ -215,11 +215,11 @@ jobs:
             # Inline gemm's FP16 asm into feature-enabled kernels without raising the CPU baseline.
             test_profile=(--config 'profile.test.package.gemm-f16.opt-level=3')
           fi
-          cargo test --workspace --locked "${test_profile[@]}"
+          cargo test --workspace --locked --features formless-bin/embedded-llm "${test_profile[@]}"
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --release --locked --bin formless
+      - run: cargo build --release --locked --features formless-bin/embedded-llm --bin formless
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built

@@ -417,7 +417,10 @@ class ReleasePublication(unittest.TestCase):
                     text=True,
                     timeout=5,
                 ).splitlines()
-                self.assertEqual(args, ["test", "--workspace", "--locked", *options])
+                self.assertEqual(
+                    args,
+                    ["test", "--workspace", "--locked", "--features", "formless-bin/embedded-llm", *options],
+                )
 
     def test_rpm_install_smoke_test_includes_documentation(self):
         for filename, step in (

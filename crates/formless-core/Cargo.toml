@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["embedded-llm"]
+default = []
 # In-process session-naming model (candle, CPU). Without it, sessions are
 # named heuristically from the first message.
 embedded-llm = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
