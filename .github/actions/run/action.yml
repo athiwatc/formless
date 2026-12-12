@@ -1,0 +1,81 @@
+name: Run Formless
+description: Run one headless task in an isolated profile on Ubuntu x64.
+inputs:
+  task:
+    description: Task text (exactly one of task or task-file).
+  task-file:
+    description: UTF-8 task file relative to the checkout.
+  api-key:
+    description: Explicit provider credential. Pass a GitHub Actions secret.
+    required: true
+  base-url:
+    description: Trusted OpenAI-compatible Chat Completions API base URL.
+    default: https://api.openai.com/v1
+  model:
+    description: Provider model ID for this job.
+    required: true
+  role:
+    description: Optional fresh Role name to bind to the specified model.
+  version:
+    description: Exact Formless release tag. Overrides require a sha256.
+    default: main-f8fe5069c4921708ed7b360eca70ebf67321a0e1
+  sha256:
+    description: Expected SHA-256 of the Linux x64 archive for a different tag.
+  timeout:
+    description: Positive Run duration, e.g. 90s, 10m, or 1h30m (max 6h).
+    default: 5m
+  allow-approvals:
+    description: 'DANGER: pass --yes to approve every request in this Run. Trusted tasks only.'
+    default: 'false'
+  upload-session:
+    description: Upload Session JSON and a metadata-only event trace for one day.
+    default: 'true'
+outputs:
+  answer:
+    description: Last nonempty assistant answer, only on success.
+    value: ${{ steps.invoke.outputs.answer }}
+  session-id:
+    description: Session identifier, if the Run started.
+    value: ${{ steps.invoke.outputs.session-id }}
+  run-id:
+    description: Run identifier, if known.
+    value: ${{ steps.invoke.outputs.run-id }}
+  cost:
+    description: Estimated USD, empty when unavailable.
+    value: ${{ steps.invoke.outputs.cost }}
+  exit-class:
+    description: completed, approval-needed, timeout, failed, or invalid-input.
+    value: ${{ steps.invoke.outputs.exit-class }}
+runs:
+  using: composite
+  steps:
+    - name: Install and run Formless
+      id: invoke
+      shell: bash
+      env:
+        FR_TASK: ${{ inputs.task }}
+        FR_TASK_FILE: ${{ inputs.task-file }}
+        FR_API_KEY: ${{ inputs.api-key }}
+        FR_BASE_URL: ${{ inputs.base-url }}
+        FR_MODEL: ${{ inputs.model }}
+        FR_ROLE: ${{ inputs.role }}
+        FR_VERSION: ${{ inputs.version }}
+        FR_SHA256: ${{ inputs.sha256 }}
+        FR_TIMEOUT: ${{ inputs.timeout }}
+        FR_APPROVE: ${{ inputs.allow-approvals }}
+        FR_UPLOAD: ${{ inputs.upload-session }}
+      run: python3 -I "$GITHUB_ACTION_PATH/run.py"
+    - name: Upload Session and trace
+      if: always() && steps.invoke.outputs.export-dir != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.invoke.outputs.export-dir }}
+        path: ${{ runner.temp }}/${{ steps.invoke.outputs.export-dir }}/
+        if-no-files-found: error
+        retention-days: 1
+    - name: Remove exported files
+      if: always() && steps.invoke.outputs.export-dir != ''
+      shell: bash
+      env:
+        EXPORT_DIR: ${{ steps.invoke.outputs.export-dir }}
+      run: python3 -I "$GITHUB_ACTION_PATH/run.py" cleanup
