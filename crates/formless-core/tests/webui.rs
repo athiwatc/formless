@@ -40,11 +40,21 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
         .to_str()
         .unwrap()
         .contains("media-src blob:"));
-    assert!(page.text().await.unwrap().contains("formless-local"));
+    let build_id = page.headers()["x-formless-build-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let page_text = page.text().await.unwrap();
+    assert!(page_text.contains("formless-local"));
+    assert!(page_text.contains(&format!("name=\"formless-build\" content=\"{build_id}\"")));
+    for asset in ["manifest.webmanifest", "icon-192.png", "app.css", "app.js"] {
+        assert!(page_text.contains(&format!("{asset}?v={build_id}")));
+    }
     // The installable shell: manifest, service worker and icons.
     for (path, kind) in [
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "text/javascript"),
+        ("/app.js", "text/javascript"),
         ("/transport.mjs", "text/javascript"),
         ("/icon-192.png", "image/png"),
         ("/icon-maskable-192.png", "image/png"),
@@ -53,14 +63,77 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
         let r = http.get(format!("{origin}{path}")).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path}");
         assert_eq!(r.headers()["content-type"], kind, "{path}");
-        if path == "/transport.mjs" {
-            assert!(r
-                .text()
-                .await
-                .unwrap()
-                .contains("export class WireEndpoint"));
+        assert_eq!(r.headers()["x-formless-build-id"], build_id, "{path}");
+        if path != "/vendor/mermaid.min.js" {
+            assert_eq!(r.headers()["cache-control"], "no-cache", "{path}");
+        }
+        if path == "/sw.js" || path == "/transport.mjs" {
+            let body = r.text().await.unwrap();
+            if path == "/sw.js" {
+                assert!(body.contains(&format!("const BUILD_ID = \"{build_id}\"")));
+                assert!(body.contains("const CACHE_PREFIX = \"formless-shell-\""));
+                assert!(body.contains("const CACHE = CACHE_PREFIX + BUILD_ID"));
+            }
+            if path == "/transport.mjs" {
+                assert!(body.contains("export class WireEndpoint"));
+            }
         }
     }
+    for path in [
+        "/app.js",
+        "/transport.mjs",
+        "/app.css",
+        "/manifest.webmanifest",
+        "/icon-192.png",
+        "/icon-512.png",
+    ] {
+        let r = http
+            .get(format!("{origin}{path}?v={build_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["x-formless-build-id"], build_id, "{path}");
+        assert_eq!(
+            r.headers()["cache-control"],
+            "public, max-age=31536000, immutable",
+            "{path}"
+        );
+    }
+    for path in ["/app.js", "/manifest.webmanifest", "/icon-192.png"] {
+        let stale = http
+            .get(format!("{origin}{path}?v=older-build"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 404, "{path}");
+        assert_eq!(stale.headers()["cache-control"], "no-cache", "{path}");
+    }
+    let legacy_mermaid = http
+        .get(format!("{origin}/vendor/mermaid.min.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_mermaid.status(), 200);
+    assert_eq!(legacy_mermaid.headers()["cache-control"], "no-cache");
+    let mermaid = http
+        .get(format!("{origin}/vendor/mermaid.min.js?v={build_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mermaid.status(), 200);
+    assert_eq!(mermaid.headers()["x-formless-build-id"], build_id);
+    assert_eq!(
+        mermaid.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    let stale_mermaid = http
+        .get(format!("{origin}/vendor/mermaid.min.js?v=older-build"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_mermaid.status(), 404);
+    assert_eq!(stale_mermaid.headers()["cache-control"], "no-cache");
     let manifest = http
         .get(format!("{origin}/manifest.webmanifest"))
         .send()
@@ -71,18 +144,20 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
         .unwrap();
     let icons = serde_json::from_str::<serde_json::Value>(&manifest).unwrap();
     let icons = icons["icons"].as_array().unwrap();
-    assert!(icons
-        .iter()
-        .any(|icon| { icon["src"] == "icon-192.png" && icon["purpose"] == "any" }));
-    assert!(icons
-        .iter()
-        .any(|icon| { icon["src"] == "icon-512.png" && icon["purpose"] == "any" }));
-    assert!(icons
-        .iter()
-        .any(|icon| { icon["src"] == "icon-maskable-192.png" && icon["purpose"] == "maskable" }));
-    assert!(icons
-        .iter()
-        .any(|icon| { icon["src"] == "icon-maskable-512.png" && icon["purpose"] == "maskable" }));
+    assert!(icons.iter().any(|icon| {
+        icon["src"] == format!("icon-192.png?v={build_id}") && icon["purpose"] == "any"
+    }));
+    assert!(icons.iter().any(|icon| {
+        icon["src"] == format!("icon-512.png?v={build_id}") && icon["purpose"] == "any"
+    }));
+    assert!(icons.iter().any(|icon| {
+        icon["src"] == format!("icon-maskable-192.png?v={build_id}")
+            && icon["purpose"] == "maskable"
+    }));
+    assert!(icons.iter().any(|icon| {
+        icon["src"] == format!("icon-maskable-512.png?v={build_id}")
+            && icon["purpose"] == "maskable"
+    }));
     let csp = http
         .get(format!("{origin}/"))
         .send()
