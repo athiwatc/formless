@@ -50,6 +50,7 @@ pub mod files;
 pub mod forecast;
 mod frontmatter;
 pub mod fuzzy;
+mod hook_grants;
 pub mod hooks;
 pub mod housekeeping;
 pub mod hunk_review;
