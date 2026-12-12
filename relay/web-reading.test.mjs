@@ -1,3 +1,4 @@
+import createClient from './web/app.js';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -317,6 +318,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.branchSummaryEvent = () => {};
   c.scheduleForecast = () => {};
   c.notifyFor = () => {};
+  c.reduceMessage = createClient().reduceMessage;
   c.commitReadingStream = () => {};
   c.scheduleEventRender = () => {};
   c.forecastRevision = 0;
