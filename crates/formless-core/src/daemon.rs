@@ -1,3 +1,6 @@
+//! This module uses OS calls to create an owner-only Windows pipe, detach the
+//! Unix daemon before exec, and compare Unix peer credentials with its owner.
+
 use anyhow::{anyhow, bail, Context, Result};
 use formless_protocol::*;
 use formless_runtime::LockExt as _;
@@ -20005,12 +20008,14 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
         .stdout(log)
         .stderr(log_err);
     #[cfg(unix)]
+    // SAFETY: the child closure captures nothing and calls only setsid and,
+    // on failure, reads errno. It does not allocate or acquire a lock after fork.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
             // Detach into its own session so client exit (or our process
             // group teardown) never takes the daemon with it.
-            if libc_setsid() < 0 {
+            if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -20029,14 +20034,6 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
     let child = cmd.spawn().context("spawn daemon")?;
     // Only the child that owns the profile may publish its PID.
     Ok(child)
-}
-
-#[cfg(unix)]
-fn libc_setsid() -> i32 {
-    extern "C" {
-        fn setsid() -> i32;
-    }
-    unsafe { setsid() }
 }
 
 /// The last `n` lines of the daemon log, for start-up errors.
