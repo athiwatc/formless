@@ -405,6 +405,24 @@ mod tests {
         net::TcpListener,
         sync::{Arc, Mutex},
     };
+    fn accept_probe(listener: TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "owned HTTP fixture was never probed"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
     fn serve(
         listener: TcpListener,
         body: String,
@@ -414,21 +432,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(String::new()));
         let captured = seen.clone();
         let thread = std::thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "owned HTTP fixture was never probed"
-                        );
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+            let mut socket = accept_probe(listener);
             // accept(2) inherits O_NONBLOCK on Darwin; reset it before the
             // timeout-bounded read instead of racing the client's first byte.
             socket.set_nonblocking(false).unwrap();
@@ -673,12 +677,19 @@ mod tests {
             r#"{"models":[{"name":"private-v6"}]}"#.into(),
             "200 OK",
         );
-        let server = probe(
-            &client().unwrap(),
-            "ollama",
-            &[v4.local_addr().unwrap(), addr],
-        )
-        .unwrap();
+        let v4_addr = v4.local_addr().unwrap();
+        // Close the first connection without sending HTTP. Fallback ordering
+        // does not depend on waiting for a stalled request to expire.
+        let ipv4 = std::thread::spawn(move || drop(accept_probe(v4)));
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let server = probe(&client, "ollama", &[v4_addr, addr]).unwrap();
+        ipv4.join().unwrap();
         thread.join().unwrap();
         assert!(server.base_url.starts_with("http://[::1]:"));
         assert_eq!(server.models, 1);

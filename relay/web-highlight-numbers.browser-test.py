@@ -71,7 +71,7 @@ def main():
                     args=['--no-sandbox'],
                 )
                 page = browser.new_page()
-                page.route('**/app.js', expose)
+                page.route('**/app.js*', expose)
                 page.goto(f'http://127.0.0.1:{server.server_port}/')
                 page.wait_for_function('!!window.__numberFixture')
                 check(page)

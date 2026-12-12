@@ -124,8 +124,9 @@ def viewport(page,state):
 def palette_check(page,text,label):
     page.locator('#input').fill(text);page.locator('#input').focus()
     selector='.compose-popup[aria-label="Commands"]' if text.startswith('/') else '.compose-popup[aria-label="Files"]'
-    page.wait_for_selector(selector);settle(page,40)
-    check(fits(rect(page,selector),page.evaluate('__vv815.snapshot()')),label+' palette fits visible viewport')
+    page.wait_for_selector(selector)
+    box, bounds = rect(page,selector), page.evaluate('__vv815.snapshot()')
+    check(fits(box,bounds),label+' palette fits visible viewport: '+json.dumps({'rect':box,'viewport':bounds}))
     page.evaluate('__mobile815.closePalette();__mobile815.closeMentions()')
 
 
@@ -349,7 +350,7 @@ def welcome_enter_checks(page, label):
 
 def hybrid_checks(browser,name,url):
     context=browser.new_context(viewport={'width':1280,'height':900},has_touch=False,reduced_motion='reduce',service_workers='block')
-    context.add_init_script(INIT);context.add_init_script(POINTER_INIT);context.route('**/app.js',expose_script)
+    context.add_init_script(INIT);context.add_init_script(POINTER_INIT);context.route('**/app.js*',expose_script)
     page=context.new_page();page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(url);page.wait_for_function('!!__mobile815');fixture(page);page.evaluate('__mobile815.S.running.clear();__mobile815.S.streaming="";__mobile815.setReading(.85);__mobile815.renderAll()')
     page.set_viewport_size({'width':1280,'height':430})
@@ -483,7 +484,7 @@ def run_engine(p,name,url,out):
     browser=p.chromium.launch(executable_path=chromium_executable(p),headless=True,args=['--no-sandbox']) if name=='chromium' else p.webkit.launch(headless=True)
     for coarse in [True,False]:
         context=browser.new_context(viewport={'width':390,'height':844} if coarse else {'width':1280,'height':900},is_mobile=coarse,has_touch=coarse,reduced_motion='reduce',service_workers='block')
-        context.add_init_script(INIT);context.route('**/app.js',expose_script)
+        context.add_init_script(INIT);context.route('**/app.js*',expose_script)
         page=context.new_page();page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(url);page.wait_for_function('!!__mobile815');fixture(page)
         label=name+(' coarse' if coarse else ' fine')
