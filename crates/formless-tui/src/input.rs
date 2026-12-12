@@ -12,6 +12,7 @@ const PASTE_COLLAPSE_CHARS: usize = 1500;
 pub struct InputLine {
     /// Prompt-template/recalled message data has no slash-command authority.
     literal: bool,
+    pub(crate) project_review_pending: bool,
     text: String,
     history: crate::text_history::History<EditSnapshot>,
     ring: crate::text_history::KillRing,
@@ -33,7 +34,7 @@ pub struct InputLine {
     /// Display labels only. Undo can reuse a label from discarded history.
     paste_sequence: usize,
     /// Browsing history: (index into the history, the draft to restore).
-    browsing: Option<(usize, String, bool)>,
+    browsing: Option<(usize, String, bool, bool)>,
     /// Ctrl+R: the query and the history index it matched.
     search: Option<(String, Option<usize>)>,
 }
@@ -47,6 +48,7 @@ struct PasteSegment {
 #[derive(Debug, Clone)]
 struct EditSnapshot {
     literal: bool,
+    project_review_pending: bool,
     text: String,
     cursor: usize,
     pastes: Vec<PasteSegment>,
@@ -110,6 +112,7 @@ impl InputLine {
     pub(crate) fn projection(&self) -> Self {
         Self {
             literal: self.literal,
+            project_review_pending: self.project_review_pending,
             text: self.text.clone(),
             cursor: self.cursor,
             pastes: self.pastes.clone(),
@@ -123,6 +126,7 @@ impl InputLine {
     fn snapshot(&self) -> EditSnapshot {
         EditSnapshot {
             literal: self.literal,
+            project_review_pending: self.project_review_pending,
             text: self.text.clone(),
             cursor: self.cursor,
             pastes: self.pastes.clone(),
@@ -134,6 +138,7 @@ impl InputLine {
         self.visual_goal = None;
         self.logical_goal = None;
         self.literal = s.literal;
+        self.project_review_pending = s.project_review_pending;
         self.text = s.text;
         self.cursor = s.cursor;
         self.pastes = s.pastes;
@@ -363,6 +368,7 @@ impl InputLine {
     pub fn set(&mut self, s: &str) {
         self.before_edit(false);
         self.literal = false;
+        self.project_review_pending = false;
         self.anchor = None;
         self.text = s.to_string();
         self.cursor = self.text.len();
@@ -882,23 +888,28 @@ impl InputLine {
             self.browsing = None;
             return;
         }
-        let (idx, draft, literal) = match self.browsing.take() {
-            Some((i, _, _)) if history.get(i).is_none() => return,
-            Some((0, d, literal)) => (0, d, literal),
-            Some((i, d, literal)) => (i - 1, d, literal),
-            None => (history.len() - 1, self.expanded(), self.literal),
+        let (idx, draft, literal, review) = match self.browsing.take() {
+            Some((i, _, _, _)) if history.get(i).is_none() => return,
+            Some((0, d, literal, review)) => (0, d, literal, review),
+            Some((i, d, literal, review)) => (i - 1, d, literal, review),
+            None => (
+                history.len() - 1,
+                self.expanded(),
+                self.literal,
+                self.project_review_pending,
+            ),
         };
         let Some(entry) = history.get(idx) else {
             return;
         };
         self.set(entry.as_ref());
         self.literal = true;
-        self.browsing = Some((idx, draft, literal));
+        self.browsing = Some((idx, draft, literal, review));
     }
 
     /// Down back towards the draft.
     pub fn history_next(&mut self, history: &[impl AsRef<str>]) {
-        let Some((idx, draft, literal)) = self.browsing.take() else {
+        let Some((idx, draft, literal, review)) = self.browsing.take() else {
             return;
         };
         if history.get(idx).is_none() {
@@ -907,10 +918,11 @@ impl InputLine {
         if let Some(next) = idx.checked_add(1).and_then(|i| history.get(i)) {
             self.set(next.as_ref());
             self.literal = true;
-            self.browsing = Some((idx + 1, draft, literal));
+            self.browsing = Some((idx + 1, draft, literal, review));
         } else {
             self.set(&draft);
             self.literal = literal;
+            self.project_review_pending = review;
         }
     }
 

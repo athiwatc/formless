@@ -5405,7 +5405,7 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Block content must be
   indented more deeply than its key, so sibling keys remain subject to validation.
   Malformed templates are excluded with a stable diagnostic, never executed.
-  Valid project templates override global templates. Built-in slash roots always win, including their subcommands; `/help` groups custom commands
+  Global templates take precedence over project templates. The TUI labels their sources and stages project expansions as literal drafts for review before sending or attachment intake. Plain mode displays a project expansion and requires confirmation before sending it. Built-in slash roots always win, including their subcommands; `/help` groups custom commands
   under **Yours** and identifies shadowed files.
   The shared Core loader supplies the TUI palette/help, plain-client expansion/help and
   `formless commands list [--json]`. JSON contains command metadata, diagnostics
