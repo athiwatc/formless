@@ -7991,6 +7991,10 @@ impl App {
     }
 
     fn forecast_input(&self) -> ForecastInput {
+        // A late response can ask for a generation even while a review is pending.
+        if self.input.project_review_pending {
+            return ForecastInput::default();
+        }
         let text = self.input.expanded();
         let buffers: Vec<_> = self
             .attachments
@@ -8094,7 +8098,8 @@ impl App {
         ))
     }
     fn forecast_tick(&mut self) {
-        if self.offline.is_some()
+        if self.input.project_review_pending
+            || self.offline.is_some()
             || self.client.is_none()
             || self.current.is_none()
             || self.running()
@@ -8211,6 +8216,7 @@ impl App {
         if !self.expand_user_command() || self.topic_blocks_submit() {
             return;
         }
+        self.input.project_review_pending = false;
         let text = self.input.expanded();
         let has_input = !text.trim().is_empty();
         let is_slash_command =
@@ -13269,6 +13275,8 @@ impl App {
             };
             let mut input = input::InputLine::from(text);
             input.set_literal(literal_input);
+            input.project_review_pending =
+                literal_input && value["project_review_pending"].as_bool() == Some(true);
             self.drafts.insert(
                 sid,
                 Draft {
@@ -13282,7 +13290,9 @@ impl App {
     /// Persist every Session's text draft, the current one included.
     fn save_drafts(&self) {
         let encode = |input: &input::InputLine, literal: bool| {
-            if literal {
+            if input.project_review_pending {
+                serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true})
+            } else if literal {
                 serde_json::json!({"text":input.expanded(),"literal":true})
             } else {
                 serde_json::json!(input.expanded())
@@ -40608,6 +40618,8 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow args");
             app.key(key(KeyCode::Enter));
+            assert!(sent.try_recv().is_err());
+            app.key(key(KeyCode::Enter));
             let envelope: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
@@ -40668,7 +40680,7 @@ mod tests {
             .notes
             .last()
             .unwrap()
-            .contains("Project command overrides global command"));
+            .contains("Global command takes precedence"));
         let path = project.join(".formless/commands/broken.md");
         for _ in 0..2 {
             std::fs::write(&path, "---\ndescription: not closed").unwrap();
@@ -40700,6 +40712,12 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow alpha  beta");
             app.submit_chat(mode == SendMode::Queue);
+            app.forecast_tick();
+            assert!(app.forecast.generation.is_empty());
+            assert!(app.forecast_input().draft.is_empty());
+            assert!(app.forecast.input_cache.borrow().is_none());
+            assert!(sent.try_recv().is_err());
+            app.submit_chat(mode == SendMode::Queue);
             let attachment: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
@@ -40723,7 +40741,7 @@ mod tests {
         let (mut app, project) = custom_command_fixture("/quit");
         assert!(app.expand_user_command()); // Ordinary input is initially empty.
         app.input.set("/workflow");
-        assert!(app.expand_user_command());
+        assert!(!app.expand_user_command());
         assert!(app.input.is_literal());
         assert!(app.palette_items().is_empty());
         app.save_drafts();
@@ -40734,6 +40752,7 @@ mod tests {
         let draft = app.drafts.remove("s1").unwrap();
         assert_eq!(draft.input, "/quit");
         assert!(draft.input.is_literal());
+        assert!(draft.input.project_review_pending);
         app.input = draft.input;
 
         let (client, sent) = DaemonClient::recording();
@@ -40748,6 +40767,8 @@ mod tests {
         app.sessions[0].cwd = Some(other.to_string_lossy().into_owned());
         app.input.set("/workflow");
         app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
+        app.key(key(KeyCode::Enter));
         let send: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
             matches!(send.request,Request::SendMessage{ref content,..} if content == "Other root")
@@ -40759,6 +40780,8 @@ mod tests {
         let (client, sent) = DaemonClient::recording();
         app.client = Some(client);
         app.input.set("/workflow");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Enter));
         let first: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(first.request,Request::SendMessage{ref content,..} if content == "/quit"));
@@ -40786,7 +40809,7 @@ mod tests {
         );
         assert!(!app.should_quit);
         app.input.set("/workflow");
-        assert!(app.expand_user_command());
+        assert!(!app.expand_user_command());
         app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert!(app.input.is_empty());
         app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
@@ -40831,6 +40854,8 @@ mod tests {
         app.client = Some(client);
         app.inbox = Some(inbox);
         app.input.set("/workflow");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Enter));
         let preview: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
@@ -40938,7 +40963,7 @@ mod tests {
             app.client = Some(client);
             if literal {
                 app.input.set("/workflow");
-                assert!(app.expand_user_command());
+                assert!(!app.expand_user_command());
             } else {
                 app.input.set("/quit");
             }
@@ -40976,7 +41001,7 @@ mod tests {
             app.client = Some(client);
             if literal {
                 app.input.set("/workflow");
-                assert!(app.expand_user_command());
+                assert!(!app.expand_user_command());
             } else {
                 app.input.set("/quit");
             }
