@@ -2843,8 +2843,11 @@ None ship by default (principle 1).
   (running), `idle` (starts on first use), `failed` (the last start or
   call failed) or `auth needed` (the error is a 401 / missing login).
   `McpServerLog {name, lines?}` returns the end of the server's stderr
-  log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
+  log with its path and byte size for stdio servers. Returned lines are
+  redacted before display. A remote HTTP server reports that it has no
+  stderr log. Removing or replacing a server clears its old log.
+  Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
+  in the pager, and the web Log button for stdio. The web shows Login (the `formless mcp login` command) for
   `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
