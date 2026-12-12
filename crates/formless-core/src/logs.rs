@@ -1,5 +1,7 @@
 //! Daemon log rotation (SPEC §9.4): `daemon.log` is rotated to
 //! `daemon.log.1` … `daemon.log.<keep>` once it exceeds `log_max_bytes`.
+//! Native calls in `reopen_stdio` replace the detached daemon’s standard output
+//! and error descriptors (Unix) or standard handles (Windows) after rotation.
 
 use crate::Paths;
 use std::path::PathBuf;
@@ -262,7 +264,8 @@ pub fn reopen_stdio(paths: &Paths) -> std::io::Result<()> {
     }
     let file = open_daemon_log(paths)?;
     for fd in [1, 2] {
-        // SAFETY: plain syscall on descriptors this process owns.
+        // SAFETY: file owns the source descriptor throughout dup2. The destination
+        // is one of this daemon’s standard streams, which we intend to replace.
         if unsafe { dup2(file.as_raw_fd(), fd) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
