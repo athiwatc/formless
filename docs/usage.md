@@ -216,6 +216,8 @@ order, and approvals and questions are answered on the next line. See the
 
 ### Headless runs (no TUI)
 
+For CI, see [Run Formless in GitHub Actions](github-action.md) for a pinned composite action, approval handling and three workflow examples.
+
 `formless run` is the scriptable entry point: it starts the daemon if needed, streams the answer to stdout, and exits.
 
 ```bash
