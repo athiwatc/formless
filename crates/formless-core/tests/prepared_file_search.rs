@@ -17,24 +17,30 @@ thread_local! {
 struct CountAlloc;
 fn record(bytes: usize) {
     if TRACK.try_with(Cell::get).unwrap_or(false) {
-        let _ = ALLOCS.try_with(|count| count.set(count.get() + 1));
-        let _ = BYTES.try_with(|count| count.set(count.get() + bytes));
+        let _ = ALLOCS.try_with(|count| count.set(count.get().saturating_add(1)));
+        let _ = BYTES.try_with(|count| count.set(count.get().saturating_add(bytes)));
     }
 }
+// SAFETY: all allocations and releases use System. The counters use only
+// constant-initialized thread-local Cells and saturating integer arithmetic.
 unsafe impl GlobalAlloc for CountAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout and System zeroes the result.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record(size);
+        // SAFETY: ptr belongs to System with this layout and the caller supplies the new size.
         unsafe { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr and layout are the original allocation pair from System.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

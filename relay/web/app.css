@@ -80,6 +80,10 @@ body {
   color: var(--text);
   font: 0.9375rem/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
   -webkit-font-smoothing: antialiased;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100dvh;
+  overflow: hidden;
 }
 button, input, textarea { font: inherit; color: inherit; }
 code, kbd, pre { font-family: var(--mono); font-size: .9em; }
@@ -122,7 +126,8 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 }
 
 /* Pairing */
-.pair { min-height: 100%; display: grid; place-items: center; padding: 1.5rem 1rem; }
+.pair, .app { grid-row: 2; grid-column: 1; min-height: 0; }
+.pair { height: 100%; display: grid; place-items: safe center; overflow: auto; padding: 1.5rem 1rem; }
 .pair-card { width: 100%; max-width: 30rem; background: var(--panel); border: 1px solid var(--line); border-radius: 0.875rem; padding: 1.75rem; box-shadow: var(--shadow); }
 .pair-card h1 { font-size: 1.375rem; margin: 1.125rem 0 0.5rem; }
 .pair-card form { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1.125rem; }
@@ -134,7 +139,7 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .mark { color: var(--accent); }
 
 /* App shell */
-.app { container: app / inline-size; height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); }
+.app { container: app / inline-size; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); }
 .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; padding: 0.5rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
 /* Wrap the views into visible rows when space is tight; keep one row when it fits. */
 .tabs { flex: 1 1 24rem; display: flex; flex-wrap: wrap; gap: 0.125rem; min-width: 0; }
@@ -559,6 +564,10 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .toast-message { flex: 1; min-width: 0; }
 .toast-actions { display: flex; align-items: flex-start; gap: 0.25rem; }
 .banner { max-width: 53.75rem; margin: 0 auto 0.875rem; padding: 0.5625rem 0.75rem; border-radius: 0.5rem; background: var(--err-soft); color: var(--err); font-size: 0.875rem; }
+.notice-stack { display: grid; align-content: start; gap: 0.5rem; width: min(53.75rem, calc(var(--app-viewport-width, 100dvw) - var(--safe-left) - var(--safe-right) - 1rem)); max-height: min(calc(var(--app-viewport-height, 100dvh) * .35), calc(var(--app-viewport-height, 100dvh) - var(--safe-top) - var(--safe-bottom) - 1rem)); margin: 0 auto; padding-block: calc(var(--safe-top) + 0.5rem) 0.5rem; overflow-y: auto; overscroll-behavior: contain; }
+.notice-stack:not(:has(> :not(.hidden))) { padding: 0; }
+.notice-stack .banner { max-width: none; margin: 0; }
+.update-banner { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5625rem 0.75rem; border: 1px solid var(--warn); border-radius: 0.5rem; background: var(--panel-2); color: var(--text); font-size: 0.875rem; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 50% { opacity: .35; } }
@@ -736,6 +745,9 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .attach-chip { display: inline-flex; align-items: center; gap: 0.25rem; min-width: 0; max-width: 100%; }
 .attach-chip .attach-name { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .attach-chip .attach-icon { flex-shrink: 0; }
+.attach-chip:has(.attach-metadata) { flex-wrap: wrap; }
+.attach-chip:has(.attach-metadata) .attach-name { flex: 1 1 6rem; }
+.attach-metadata { order: 1; flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .attach-preview { width: 2.25rem; height: 2.25rem; flex-shrink: 0; border-radius: 0.25rem; object-fit: cover; }
 .attach-progress { max-width: 14rem; overflow-wrap: anywhere; font-size: 0.75rem; }
 .attach-chip-error { border-color: var(--err); }
@@ -850,6 +862,8 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
   padding-right: calc(1rem + var(--safe-right));
   padding-bottom: calc(.3125rem + var(--safe-bottom));
 }
+body:has(.notice-stack > :not(.hidden)) .topbar { padding-top: .5rem; }
+body:has(.notice-stack > :not(.hidden)) .pair { padding-top: 1rem; }
 .popover {
   min-width: min(9.375rem, calc(100dvw - var(--safe-left) - var(--safe-right) - 1rem));
   max-width: calc(100dvw - var(--safe-left) - var(--safe-right) - 1rem);
@@ -928,7 +942,7 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
 /* Keyboard geometry uses visual-viewport CSS pixels. Main layout width is
    preserved during pinch zoom; only the composer and floating controls adapt. */
 @media screen {
-  :root[data-visual-viewport] .app {
+  :root[data-visual-viewport] body {
     position: fixed;
     left: var(--app-viewport-left, 0px); top: var(--app-viewport-top, 0px);
     width: var(--app-viewport-width, 100%); height: var(--app-viewport-height, 100dvh);
@@ -968,11 +982,6 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
   }
   :root[data-visual-viewport] .modal {
     max-height: calc(var(--visual-height, 100dvh) - var(--safe-top) - var(--safe-bottom) - 2rem);
-  }
-  :root[data-visual-viewport] .pair {
-    position: fixed; left: var(--visual-left, 0px); top: var(--visual-top, 0px);
-    width: var(--visual-width, 100%); min-height: var(--visual-height, 100dvh);
-    height: var(--visual-height, 100dvh);
   }
   :root[data-visual-viewport] .pair-card {
     max-height: calc(var(--visual-height, 100dvh) - var(--safe-top) - var(--safe-bottom) - 2rem);
@@ -1032,7 +1041,7 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
     --think: #603073 !important;
   }
   html, body { height: auto !important; overflow: visible !important; }
-  body { background: #fff !important; color: #111 !important; }
+  body { display: block !important; background: #fff !important; color: #111 !important; }
   *, *::before, *::after { box-shadow: none !important; text-shadow: none !important; animation: none !important; }
   body > :not(#app),
   #app > .topbar, #app > .statusbar,

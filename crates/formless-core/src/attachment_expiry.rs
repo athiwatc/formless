@@ -332,11 +332,6 @@ mod tests {
 
     #[test]
     fn attachment_expiry_updates_overlapping_rows_once_in_bounded_pages() {
-        use rusqlite::ffi;
-        use std::{
-            cell::Cell,
-            ffi::{c_int, c_uint, c_void, CStr},
-        };
         let store = Store::open_in_memory().unwrap();
         let session = store.create_session(None).unwrap().id;
         let messages = PAGE_SIZE * 2 + 7;
@@ -350,66 +345,29 @@ mod tests {
         }
         let old = store.preview_copy().unwrap();
 
-        #[derive(Default)]
-        struct Operations {
-            reads: Cell<usize>,
-            writes: Cell<usize>,
-        }
-        unsafe extern "C" fn count_statements(
-            _: c_uint,
-            data: *mut c_void,
-            _: *mut c_void,
-            sql: *mut c_void,
-        ) -> c_int {
-            // SAFETY: SQLite supplies the SQL as a C string. The caller
-            // holds this Operations value until after the trace is removed.
-            let sql = unsafe { CStr::from_ptr(sql.cast()) }.to_bytes();
-            let counts = unsafe { &*data.cast::<Operations>() };
-            if sql.starts_with(b"SELECT id, meta FROM messages")
-                || sql.starts_with(b"SELECT id, session_id, meta FROM messages")
-                || sql.starts_with(b"SELECT rowid,id,meta FROM messages")
-                || sql.starts_with(b"SELECT rowid,session_id,id,meta FROM messages")
-            {
-                counts.reads.set(counts.reads.get() + 1);
-            }
-            if sql.starts_with(b"UPDATE messages SET meta=") {
-                counts.writes.set(counts.writes.get() + 1);
-            }
-            0
-        }
-
         let measure = |store: &Store, batch: bool| {
-            let counts = Operations::default();
-            // SAFETY: the connection and callback data live throughout
-            // SQLite's synchronous trace and we unregister before returning.
-            let handle = unsafe { store.conn.handle() };
-            assert_eq!(
-                unsafe {
-                    ffi::sqlite3_trace_v2(
-                        handle,
-                        ffi::SQLITE_TRACE_STMT as c_uint,
-                        Some(count_statements),
-                        (&counts as *const Operations).cast_mut().cast(),
-                    )
+            let reads: &[&[u8]] = &[
+                b"SELECT id, meta FROM messages",
+                b"SELECT id, session_id, meta FROM messages",
+                b"SELECT rowid,id,meta FROM messages",
+                b"SELECT rowid,session_id,id,meta FROM messages",
+            ];
+            let ((result, elapsed), [reads, writes]) = crate::storage::statement_counts::measure(
+                &store.conn,
+                [reads, &[b"UPDATE messages SET meta="]],
+                || {
+                    let start = std::time::Instant::now();
+                    let result = store.transaction(|st| {
+                        if batch {
+                            st.mark_attachments_expired(&ids)
+                        } else {
+                            st.mark_attachment_ids(&ids)
+                        }
+                    });
+                    (result, start.elapsed())
                 },
-                ffi::SQLITE_OK
             );
-            let start = std::time::Instant::now();
-            let result = store.transaction(|st| {
-                if batch {
-                    st.mark_attachments_expired(&ids)
-                } else {
-                    st.mark_attachment_ids(&ids)
-                }
-            });
-            let elapsed = start.elapsed();
-            unsafe { ffi::sqlite3_trace_v2(handle, 0, None, std::ptr::null_mut()) };
-            (
-                result.unwrap(),
-                counts.reads.get(),
-                counts.writes.get(),
-                elapsed,
-            )
+            (result.unwrap(), reads, writes, elapsed)
         };
 
         let previous = measure(&old, false);
