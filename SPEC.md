@@ -2561,10 +2561,16 @@ pattern (§4.4).
     state.
     - `store` gates the Tool's own namespace, and `store:<ns>` gates a
       shared namespace other Tools can name too.
-    - Limits: 64 KB per value, 5 MB per namespace, keys of 1–256
-      characters, and `list` returns at most 1000 keys.
+    - Limits: 64 KiB per serialized JSON value, 5 MiB of keys and values
+      per namespace, and 50 MiB across a profile's Tool and test
+      namespaces, including the stored namespace names. Keys are 1–256
+      UTF-8 bytes, and `list`
+      returns at most 1000 keys. Delete keys to make room when a quota is
+      reached.
     - Values live in the `tool_kv` table (schema v23). They are never
       exported in bundles, and purging a Tool deletes its own namespace.
+      `formless storage` reports the count and size of shared namespaces
+      that no stored Tool version declares. Their values are retained.
     - Smoke tests and replay use an in-memory store that is thrown away.
   - Rejected Promises still unhandled when `run` completes fail the
     Invocation with the rejection message, including floating nested calls
@@ -5403,7 +5409,7 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Block content must be
   indented more deeply than its key, so sibling keys remain subject to validation.
   Malformed templates are excluded with a stable diagnostic, never executed.
-  Valid project templates override global templates. Built-in slash roots always win, including their subcommands; `/help` groups custom commands
+  Global templates take precedence over project templates. The TUI labels their sources and stages project expansions as literal drafts for review before sending or attachment intake. Plain mode displays a project expansion and requires confirmation before sending it. Built-in slash roots always win, including their subcommands; `/help` groups custom commands
   under **Yours** and identifies shadowed files.
   The shared Core loader supplies the TUI palette/help, plain-client expansion/help and
   `formless commands list [--json]`. JSON contains command metadata, diagnostics
