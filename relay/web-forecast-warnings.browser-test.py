@@ -49,7 +49,7 @@ try:
         for width, font in [(320, 16), (320, 32), (900, 16)]:
             page = browser.new_page(viewport={'width': width, 'height': 1100}, has_touch=width == 320)
             page.set_default_timeout(5000)
-            page.route('**/app.js', expose)
+            page.route('**/app.js*', expose)
             page.goto(f'http://127.0.0.1:{server.server_port}/')
             page.wait_for_function('!!window.__forecast1560')
             page.evaluate("font => document.documentElement.style.fontSize = font + 'px'", font)

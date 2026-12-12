@@ -198,6 +198,8 @@ fn closed_wal(paths: &Paths) -> String {
         .id;
     // This is genuine closed-WAL state, not a main-DB copy with a lost WAL.
     // Fixture-only SQLite setting leaves its committed WAL on final close.
+    // SAFETY: store owns the live, exclusively accessed connection. This
+    // db_config opcode takes an int followed by a writable int pointer.
     unsafe {
         let mut effective = 0;
         check(
@@ -472,6 +474,28 @@ fn native_exclusive_assertions() {
     assert_eq!(tree(&fixture.0), before);
 }
 
+// Used only in the unproven-VFS child process, which opens no connections
+// against this registration and does not run other tests concurrently.
+struct FixtureRegistration<'a> {
+    custom: &'a mut ffi::sqlite3_vfs,
+    original: *mut ffi::sqlite3_vfs,
+}
+
+impl Drop for FixtureRegistration<'_> {
+    fn drop(&mut self) {
+        // SAFETY: custom is still borrowed and the original built-in VFS is
+        // still registered. Abort the child if cleanup fails rather than
+        // letting SQLite retain a pointer to the expiring custom table.
+        unsafe {
+            if ffi::sqlite3_vfs_unregister(self.custom) != ffi::SQLITE_OK
+                || ffi::sqlite3_vfs_register(self.original, 1) != ffi::SQLITE_OK
+            {
+                std::process::abort();
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "private owned subprocess fixture; parent tests supply exact path and gates"]
 fn external_sqlite_fixture() {
@@ -496,23 +520,49 @@ fn external_sqlite_fixture() {
         return;
     }
     if mode == "unproven-vfs" {
-        // Private subprocess only: register an unproven VFS name without
-        // opening any source SQLite connection, then restore registration.
-        unsafe {
-            assert_eq!(ffi::sqlite3_initialize(), ffi::SQLITE_OK);
-            let original = ffi::sqlite3_vfs_find(std::ptr::null());
-            assert!(!original.is_null());
-            let mut custom = *original;
+        // The marker distinguishes our intentional unwind from an assertion failure.
+        struct TestUnwind;
+        let original = {
+            // SAFETY: initialization needs no arguments; a null name looks up
+            // the registered default, which this private process keeps alive.
+            unsafe {
+                assert_eq!(ffi::sqlite3_initialize(), ffi::SQLITE_OK);
+                ffi::sqlite3_vfs_find(std::ptr::null())
+            }
+        };
+        assert!(!original.is_null());
+        let unwind = std::panic::catch_unwind(|| {
+            // SAFETY: original is this process's live default. Its callbacks
+            // and app data stay valid; only the copy's name and link change.
+            let mut custom = unsafe { *original };
             custom.zName = c"forecast-test-unproven".as_ptr();
             custom.pNext = std::ptr::null_mut();
-            assert_eq!(ffi::sqlite3_vfs_register(&mut custom, 1), ffi::SQLITE_OK);
+            let registration = FixtureRegistration {
+                custom: &mut custom,
+                original,
+            };
+            // SAFETY: the guard borrows the stable table and unregisters it
+            // before the table goes out of scope, including during unwinding.
+            assert_eq!(
+                unsafe { ffi::sqlite3_vfs_register(registration.custom, 1) },
+                ffi::SQLITE_OK
+            );
             let error = match NativeLock::acquire(Path::new(&file)) {
                 Ok(_) => panic!("unproven VFS admitted"),
                 Err(error) => error,
             };
             assert!(error.to_string().contains("unsupported/custom SQLite VFS"));
-            assert_eq!(ffi::sqlite3_vfs_unregister(&mut custom), ffi::SQLITE_OK);
-            assert_eq!(ffi::sqlite3_vfs_register(original, 1), ffi::SQLITE_OK);
+            std::panic::resume_unwind(Box::new(TestUnwind));
+        })
+        .unwrap_err();
+        if !unwind.is::<TestUnwind>() {
+            std::panic::resume_unwind(unwind);
+        }
+        // SAFETY: SQLite is initialized and both lookup names are null or
+        // static C strings. Only compare the returned pointers.
+        unsafe {
+            assert!(ffi::sqlite3_vfs_find(c"forecast-test-unproven".as_ptr()).is_null());
+            assert_eq!(ffi::sqlite3_vfs_find(std::ptr::null()), original);
         }
         println!("FORECAST_FIXTURE_READY");
         std::io::stdout().flush().unwrap();
@@ -564,6 +614,8 @@ fn apple_default_assertions() {
     // SQLite emits its diagnostic compile-option array before Apple's implicit
     // locking-style default. Do not infer the actual finder from that report:
     // exercise the real default VFS and the explicit POSIX sibling instead.
+    // SAFETY: closed_wal initialized SQLite; the built-in default and POSIX
+    // sibling remain registered with valid C names through this private test.
     let default_before = unsafe {
         let default = ffi::sqlite3_vfs_find(std::ptr::null());
         assert!(!default.is_null());
@@ -602,6 +654,8 @@ fn apple_default_assertions() {
         .iter()
         .any(|s| s.id == expected));
     drop(reader);
+    // SAFETY: a null name asks initialized SQLite for its current default;
+    // comparison does not dereference either pointer.
     unsafe {
         assert_eq!(
             ffi::sqlite3_vfs_find(std::ptr::null()),
