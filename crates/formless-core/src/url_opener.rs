@@ -1,3 +1,5 @@
+//! The Windows opener passes borrowed UTF-16 strings to ShellExecuteW.
+
 use std::io;
 
 fn invalid_target() -> io::Error {
@@ -103,6 +105,8 @@ fn open_target(target: &str) -> io::Result<()> {
 
     open_target_with(
         target,
+        // SAFETY: open_target_with keeps both NUL-terminated UTF-16 buffers alive
+        // until this call returns and supplies no parameters or working directory.
         |verb, target, parameters, directory, show_command| unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),

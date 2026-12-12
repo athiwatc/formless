@@ -95,7 +95,7 @@ def wait_held(page, count):
 
 
 def exercise(page, url, app):
-    page.route("**/app.js", lambda route: expose(route, app))
+    page.route("**/app.js*", lambda route: expose(route, app))
     page.goto(url)
     page.wait_for_function("!!window.__settingsRefreshFixture")
     page.evaluate("__settingsRefreshFixture.start()")
