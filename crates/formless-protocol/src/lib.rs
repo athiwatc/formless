@@ -2530,7 +2530,7 @@ pub struct SkillInfo {
     pub enabled: bool,
     /// Where it was installed from (folder, git URL, zip).
     pub source: String,
-    /// "user", "import" or "auto".
+    /// "user", "agent", "import" or "auto".
     pub author: String,
     /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,

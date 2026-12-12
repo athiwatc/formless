@@ -586,6 +586,29 @@ fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<(PathBuf,
     }
 }
 
+/// Accept only sources that can be shown verbatim before fetching.
+pub(crate) fn validate_agent_source(source: &str) -> Result<()> {
+    if source.is_empty()
+        || source.len() > 1024
+        || source.chars().any(char::is_control)
+        || crate::secrets::scan(source).is_some()
+    {
+        bail!("agent Skill source must be a displayable path or URL without secrets");
+    }
+    if source.contains("://") {
+        let url =
+            reqwest::Url::parse(source).map_err(|_| anyhow!("invalid agent Skill source URL"))?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("agent Skill source URLs cannot contain user information, query parameters or fragments");
+        }
+    }
+    Ok(())
+}
+
 // Normalize only recognized URI schemes for Git's transport lookup. Legacy
 // git@ and .git spellings still delegate validation/policy to Git itself.
 fn git_source(source: &str) -> Option<std::borrow::Cow<'_, str>> {

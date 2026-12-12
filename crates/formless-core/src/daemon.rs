@@ -13754,11 +13754,22 @@ impl Daemon {
         if op == "read" {
             return self.harness_read().await;
         }
+        if op == "skills.enable" && args["enabled"].as_bool() == Some(true) {
+            bail!("Enabling a Skill requires user review. Ask the user to review it with `formless skills show NAME` and enable it with `formless skills enable NAME`.");
+        }
+        let safe_install_args = if op == "skills.add" {
+            let source = args["source"].as_str().context("source required")?;
+            crate::skills::validate_agent_source(source)?;
+            Some(json!({"source": source, "subdir": args["subdir"]}))
+        } else {
+            None
+        };
+        let recorded_args = safe_install_args.as_ref().unwrap_or(args);
         let before = self.harness_snapshot(op, args)?;
-        let target = harness_target(op, args);
+        let target = harness_target(op, recorded_args);
         let scope = op.split('.').next().unwrap_or_default().to_string();
         let detail = format!(
-            "The agent (Tool {tool}) wants to change the harness: {op} {target}\nReason: {}\nBefore: {before}\nAfter: {args}",
+            "The agent (Tool {tool}) wants to change the harness: {op} {target}\nReason: {}\nBefore: {before}\nAfter: {recorded_args}",
             if reason.is_empty() { "(none given)" } else { reason }
         );
         let (approved, _) = self
@@ -13785,15 +13796,18 @@ impl Daemon {
             Some(n) if op == "skills.add" => n.to_string(),
             _ => target,
         };
-        let id = self
-            .with_store(|st| st.record_harness_change(op, &target, &before, args, tool, reason))?;
-        let _ = self.with_store(|st| {
-            st.audit(
-                "agent",
-                &format!("harness.{op}"),
-                &format!("{target} via {tool}: {reason}"),
+        let id = self.with_store(|st| {
+            st.record_harness_change(op, &target, &before, recorded_args, tool, reason)
+        })?;
+        let detail = if op == "skills.add" {
+            format!(
+                "{target} from {} via {tool}: {reason}",
+                recorded_args["source"].as_str().unwrap_or_default()
             )
-        });
+        } else {
+            format!("{target} via {tool}: {reason}")
+        };
+        let _ = self.with_store(|st| st.audit("agent", &format!("harness.{op}"), &detail));
         Ok(
             json!({"applied": op, "target": target, "change_id": id, "result": result,
                   "undo": "the user can revert it with /harness undo"}),
@@ -13897,14 +13911,13 @@ impl Daemon {
                     crate::skills::prepare(&paths, &source, subdir.as_deref(), None)
                 })
                 .await??;
-                // The approval was the review: install enabled.
-                let info = self.with_store(|st| {
-                    let info = crate::skills::commit(&self.paths, st, &staged, "agent")?;
-                    st.set_skill_enabled(&info.name, true)?;
-                    Ok(info)
-                })?;
+                let info =
+                    self.with_store(|st| crate::skills::commit(&self.paths, st, &staged, "agent"))?;
                 self.broadcast(Event::SkillsChanged);
-                Ok(json!({"name": info.name, "version": info.version}))
+                Ok(
+                    json!({"name": info.name, "version": info.version, "enabled": info.enabled,
+                    "next": format!("Ask the user to review the installed Skill with `formless skills show {}` and enable it with `formless skills enable {}`.", info.name, info.name)}),
+                )
             }
             "skills.remove" => {
                 if self.with_store(|st| st.remove_skill(&name))?.is_empty() {
