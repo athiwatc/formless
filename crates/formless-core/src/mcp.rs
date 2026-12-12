@@ -24,6 +24,10 @@ const MCP_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(100
 /// Registry name of a server's tool: `mcp__<server>__<tool>`, restricted
 /// to the characters provider function names allow (max 64).
 pub fn registry_name(server: &str, tool: &str) -> String {
+    build_registry_name(server, tool, false)
+}
+
+fn build_registry_name(server: &str, tool: &str, force_hash: bool) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -35,9 +39,33 @@ pub fn registry_name(server: &str, tool: &str) -> String {
             })
             .collect()
     };
-    let mut name = format!("{PREFIX}{}__{}", clean(server), clean(tool));
-    name.truncate(64);
-    name
+    let mut label = clean(server);
+    let mut function = clean(tool);
+    let plain = format!("{PREFIX}{label}__{function}");
+    if !force_hash
+        && plain.len() <= 64
+        && label == server
+        && function == tool
+        && !server.contains("__")
+        && !tool.starts_with('_')
+        && !tool.to_ascii_lowercase().contains("__h")
+    {
+        return plain;
+    }
+
+    // Reserve the suffix even when an original name resembles a generated one.
+    // Length-prefix the server to distinguish pairs with the same concatenation.
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update((server.len() as u64).to_be_bytes());
+    hash.update(server.as_bytes());
+    hash.update(tool.as_bytes());
+    let digest = format!("{:x}", hash.finalize());
+    let suffix = format!("__h{}", &digest[..24]);
+    let available = 64 - PREFIX.len() - 2 - suffix.len();
+    label.truncate(available);
+    function.truncate(available - label.len());
+    format!("{PREFIX}{label}__{function}{suffix}")
 }
 
 /// (server, tool) of a registry name, if it stands for an MCP tool. The
@@ -1487,63 +1515,160 @@ pub fn prompt_text(result: &Value) -> String {
 /// Bring the registry in line with a server's tool list: new tools are
 /// added, changed ones get a new version, vanished ones are retired.
 pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
-    let caps = formless_runtime::Capabilities::parse(&[format!("mcp:{server}")])
-        .map_err(|e| anyhow!(e))?;
-    let mut seen = std::collections::HashSet::new();
+    sync_configured_registry(store, server, tools, None)
+}
+
+fn owns_binding(
+    version: &formless_protocol::ToolVersionInfo,
+    capability: &str,
+    tool: &str,
+) -> bool {
+    version.author == "mcp"
+        && version.capabilities.iter().any(|cap| cap == capability)
+        && server_tool_name(&version.code) == Some(tool)
+}
+
+/// Resolve the full listing, including disabled tools, before assigning names.
+/// A case-only rename keeps its ordinary key. Simultaneous case variants use
+/// separate hashed keys unless an exact binding already owns the ordinary key.
+pub(crate) fn registry_names(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<Vec<String>> {
+    let capability = format!("mcp:{server}");
+    let peer_server = cfg.is_some_and(|cfg| {
+        cfg.servers
+            .keys()
+            .any(|s| s != server && s.eq_ignore_ascii_case(server))
+    });
+    let mut counts = HashMap::new();
     for t in tools {
-        let name = registry_name(server, &t.name);
+        *counts.entry(t.name.to_ascii_lowercase()).or_insert(0usize) += 1;
+    }
+    tools
+        .iter()
+        .map(|t| {
+            let plain = registry_name(server, &t.name);
+            let hashed = build_registry_name(server, &t.name, true);
+            if plain == hashed
+                || store
+                    .get_tool_by_name(&hashed)?
+                    .is_some_and(|(_, version)| owns_binding(&version, &capability, &t.name))
+            {
+                return Ok(hashed);
+            }
+            if (peer_server || counts[&t.name.to_ascii_lowercase()] > 1)
+                && !store
+                    .get_tool_by_name(&plain)?
+                    .is_some_and(|(_, version)| owns_binding(&version, &capability, &t.name))
+            {
+                return Ok(hashed);
+            }
+            Ok(plain)
+        })
+        .collect()
+}
+
+pub(crate) fn bound_registry_tool(
+    store: &Store,
+    server: &str,
+    tool: &str,
+) -> Result<Option<formless_protocol::ToolInfo>> {
+    let cap = format!("mcp:{server}");
+    for name in [
+        registry_name(server, tool),
+        build_registry_name(server, tool, true),
+    ] {
+        if let Some((info, version)) = store.get_tool_by_name(&name)? {
+            if owns_binding(&version, &cap, tool) {
+                return Ok(Some(info));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn sync_configured_registry(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<usize> {
+    store.transaction(|store| sync_registry_locked(store, server, tools, cfg))
+}
+
+fn sync_registry_locked(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<usize> {
+    let capability = format!("mcp:{server}");
+    let caps = formless_runtime::Capabilities::parse(std::slice::from_ref(&capability))
+        .map_err(|e| anyhow!(e))?;
+    let names = registry_names(store, server, tools, cfg)?;
+    let disabled = cfg
+        .and_then(|c| c.servers.get(server))
+        .map(|s| &s.disabled_tools);
+    let mut seen = std::collections::HashSet::new();
+    let mut retired = 0;
+    for (t, name) in tools.iter().zip(names) {
+        if disabled.is_some_and(|d| d.contains(&t.name)) {
+            continue;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            anyhow::bail!("MCP server listed duplicate registry names");
+        }
         let normalized_description = crate::descriptions::screen(&t.description).text;
-        seen.insert(name.to_lowercase());
         let schema = t.input_schema.to_string();
         // The server's own tool name rides in the version's code field (never
         // executed): registry names are sanitised, calls need the original.
         let code = format!("// MCP tool {}\n// annotations {}", t.name, t.annotations);
-        match store.get_tool_by_name(&name)? {
-            Some((info, v))
+        if let Some((info, version)) = store.get_tool_by_name(&name)? {
+            if version.author != "mcp" {
+                anyhow::bail!("MCP registry name {name} already belongs to a local Tool");
+            }
+            let same_binding = server_tool_name(&version.code)
+                .is_some_and(|raw| raw.eq_ignore_ascii_case(&t.name))
+                && version
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap.eq_ignore_ascii_case(&capability));
+            if same_binding {
+                if info.retired {
+                    store.set_tool_retired(&info.id, false)?;
+                }
                 if info.description == normalized_description
-                    && v.input_schema == schema
-                    && v.code == code =>
-            {
-                if info.retired {
-                    store.set_tool_retired(&info.id, false)?;
+                    && version.input_schema == schema
+                    && version.code == code
+                    && version.capabilities == [capability.as_str()]
+                {
+                    continue;
                 }
-            }
-            Some((info, _)) => {
-                if info.retired {
-                    store.set_tool_retired(&info.id, false)?;
-                }
-                store.create_tool_version_with_schema_policy(
-                    &name,
-                    &t.description,
-                    &schema,
-                    "{}",
-                    &code,
-                    &caps,
-                    256,
-                    "mcp",
-                    crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
-                )?;
-            }
-            None => {
-                store.create_tool_version_with_schema_policy(
-                    &name,
-                    &t.description,
-                    &schema,
-                    "{}",
-                    &code,
-                    &caps,
-                    256,
-                    "mcp",
-                    crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
-                )?;
+            } else {
+                store.archive_mcp_registry_alias(&info.id)?;
+                retired += usize::from(!info.retired);
             }
         }
+        store.create_tool_version_with_schema_policy(
+            &name,
+            &t.description,
+            &schema,
+            "{}",
+            &code,
+            &caps,
+            256,
+            "mcp",
+            crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
+        )?;
     }
-    let prefix = registry_name(server, "").to_lowercase();
-    let mut retired = 0;
-    for t in store.list_tools(false)? {
-        let lower = t.name.to_lowercase();
-        if lower.starts_with(&prefix) && !seen.contains(&lower) {
+    for t in store.registry_tool_summaries(false)? {
+        if t.author == "mcp"
+            && t.capabilities.contains(&capability)
+            && !seen.contains(&t.name.to_lowercase())
+        {
             store.set_tool_retired(&t.id, true)?;
             retired += 1;
         }
