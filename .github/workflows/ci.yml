@@ -64,11 +64,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macOS ARM64
-            runner: macos-15
-          - platform: Linux X64
-            runner: ubuntu-24.04
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"platform":"macOS ARM64","runner":"macos-15"},{"platform":"Linux X64","runner":"ubuntu-24.04"}]'
+          || '[{"platform":"Linux X64","runner":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:

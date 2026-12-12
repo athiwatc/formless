@@ -183,3 +183,60 @@ test('plan timestamps use relative display and localized full dates, never malfo
   c.S.planState.updated_at='not-a-date';c.renderPlan();assert.doesNotMatch(text(elements.get('plan')),/not-a-date|updated/);
   assert.equal(elements.get('plan').children[0].props.title,null);
 });
+
+// Captured from a disposable Windows daemon, synthetic streaming provider and
+// a --plain client granting a one-time approval. Keep only the run transcript,
+// tool and approval frames, with stable session/run/message/call identifiers.
+// Use the browser dispatcher and event handler; no server or credentials needed.
+test('golden daemon stream: deltas, tool, approval, answer and terminal state', () => {
+  const { c } = setup();
+  vm.runInContext(['onMessage', 'runningTool', 'addApproval'].map(fn).join('\n'), c);
+  const frames = readFileSync(new URL('./fixtures/web-run.jsonl', import.meta.url), 'utf8').trim().split('\n');
+  assert.equal(frames.length, 14);
+  const steps = [];
+  const announcements = [];
+  c.announceChat = text => announcements.push(text);
+  for (const line of frames) {
+    const frame = JSON.parse(line);
+    c.onMessage(frame);
+    const { running, streaming, liveTools, approvals } = c.S;
+    if (frame.type === 'message_delta') steps.push(streaming);
+    if (frame.type === 'run_started') assert.ok(running.has('s'));
+    if (frame.type === 'tool_call_started') {
+      assert.equal(streaming, '');
+      assert.equal(liveTools.length, 1);
+      assert.equal(liveTools[0].invocationId, 'i');
+      assert.equal(liveTools[0].name, 'remember');
+      assert.equal(liveTools[0].status, 'running');
+    }
+    if (frame.type === 'approval_requested') {
+      assert.equal(approvals.length, 1);
+      assert.equal(approvals[0].id, 'a');
+      assert.equal(approvals[0].tool_name, 'memory');
+    }
+    if (frame.type === 'approval_answered') assert.equal(approvals.length, 0);
+    if (frame.type === 'tool_call_finished') {
+      assert.equal(liveTools[0].status, 'ok');
+      assert.equal(liveTools[0].elapsedMs, 562);
+    }
+  }
+  c.flushEventRender();
+  assert.deepEqual(steps, ['Checking the sample.', 'first', 'first middle', 'first middle last']);
+  assert.deepEqual(Array.from(c.S.messages, m => [m.id, m.seq, m.role]), [
+    ['m1', 1, 'user'], ['m2', 2, 'assistant'], ['m3', 3, 'tool'], ['m4', 4, 'assistant'],
+  ]);
+  const [user, call, result, answer] = c.S.messages;
+  assert.equal(user.content, 'Please remember the synthetic sample.');
+  assert.equal(call.content, 'Checking the sample.');
+  assert.equal(JSON.parse(call.meta).tool_calls[0].id, JSON.parse(result.meta).tool_call_id);
+  assert.equal(JSON.parse(result.content).saved, 'new');
+  assert.equal(answer.content, 'first middle last');
+  assert.deepEqual(announcements, ['Run started', 'Running remember', 'Approval needed', 'Answer finished. first middle last']);
+  assert.equal(c.S.liveRun.id, 'r');
+  assert.equal(c.S.liveRun.ended, true);
+  assert.equal(c.S.running.size, 0);
+  assert.equal(c.S.approvals.length, 0);
+  assert.equal(c.S.liveTools.length, 0);
+  assert.equal(c.S.streaming, '');
+  assert.equal(c.S.thinking, '');
+});
