@@ -1,17 +1,13 @@
-import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
+import { createRenderFixture } from './test-web-render.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
-const start = source.indexOf('  const W = ');
-const end = source.indexOf('\n  function javascriptNumberEnd(', start);
-assert.ok(start >= 0 && end > start);
-const context = vm.createContext({ h: (tag, props, text) => ({ tag, props, text }) });
-vm.runInContext(source.slice(start, end), context);
+
+const { client } = createRenderFixture();
+
 function tokens(code, lang) {
-  const nodes = Array.from(context.highlight(code, lang));
-  assert.equal(nodes.map(n => typeof n === 'string' ? n : n.text).join(''), code);
-  return nodes.filter(n => typeof n !== 'string').map(n => [n.props.class, n.text]);
+  const nodes = Array.from(client.highlight(code, lang));
+  assert.equal(nodes.map(n => typeof n === 'string' ? n : n.textContent).join(''), code);
+  return nodes.filter(n => typeof n !== 'string').map(n => [n.className, n.textContent]);
 }
 for (const lang of ['jsonc', 'json5']) {
   test(`${lang}: comments consume embedded strings/literals and block markers`, () => {

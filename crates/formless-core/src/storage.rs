@@ -8709,6 +8709,17 @@ impl Store {
         Ok(())
     }
 
+    /// Keep the historical identity and its grants separate when an old lossy
+    /// MCP name now belongs to another remote tool.
+    pub(crate) fn archive_mcp_registry_alias(&self, id: &str) -> Result<()> {
+        let archived = format!("mcp__retired.{id}");
+        self.ex(
+            "UPDATE tools SET retired=1, name=?2, name_lower=?2, updated_at=?3 WHERE id=?1",
+            params![id, archived, now()],
+        )?;
+        Ok(())
+    }
+
     /// Whether the user has approved using this MCP server at all.
     pub fn mcp_server_approved(&self, server: &str) -> Result<bool> {
         Ok(self.conn.query_row(
@@ -8766,6 +8777,31 @@ impl Store {
             "DELETE FROM denials WHERE ?1 IS NULL OR capability = ?1",
             params![capability],
         )?)
+    }
+
+    /// Actual server bindings for search and chain hints. Registry labels can
+    /// be sanitized or truncated and cannot be decoded into capabilities.
+    pub(crate) fn mcp_server_bindings<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        use rusqlite::OptionalExtension;
+        let mut stmt = self.ps("SELECT cap.value FROM tools t
+             JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
+             JOIN json_each(v.capabilities) cap
+             WHERE t.name_lower=?1 AND t.retired=0 AND cap.value GLOB 'mcp:*' LIMIT 1")?;
+        let mut bindings = std::collections::HashMap::new();
+        for name in names {
+            if !bindings.contains_key(name) {
+                if let Some(cap) = stmt
+                    .query_row([name.to_ascii_lowercase()], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    bindings.insert(name.clone(), cap);
+                }
+            }
+        }
+        Ok(bindings)
     }
 
     /// Pairs of raw MCP tools the agent called back to back (top-level
