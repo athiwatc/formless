@@ -82,7 +82,7 @@ def run():
                     prefs.mkdir()
                     (prefs / 'Preferences').write_text(json.dumps({'webkit': {'webprefs': {'default_font_size': default_font}}}))
                     context = p.chromium.launch_persistent_context(profile, executable_path=chromium_executable(p), headless=True, args=['--no-sandbox'], viewport={'width':1280,'height':900}, color_scheme='dark')
-                    context.route('**/app.js', expose_script)
+                    context.route('**/app.js*', expose_script)
                     page = context.pages[0]
                     page.set_default_timeout(5000)
                     errors=[]

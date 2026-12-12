@@ -4,17 +4,25 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
+<meta name="formless-build" content="__FORMLESS_BUILD_ID__">
 <title>Formless</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 29 16 16 29 3 16Z' fill='none' stroke='%2357c785' stroke-width='3'/%3E%3C/svg%3E">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest?v=__FORMLESS_BUILD_ID__">
+<link rel="apple-touch-icon" href="icon-192.png?v=__FORMLESS_BUILD_ID__">
 <meta name="theme-color" content="#0f1211" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f8f7" media="(prefers-color-scheme: light)">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="app.css">
-<script src="app.js" defer></script>
+<link rel="stylesheet" href="app.css?v=__FORMLESS_BUILD_ID__">
+<script src="app.js?v=__FORMLESS_BUILD_ID__" defer></script>
 </head>
 <body>
+<div class="notice-stack">
+  <div id="update-banner" class="update-banner hidden" role="status">
+    <span>Update ready — reload to use the latest version.</span>
+    <button id="update-reload" class="btn small primary" type="button">Reload</button>
+  </div>
+  <div id="protocol-mismatch" class="banner hidden" role="alert"></div>
+</div>
 
 <!-- Pairing -->
 <section id="pair" class="pair hidden" aria-labelledby="pair-title">
@@ -108,9 +116,11 @@
             <ul id="forecast-warning-list"></ul>
           </details>
           <div id="compose-mode" class="compose-mode hidden"></div>
+          <div id="capture-drafts" hidden role="region" aria-label="Local captures for your next message"></div>
           <div id="attach-chips" class="attach-chips hidden" aria-label="Attachments for your next message"></div>
           <div class="compose-row">
             <button class="btn ghost" id="attach-btn" type="button" aria-label="Attach a file" title="Attach a file (or paste an image)"><span aria-hidden="true">📎</span></button>
+            <button class="btn ghost" id="capture-btn" type="button" aria-label="Capture voice, document or barcode" title="Capture voice, document or barcode"><span aria-hidden="true">📷</span></button>
             <input id="attach-input" type="file" accept="image/*,.heic,.heif,.pdf,.txt,.md,.json,.csv,audio/wav,audio/x-wav,audio/mpeg,.wav,.mp3" multiple hidden>
             <textarea id="input" rows="1" placeholder="Message Formless…" aria-label="Message" aria-describedby="compose-hint" enterkeyhint="enter" inputmode="text"></textarea>
             <button class="btn danger" id="stop-btn" type="button" hidden>Stop</button>
