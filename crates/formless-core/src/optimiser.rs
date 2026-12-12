@@ -300,6 +300,21 @@ fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
     Ok(prompt)
 }
 
+/// These capabilities are denied, stubbed, or served from recordings in replay.
+fn replay_limited(caps: &Capabilities) -> bool {
+    caps.net.is_some()
+        || caps.process.is_some()
+        || caps.llm.is_some()
+        || caps.agent.is_some()
+        || !caps.mcp.is_empty()
+        || !caps.env.is_empty()
+        || !caps.harness.is_empty()
+        || !caps.sensitive_read.is_empty()
+        || caps.clipboard_read
+        || caps.clipboard_write
+        || caps.notify
+}
+
 fn replay_input_accepts(
     schema: &formless_runtime::structured_output::JsonOutputSchema,
     input: &str,
@@ -1274,7 +1289,7 @@ impl Daemon {
                     (false, true) => counts.baseline_only += 1,
                     (false, false) => counts.both_fail += 1,
                 }
-                if !cand_ok && item.recorded_success {
+                if item.recorded_success && base_ok && !cand_ok {
                     regressions += 1;
                 }
             }
@@ -1355,9 +1370,9 @@ impl Daemon {
                 );
                 return;
             }
-            if (cand_caps.net.is_some() || !cand_caps.mcp.is_empty()) && !approvals.replay_limited {
-                // Replay-limited (§8.4): net and MCP tools can only promote
-                // by hand (what a Candidate sends a server isn't checked).
+            if (replay_limited(&cur_caps) || replay_limited(&cand_caps))
+                && !approvals.replay_limited
+            {
                 let _ = self.with_store(|st| {
                     st.update_attempt(
                         &attempt_id,
