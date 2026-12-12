@@ -52,6 +52,7 @@ mod tour;
 mod ui;
 mod user_commands_ui;
 mod vim;
+mod voice;
 
 use anyhow::Result;
 use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -2054,6 +2055,7 @@ struct App {
     client: Option<DaemonClient>,
     inbox: Option<mpsc::Receiver<ServerMessage>>,
     clipboard_write: clipboard_write::ClipboardWrite,
+    voice: voice::Voice,
     sessions: Vec<SessionInfo>,
     topic: topic::State,
     topic_main_generation: u64,
@@ -2515,6 +2517,7 @@ impl App {
             client: None,
             inbox: None,
             clipboard_write: Default::default(),
+            voice: voice::Voice::new(cfg.voice.clone(), &cfg.security.secret_patterns),
             sessions: Vec::new(),
             topic: topic::State::default(),
             topic_main_generation: 0,
@@ -2993,6 +2996,7 @@ impl App {
             self.invalidate_forget();
             // Do not move an old Session's retained input into another Session.
             self.stash_current_draft(&session_id);
+            self.voice.reset();
             self.current = None;
             self.input.invalidate_history();
             self.messages.clear();
@@ -6646,6 +6650,7 @@ impl App {
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
+        self.voice.reset();
         self.search_serial = self.search_serial.wrapping_add(1);
         self.cancel_rename();
         self.vim_input.reset();
@@ -6730,6 +6735,9 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if ev.session_id().is_some_and(|id| self.is_current(id)) {
+            self.voice.observe(&ev);
+        }
         if let Event::CompactionNotice {
             session_id,
             run_id: Some(run_id),
@@ -7942,6 +7950,7 @@ impl App {
                 if self.is_current(&id) {
                     self.stash_current_draft(&id);
                     self.invalidate_forget();
+                    self.voice.reset();
                     self.current = None;
                     self.input.invalidate_history();
                     self.messages.clear();
@@ -9574,6 +9583,11 @@ impl App {
                 }
             }
             "paste" => self.paste_image(),
+            "speak" => {
+                if let Err(note) = self.voice.speak() {
+                    self.voice_failed(note);
+                }
+            }
             "tag" | "tags" => self.tag_cmd("", true),
             cmd if cmd.starts_with("tag ") => self.tag_cmd(cmd[4..].trim(), true),
             cmd if cmd.starts_with("untag ") => self.tag_cmd(cmd[6..].trim(), false),
@@ -11036,6 +11050,9 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        if self.voice_control(&key) {
+            return;
+        }
         // Terminals that report key releases (the Windows console, kitty's
         // event types) would otherwise act on every key twice (#792).
         if key.kind == KeyEventKind::Release {
@@ -11502,6 +11519,9 @@ impl App {
         if self.view == View::Chat
             && (self.question_key(&key) || self.palette_key(&key) || self.mention_key(&key))
         {
+            return;
+        }
+        if self.voice_arm(&key) {
             return;
         }
         // Before Vim touches the input: a failed handoff must preserve even
@@ -13694,6 +13714,7 @@ impl App {
 fn draw(f: &mut Frame, app: &mut App) {
     app.image_placed.clear();
     draw_app_frame(f, app);
+    app.voice_draw(f);
     // Permission keys are handled before every view, so the prompt is drawn
     // over every view, including ones that return early.
     app.topic.draw_permission_overlay(f, app.color);
@@ -23756,11 +23777,13 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
     let mut motion_cursor = MotionCursor::default();
     let _ = motion_cursor.sync(&mut out, app.animations);
     // Ctrl+Enter is only distinguishable with the kitty keyboard protocol.
+    let mut flags = event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+    if app.voice.enabled() {
+        flags |= event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+    }
     app.enhanced_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
         && out
-            .execute(crossterm::event::PushKeyboardEnhancementFlags(
-                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
-            ))
+            .execute(crossterm::event::PushKeyboardEnhancementFlags(flags))
             .is_ok();
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
     let mut painted_links = links::PaintCache::default();
@@ -23770,6 +23793,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
             app.tick = app.tick.wrapping_add(1);
             app.expire_retry_activity_at(Instant::now());
             app.drain_daemon();
+            app.voice_tick();
             app.user_commands_tick();
             app.forecast_tick();
             app.try_reconnect();
@@ -23797,6 +23821,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
             }
             app.chat_area = None;
             let frame = terminal.draw(|f| draw(f, &mut app))?;
+            app.voice_after_draw(frame.area);
             let found = if app.hyperlinks {
                 let base = app.work_dir();
                 let cache = &mut app.path_cache;
@@ -23839,7 +23864,10 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
                     CtEvent::Mouse(m) => app.mouse(m),
                     CtEvent::Paste(text) => app.paste(&text),
                     CtEvent::FocusGained => app.focused = true,
-                    CtEvent::FocusLost => app.focused = false,
+                    CtEvent::FocusLost => {
+                        app.focused = false;
+                        app.voice.stop();
+                    }
                     CtEvent::Resize(_, _) => app.resized(),
                 }
                 wait = Duration::ZERO;
@@ -23851,6 +23879,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
         Ok(())
     })();
     let _ = painted_links.recover_terminal(&mut stdout());
+    app.voice.stop();
     app.flush_wizard_draft(true);
     app.save_drafts();
     if app.enhanced_keys {
@@ -24606,6 +24635,7 @@ mod tests {
             client: None,
             inbox: None,
             clipboard_write: Default::default(),
+            voice: Default::default(),
             sessions: Vec::new(),
             topic: topic::State::default(),
             topic_main_generation: 0,
