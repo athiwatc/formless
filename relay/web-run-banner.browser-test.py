@@ -54,7 +54,7 @@ try:
                 for index, fixture in enumerate(fixtures):
                     page = browser.new_page(viewport={"width": width, "height": 1000})
                     page.set_default_timeout(5000)
-                    page.route("**/app.js", expose)
+                    page.route("**/app.js*", expose)
                     if args.css:
                         page.route("**/app.css", lambda route: route.fulfill(status=200, content_type="text/css", body=args.css.read_text()))
                     page.goto(f"http://127.0.0.1:{server.server_port}/")
