@@ -10278,9 +10278,9 @@
     draw();
   }
   /** "+ New session": with templates saved, pick one (or blank) first. */
-  async function pickNewSession() {
+  async function pickNewSession({ confirmBlank = false } = {}) {
     const list = (await request({ type: "list_session_templates" }).catch(() => [])) || [];
-    if (!list.length) return newSession();
+    if (!list.length && !confirmBlank) return newSession();
     const opts = ["", ...list.map((t) => t.name)];
     const body = h("div", { class: "questions" }, opts.map((name, i) => h("label", { class: "q-option" },
       h("input", { type: "radio", name: "tpl", value: name, checked: i === 0 }),
@@ -12127,6 +12127,10 @@
       stripLaunchParams(["view"]);
     }
     if (shareLaunchActive) setView("chat");
+    if (launchAction === "new-session") {
+      stripLaunchParams(["action"]);
+      if (!shareToken && !launchShareError) await pickNewSession({ confirmBlank: true });
+    }
     if (launchAction === "focus-pending") {
       focusPending();
       stripLaunchParams(["action"]);
@@ -12756,6 +12760,7 @@
           : (images.length === 1 ? "Attach optimized image" : "Attach optimized images");
       } });
       children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
+      children.push(h("p", null, "The daemon strips photo metadata from JPEG, PNG and WebP by default, even when you keep the original format."));
       children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
         h("span", null, "Upload original image bytes unchanged instead (some providers may not support them).")));
     }
@@ -12836,8 +12841,12 @@
       note("The daemon did not advertise attachment limits.", true);
       return rejectBatch();
     }
-    const pendingBytes = attachments.reduce((total, attachment) =>
-      Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+    const pendingBytes = attachments.reduce((total, attachment) => {
+      const source = attachment.source_bytes === undefined ? attachment.bytes : attachment.source_bytes;
+      if (!Number.isSafeInteger(attachment.bytes) || attachment.bytes < 0
+        || !Number.isSafeInteger(source) || source < 0) return NaN;
+      return total + Math.max(attachment.bytes, source);
+    }, 0);
     if (!Number.isSafeInteger(pendingBytes)
       || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
       note("Could not determine attachment sizes.", true);
@@ -13059,6 +13068,7 @@
         previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
         h("span", { class: "attach-name" }, name, warning ? " · ⚠ name and size only" : ""),
+        a.metadata_notice === "photo metadata stripped" ? h("span", { class: "attach-metadata muted", role: "status" }, "photo metadata stripped") : null,
         uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
         h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
           const sid = S.current;
