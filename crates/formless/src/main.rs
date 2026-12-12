@@ -3649,7 +3649,7 @@ fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
                     #[cfg(windows)]
                     interrupt.recv().await;
                 };
-                let d = Arc::new(Daemon::new(paths)?);
+                let d = Arc::new(Daemon::new_for_serving(paths)?);
                 let serve = d.clone().serve();
                 tokio::pin!(serve);
                 tokio::select! {
