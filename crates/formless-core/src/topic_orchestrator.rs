@@ -316,7 +316,8 @@ impl ProcessGroup {
     fn kill(&self) {
         #[cfg(unix)]
         if self.active {
-            // Each launched CLI leads its own process group.
+            // SAFETY: kill takes only integers. The child was launched as a group
+            // leader and the negative PID selects its group while the guard is active.
             unsafe {
                 libc::kill(-(self.pid as i32), libc::SIGKILL);
             }
