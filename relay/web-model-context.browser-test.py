@@ -41,7 +41,7 @@ try:
             end=source.rfind('\n})();')
             assert end>0
             route.fulfill(status=200,content_type='text/javascript',body=source[:end]+hook+source[end:])
-        page.route('**/app.js',expose)
+        page.route('**/app.js*',expose)
         page.set_default_timeout(5000)
         page.goto(f'http://127.0.0.1:{server.server_port}/')
         page.wait_for_function('!!window.__fixture')
