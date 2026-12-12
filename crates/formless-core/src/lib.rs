@@ -74,6 +74,7 @@ pub mod optimiser;
 mod optimiser_statistics;
 pub mod path_scope;
 pub mod paths;
+mod photo_metadata;
 pub mod pipeline;
 mod pipeline_budget;
 mod pipeline_policy;

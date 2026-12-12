@@ -100,7 +100,7 @@ def run_engine(p, engine, url, out):
     contexts = []
     for native, zone in [('en-US','UTC'), ('th-TH','Asia/Bangkok')]:
         context = browser.new_context(locale=native, timezone_id=zone, reduced_motion='reduce', viewport={'width':1100,'height':800})
-        context.route('**/app.js', expose)
+        context.route('**/app.js*', expose)
         page = context.new_page()
         page.set_default_timeout(5000)
         errors = []

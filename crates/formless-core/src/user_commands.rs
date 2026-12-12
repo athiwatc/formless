@@ -403,7 +403,7 @@ fn parse(text: &str) -> Result<ParsedTemplate<'_>, &'static str> {
 /// Read a fresh bounded snapshot for palette/help/list/dispatch. Config and the
 /// selected Session CWD are trusted roots whose aliases resolve once; every
 /// .formless/commands descendant and template is opened without following links.
-/// Built-ins always win; project templates override global templates. No disk
+/// Built-ins always win; global templates take precedence over project templates. No disk
 /// writes, provider calls, attachment reads or argument expansion occur here.
 pub fn load(config_dir: &Path, project_cwd: Option<&Path>, builtin_names: &[String]) -> Snapshot {
     let mut snapshot = Snapshot::default();
@@ -531,13 +531,15 @@ pub fn load(config_dir: &Path, project_cwd: Option<&Path>, builtin_names: &[Stri
                 });
                 continue;
             }
-            if let Some(previous) = selected.insert(command.name.clone(), command) {
+            if selected.contains_key(&command.name) {
                 snapshot.shadowed.push(ShadowedCommand {
-                    name: previous.name,
-                    path: previous.path,
-                    source: previous.source,
-                    reason: "Project command overrides global command".into(),
+                    name: command.name,
+                    path,
+                    source,
+                    reason: "Global command takes precedence".into(),
                 });
+            } else {
+                selected.insert(command.name.clone(), command);
             }
         }
     }
@@ -1198,10 +1200,10 @@ mod tests {
         );
         let first = fixture.load(&["help".into()]);
         assert_eq!(first.commands.len(), 1);
-        assert_eq!(first.find("review").unwrap().source, Source::Project);
+        assert_eq!(first.find("review").unwrap().source, Source::Global);
         assert_eq!(
             first.find("review").unwrap().expand("").unwrap(),
-            "PROJECT BODY SECRET @notes"
+            "GLOBAL BODY SECRET"
         );
         assert!(first.find("help").is_none());
         assert_eq!(first.shadowed.len(), 2);
@@ -1212,10 +1214,10 @@ mod tests {
         assert!(first
             .shadowed
             .iter()
-            .any(|shadow| shadow.name == "review" && shadow.source == Source::Global));
+            .any(|shadow| shadow.name == "review" && shadow.source == Source::Project));
         let json = serde_json::to_string(&first.projection()).unwrap();
         assert!(!json.contains("BODY SECRET") && !json.contains("@notes"));
-        fixture.project("review.md", "UPDATED");
+        fixture.global("review.md", "UPDATED");
         fixture.global("added.md", "New command");
         let second = fixture.load(&["help".into()]);
         assert_eq!(
