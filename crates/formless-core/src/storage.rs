@@ -1320,6 +1320,38 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap();
+    let run = store.create_run(&session.id).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject_event BEFORE INSERT ON model_events
+         BEGIN SELECT RAISE(ABORT, 'injected accounting failure'); END;",
+        )
+        .unwrap();
+    assert!(store.record_successful_step(&run, "fixture", 7).is_err());
+    assert_eq!(store.run_steps(&run).unwrap(), 0);
+    assert!(store.list_model_stats().unwrap().is_empty());
+    store
+        .conn
+        .execute_batch("DROP TRIGGER reject_event;")
+        .unwrap();
+    store.record_successful_step(&run, "fixture", 7).unwrap();
+    assert_eq!(store.run_steps(&run).unwrap(), 1);
+    assert_eq!(store.list_model_stats().unwrap()[0].successes, 1);
+
+    store
+        .conn
+        .execute("UPDATE runs SET steps='unreadable' WHERE id=?1", [&run])
+        .unwrap();
+    assert!(store.run_steps(&run).is_err());
+    assert!(store.run_steps("missing-run").is_err());
+}
+
 /// Schema version this build writes (`PRAGMA user_version`).
 pub const SCHEMA_VERSION: i64 = 84;
 
@@ -4915,17 +4947,18 @@ impl Store {
 
     /// One model call made in a Run (a step).
     pub fn run_steps(&self, run_id: &str) -> Result<i64> {
-        Ok(self
-            .conn
+        self.conn
             .query_row("SELECT steps FROM runs WHERE id=?1", params![run_id], |r| {
                 r.get(0)
             })
-            .unwrap_or(0))
+            .context("cannot read the Run's step count")
     }
 
     pub fn bump_run_steps(&self, run_id: &str) -> Result<()> {
-        self.conn
+        let changed = self
+            .conn
             .execute("UPDATE runs SET steps=steps+1 WHERE id=?1", params![run_id])?;
+        anyhow::ensure!(changed == 1, "missing Run while recording a provider step");
         Ok(())
     }
 
@@ -5380,10 +5413,8 @@ impl Store {
             params![run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(
-            forecast_report_storage::covered_requests(expected, rows, known)
-                && main >= self.run_steps(run_id)?,
-        )
+        let steps = self.run_steps(run_id)?;
+        Ok(forecast_report_storage::covered_requests(expected, rows, known) && main >= steps)
     }
 
     /// Check coverage for a branch's allocated Runs in one statement.
@@ -5411,8 +5442,7 @@ impl Store {
             };
             let (expected, main) = read_counts(0)?;
             let (recorded, covered) = read_counts(1)?;
-            // Match run_steps' zero fallback for a missing or invalid value.
-            let steps: i64 = row.get(2).unwrap_or_default();
+            let steps: i64 = row.get(2).context("cannot read the Run's step count")?;
             complete &=
                 expected > 0 && expected == recorded && expected == covered && main >= steps;
         }
@@ -6998,7 +7028,24 @@ impl Store {
         Ok(out)
     }
 
+    pub(crate) fn record_successful_step(
+        &self,
+        run_id: &str,
+        model: &str,
+        elapsed_ms: i64,
+    ) -> Result<()> {
+        self.transaction(|st| {
+            st.bump_run_steps(run_id)?;
+            st.record_model_outcome_locked(model, true, elapsed_ms)
+        })
+        .context("could not commit provider step accounting")
+    }
+
     pub fn record_model_outcome(&self, model: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
+        self.transaction(|st| st.record_model_outcome_locked(model, ok, elapsed_ms))
+    }
+
+    fn record_model_outcome_locked(&self, model: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
         if model.trim().is_empty() || model.eq_ignore_ascii_case("auto") {
             return Ok(());
         }
