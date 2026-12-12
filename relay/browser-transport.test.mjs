@@ -1,9 +1,11 @@
+import createClient from './web/app.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import * as transport from "./web/transport.mjs";
+const client = createClient();
 const source=readFileSync(new URL('./web/app.js',import.meta.url),'utf8');
 const fn=name=>{const start=source.search(new RegExp('  (?:async )?function '+name+'\\('));assert.ok(start>=0,name);return source.slice(start,source.indexOf('\n  }',start)+4);};
 const generation='a'.repeat(32);
@@ -21,6 +23,7 @@ test('authenticated browser requests reach the daemon send path within the plain
       S.pending.get(request.id).resolve('pong');S.pending.delete(request.id);
     }}};
     const c=vm.createContext({S,PROTOCOL:1,FRAME_VERSION:2,crypto:webcrypto,Uint8Array,btoa,enc:s=>new TextEncoder().encode(s),aad:(direction,seq)=>new TextEncoder().encode('formless-relay/2 '+direction+' '+seq),setTimeout(){return 1;},clearTimeout(){}});
+    c.encodeRequest = client.encodeRequest;
     vm.runInContext(['request','encrypt','bytesToB64'].map(fn).join('\n'),c);
     const request={type:'ping'};
     if(size){request.padding='';request.padding='x'.repeat(size-JSON.stringify({id:1,protocol:1,request}).length);}
@@ -49,7 +52,7 @@ async function browser(keyGate=null,decryptGate=null){
     $:id=>{if(!elements.has(id))elements.set(id,{textContent:'',classList:{add(){},remove(){},contains(){return true;}}});return elements.get(id);},
     setTimeout(){return 1;},clearTimeout(){},renderAll(){},renderChrome(){},renderHistory(){},clearLiveState(){},scheduleReconnect(){reconnects++;},note(){},markStable(){},restorePushSubscription(){},loadAll(){loaded++;},refreshOutbox(){},flushOutbox(){flushed++;},onMessage(message){messages.push(message);},
   });
-  vm.runInContext(['openRelay','resetRelayConnection','finishRelayReady','startHandshake','sendHello','confirmTag','finishHandshake','bytesToB64','b64ToBytes','decrypt','pushRefused'].map(fn).join('\n'),c);
+  vm.runInContext(['openRelay','reportVersionMismatchFrame','resetRelayConnection','finishRelayReady','startHandshake','sendHello','confirmTag','finishHandshake','bytesToB64','b64ToBytes','decrypt','pushRefused'].map(fn).join('\n'),c);
   S.key=await webcrypto.subtle.importKey('raw',new Uint8Array(32).fill(7),'HKDF',false,['deriveBits','deriveKey']);
   c.openRelay();const ws=S.ws;ws.onopen();
   const control=(body,receipt)=>ws.onmessage({data:JSON.stringify({relay:'control',g:generation,receipt,f:JSON.stringify(body)})});
@@ -89,7 +92,8 @@ test('an expired queued browser request is never encrypted/transmitted after flo
   const ws={readyState:1,send:frame=>sent.push(frame),close(){}};
   const S={ws,channel:{},local:false,relayReady:true,relayModule:transport,relayMemory:new transport.MemoryBudget(8*1024*1024),pending:new Map(),sendChain:gate.promise,nextId:1,relayLink:{ws,endpoint:{start:async frame=>sent.push(frame)}}};
   const c=vm.createContext({S,PROTOCOL:1,setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){},encrypt:async text=>{encrypted++;return text;}});
-  vm.runInContext(fn('request'),c);
+  c.encodeRequest = client.encodeRequest;
+  vm.runInContext(fn('request'), c);
   const request=c.request({type:'fixture'});const rejected=assert.rejects(request,/did not answer/);
   timers[0]();await rejected;gate.resolve();await S.sendChain;
   assert.equal(encrypted,0);assert.equal(sent.length,0);assert.equal(S.relayMemory.used,0);
@@ -97,11 +101,15 @@ test('an expired queued browser request is never encrypted/transmitted after flo
 test('service worker install actually precaches the shared browser transport',async()=>{
   const handlers=new Map(),cached=[];let pending;
   const self={addEventListener:(event,handler)=>handlers.set(event,handler),skipWaiting:async()=>{},registration:{},clients:{claim:async()=>{}}};
-  vm.runInNewContext(readFileSync(new URL('./web/sw.js',import.meta.url),'utf8'),{self,caches:{open:async()=>({addAll:async files=>cached.push(...files)})}});
+  vm.runInNewContext(readFileSync(new URL('./web/sw.js',import.meta.url),'utf8'),{
+    self,
+    fetch:async path=>new Response(path,{headers:{'x-formless-build-id':'__FORMLESS_BUILD_ID__'}}),
+    caches:{open:async()=>({put:async path=>cached.push(path)})},
+  });
   handlers.get('install')({waitUntil:promise=>{pending=promise;}});await pending;
-  assert.ok(cached.includes('/transport.mjs'),'offline app must have its dynamic import');
-  assert.ok(cached.includes('/icon-maskable-192.png'),'offline app must have its 192px maskable icon');
-  assert.ok(cached.includes('/icon-maskable-512.png'),'offline app must have its 512px maskable icon');
+  assert.ok(cached.some(path=>path.startsWith('/transport.mjs?v=')),'offline app must have its versioned dynamic import');
+  assert.ok(cached.some(path=>path.startsWith('/icon-maskable-192.png?v=')),'offline app must have its versioned 192px maskable icon');
+  assert.ok(cached.some(path=>path.startsWith('/icon-maskable-512.png?v=')),'offline app must have its versioned 512px maskable icon');
 });
 
 test('push registration receipts do not impersonate daemon offline controls',async()=>{
@@ -214,7 +222,8 @@ test('full-size queued RPC reduces its encryption peak before a full-size respon
     response.release();S.pending.get(1).resolve({pong:true});
   }}};
   const c=vm.createContext({S,PROTOCOL:1,setTimeout:()=>1,clearTimeout(){},encrypt:async()=> 'A'.repeat(transport.LIMITS.encrypted)});
-  vm.runInContext(fn('request'),c);
+  c.encodeRequest = client.encodeRequest;
+  vm.runInContext(fn('request'), c);
   const req={type:'fixture',value:''},overhead=JSON.stringify({id:1,protocol:1,request:req}).length;
   req.value='x'.repeat(transport.LIMITS.plaintext-overhead);
   const result=await c.request(req);assert.equal(result.pong,true);await S.sendChain;

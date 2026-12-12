@@ -59,7 +59,7 @@ try:
         page = browser.new_page(viewport={'width':1100,'height':1000})
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
-        page.route('**/app.js', expose)
+        page.route('**/app.js*', expose)
         page.goto(f'http://127.0.0.1:{server.server_port}/')
         page.wait_for_function('!!window.__widthFixture')
         page.evaluate('__widthFixture.setup()')
