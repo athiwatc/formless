@@ -13,10 +13,15 @@
 // text nodes, never as HTML.
 "use strict";
 
-(function () {
+// Keep one served asset in both local and relay modes. Node imports the
+// factory, not a browser session; rendering only needs a small DOM adapter.
+(function createClient(dom) {
+  if (!dom && typeof module === "object" && module.exports && typeof window === "undefined") {
+    module.exports = adapter => createClient(adapter ?? {});
+    return;
+  }
+  const { document, Node } = dom || window;
   const PROTOCOL = 1;
-  const BUILD_ID = document.querySelector('meta[name="formless-build"]')?.content || "unknown";
-  const $ = (id) => document.getElementById(id);
 
   /** Tiny DOM builder: h("div", {class, onclick, ...attrs}, ...children). */
   function h(tag, props, ...kids) {
@@ -50,6 +55,147 @@
     if (node.tagName === "TEXTAREA" && !node.hasAttribute("enterkeyhint")) node.setAttribute("enterkeyhint", "enter");
   }
 
+  // Data-only protocol and transcript primitives.
+  function encodeRequest(id, request) {
+    return JSON.stringify({ id, protocol: PROTOCOL, request });
+  }
+
+  // A completed message replaces the provisional copy with the same id.
+  // Duplicate append frames must not revert it. Return whether to repaint.
+  function reduceMessage(messages, ev) {
+    const index = messages.findIndex((m) => m.id === ev.message.id);
+    if (index < 0) messages.push(ev.message);
+    else if (ev.type === "message_complete") messages[index] = ev.message;
+    return index < 0 || ev.type === "message_complete";
+  }
+
+  function reduceToolStart(tools, ev, started) {
+    const existing = ev.invocation_id != null && tools.find(t => t.invocationId === ev.invocation_id);
+    if (existing && (existing.status !== "running" || !existing.metadataPending)) return;
+    const metadata = {
+      metadataPending: false, name: ev.tool_name, version: ev.version,
+      arguments: ev.arguments, depth: ev.depth || 0,
+    };
+    if (existing) Object.assign(existing, metadata);
+    else tools.push({ ...metadata, invocationId: ev.invocation_id ?? null, status: "running", started });
+  }
+
+  // Keep the existing UTF-16 budget, including the ellipsis. Older engines
+  // without Segmenter retain code points, but cannot guarantee whole graphemes.
+  const summarySegments = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+
+  const SAFE_URL = /^(https?:|mailto:)/i;
+  // Asterisk emphasis consumes escapes as pairs before closing delimiters: an
+  // odd backslash run escapes the delimiter while an even run does not.
+  const INLINE = new RegExp([
+    /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/.source, // 1,2 code
+    /\*\*(?=\S)((?:\\[\s\S]|[^\\])*?(?:\\\S|[^\\\s]))\*\*/.source, // 3 strong
+    /__(?=\S)([\s\S]*?\S)__(?!\w)/.source, // 4 strong
+    /~~(?=\S)([\s\S]*?\S)~~/.source, // 5 strike
+    /\*(?=[^\s*])((?:\\[\s\S]|[^*\\]|\*\*[^*]+\*\*)*?(?:\\\S|[^\\\s*]))\*/.source, // 6 em
+    /(?<![\w\\])_(?=[^\s_])([^_]*?[^\s_])_(?!\w)/.source, // 7 em
+    /!\[([^\]]*)\]\(/.source, // 8 image label
+    /\[((?:[^\]\\]|\\.)+)\]\(/.source, // 9 link label
+    /<((?:[hH][tT][tT][pP][sS]?:\/\/|[mM][aA][iI][lL][tT][oO]:)[^>\s]+)>/.source, // 10 autolink
+    /([hH][tT][tT][pP][sS]?:\/\/[^\s<]*[^\s<.,:;"'!?*_~])/.source, // 11 bare url
+    /\$(?=\S)([^$\n]*?\S)\$(?!\d)/.source, // 12 math
+    /\\([\\`*_{}\[\]()#+\-.!~|$<>])/.source, // 13 escape
+  ].join("|"), "g");
+
+  // Keep persisted or streaming model text from creating unbounded recursive
+  // work. Excess text remains readable verbatim instead of being discarded.
+  const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;
+
+  // Tokenizer tables.
+  const W = (s) => new Set(s.split(" "));
+  const JS_REGEX_KEYWORDS = W("await case delete do else extends in instanceof new of return throw typeof void yield");
+  const JS_CONTEXTUAL_REGEX_KEYWORDS = W("await of yield");
+  const JS_IDENT_CONTINUE = /[\p{ID_Continue}$\u200c\u200d]/u;
+  const JS_LINE_END = /[\n\r\u2028\u2029]/;
+
+  const HL = {
+    rust: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W("as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct trait type unsafe use where while"), lit: W("true false self Self None Some Ok Err super") },
+    js: { lc: ["//"], bc: ["/*", "*/"], q: "\"'`", kw: W("as async await break case catch class const continue debugger default delete do else enum export extends finally for from function if implements import in instanceof interface let new of private protected public readonly return static switch throw try type typeof var void while with yield"), lit: W("true false null undefined NaN this super") },
+    py: { lc: ["#"], hashAnywhere: true, q: "\"'", kw: W("and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield"), lit: W("True False None self cls") },
+    go: { lc: ["//"], bc: ["/*", "*/"], q: "\"`'", kw: W("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"), lit: W("true false nil iota") },
+    sh: { lc: ["#"], q: "\"'", kw: W("alias case cd do done echo elif else end esac exit export fi for function if in local return set source then unset while"), lit: W("true false") },
+    c: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W("abstract auto break case catch class const continue default do else enum extends extern final for fun func goto if implements import include interface let namespace new override package private protected public return sizeof static struct switch template throw throws try typedef union using val var virtual void volatile while"), lit: W("true false null nullptr nil this self super") },
+    json: { q: "\"", kw: W(""), lit: W("true false null") },
+    jsonc: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W(""), lit: W("true false null") },
+    json5: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W(""), lit: W("true false null") },
+    config: { lc: ["#"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
+    conf: { lc: ["#", ";"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
+    sql: { lc: ["--"], bc: ["/*", "*/"], q: "'", ci: true, kw: W("add all alter and as asc begin by case commit create default delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit not offset on or order outer primary references returning right select set table then union update values when where with"), lit: W("null true false") },
+    lua: { lc: ["--"], q: "\"'", kw: W("and case class data do else elseif end for function if import in instance let local module not of or repeat return then until where while"), lit: W("true false nil True False Nothing") },
+    html: { bc: ["<!--", "-->"], q: "\"'", kw: W(""), lit: W(""), tags: true },
+    css: { bc: ["/*", "*/"], q: "\"'", kw: W("important media import supports keyframes"), lit: W("") },
+  };
+  HL.mysql = { ...HL.sql, lc: ["--", "#"], hashAnywhere: true, mysqlComments: true, q: "'\"`" };
+  HL.powershell = { ...HL.sh, bc: ["<#", "#>"], hashAnywhere: true };
+  HL.php = { ...HL.c, lc: ["//", "#"] };
+  HL.scss = { ...HL.css, lc: ["//"] };
+  const HL_ALIAS = {
+    rs: "rust", javascript: "js", jsx: "js", mjs: "js", cjs: "js", ts: "js", typescript: "js", tsx: "js",
+    python: "py", python3: "py", golang: "go", bash: "sh", zsh: "sh", fish: "sh", shell: "sh", console: "sh", ps: "powershell",
+    dockerfile: "sh", docker: "sh", make: "sh", makefile: "sh", mk: "sh", ruby: "sh", rb: "sh", perl: "sh", pl: "sh", elixir: "sh", ex: "sh", exs: "sh", r: "sh",
+    h: "c", cpp: "c", "c++": "c", cc: "c", hpp: "c", java: "c", kotlin: "c", kt: "c", swift: "c", cs: "c", csharp: "c", scala: "c", dart: "c", zig: "c",
+    "c#": "c", "f#": "c", fsharp: "c", objc: "c", haskell: "lua", hs: "lua",
+    yaml: "config", yml: "config", toml: "config", ini: "conf", env: "config", dotenv: "config", properties: "conf",
+    cfg: "conf", editorconfig: "conf", gitconfig: "conf",
+    sqlite: "sql", postgres: "sql", postgresql: "sql", xml: "html", svg: "html", vue: "html", svelte: "html", less: "scss",
+  };
+  const SHELL_ANSI_ESCAPES = {
+    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+  };
+
+  const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^\s`{,]*)/;
+  const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/;
+  const SETEXT = /^ {0,3}(=+|-+)[ \t]*$/;
+  // Reuse collected quote spans when a Setext heading returns an outer tail.
+  const quoteBuffers = new WeakMap();
+  // Message headings nest below the Session title (h2). ARIA levels preserve
+  // depths beyond HTML's h6; source-depth classes control readable styling.
+  const markdownHeading = (level, content) => h(level <= 4 ? "h" + (level + 2) : "div",
+    { class: "md-heading md-heading-" + level, role: "heading", "aria-level": level + 2, "data-heading-level": level }, content);
+  const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)(.*)$/;
+  const QUOTE = /^\s{0,3}>/;
+  const MATH_BLOCK = /^\s*\$\$/;
+  const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  const ALERTS = { NOTE: "ℹ Note", TIP: "★ Tip", IMPORTANT: "‼ Important", WARNING: "⚠ Warning", CAUTION: "✖ Caution" };
+  const indentOf = (l) => l.match(/^\s*/)[0].replace(/\t/g, "    ").length;
+  const tableStart = (lines, i) => i + 1 < lines.length && lines[i].includes("|")
+    && TABLE_SEP.test(lines[i + 1])
+    && splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
+  const startsBlock = (lines, i) => {
+    const l = lines[i];
+    return FENCE.test(l) || HEADING.test(l) || RULE.test(l) || ITEM.test(l) || QUOTE.test(l) || MATH_BLOCK.test(l)
+      || tableStart(lines, i);
+  };
+  // Shared delimiter rules keep persisted and streamed block boundaries aligned.
+  function fenceCloses(line, marker) {
+    return new RegExp("^\\s*" + marker[0] + "{" + marker.length + ",}\\s*$").test(line);
+  }
+  function mathBlockOpen(line, open = false) {
+    return open ? !line.includes("$$") : MATH_BLOCK.test(line) && !line.replace(MATH_BLOCK, "").includes("$$");
+  }
+  function splitRow(line) {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  }
+
+  if (dom) return Object.freeze({
+    encodeRequest, reduceMessage, reduceToolStart,
+    markdown, toolCallChip, splitStreaming, highlight, tableStart, startsBlock,
+  });
+
+  // Browser startup. Keep all page lookups below the headless return.
+  const BUILD_ID = document.querySelector('meta[name="formless-build"]')?.content || "unknown";
+  const $ = (id) => document.getElementById(id);
   const prefs = {
     get(k, d) {
       try {
@@ -817,7 +963,7 @@
       const id = S.nextId++;
       let text, lease;
       try {
-        text = JSON.stringify({ id, protocol: PROTOCOL, request: req });
+        text = encodeRequest(id, req);
         if (!S.local) {
           const bytes = S.relayModule.wireBytes(text, S.relayModule.LIMITS.plaintext);
           // Known serialization/UTF8/GCM/base64/string copies and bounded
@@ -1047,10 +1193,6 @@
   const pct = (r) => (r == null ? "-" : uiFormat(r, { style: "percent", maximumFractionDigits: 0 }));
   // Same thresholds as the TUI: green at the optimiser trigger (90%).
   const rateClass = (r) => (r == null ? "muted" : r >= 0.9 ? "rate-good" : r >= 0.7 ? "rate-mid" : "rate-bad");
-  // Keep the existing UTF-16 budget, including the ellipsis. Older engines
-  // without Segmenter retain code points, but cannot guarantee whole graphemes.
-  const summarySegments = typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
   function truncate(s, n) {
     s = String(s || "").replace(/\s+/g, " ").trim();
     if (s.length <= n) return s;
@@ -3180,24 +3322,6 @@
   // alerts, autolinks), built as DOM nodes — never innerHTML — so model
   // output cannot inject markup. Mermaid diagrams render via a vendored,
   // lazily loaded mermaid.js into <img> data URLs (see renderMermaid).
-  const SAFE_URL = /^(https?:|mailto:)/i;
-  // Asterisk emphasis consumes escapes as pairs before closing delimiters: an
-  // odd backslash run escapes the delimiter while an even run does not.
-  const INLINE = new RegExp([
-    /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/.source, // 1,2 code
-    /\*\*(?=\S)((?:\\[\s\S]|[^\\])*?(?:\\\S|[^\\\s]))\*\*/.source, // 3 strong
-    /__(?=\S)([\s\S]*?\S)__(?!\w)/.source, // 4 strong
-    /~~(?=\S)([\s\S]*?\S)~~/.source, // 5 strike
-    /\*(?=[^\s*])((?:\\[\s\S]|[^*\\]|\*\*[^*]+\*\*)*?(?:\\\S|[^\\\s*]))\*/.source, // 6 em
-    /(?<![\w\\])_(?=[^\s_])([^_]*?[^\s_])_(?!\w)/.source, // 7 em
-    /!\[([^\]]*)\]\(/.source, // 8 image label
-    /\[((?:[^\]\\]|\\.)+)\]\(/.source, // 9 link label
-    /<((?:[hH][tT][tT][pP][sS]?:\/\/|[mM][aA][iI][lL][tT][oO]:)[^>\s]+)>/.source, // 10 autolink
-    /([hH][tT][tT][pP][sS]?:\/\/[^\s<]*[^\s<.,:;"'!?*_~])/.source, // 11 bare url
-    /\$(?=\S)([^$\n]*?\S)\$(?!\d)/.source, // 12 math
-    /\\([\\`*_{}\[\]()#+\-.!~|$<>])/.source, // 13 escape
-  ].join("|"), "g");
-
   function inlineDestination(text, start) {
     let end = start, depth = 0;
     for (; end < text.length; end++) {
@@ -3240,9 +3364,6 @@
     if (!SAFE_URL.test(url)) return kids;
     return h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, kids);
   }
-  // Keep persisted or streaming model text from creating unbounded recursive
-  // work. Excess text remains readable verbatim instead of being discarded.
-  const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;
   function inline(text, depth = 0) {
     if (depth >= MD_DEPTH || text.length > MD_INLINE_CHARS) return [text];
     const out = [];
@@ -3287,12 +3408,6 @@
   }
 
   // Tiny tokenizer-highlighter, mirroring the TUI's (crates/formless-tui/src/highlight.rs).
-  const W = (s) => new Set(s.split(" "));
-  const JS_REGEX_KEYWORDS = W("await case delete do else extends in instanceof new of return throw typeof void yield");
-  const JS_CONTEXTUAL_REGEX_KEYWORDS = W("await of yield");
-  const JS_IDENT_CONTINUE = /[\p{ID_Continue}$\u200c\u200d]/u;
-  const JS_LINE_END = /[\n\r\u2028\u2029]/;
-
   function jsxClosingTagEnd(code, start) {
     const closingTag = /(?:[\p{ID_Start}_$][\p{ID_Continue}$.:-]*)?\s*>/uy;
     closingTag.lastIndex = start + 1;
@@ -3377,42 +3492,6 @@
     return start;
   }
 
-
-  const HL = {
-    rust: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W("as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct trait type unsafe use where while"), lit: W("true false self Self None Some Ok Err super") },
-    js: { lc: ["//"], bc: ["/*", "*/"], q: "\"'`", kw: W("as async await break case catch class const continue debugger default delete do else enum export extends finally for from function if implements import in instanceof interface let new of private protected public readonly return static switch throw try type typeof var void while with yield"), lit: W("true false null undefined NaN this super") },
-    py: { lc: ["#"], hashAnywhere: true, q: "\"'", kw: W("and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield"), lit: W("True False None self cls") },
-    go: { lc: ["//"], bc: ["/*", "*/"], q: "\"`'", kw: W("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"), lit: W("true false nil iota") },
-    sh: { lc: ["#"], q: "\"'", kw: W("alias case cd do done echo elif else end esac exit export fi for function if in local return set source then unset while"), lit: W("true false") },
-    c: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W("abstract auto break case catch class const continue default do else enum extends extern final for fun func goto if implements import include interface let namespace new override package private protected public return sizeof static struct switch template throw throws try typedef union using val var virtual void volatile while"), lit: W("true false null nullptr nil this self super") },
-    json: { q: "\"", kw: W(""), lit: W("true false null") },
-    jsonc: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W(""), lit: W("true false null") },
-    json5: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W(""), lit: W("true false null") },
-    config: { lc: ["#"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
-    conf: { lc: ["#", ";"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
-    sql: { lc: ["--"], bc: ["/*", "*/"], q: "'", ci: true, kw: W("add all alter and as asc begin by case commit create default delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit not offset on or order outer primary references returning right select set table then union update values when where with"), lit: W("null true false") },
-    lua: { lc: ["--"], q: "\"'", kw: W("and case class data do else elseif end for function if import in instance let local module not of or repeat return then until where while"), lit: W("true false nil True False Nothing") },
-    html: { bc: ["<!--", "-->"], q: "\"'", kw: W(""), lit: W(""), tags: true },
-    css: { bc: ["/*", "*/"], q: "\"'", kw: W("important media import supports keyframes"), lit: W("") },
-  };
-  HL.mysql = { ...HL.sql, lc: ["--", "#"], hashAnywhere: true, mysqlComments: true, q: "'\"`" };
-  HL.powershell = { ...HL.sh, bc: ["<#", "#>"], hashAnywhere: true };
-  HL.php = { ...HL.c, lc: ["//", "#"] };
-  HL.scss = { ...HL.css, lc: ["//"] };
-  const HL_ALIAS = {
-    rs: "rust", javascript: "js", jsx: "js", mjs: "js", cjs: "js", ts: "js", typescript: "js", tsx: "js",
-    python: "py", python3: "py", golang: "go", bash: "sh", zsh: "sh", fish: "sh", shell: "sh", console: "sh", ps: "powershell",
-    dockerfile: "sh", docker: "sh", make: "sh", makefile: "sh", mk: "sh", ruby: "sh", rb: "sh", perl: "sh", pl: "sh", elixir: "sh", ex: "sh", exs: "sh", r: "sh",
-    h: "c", cpp: "c", "c++": "c", cc: "c", hpp: "c", java: "c", kotlin: "c", kt: "c", swift: "c", cs: "c", csharp: "c", scala: "c", dart: "c", zig: "c",
-    "c#": "c", "f#": "c", fsharp: "c", objc: "c", haskell: "lua", hs: "lua",
-    yaml: "config", yml: "config", toml: "config", ini: "conf", env: "config", dotenv: "config", properties: "conf",
-    cfg: "conf", editorconfig: "conf", gitconfig: "conf",
-    sqlite: "sql", postgres: "sql", postgresql: "sql", xml: "html", svg: "html", vue: "html", svelte: "html", less: "scss",
-  };
-  const SHELL_ANSI_ESCAPES = {
-    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
-    "\\": "\\", "'": "'", '"': '"', "?": "?",
-  };
   function shellCommentState(code, lang) {
     // Track shell words that can contain punctuation from command separators.
     const contexts = [];
@@ -4098,6 +4177,8 @@
     return mermaidCache.get(key);
   }
   function diagramBlock(src, closed) {
+    // Mermaid requires live layout. Keep the source readable in a DOM-only renderer.
+    if (dom) return codeBlock(src, "mermaid");
     const code = h("pre", { class: "diagram-src" }, h("code", null, src));
     const view = h("div", { class: "diagram-view" }, h("span", { class: "muted" }, closed ? "Rendering diagram…" : "Waiting for the diagram to finish…"));
     const box = h("div", { class: "codeblock diagram" });
@@ -4168,44 +4249,6 @@
     if (!closed) setSource(true);
     else render();
     return box;
-  }
-
-  const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^\s`{,]*)/;
-  const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/;
-  const SETEXT = /^ {0,3}(=+|-+)[ \t]*$/;
-  // Reuse collected quote spans when a Setext heading returns an outer tail.
-  const quoteBuffers = new WeakMap();
-  // Message headings nest below the Session title (h2). ARIA levels preserve
-  // depths beyond HTML's h6; source-depth classes control readable styling.
-  const markdownHeading = (level, content) => h(level <= 4 ? "h" + (level + 2) : "div",
-    { class: "md-heading md-heading-" + level, role: "heading", "aria-level": level + 2, "data-heading-level": level }, content);
-  const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
-  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)(.*)$/;
-  const QUOTE = /^\s{0,3}>/;
-  const MATH_BLOCK = /^\s*\$\$/;
-  const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-  const ALERTS = { NOTE: "ℹ Note", TIP: "★ Tip", IMPORTANT: "‼ Important", WARNING: "⚠ Warning", CAUTION: "✖ Caution" };
-  const indentOf = (l) => l.match(/^\s*/)[0].replace(/\t/g, "    ").length;
-  const tableStart = (lines, i) => i + 1 < lines.length && lines[i].includes("|")
-    && TABLE_SEP.test(lines[i + 1])
-    && splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
-  const startsBlock = (lines, i) => {
-    const l = lines[i];
-    return FENCE.test(l) || HEADING.test(l) || RULE.test(l) || ITEM.test(l) || QUOTE.test(l) || MATH_BLOCK.test(l)
-      || tableStart(lines, i);
-  };
-  // Shared delimiter rules keep persisted and streamed block boundaries aligned.
-  function fenceCloses(line, marker) {
-    return new RegExp("^\\s*" + marker[0] + "{" + marker.length + ",}\\s*$").test(line);
-  }
-  function mathBlockOpen(line, open = false) {
-    return open ? !line.includes("$$") : MATH_BLOCK.test(line) && !line.replace(MATH_BLOCK, "").includes("$$");
-  }
-  function splitRow(line) {
-    let s = line.trim();
-    if (s.startsWith("|")) s = s.slice(1);
-    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
   }
 
   /** Append blocks and return the next line index (lazy Setext tails remain outside). */
@@ -11567,12 +11610,7 @@
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
-        if (here) {
-          const index = S.messages.findIndex((m) => m.id === ev.message.id);
-          if (index < 0) S.messages.push(ev.message);
-          else if (ev.type === "message_complete") S.messages[index] = ev.message;
-          if (index < 0 || ev.type === "message_complete") scheduleEventRender({ history: true, newContent: true });
-        }
+        if (here && reduceMessage(S.messages, ev)) scheduleEventRender({ history: true, newContent: true });
         break;
       case "message_delta":
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
@@ -11676,10 +11714,7 @@
         }
         if (here) {
           announceChat("Running " + ev.tool_name, ev.session_id);
-          const existing = ev.invocation_id != null && S.liveTools.find(t => t.invocationId === ev.invocation_id);
-          if (existing) {
-            if (existing.status === "running" && existing.metadataPending) Object.assign(existing, { metadataPending: false, name: ev.tool_name, version: ev.version, arguments: ev.arguments, depth: ev.depth || 0 });
-          } else S.liveTools.push({ metadataPending: false, invocationId: ev.invocation_id ?? null, name: ev.tool_name, version: ev.version, arguments: ev.arguments, status: "running", started: Date.now(), depth: ev.depth || 0 });
+          reduceToolStart(S.liveTools, ev, Date.now());
           setActivity("running " + ev.tool_name);
         }
         break;
