@@ -9317,10 +9317,12 @@
     const v = await act({ type: "status" });
     if (!v) return;
     const r = v.resources || {};
+    const cpuSemantics = r.cpu_percent_semantics === "lifetime_average" ? "lifetime average" :
+      r.cpu_percent_semantics === "decaying_average" ? "decaying average" : "best-effort";
     const rows = [
       ["daemon", "pid " + v.pid + " · " + v.version],
       ["uptime", r.uptime_secs != null ? daemonUptime(r.uptime_secs) : "?"],
-      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · cpu " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
+      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · CPU " + cpuSemantics + " " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
       ["database", humanBytes(r.db_bytes) + " · artifacts " + humanBytes(r.artifacts_bytes)],
       ["work", v.sessions + " Sessions · " + (v.running_sessions || []).length + " running Runs · " + r.running_invocations + " pending Invocations"],
     ];
