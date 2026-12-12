@@ -123,7 +123,9 @@ fn million_message_search_fits_its_allocation_and_latency_budget() {
 
 fn temp_db(tag: &str) -> PathBuf {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let db = PathBuf::from(format!("/tmp/fl-perf-{tag}-{short}/f.db"));
+    let db = std::env::temp_dir()
+        .join(format!("fl-perf-{tag}-{short}"))
+        .join("f.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     db
 }

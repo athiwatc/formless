@@ -1,6 +1,7 @@
 //! The harness Capability (SPEC §7.13): the agent reads and changes its
 //! own harness, every change approved with a diff, logged and undoable.
-#![cfg(unix)]
+#[path = "support/daemon_transport.rs"]
+mod daemon_transport;
 
 #[path = "support/env.rs"]
 mod credential_env;
@@ -26,7 +27,7 @@ fn harness_scopes_parse_and_only_read_is_free() {
 
 fn temp(tag: &str) -> Paths {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-{tag}-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-{tag}-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -119,15 +120,7 @@ async fn agent_changes_are_approved_with_a_diff_logged_and_undoable() {
         let d = daemon.clone();
         async move { d.serve().await }
     });
-    for _ in 0..50 {
-        if formless_core::daemon::daemon_reachable(&paths) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let stream = tokio::net::UnixStream::connect(paths.socket_path())
-        .await
-        .unwrap();
+    let stream = daemon_transport::connect(&paths).await;
     let (rd, mut w) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(rd).lines();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

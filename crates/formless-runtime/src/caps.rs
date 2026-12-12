@@ -656,10 +656,10 @@ fn canonical_path_with(
     let abs = prefix;
     let mut base = abs.as_path();
     let mut tail = Vec::new();
-    loop {
+    let ancestor = loop {
         let unresolved = |e| format!("cannot resolve path {}: {e}", base.display());
         match canonicalize(base) {
-            Ok(c) => return Ok(append_missing_tail(c, &tail)),
+            Ok(c) => break c,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(unresolved(e)),
         }
@@ -671,8 +671,7 @@ fn canonical_path_with(
                 // Another writer created this entry after canonicalize saw it
                 // missing. Resolve it rather than mistaking a regular file or
                 // directory for a dangling symlink. A failed retry stays closed.
-                let c = canonicalize(base).map_err(unresolved)?;
-                return Ok(append_missing_tail(c, &tail));
+                break canonicalize(base).map_err(unresolved)?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(unresolved(e)),
@@ -685,7 +684,20 @@ fn canonical_path_with(
         base = base
             .parent()
             .ok_or_else(|| format!("cannot resolve path: {raw}"))?;
+    };
+    // Some filesystems report a child of a regular file as missing.
+    // Only an existing directory can anchor an unresolved suffix.
+    if !tail.is_empty()
+        && !metadata(&ancestor)
+            .map_err(|e| format!("cannot resolve path {}: {e}", ancestor.display()))?
+            .is_dir()
+    {
+        return Err(format!(
+            "cannot traverse non-directory: {}",
+            ancestor.display()
+        ));
     }
+    Ok(append_missing_tail(ancestor, &tail))
 }
 
 /// Static net scopes name hosts (optionally with a port), never URLs.
@@ -1191,6 +1203,9 @@ mod tests {
                     }
                 },
                 |path| {
+                    if path == root.0 {
+                        return path.symlink_metadata();
+                    }
                     assert_eq!(path, expected);
                     if created_during_probe {
                         root.0.symlink_metadata()

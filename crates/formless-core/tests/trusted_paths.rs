@@ -1,4 +1,5 @@
 //! Trusted folders (SPEC §10.3): writes inside them need no approval.
+//! Capability strings here embed Unix-style canonical paths.
 #![cfg(unix)]
 
 use formless_core::{Config, Paths, Store};

@@ -1,7 +1,8 @@
 //! Request-site classifications survive the real daemon transport (#1139).
-#![cfg(unix)]
 #[path = "support/env.rs"]
 mod credential_env;
+#[path = "support/daemon_transport.rs"]
+mod daemon_transport;
 
 use formless_core::{Config, Paths};
 use formless_protocol::{codes, Request, RequestEnvelope, ServerMessage, PROTOCOL_VERSION};
@@ -26,17 +27,8 @@ async fn resource_and_validation_errors_have_stable_codes_over_a_connection() {
         let d = daemon.clone();
         async move { d.serve().await }
     });
-    let stream = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Ok(s) = tokio::net::UnixStream::connect(paths.socket_path()).await {
-                break s;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("daemon never opened its socket");
-    let (read, mut write) = stream.into_split();
+    let stream = daemon_transport::connect(&paths).await;
+    let (read, mut write) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(read).lines();
     let cases = vec![
         // Both the first failed send and a cached retry retain the typed code.

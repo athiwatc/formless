@@ -39,22 +39,61 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Check whether Windows smoke tests apply
+        id: changes
+        shell: bash
+        run: |
+          run_smoke=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Compare the proposed merge tree with its base parent. Keep the
+            # named job successful for docs-only PRs and test all main pushes.
+            if git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)**/*.md' ':(exclude,glob)docs/**'; then
+              run_smoke=false
+            elif [[ $? != 1 ]]; then
+              exit 1
+            fi
+          fi
+          echo "run_smoke=$run_smoke" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.run_smoke == 'true'
+      - name: Portable daemon transport, protocol, provider and storage tests
+        if: steps.changes.outputs.run_smoke == 'true'
+        shell: bash
+        run: |
+          cargo test --locked -p formless-protocol --lib
+          cargo test --locked -p formless-runtime --lib -- \
+            caps::tests::lexical_windows_paths_keep_roots_and_native_separators_without_erasing_traversal \
+            caps::tests::missing_verbatim_tail_never_replaces_its_canonical_ancestor_drive \
+            caps::tests::canonical_path_preserves_missing_tail_and_refuses_parent_traversal \
+            valid_random_counts_have_exact_decoded_lengths_and_short_sleeps_still_return_null
+          cargo test --locked -p formless-core --lib provider::tests::model_
+          cargo test --locked -p formless-core --lib storage::run_state_storage::tests::genuine_schema66_upgrade_preserves_unknown_plan_and_recovery_and_replay_evidence -- --exact
+          cargo test --locked -p formless-core --test storage_perf session_summary_is_maintained_by_triggers -- --exact
+          cargo test --locked -p formless-core --test ask_user --test error_codes --test question_queue --test conn_concurrency --test harness --test webui -- --test-threads=1
       - name: Windows login service command parsing
+        if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
       - name: Open-handle log retention
+        if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-core --test logs
       - name: Detached daemon rotation and long profile paths
+        if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-bin --test windows_long_daemon -- --test-threads=1
       - name: Legacy console code pages and TUI frame
+        if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-tui --lib windows_console_smoke -- --test-threads=1
       - name: Windows URL opener validation
+        if: steps.changes.outputs.run_smoke == 'true'
         run: 'cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1'
       - name: Windows update guidance
+        if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-bin --bin formless upgrade
       - name: Windows profile rename refusal (mock credentials)
+        if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-bin --bin formless tests::profile_rename_cli_refuses_running_daemon_and_case_collision -- --exact
       - name: Release check
+        if: steps.changes.outputs.run_smoke == 'true'
         run: .\target\debug\formless.exe update check --json
 
   build-test:
