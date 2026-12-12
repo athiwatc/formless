@@ -7,7 +7,7 @@ checks remain restricted to main, and the cold baseline remains manual on main.
 
 | Workflow | Runner labels |
 | --- | --- |
-| CI | `ubuntu-24.04`, `macos-15` |
+| CI | `ubuntu-24.04`, `macos-15`, `windows-latest` |
 | docs | `macos-15` |
 | Desktop | `ubuntu-latest`, `macos-latest`, `windows-latest` |
 | release-baseline | `ubuntu-24.04`, `macos-15`, `macos-15-intel`, `windows-latest` |
@@ -25,6 +25,23 @@ GitHub-hosted `macos-15` (ARM64) and `macos-15-intel` (Intel) runners. Version-t
 CLI builds retain self-hosted Apple Silicon and Intel Macs. A version-tag
 release can queue if a required self-hosted runner is offline. Do not use a
 personal self-hosted runner for untrusted contributions to this public repository.
+
+## Core without the embedded naming model
+
+The independent Linux job checks that Cargo has not enabled `embedded-llm`,
+builds the core library without default features, then exercises session
+naming with and without cached model files. Run the same checks locally on
+Rust 1.100.1:
+
+```sh
+cargo build --locked -p formless-core --no-default-features
+cargo test --locked -p formless-core --no-default-features --test naming_features
+```
+
+Select the core package explicitly. Building the whole workspace enables
+its default model through the CLI and TUI dependencies, even with
+`--no-default-features` on the command line. The regular Linux and macOS
+jobs continue to build and test the default configuration.
 
 ## Linux relay browser checks
 

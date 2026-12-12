@@ -18,6 +18,7 @@ REQUIRED_JOBS = {
         "Windows daemon and console smoke",
         "Build and test (Linux X64)",
         "Build and test (macOS ARM64)",
+        "Core without embedded model (Linux X64)",
     },
     DESKTOP: {
         f"Desktop build and portable tests ({platform}-latest)"
