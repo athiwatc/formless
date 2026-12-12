@@ -51,18 +51,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: [self-hosted, macOS, ARM64]
-            main_os: macos-15
-            target: aarch64-apple-darwin
-            suffix: tar.gz
-          - os: [self-hosted, macOS, X64]
-            main_os: macos-15-intel
-            target: x86_64-apple-darwin
-            suffix: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            suffix: zip
+        # Keep the full CLI matrix for manual runs and version tags.
+        include: ${{ fromJSON((github.event_name != 'push' || github.ref != 'refs/heads/main')
+          && '[{"os":["self-hosted","macOS","ARM64"],"main_os":"macos-15","target":"aarch64-apple-darwin","suffix":"tar.gz"},{"os":["self-hosted","macOS","X64"],"main_os":"macos-15-intel","target":"x86_64-apple-darwin","suffix":"tar.gz"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"zip"}]'
+          || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"zip"}]') }}
     runs-on: ${{ github.ref == 'refs/heads/main' && matrix.main_os || matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -734,27 +726,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            cli-artifact: formless-aarch64-apple-darwin
-            archive: tar.gz
-            installer: dmg
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            cli-artifact: formless-x86_64-apple-darwin
-            archive: tar.gz
-            installer: dmg
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            cli-artifact: formless-linux
-            archive: tar.gz
-            installer: deb
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            cli-artifact: formless-x86_64-pc-windows-msvc
-            archive: zip
-            installer: exe
+        # A manual draft can exercise the Mac packages without blocking main.
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os":"macos-15","target":"aarch64-apple-darwin","cli-artifact":"formless-aarch64-apple-darwin","archive":"tar.gz","installer":"dmg"},{"os":"macos-15-intel","target":"x86_64-apple-darwin","cli-artifact":"formless-x86_64-apple-darwin","archive":"tar.gz","installer":"dmg"},{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","cli-artifact":"formless-linux","archive":"tar.gz","installer":"deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","cli-artifact":"formless-x86_64-pc-windows-msvc","archive":"zip","installer":"exe"}]'
+          || '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","cli-artifact":"formless-linux","archive":"tar.gz","installer":"deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","cli-artifact":"formless-x86_64-pc-windows-msvc","archive":"zip","installer":"exe"}]') }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_INCREMENTAL: "0"
@@ -820,7 +795,7 @@ jobs:
         working-directory: assets
         run: sha256sum "formless-$RELEASE_ID-sbom.cdx.json" > "formless-$RELEASE_ID-sbom.cdx.json.sha256"
       - name: Verify release assets and checksums
-        run: python3 scripts/check-release-assets.py "$RELEASE_ID" main assets
+        run: python3 scripts/check-release-assets.py "$RELEASE_ID" main assets ${{ github.event_name == 'push' && '--without-macos' || '' }}
       - name: Attest main release assets
         if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -836,7 +811,7 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && format('dry-run-{0}-{1}', github.run_id, github.run_attempt) || env.RELEASE_ID }}
           target_commitish: ${{ github.sha }}
           name: ${{ github.event_name == 'workflow_dispatch' && format('Formless dry-run ({0})', github.sha) || format('Formless main ({0})', github.sha) }}
-          body: ${{ github.event_name == 'workflow_dispatch' && 'Draft dry-run; generated notes are for inspection only.' || 'Unsigned preview build from main. Desktop installers are not notarized or native-acceptance tested.' }}
+          body: ${{ github.event_name == 'workflow_dispatch' && 'Draft dry-run; generated notes are for inspection only.' || 'Unsigned Linux and Windows preview build from main. Desktop installers are not notarized or native-acceptance tested.' }}
           prerelease: true
           draft: ${{ github.event_name == 'workflow_dispatch' }}
           generate_release_notes: ${{ github.event_name == 'workflow_dispatch' }}
@@ -849,6 +824,6 @@ jobs:
             assets/formless_*.deb
             assets/formless-*.rpm
             assets/formless-*-sbom.cdx.json
-            assets/formless-desktop-*.dmg
+            ${{ github.event_name == 'workflow_dispatch' && 'assets/formless-desktop-*.dmg' || '' }}
             assets/formless-desktop-*.exe
             assets/*.sha256
