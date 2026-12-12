@@ -1,33 +1,9 @@
 // Markdown block semantics from the shipped parser. Real DOM/stream identity
 // and incremental layout run in web-streaming.browser-test.py.
-import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
+import { createRenderFixture } from './test-web-render.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
-function fn(name) {
-  const start = source.indexOf('  function '+name+'(');
-  assert.ok(start >= 0, name);
-  return source.slice(start, source.indexOf('\n  }', start)+4);
-}
-function node(tag, attrs, ...children) {
-  const element = { tag, attrs: { ...attrs }, children: [],
-    append(...items) { this.children.push(...items.flat(Infinity).filter(item => item != null)); },
-    setAttribute(key, value) { this.attrs[key] = value; },
-  };
-  element.classList = { add(value) { element.attrs.class = [element.attrs.class, value].filter(Boolean).join(' '); } };
-  element.append(...children);
-  return element;
-}
-function fixture() {
-  const c = vm.createContext({ h: node, inline: text => [text],
-    codeBlock: text => node('pre', { class: 'codeblock' }, text),
-    diagramBlock: text => node('pre', { class: 'diagram' }, text),
-  });
-  vm.runInContext(source.slice(source.indexOf('  const FENCE'), source.indexOf('  function splitRow')), c);
-  vm.runInContext('const MD_DEPTH=32, MD_FORMAT_CHARS=128*1024;\n'+['splitRow','blocks','list','markdown','splitStreaming'].map(fn).join('\n'), c);
-  return c;
-}
+const fixture = () => createRenderFixture().client;
 const plain = n => typeof n === 'string' ? n : n.children.map(plain).join('');
 const all = n => typeof n === 'string' ? [] : [n,...n.children.flatMap(all)];
 const shape = n => typeof n === 'string' ? n : {tag:n.tag,attrs:n.attrs,children:n.children.map(shape)};
@@ -114,9 +90,9 @@ test('math and fence state follow parser precedence and closing-length rules', (
 test('table recognition shares logical header and delimiter cell counts with lookahead', () => {
   const c=fixture();
   for(const source of ['A | B\n---','| a | b |\n|---|','a | b\n--- | --- | ---','a | b\n---\\|---']) {
-    c.caseLines=source.split('\n');
-    assert.equal(vm.runInContext('tableStart(caseLines,0)',c),false,source);
-    assert.equal(vm.runInContext('startsBlock(caseLines,0)',c),false,source);
+    const caseLines=source.split('\n');
+    assert.equal(c.tableStart(caseLines,0),false,source);
+    assert.equal(c.startsBlock(caseLines,0),false,source);
     assert.equal(all(c.markdown(source)).some(n=>n.tag==='table'),false,source);
     const following=c.markdown('Leading paragraph\n'+source);
     assert.equal(all(following).some(n=>n.tag==='table'),false,source);
@@ -131,9 +107,9 @@ test('valid tables keep edge pipes, escaped header pipes, alignment and body pad
     ['a | b','--- | :---:'],['| a | b |','|:---|---:|'],
     ['a\\|b | c','--- | ---'],['| a\\|b | c |','|---|---|'],
   ]) {
-    c.caseLines=[header,delimiter];
-    assert.equal(vm.runInContext('tableStart(caseLines,0)',c),true);
-    assert.equal(vm.runInContext('startsBlock(caseLines,0)',c),true);
+    const caseLines=[header,delimiter];
+    assert.equal(c.tableStart(caseLines,0),true);
+    assert.equal(c.startsBlock(caseLines,0),true);
     const root=c.markdown(header+'\n'+delimiter+'\none |\nleft | right | extra');
     const table=all(root).find(n=>n.tag==='table');assert.ok(table);
     const rows=all(table).filter(n=>n.tag==='tbody')[0].children;
@@ -146,8 +122,8 @@ test('streamed table prefixes use the same predicate and completed block shapes'
   const c=fixture();
   for(const source of ['A | B\n---','A | B\n--- | ---\na | b','a\\|b | c\n--- | ---']) {
     for(let end=0;end<=source.length;end++) {
-      const prefix=source.slice(0,end);c.caseLines=prefix.split('\n');
-      const recognized=vm.runInContext('tableStart(caseLines,0)',c);
+      const prefix=source.slice(0,end);const caseLines=prefix.split('\n');
+      const recognized=c.tableStart(caseLines,0);
       assert.equal(all(c.markdown(prefix)).some(n=>n.tag==='table'),recognized,prefix);
     }
     const text='Earlier paragraph\n\n'+source+'\n\nFinal paragraph';
@@ -163,7 +139,9 @@ test('Setext paragraphs share logical levels with ATX and retain multiline inlin
     assert.deepEqual(shape(c.markdown(title+'\n'+underline).children[0]),shape(c.markdown(atx+' '+title).children[0]));
     const heading=c.markdown('First line\n'+title+'\n  '+underline+'  ').children[0];
     assert.equal(heading.tag,c.markdown(atx+' title').children[0].tag);
-    assert.equal(plain(heading),'First line'+title);
+    assert.equal(plain(heading),'First lineไทย Title link');
+    assert.equal(plain(all(heading).find(n=>n.tag==='strong')),'Title');
+    assert.equal(all(heading).find(n=>n.tag==='a').attrs.href,'https://example.invalid');
     assert.ok(heading.children.some(child=>child.tag==='br'));
   }
 });
@@ -172,8 +150,11 @@ test('Setext precedence preserves standalone rules, fences, tables and nested bl
   const c=fixture();
   assert.deepEqual(c.markdown('Title\n\n---').children.map(n=>n.tag),['p','hr']);
   assert.deepEqual(c.markdown('---').children.map(n=>n.tag),['hr']);
-  assert.deepEqual(c.markdown('```text\nTitle\n===\n```').children.map(n=>n.tag),['pre']);
-  assert.equal(plain(c.markdown('```text\nTitle\n---\n```')),'Title\n---');
+  for (const underline of ['===', '---']) {
+    const fenced = c.markdown('```text\nTitle\n' + underline + '\n```');
+    assert.deepEqual(fenced.children.map(n => n.attrs.class), ['codeblock']);
+    assert.equal(plain(all(fenced).find(n => n.tag === 'code')), 'Title\n' + underline);
+  }
   assert.equal(all(c.markdown('A | B\n--- | ---')).some(n=>n.tag==='table'),true);
   const rejected=c.markdown('A | B\n---');
   assert.equal(rejected.children[0].tag,c.markdown('## title').children[0].tag);
@@ -202,10 +183,11 @@ test('all six Markdown heading depths remain distinct below the Session title', 
   assert.equal(headings.length,6);
   for(const [index,heading] of headings.entries()) {
     assert.equal(heading.attrs.role,'heading');
-    assert.equal(heading.attrs['aria-level'],index+3);
-    assert.equal(heading.attrs['data-heading-level'],index+1);
+    assert.equal(heading.attrs['aria-level'],String(index+3));
+    assert.equal(heading.attrs['data-heading-level'],String(index+1));
     assert.ok(heading.attrs.class.includes('md-heading-'+(index+1)));
-    assert.equal(plain(heading),'ไทย **depth '+(index+1)+'**');
+    assert.equal(plain(heading),'ไทย depth '+(index+1));
+    assert.equal(plain(all(heading).find(n=>n.tag==='strong')),'depth '+(index+1));
   }
   assert.equal(new Set(headings.map(h=>h.attrs['aria-level'])).size,6);
 });
