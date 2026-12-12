@@ -964,6 +964,7 @@ test('attachment batches use daemon limits before starting file reads', async ()
   for (const { attachments, files } of [
     { attachments: [{ bytes: 1 }, { bytes: 1 }], files: [{ name: 'third.txt', size: 1 }] },
     { attachments: [{ bytes: 4 }], files: [{ name: 'second.txt', size: 3 }] },
+    { attachments: [{ bytes: 2, source_bytes: 4 }], files: [{ name: 'after-photo.txt', size: 3 }] },
   ]) {
     const notes = [], uploads = [];
     const c = setup(['attachFiles'], {
