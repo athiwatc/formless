@@ -423,6 +423,24 @@ async fn tools_keep_state_between_invocations() {
         .await;
     assert!(r.contains("\"shared\":3"), "{r}");
 
+    // A profile setting applies to real sandbox writes, including on a running
+    // daemon. Lowering it preserves existing values and read access.
+    let mut config = formless_core::Config::load_file_only(&paths).unwrap();
+    assert_eq!(config.tools.max_store_profile_bytes, 50 * 1024 * 1024);
+    config.tools.max_store_profile_bytes = 0;
+    config.save(&paths).unwrap();
+    let error = daemon.call_tool_direct(&sid, "counter", json!({})).await;
+    assert!(
+        error.contains("profile Tool store is full (0 bytes"),
+        "{error}"
+    );
+    let r = daemon.call_tool_direct(&sid, "peek", json!({})).await;
+    assert!(r.contains("\"shared\":3"), "{r}");
+    config.tools.max_store_profile_bytes = 4096;
+    config.save(&paths).unwrap();
+    let r = daemon.call_tool_direct(&sid, "counter", json!({})).await;
+    assert!(r.contains("\"n\":4"), "{r}");
+
     // Purging the Tool wipes its own namespace.
     let id = store.get_tool_by_name("counter").unwrap().unwrap().0.id;
     assert!(store.kv_get(&format!("tool:{id}"), "n").unwrap().is_some());

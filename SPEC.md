@@ -2562,9 +2562,10 @@ pattern (§4.4).
     - `store` gates the Tool's own namespace, and `store:<ns>` gates a
       shared namespace other Tools can name too.
     - Limits: 64 KiB per serialized JSON value, 5 MiB of keys and values
-      per namespace, and 50 MiB across a profile's Tool and test
-      namespaces, including the stored namespace names. Keys are 1–256
-      UTF-8 bytes, and `list`
+      per namespace, and `tools.max_store_profile_bytes` (default 50 MiB)
+      across a profile's Tool and test namespaces, including the stored
+      namespace names. Lowering the profile limit preserves existing data and
+      allows reads and deletes. Keys are 1–256 UTF-8 bytes, and `list`
       returns at most 1000 keys. Delete keys to make room when a quota is
       reached.
     - Values live in the `tool_kv` table (schema v23). They are never
@@ -6924,6 +6925,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tools.max_random_bytes` | 1048576 | Largest decoded `randomBytes(n)` result; excess is an error (§7.5) |
 | `tools.fetch_connect_timeout_secs` | 10 | Tool `fetch`/`fetchChunks` connection deadline, clamped to 1–86400 seconds; applies to shared and DNS-pinned clients. DNS admission/resolution waits on each hop are bounded by the smaller of this budget and the remaining total deadline |
 | `tools.fetch_timeout_secs` | 60 | Total Tool HTTP deadline across DNS waits, redirects and response-body reads, clamped to 1–86400 seconds; trickling data does not reset it. Cancellation returns promptly and HTTP workers retain this deadline. OS DNS uses one fixed pool of four workers with at most sixteen queued lookups: expired queued work is skipped and late results discarded. OS lookups cannot be forcibly cancelled; a stalled lookup may retain one of those four fixed workers, while fetch callers still stop waiting at their deadlines. Timeout errors say `fetch timed out`, distinct from connection failures |
+| `tools.max_store_profile_bytes` | 52428800 | Combined persistent Tool store payload budget in bytes (§7.5). Zero disables writes. |
 | `tools.max_read_bytes` | 67108864 | Largest `fs.read` or `fetch` body (64 MB): larger fails as a resource error pointing to `fs.readChunks` / `fetchChunks` (§7.5) |
 | `tools.max_process_output_bytes` | 16777216 | `process.run` keeps this much of stdout and of stderr (16 MB); the rest is read and dropped, and the result says `truncated: true` |
 | `tools.max_log_bytes` | 1048576 | All `log` lines of one Invocation (1 MB); later lines are dropped after one marker line |
