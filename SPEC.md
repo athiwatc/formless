@@ -2759,9 +2759,12 @@ None ship by default (principle 1).
   on the next call (the failed call is a failed Invocation, never a hung
   Run). Cancelling an Invocation sends `notifications/cancelled`.
 - **Registry:** at daemon start each enabled server's tools are listed into
-  the registry as `mcp__<server>__<tool>` (provider-safe name; the server's
-  own name is kept on the version), with the `mcp:<server>` Capability. A
-  changed tool list (`notifications/tools/list_changed`) re-syncs it:
+  the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
+  When a name needs sanitizing, truncating, or escaping a reserved separator,
+  a stable hash of the original pair distinguishes its registry entry within
+  the 64-character provider limit. Dispatch uses the original tool name on the
+  version. Simultaneous case variants receive distinct keys. An existing tool
+  keeps its key when another spelling is added or removed. A changed tool list (`notifications/tools/list_changed`) re-syncs it:
   new tools are added, changed ones get a new version, vanished ones are
   retired. The registry changes at once, but a Session's listing only at
   its safe points (§7.1): new tools are reached with `find_tools`, and a
@@ -2783,10 +2786,13 @@ None ship by default (principle 1).
   calls in a Tool, never a 1:1 pass-through.
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
-  body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff). A 404 for a request carrying a session ID causes one
-  fresh initialize/initialized handshake and one retry; ambiguous transport
-  failures are not replayed. Stopping or dropping a session sends a best-effort
+  body or an SSE body; `Mcp-Session-Id` carried; only initialization, ping, list, read and prompt-get
+  requests retry 429/5xx responses. They honor Retry-After on 429/503 up to
+  30 seconds and otherwise use jittered backoff). A session-ID 404 triggers
+  one fresh handshake. Only those idempotent requests can be repeated after
+  recovery or a 401 token refresh. Tool calls, notifications, and server
+  replies are sent at most once. Configure the final server URL directly;
+  MCP clients refuse HTTP redirects. Stopping or dropping a session sends a best-effort
   DELETE with its session ID; 405 is accepted. The client falls back to the
   legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
   the initialize POST is refused with 404/405.
@@ -3437,8 +3443,12 @@ safety bounds are stated explicitly.
 - A Tool that genuinely requires live network to replay is marked
   **replay-limited**; its Candidate can only be promoted with explicit user
   approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  Capability is replay-limited too. Either arm can require this approval.
+  The same approval applies to process,
+  LLM, agent, environment, clipboard, notifications, harness access and sensitive
+  reads. A recorded success counts as a regression when the baseline passes and
+  the Candidate fails on the same replay input. Shared sandbox denials count
+  as paired failures. All improvement and significance gates still apply.
 
 ### 8.5 Promotion
 
@@ -6576,7 +6586,8 @@ platform APIs leave the feature inactive and do not retry automatically.
   Session's draft and stages files through the pending-attachment flow; the
   pending attachment inventory restores chips when the Session is reopened.
   Existing draft text is preserved, and nothing is sent until the user submits
-  it. The Main Chat shortcut opens Main Chat through the existing route, not a
+  it. The New Session shortcut opens the blank/template picker and creates
+  the Session after confirmation. The Main Chat shortcut opens Main Chat through the existing route, not a
   newly created regular Session. The manifest also offers an Approvals shortcut
   to the existing tool-grants view, with the platform-supported browser features. These manifest
   features are supported by installed Chromium-based Android browsers;
