@@ -11334,10 +11334,7 @@ impl Daemon {
             }
             self.hook_approvals.locked().insert(key.clone());
         }
-        if cancel.is_cancelled() {
-            return (false, "interrupted".into());
-        }
-        crate::hooks::run_command(cmd, args, payload, timeout).await
+        crate::hooks::run_command_until_cancelled(cmd, args, payload, timeout, cancel).await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
