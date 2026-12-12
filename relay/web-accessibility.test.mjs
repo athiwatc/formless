@@ -1,3 +1,4 @@
+import createClient from './web/app.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -244,6 +245,8 @@ test('onEvent announces no streaming tokens or timer ticks and reads the final a
   c.$ = id => id === 'chat-announcer' ? announcer : id === 'live' ? liveElement : null;
   let elapsed = '1s';
   c.elapsed = () => elapsed;
+  const { reduceMessage, reduceToolStart } = createClient();
+  Object.assign(c, { reduceMessage, reduceToolStart });
   vm.runInContext(fn('focusedLiveTools') + fn('expireRetryActivity') + fn('onEvent') + fn('updateElapsedTimers'), c);
 
   c.onEvent({ type: 'run_started', session_id: 'session', run_id: 'run' });
