@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared daemon <-> client protocol (SPEC §9.3). NDJSON framing: one JSON
 //! value per line.
 //!

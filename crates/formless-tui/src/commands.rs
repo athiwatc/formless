@@ -164,6 +164,7 @@ pub const COMMANDS: &[Command] = &[
         "attach an image from the clipboard (also Ctrl+V)",
         Session,
     ),
+    cmd("speak", "", "read the last completed answer aloud (terminal only)", Session),
     cmd("open", "[ID]", "show a stored output full-screen", Session),
     cmd(
         "open link",
@@ -713,6 +714,7 @@ pub fn help_lines() -> Vec<String> {
 
 const KEYS: &[(&str, &str)] = &[
     ("Enter", "send, or steer the running Run"),
+    ("Hold F8", "dictate a draft with configured voice helpers; Esc cancels voice"),
     ("Ctrl+J / Ctrl+Enter / Alt+Enter", "queue for after the Run"),
     (
         "Esc",

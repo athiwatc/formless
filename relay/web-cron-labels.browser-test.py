@@ -88,7 +88,7 @@ try:
         page.set_default_timeout(5000)
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
-        page.route('**/app.js', expose)
+        page.route('**/app.js*', expose)
         page.goto(f'http://127.0.0.1:{server.server_port}/')
         page.wait_for_function('!!window.__cronFixture')
         for expr, expected in CASES:
