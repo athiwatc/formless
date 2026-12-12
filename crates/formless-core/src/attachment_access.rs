@@ -605,6 +605,7 @@ fn open_rooted(
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: openat returned a fresh nonnegative descriptor. This File is its sole owner.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
     let mut parent = open(None, root.as_os_str(), true)?;
@@ -656,6 +657,7 @@ fn open_rooted(root: &Path, relative: &Path, _: &std::fs::Metadata) -> std::io::
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: GetFileInformationByHandle succeeded and initialized info.
         let info = unsafe { info.assume_init() };
         Ok((
             info.dwVolumeSerialNumber,
