@@ -583,6 +583,8 @@ mod native {
             | libc::O_NOFOLLOW
             | libc::O_NONBLOCK
             | if directory { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: name is a live C string and parent, if present, owns its descriptor.
+        // The flags open an existing object, so openat takes no mode argument.
         let fd = unsafe {
             libc::openat(
                 parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd),
@@ -593,6 +595,7 @@ mod native {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: openat returned a new descriptor, exclusively transferred to File.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
     pub(super) fn single_link(file: &File) -> io::Result<bool> {
@@ -624,13 +627,17 @@ mod native {
             {
                 // dup shares the directory offset: restart it for this single,
                 // privately owned snapshot before handing it to fdopendir.
+                // SAFETY: self owns the open directory descriptor. F_DUPFD_CLOEXEC accepts
+                // an integer minimum and returns an independently owned duplicate.
                 let fd = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
                 if fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // SAFETY: fd is an open directory duplicate. fdopendir takes ownership on success.
                 let stream = unsafe { libc::fdopendir(fd) };
                 if stream.is_null() {
                     let error = io::Error::last_os_error();
+                    // SAFETY: fdopendir failed, leaving the duplicate for us to close.
                     unsafe {
                         libc::close(fd);
                     }
@@ -639,26 +646,33 @@ mod native {
                 struct Stream(*mut libc::DIR);
                 impl Drop for Stream {
                     fn drop(&mut self) {
+                        // SAFETY: Stream owns the non-null DIR and closes it once.
                         unsafe {
                             libc::closedir(self.0);
                         }
                     }
                 }
                 let stream = Stream(stream);
+                // SAFETY: stream owns the live DIR and no iteration is in progress.
                 unsafe {
                     libc::rewinddir(stream.0);
                 }
                 let mut names = Vec::new();
                 loop {
                     #[cfg(target_os = "linux")]
+                    // SAFETY: libc returns the current thread’s errno slot.
                     let errno = unsafe { libc::__errno_location() };
                     #[cfg(target_os = "macos")]
+                    // SAFETY: libc returns the current thread’s errno slot.
                     let errno = unsafe { libc::__error() };
+                    // SAFETY: errno is writable on this thread and the loop never suspends.
                     unsafe {
                         *errno = 0;
                     }
+                    // SAFETY: stream remains open and only this loop reads its DIR.
                     let entry = unsafe { libc::readdir(stream.0) };
                     if entry.is_null() {
+                        // SAFETY: read the same thread’s errno immediately after readdir.
                         let code = unsafe { *errno };
                         return if code == 0 {
                             Ok(names)
@@ -666,6 +680,8 @@ mod native {
                             Err(io::Error::from_raw_os_error(code))
                         };
                     }
+                    // SAFETY: readdir returned a live entry with a NUL-terminated d_name.
+                    // The name is copied or discarded before readdir is called again.
                     let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
                     if name == b"." || name == b".." {
                         continue;
@@ -731,6 +747,7 @@ mod native {
     impl Drop for Request {
         fn drop(&mut self) {
             if !self.output.is_null() && self.output != INVALID_HANDLE_VALUE {
+                // SAFETY: Request owns a valid handle here. Ownership transfer clears output.
                 unsafe {
                     CloseHandle(self.output);
                 }
@@ -783,8 +800,8 @@ mod native {
         } else {
             FILE_READ_DATA
         };
-        // Rooted, read-only, synchronous existing-object open. Every input and
-        // output allocation remains owned through even unexpected pending I/O.
+        // SAFETY: the boxed request and its UTF-16 allocation keep every input and out pointer
+        // stable until completion. An uncertain completion retains the allocation.
         let mut status = unsafe {
             NtCreateFile(
                 &mut request.output,
@@ -810,6 +827,7 @@ mod native {
             let waited = if request.output.is_null() || request.output == INVALID_HANDLE_VALUE {
                 None
             } else {
+                // SAFETY: request owns this valid handle, opened with SYNCHRONIZE.
                 Some(unsafe { WaitForSingleObject(request.output, INFINITE) })
             };
             if waited != Some(WAIT_OBJECT_0) {
@@ -817,6 +835,7 @@ mod native {
                 std::mem::forget(request);
                 return Err(io::Error::other("command HANDLE completion uncertain"));
             }
+            // SAFETY: the request was signalled and its status member was initialized to STATUS_PENDING.
             status = unsafe { request.status.Anonymous.Status };
             if status == STATUS_PENDING {
                 POISONED.store(true, Ordering::Release);
@@ -826,6 +845,7 @@ mod native {
         }
         if status != STATUS_SUCCESS {
             return Err(if status < 0 {
+                // SAFETY: this conversion takes an NTSTATUS value and no pointers.
                 io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
             } else {
                 io::Error::other("ambiguous native command open")
@@ -836,6 +856,8 @@ mod native {
         }
         let raw = request.output;
         request.output = std::ptr::null_mut();
+        // SAFETY: the successful open returned a valid owned handle. Clearing output
+        // above transfers sole responsibility for closing it to File.
         let file = unsafe { File::from_raw_handle(raw) };
         let metadata = file.metadata()?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -851,9 +873,11 @@ mod native {
     }
     pub(super) fn single_link(file: &File) -> io::Result<bool> {
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file remains open and info has the size and alignment of the output type.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: GetFileInformationByHandle succeeded and initialized info.
         Ok(unsafe { info.assume_init() }.nNumberOfLinks == 1)
     }
     impl Directory {
@@ -883,6 +907,8 @@ mod native {
             // even for a filesystem returning only one entry per response.
             for batch in 0..MAX_ENTRIES + 3 {
                 storage.fill(0);
+                // SAFETY: the directory stays open; storage is an aligned, writable buffer
+                // whose byte length is exactly the capacity supplied to Windows.
                 if unsafe {
                     GetFileInformationByHandleEx(
                         self.0.as_raw_handle(),
@@ -903,6 +929,8 @@ mod native {
                         Err(error)
                     };
                 }
+                // SAFETY: storage is fully initialized, contains no padding between u64s and remains
+                // immutably borrowed while the returned bytes are parsed.
                 let buffer = unsafe {
                     std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), storage.len() * 8)
                 };
