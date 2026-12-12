@@ -110,7 +110,7 @@ def tick(page, expected):
 
 
 def exercise(page, url, app):
-    page.route("**/app.js", lambda route: expose(route, app))
+    page.route("**/app.js*", lambda route: expose(route, app))
     page.clock.install()
     page.goto(url)
     page.wait_for_function("!!window.__runningFixture")
