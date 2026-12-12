@@ -21,6 +21,8 @@ use super::Shell;
 const ESCAPE_KEY_CODE: u16 = 53;
 const SPACING_ACUTE: &str = "´";
 
+// SAFETY: these declarations match Text Input Sources in Carbon (TISInputSourceRef
+// and the opaque Core Foundation object references have pointer ABI).
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn TISCopyCurrentKeyboardInputSource() -> CFTypeRef;
@@ -31,7 +33,7 @@ unsafe extern "C" {
 }
 
 fn ascii_keyboard_layout() -> bool {
-    // The Copy function returns an owned source. Its properties are borrowed
+    // SAFETY: the Copy function returns an owned source. Its properties are borrowed
     // for the lifetime of that source and have documented CF types.
     unsafe {
         let source = TISCopyCurrentKeyboardInputSource();
@@ -68,7 +70,7 @@ impl NativeInputOwner {
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
             return None;
         };
-        // The borrowed AppKit handle points to GPUI's live NSView. Retain it
+        // SAFETY: the borrowed AppKit handle points to GPUI's live NSView. Retain it
         // only for this event so post-cancellation checks can compare identities.
         let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }?;
         let native_window = view.window()?;
@@ -146,7 +148,7 @@ pub(super) struct EscapeMonitor(Retained<AnyObject>);
 
 impl Drop for EscapeMonitor {
     fn drop(&mut self) {
-        // This token came from AppKit and has one owner on the GUI thread.
+        // SAFETY: this token came from AppKit and has one owner on the GUI thread.
         unsafe { NSEvent::removeMonitor(&self.0) }
     }
 }
@@ -163,7 +165,7 @@ impl Shell {
         let shell = cx.weak_entity();
         let window = window.to_async(cx);
         let monitor = RcBlock::new(move |event: NonNull<NSEvent>| {
-            // AppKit owns the incoming event for the duration of this callback.
+            // SAFETY: AppKit owns the incoming event for the duration of this callback.
             let key = unsafe { event.as_ref() };
             let modifiers = NSEventModifierFlags::Shift
                 | NSEventModifierFlags::Control
@@ -218,7 +220,8 @@ impl Shell {
             }
             ptr::null_mut()
         });
-        // This callback returns the valid borrowed event pointer or nil.
+        // SAFETY: AppKit copies the block and invokes it on the main thread. Its
+        // return is the borrowed input event or nil, as required by a local monitor.
         self.native_composer_escape = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &monitor)
         }

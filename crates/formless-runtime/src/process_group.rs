@@ -173,9 +173,11 @@ impl Drop for SupervisedProcess {
 mod platform {
     use super::*;
     pub(crate) fn prepare(command: &mut Command) -> Result<(), String> {
+        // SAFETY: The native sigaction record admits all-zero bytes and is output storage here.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         // Read the parent policy without changing a global signal handler.
         // Auto-reaping makes it impossible to retain the leader's PID safely.
+        // SAFETY: A null action queries SIGCHLD. The old-action pointer is writable and aligned.
         if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) } != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -189,6 +191,7 @@ mod platform {
         leader_exited(child.id())
     }
     pub(crate) fn leader_exited(pid: u32) -> std::io::Result<bool> {
+        // SAFETY: Zero is a valid siginfo_t representation and initializes the no-event PID sentinel.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: valid initialized native output, our own still-waitable child,
         // and WNOWAIT deliberately retains its identity until group termination.
@@ -203,6 +206,8 @@ mod platform {
         {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: waitid writes child status in the SIGCHLD layout. For a successful WNOHANG
+        // query without an event, the initialized PID remains zero.
         Ok(unsafe { info.si_pid() } != 0)
     }
     pub(crate) struct Group(pub(crate) u32);
@@ -266,12 +271,14 @@ mod platform {
             // Start suspended: no descendant can escape before the Job owns it.
             // Nested jobs are supported on Windows 8+ (the supported baseline).
             // https://learn.microsoft.com/windows/win32/procthread/job-objects
+            // SAFETY: Both optional pointers may be null to create an unnamed job with default security.
             let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if raw.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
             // SAFETY: successful native creation transfers one owned HANDLE.
             let group = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
+            // SAFETY: This C record consists of numeric limits and counters. Zero disables each limit.
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             // SAFETY: live owned job/child handles and an initialized native
@@ -284,6 +291,7 @@ mod platform {
                     std::mem::size_of_val(&limits) as u32,
                 )
             } == 0
+                // SAFETY: The job owns its handle and the caller keeps the suspended Child alive for this call.
                 || unsafe { AssignProcessToJobObject(group.0.as_raw_handle(), child_handle) } == 0
             {
                 return Err(format!(
@@ -296,26 +304,35 @@ mod platform {
             // suspended child has not run; enumerate its thread and resume only
             // after assignment. If isolation/resumption fails, ChildOwner kills
             // and reaps the still-owned child rather than running uncontained.
+            // SAFETY: TH32CS_SNAPTHREAD takes scalar arguments and ignores the process ID.
             let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
             if raw == INVALID_HANDLE_VALUE {
                 return Err(std::io::Error::last_os_error().to_string());
             }
+            // SAFETY: The snapshot call returned a fresh handle, checked against INVALID_HANDLE_VALUE.
+            // This is its only transfer into an owner that calls CloseHandle.
             let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+            // SAFETY: All THREADENTRY32 fields are integers. Set the required size before enumeration.
             let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
             entry.dwSize = std::mem::size_of_val(&entry) as u32;
+            // SAFETY: The snapshot is live and entry is writable with dwSize set to its allocation size.
             let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
             while more {
                 if entry.th32OwnerProcessID == pid {
+                    // SAFETY: The snapshot identifies a thread of the suspended child. Request resume access only.
                     let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
                     if raw.is_null() {
                         return Err(std::io::Error::last_os_error().to_string());
                     }
+                    // SAFETY: OpenThread returned a fresh non-null handle. This transfers it to its sole owner.
                     let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+                    // SAFETY: The retained thread handle has THREAD_SUSPEND_RESUME access.
                     if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
                         return Err("cannot resume the isolated child thread".into());
                     }
                     return Ok(group);
                 }
+                // SAFETY: The snapshot is still open and the same writable THREADENTRY32 remains in scope.
                 more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
             }
             Err("cannot find the suspended child thread".into())
@@ -348,6 +365,7 @@ mod tests {
             .unwrap();
         let descendant: libc::pid_t = line.trim().parse().unwrap();
         assert_eq!(
+            // SAFETY: The fixture printed its child PID. Signal zero probes existence without delivery.
             unsafe { libc::kill(descendant, 0) },
             0,
             "descendant not started"
@@ -355,6 +373,7 @@ mod tests {
         drop(process);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let alive = |pid: libc::pid_t| {
+            // SAFETY: The scalar PID comes from the fixture and signal zero only probes existence.
             (unsafe { libc::kill(pid, 0) }) == 0
                 && std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .map_or(true, |stat| !stat.contains(") Z "))

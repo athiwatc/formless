@@ -3,6 +3,13 @@
 //! [`model`], [`commands`], [`directory`], [`replies`], [`transcript`], [`memory`], [`timeline`], [`full_view`] and
 //! [`fixture`] carry no GUI dependency. [`shell`] is the GPUI Kit view over them and is
 //! only built with the `gui` feature.
+//!
+//! # Unsafe code inventory
+//!
+//! - The macOS composer reads Carbon input-source properties, retains the live
+//!   AppKit view, and registers, invokes and removes a local key event monitor.
+//! - The optional macOS `ax-dump` binary walks the AppKit accessibility tree
+//!   with Objective-C messages and copies borrowed UTF-8 attribute strings.
 
 pub mod bootstrap;
 pub mod client;
