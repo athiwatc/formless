@@ -82,7 +82,6 @@ fn batched_request_coverage_matches_the_single_run_checks() {
         (unobserved, false),
         (too_many_steps, false),
         (no_usage, false),
-        (invalid_steps, true),
     ];
     assert!(st.forecast_usage_complete_for_runs(&[]).unwrap());
     for (run, expected) in &checks {
@@ -95,6 +94,12 @@ fn batched_request_coverage_matches_the_single_run_checks() {
     }
     let batch = checks.map(|(run, _)| run);
     assert!(!st.forecast_usage_complete_for_runs(&batch).unwrap());
+    for run in [invalid_steps, "missing-run".to_owned()] {
+        assert!(st.forecast_usage_complete(&run).is_err());
+        assert!(st
+            .forecast_usage_complete_for_runs(&[batch[1].clone(), run])
+            .is_err());
+    }
 }
 
 #[test]
