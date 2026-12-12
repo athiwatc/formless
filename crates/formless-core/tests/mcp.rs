@@ -2928,3 +2928,106 @@ async fn streamable_http_request_timeout_sends_cancellation() {
     .await
     .expect("HTTP transport receives notifications/cancelled");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_unauthorized_responses_share_one_rotating_refresh() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        extract::Form,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use tokio::sync::{watch, Barrier};
+
+    const CALLS: usize = 4;
+    let old_requests = Arc::new(AtomicUsize::new(0));
+    let all_old_sent = Arc::new(Barrier::new(CALLS));
+    let (rotated_seen, receiver) = watch::channel(false);
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/mcp", post(move |headers: HeaderMap, Json(message): Json<Value>| {
+            let all_old_sent = all_old_sent.clone();
+            let old_requests = old_requests.clone();
+            let rotated_seen = rotated_seen.clone();
+            let mut receiver = receiver.clone();
+            async move {
+                let method = message["method"].as_str().unwrap();
+                if method == "ping" {
+                    if headers["authorization"] == "Bearer old" {
+                        let index = old_requests.fetch_add(1, Ordering::SeqCst);
+                        all_old_sent.wait().await;
+                        if index != 0 {
+                            receiver.wait_for(|seen| *seen).await.unwrap();
+                        }
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    assert_eq!(headers["authorization"], "Bearer fresh-1");
+                    rotated_seen.send_replace(true);
+                }
+                if message.get("id").is_some() {
+                    Json(answer(&message["id"], method, &message["params"])).into_response()
+                } else {
+                    StatusCode::ACCEPTED.into_response()
+                }
+            }
+        }))
+        .route("/token", post({
+            let refreshes = refreshes.clone();
+            move |Form(fields): Form<HashMap<String, String>>| {
+                let index = refreshes.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(fields["refresh_token"], format!("rotating-{index}"));
+                    Json(json!({"access_token":format!("fresh-{}", index+1),
+                        "refresh_token":format!("rotating-{}", index+1),"token_type":"Bearer","expires_in":3600}))
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/mcp");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let paths = temp_paths("concurrent-401");
+    formless_core::auth::save_named_secret(&paths,"mcp-oauth-secure",&json!({
+        "tokens":{"access_token":"old","refresh_token":"rotating-0","token_type":"Bearer"},
+        "client_id":"fixture","token_url":format!("{base}/token"),"resource":url,"server_url":url,
+    })).unwrap();
+    let cfg = McpCfg {
+        servers: [(
+            "secure".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let manager = Manager::default();
+    let conn = manager.connection(&paths, &cfg, "secure").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        futures_util::future::try_join_all((0..CALLS).map(|_| conn.request("ping", json!({})))),
+    )
+    .await
+    .expect("all four stale challenges are handled")
+    .unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        formless_core::mcp_auth::refresh(&paths, "secure")
+            .await
+            .unwrap(),
+        "fresh-2"
+    );
+    server.abort();
+}
