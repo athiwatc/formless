@@ -2611,9 +2611,26 @@ pattern (§4.4).
   current version with `requireModule(name)` (modules may require other
   modules; loading is smoke-tested at creation). LLM calls from inside
   Tools are §7.5's gated `llm` Capability.
-- Modules in the UIs: `GetModule {id|name}` returns a `ModuleDetail`: the
-  module, its versions oldest first with code and author, and `used_by`,
-  the active Tools whose current code loads it.
+- Registry detail (#889): `GetTool {id, versions}` and `GetModule {id, versions}`
+  accept these projections. The module ID may also be a module name.
+  - `"current"` (new client default) loads just the current source, with
+    the normal detail including dependencies and, for Tools, current-version
+    and all-time metrics.
+  - `"history"` adds `version_summaries`, oldest first: `version`, `author`,
+    `created_at` and source `size_bytes`. Tool entries add the retained call
+    count and, when available, success rate (successes ÷ successes and
+    failures). Other per-version metrics accompany only loaded bodies.
+  - `"summaries"` returns this metadata without sources; module reports
+    include `used_by` (active Tools loading the module). Tool summaries
+    and exact reads omit the dependency, review and invocation panels.
+  - `{"version":N}` returns only that source in `versions`. A missing version
+    is a not-found error, not a request for the latest version.
+  - `"all"` returns the original full detail. Omitted selectors identify
+    legacy wire clients and retain that response. When a legacy daemon
+    ignores a selector, clients derive history from `versions` and select
+    source by exact ID and version.
+- Modules in the UIs: `GetModule` with `"history"` returns a `ModuleDetail`
+  with the current code, summaries and `used_by`.
 
   - **Editing:** `UpdateModuleCode` saves new code as a new version
     (author `user`) through the same syntax and load check as
@@ -2623,12 +2640,13 @@ pattern (§4.4).
   - **Deleting:** `DeleteModule` removes the module and its versions
     (`ModuleDeleted`).
   - **TUI:** `/modules` lists them. `/module NAME` shows the detail in the
-    Tools view, and adds `edit` (the code editor, Ctrl+S saves),
-    `rollback N` and `delete`. Deleting a module Tools load needs the
+    Tools view, and adds `version N` (read that version), `edit` (the
+    code editor, Ctrl+S saves), `rollback N` and `delete`. Deleting a module Tools load needs the
     command twice.
-  - **Web:** each module under Tools opens to its versions (click one to
-    roll back), used by, code, "Edit code" and "Delete". Delete warns,
-    naming the Tools that load it.
+  - **Web:** each module under Tools shows the current code, version
+    selector, dependents, "Edit code" and "Delete". Selecting a previous
+    version loads it for review; rollback is a separate action. Delete
+    warns, naming the Tools that load it.
 - Sub-agents (v2; v2.2 makes them a Capability only): a Tool with the
   `agent` Capability calls `agents.run(task, {system, model, role})` to run a
   sub-agent. Its provider loop runs over the same Tools and ends on a final
@@ -4917,9 +4935,10 @@ run_tool = "network_policy"     # a registry Tool, or…
   audit-logged. Clients: TUI `/revoke NAME [CAPABILITY]` and the Tool
   detail's "Approved" list; web Tool detail × per item and "Revoke all".
 
-- **Reading before trusting (TUI).** In the approval, `v` opens the
-  Tool's full code for that version in the pager, numbered and
-  highlighted (`ApprovalRequested.tool_id` identifies the Tool). `?`
+- **Reading before trusting.** In an approval, `v` in the TUI and
+  "Full code" on the web request only the Tool ID and version being
+  approved. Neither substitutes a different body or opens a stale reply
+  after the approval changes. The TUI pager numbers and highlights code. `?`
   explains each capability in plain words under it, e.g. "fs:write:/x —
   can create, overwrite or delete files under /x".
 - **Typing while an approval is open (TUI).** The approval stays on
@@ -5116,6 +5135,11 @@ run_tool = "network_policy"     # a registry Tool, or…
   history (author, timestamps, replaced-version stats), Invocation tallies,
   optimiser history, `needs attention` flags. Actions: rollback, restore
   (retired), purge (confirmed, user-only), export/import, audit log view.
+  Selecting a previous version loads its code, without rolling back.
+  In the TUI, `b` opens the version picker; `v` reads the selected code
+  and `d` compares it to the displayed current version. Only Enter followed
+  by a second confirmation rolls back. The web loads the previous-version
+  diff on expansion.
   Tool JS is editable in the TUI (v2): `E` in the Tools view opens the
   current version's code; Ctrl+S saves it as a new immutable version
   (author `user`, same schemas/Capabilities) through the usual syntax +
@@ -7645,9 +7669,8 @@ and sorted active Tool dependents without code bodies. `--version N` emits
 exactly that stored source, preserving its existing trailing newline; missing
 versions are usage errors. `--json` returns the complete existing ModuleDetail
 and conflicts with `--version`. Invalid versions/conflicts fail before contact.
-GetModule still fetches every version's code even for metadata-only output;
-client projection does not reduce backend work (see #889). No module mutation
-is exposed by these commands.
+The CLI requests `summaries`, one exact version, or `all` respectively.
+No module mutation is exposed by these commands.
 
 `usage [--by day|model|provider|purpose|role|session] [--since DURATION] [--json]`
 reads the existing full-range UsageByDay aggregation once, independently of
@@ -7699,10 +7722,10 @@ metadata rows. Omitted counts point to `--json`, which retains the existing
 complete detail contract. No new call inputs/outputs are added to these
 summaries; the existing schema/example sections remain. `--code` conflicts
 with JSON and writes only the exact current version source, preserving its
-trailing newline state; a missing current version is an error. This intentional
-human-detail layout change leaves fetching, metrics and security fields intact.
-The existing GetTool all-version payload remains until protocol selectors
-are addressed separately (#889).
+trailing newline state; a missing current version is an error. The human view
+requests current source and code-free history; `--code` requests only the
+current version. Only `--json` requests every version's source and metrics.
+Older daemons can still return the full history; the same output rules apply.
 
 Run inspection includes recorded cache-read, cache-write and reasoning token
 counts. The human `runs show` report derives duration from the stored timestamps,

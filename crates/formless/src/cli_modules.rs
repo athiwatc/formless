@@ -1,6 +1,6 @@
-//! Read-only wrappers over the existing all-version module reports.
+//! Read-only module reports; only an explicit JSON export asks for every body.
 use super::*;
-use formless_protocol::{ModuleDetail, ModuleInfo};
+use formless_protocol::{ModuleDetail, ModuleInfo, RegistryVersions};
 
 #[derive(Subcommand)]
 pub(super) enum Action {
@@ -31,7 +31,16 @@ pub(super) fn run(paths: &Paths, action: Action) -> Result<()> {
             name,
             json,
             version,
-        } => (Request::GetModule { id: name }, json, version),
+        } => {
+            let versions = if json {
+                RegistryVersions::All
+            } else if let Some(v) = version {
+                RegistryVersions::Version(v)
+            } else {
+                RegistryVersions::Summaries
+            };
+            (Request::GetModule { id: name, versions }, json, version)
+        }
     };
     let list = matches!(&request, Request::ListModules);
     let value = formless_tui::client::request_once(paths, request)?;
@@ -86,10 +95,11 @@ fn describe(detail: &ModuleDetail) -> String {
     use std::fmt::Write;
     let module = &detail.module;
     let mut out=format!("Module: {}\nID: {}\nCurrent version: {}\nState: {}\nDescription: {}\nCreated: {}\nUpdated: {}\nVersions (oldest first):\n",comparison_terminal_text(&module.name),comparison_terminal_text(&module.id),module.current_version,if module.retired {"retired"} else {"active"},comparison_terminal_text(&module.description),comparison_terminal_text(&module.created_at),comparison_terminal_text(&module.updated_at));
-    if detail.versions.is_empty() {
+    let history = detail.history();
+    if history.is_empty() {
         out.push_str("  (none)\n");
     }
-    for version in &detail.versions {
+    for version in history.iter() {
         writeln!(
             out,
             "  v{} · {} · {}",
