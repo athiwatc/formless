@@ -1,3 +1,31 @@
+//! # Unsafe code inventory
+//!
+//! The following modules cross native API boundaries.
+//!
+//! - `win_pipe` builds owner-only descriptors and reads the process token.
+//!   `daemon` creates named pipes, detaches processes and checks the effective UID.
+//!   `logs` redirects standard streams and handles platform console resources.
+//! - `local_harness/pi`, `local_harness_probe`, `mcp` and `topic_orchestrator`
+//!   manage child processes and process groups. `service` looks up the Unix account,
+//!   and `url_opener` invokes the Windows shell.
+//! - `artifact_delete`, `artifact_delete_windows_directory`, `attachment_access`,
+//!   `paths`, `profile_lock` and `user_commands` use native directory, file
+//!   identity, descriptor and ownership APIs. `pipeline_output`,
+//!   `pipeline_output_windows` and `run_files_windows` handle output permissions.
+//! - `review_file_io`, `review_file_windows`, `review_journal`,
+//!   `review_retained_windows`, `review_unix_metadata` and `review_windows_namespace`
+//!   check file identity and metadata, preserve attributes, and publish reviewed files.
+//! - `forecast_snapshot` and `forecast_snapshot_macos` read SQLite files through
+//!   the native VFS and check platform locking behavior.
+//!
+//! Test-only sites include SQLite tracing in `attachment_expiry`,
+//! `forecast_report_storage_tests`, `routing_storage` and `storage_forecast`,
+//! SQLite/VFS fixtures in `forecast_snapshot_tests`, filesystem fixtures in
+//! `artifact_delete_tests` and `artifact_delete_windows_tests`, and child-process
+//! checks in `local_harness/opencode_tests` and `topic_orchestrator_tests`.
+//! Integration tests in `prepared_file_search` and `storage_perf` instrument
+//! the system allocator. `windows_pipe` inspects the pipe DACL.
+
 pub mod anthropic;
 mod approval_preview;
 mod artifact_delete;
@@ -45,6 +73,7 @@ pub mod optimiser;
 mod optimiser_statistics;
 pub mod path_scope;
 pub mod paths;
+mod photo_metadata;
 pub mod pipeline;
 mod pipeline_budget;
 mod pipeline_policy;
