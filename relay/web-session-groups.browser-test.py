@@ -50,7 +50,7 @@ def run():
         with sync_playwright() as p:
             browser=p.chromium.launch(executable_path=chromium_executable(p),headless=True,args=['--no-sandbox'])
             page=browser.new_page(viewport={'width':1200,'height':900},reduced_motion='reduce')
-            page.route('**/app.js',expose)
+            page.route('**/app.js*',expose)
             errors=[]
             page.on('pageerror',lambda error:errors.append(str(error)))
             page.goto(f'http://127.0.0.1:{server.server_port}/')
