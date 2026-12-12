@@ -19,6 +19,9 @@ fn check_filesystem(name: &[u8], local: bool, read_only: bool) -> Result<()> {
     Ok(())
 }
 
+/// # Safety
+/// SQLite must be initialized and `default` must point to its live, registered
+/// default VFS for the duration of this call.
 #[cfg(target_os = "macos")]
 pub(super) unsafe fn source_vfs(
     default: *mut rusqlite::ffi::sqlite3_vfs,
@@ -43,6 +46,7 @@ pub(super) unsafe fn source_vfs(
     if unsafe { libc::statfs(source.as_ptr(), filesystem.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error()).context("inspect macOS forecast filesystem");
     }
+    // SAFETY: statfs succeeded and initialized the supplied Darwin statfs.
     let filesystem = unsafe { filesystem.assume_init() };
     // Bounded decoding: do not assume a filesystem supplied a terminator.
     let name: Vec<u8> = filesystem
@@ -63,6 +67,8 @@ pub(super) unsafe fn source_vfs(
     if posix.is_null() {
         return Err(anyhow!("forecast has no explicit macOS POSIX VFS"));
     }
+    // SAFETY: both tables are live registered VFSes. SQLite requires zName
+    // to be a NUL-terminated string and we check it for null before reading.
     unsafe {
         if (*posix).zName.is_null()
             || std::ffi::CStr::from_ptr((*posix).zName).to_bytes() != b"unix-posix"
