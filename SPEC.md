@@ -6596,7 +6596,8 @@ platform APIs leave the feature inactive and do not retry automatically.
   Session's draft and stages files through the pending-attachment flow; the
   pending attachment inventory restores chips when the Session is reopened.
   Existing draft text is preserved, and nothing is sent until the user submits
-  it. The Main Chat shortcut opens Main Chat through the existing route, not a
+  it. The New Session shortcut opens the blank/template picker and creates
+  the Session after confirmation. The Main Chat shortcut opens Main Chat through the existing route, not a
   newly created regular Session. The manifest also offers an Approvals shortcut
   to the existing tool-grants view, with the platform-supported browser features. These manifest
   features are supported by installed Chromium-based Android browsers;
