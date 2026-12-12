@@ -1,0 +1,64 @@
+name: Formless action
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/run/**'
+      - '.github/workflows/formless-action.yml'
+      - 'docs/github-action.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check input, output, approval and cleanup contracts
+        run: python3 -IB .github/actions/run/test_run.py
+      - name: Start loopback fixture
+        id: fixture
+        run: |
+          url_file="$RUNNER_TEMP/mock-formless-url"
+          python3 -I .github/actions/run/mock_provider.py "$url_file" </dev/null >"$RUNNER_TEMP/mock-formless.log" 2>&1 &
+          echo "pid=$!" >> "$GITHUB_OUTPUT"
+          for i in {1..100}; do
+            if [[ -s "$url_file" ]]; then
+              echo "url=$(cat "$url_file")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep .1
+          done
+          exit 1
+      - name: Run the pinned CLI against the fixture
+        id: demo
+        uses: ./.github/actions/run
+        with:
+          api-key: local-fixture-only-700
+          base-url: ${{ steps.fixture.outputs.url }}
+          model: fixture
+          role: reviewer
+          task: Return the fixture greeting.
+          timeout: 60s
+      - name: Check exposed outputs and cleanup
+        env:
+          RESULT: ${{ steps.demo.outputs.exit-class }}
+          ANSWER: ${{ steps.demo.outputs.answer }}
+          SESSION_ID: ${{ steps.demo.outputs.session-id }}
+          RUN_ID: ${{ steps.demo.outputs.run-id }}
+        run: |
+          [[ "$RESULT" == completed && "$ANSWER" == 'Fixture hello' ]]
+          [[ -n "$SESSION_ID" && -n "$RUN_ID" ]]
+          test -z "$(find "$RUNNER_TEMP" -maxdepth 1 \( -name 'formless-ci-*' -o -name 'formless-export-*' \) -print -quit)"
+      - name: Stop loopback fixture
+        if: always() && steps.fixture.outputs.pid != ''
+        env:
+          FIXTURE_PID: ${{ steps.fixture.outputs.pid }}
+        run: |
+          [[ "$FIXTURE_PID" =~ ^[1-9][0-9]*$ ]]
+          kill "$FIXTURE_PID"
