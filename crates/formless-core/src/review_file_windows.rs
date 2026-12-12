@@ -1,6 +1,9 @@
 //! Windows review access pins every ancestor against rename/delete and rejects
 //! reparse points. ReplaceFile preserves existing ACLs; its documented partial
 //! failure modes still require reconciliation with the durable prepared receipt.
+//!
+//! Native calls query file identity, streams and descriptors, set attributes
+//! and security, and replace or delete reviewed files. Tests also set reparse data.
 use super::{ReviewImage, WindowsIdentity, MAX_REVIEW_BYTES};
 use anyhow::{bail, Context, Result};
 use formless_runtime::sensitive_paths::{PathDecision, PathPolicy};
@@ -53,6 +56,7 @@ fn identity(file: &File) -> Result<WindowsIdentity> {
     {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: FileIdInfo succeeded and wrote the complete FILE_ID_INFO above.
     let info = unsafe { info.assume_init() };
     Ok(WindowsIdentity {
         volume: info.VolumeSerialNumber,
@@ -244,6 +248,7 @@ impl Access {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: GetFileInformationByHandle succeeded before this read of its output.
         let single_link = unsafe { info.assume_init() }.nNumberOfLinks == 1;
         let logical_single_link = single_link
             || tracked.is_some_and(|store| store.verify_live_peer(&file).unwrap_or(false));
@@ -336,6 +341,7 @@ impl Access {
             if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: The success branch above initialized every field in the native result.
             let info = unsafe { info.assume_init() };
             Ok((
                 info.dwVolumeSerialNumber,
@@ -415,6 +421,8 @@ impl Access {
             let disposition = FILE_DISPOSITION_INFO_EX {
                 Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             };
+            // SAFETY: FileDispositionInfoEx expects this exact structure and byte size; file
+            // owns the handle for the call.
             if unsafe {
                 SetFileInformationByHandle(
                     current.as_raw_handle(),
@@ -499,9 +507,11 @@ impl Access {
         }
         require_default_stream_only(&file)?;
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file lends a live handle; info supplies aligned writable storage for one result.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: The preceding successful call initialized the link count.
         if unsafe { info.assume_init() }.nNumberOfLinks != 1 && !store.verify_live_peer(&file)? {
             bail!("Namespace source has untracked aliases");
         }
@@ -588,6 +598,8 @@ impl Access {
             ChangeTime: 0,
             FileAttributes: desired.mode.context("Missing restored attributes")?,
         };
+        // SAFETY: basic is a live FILE_BASIC_INFO; its class and length match the buffer passed
+        // for this handle.
         if unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
@@ -764,9 +776,11 @@ impl Access {
                 bail!("The existing review file object changed");
             }
             let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: The file owns this handle throughout the query into the aligned output slot.
             if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: The preceding successful call initialized the link count.
             if unsafe { info.assume_init() }.nNumberOfLinks != 1
                 && !tracked.is_some_and(|store| store.verify_live_peer(file).unwrap_or(false))
             {
@@ -809,6 +823,8 @@ impl Access {
                 ChangeTime: 0,
                 FileAttributes: expected.mode.context("Missing ordinary attributes")?,
             };
+            // SAFETY: The borrowed file handle and typed FileBasicInfo input remain valid for
+            // this synchronous call.
             if unsafe {
                 SetFileInformationByHandle(
                     file.as_raw_handle(),
@@ -857,6 +873,8 @@ impl Access {
         impl Drop for Temp {
             fn drop(&mut self) {
                 if self.1 {
+                    // SAFETY: wide supplies a NUL-terminated UTF-16 path alive for the duration
+                    // of this call.
                     unsafe { SetFileAttributesW(wide(&self.0).as_ptr(), FILE_ATTRIBUTE_NORMAL) };
                     let _ = std::fs::remove_file(&self.0);
                 }
@@ -881,6 +899,8 @@ impl Access {
             // Do not expose an original file's restricted content through a
             // broadly inherited parent ACL while preparing its replacement.
             let security = crate::win_pipe::OwnerOnly::new()?;
+            // SAFETY: The path is NUL-terminated; security owns its attributes and descriptor
+            // until CreateFileW returns.
             let handle = unsafe {
                 CreateFileW(
                     wide(&temp.0).as_ptr(),
@@ -898,6 +918,8 @@ impl Access {
             if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: CreateFileW returned a new valid handle; ownership transfers exactly once
+            // to File.
             let mut file = unsafe { File::from_raw_handle(handle) };
             temp.1 = true;
             let security = desired
@@ -928,6 +950,8 @@ impl Access {
         // errors must be reconciled by the caller, never labelled unchanged.
         let result = if desired.bytes.is_some() {
             if expected.bytes.is_some() {
+                // SAFETY: Both NUL-terminated path buffers live through ReplaceFileW; all
+                // optional pointers are null.
                 unsafe {
                     ReplaceFileW(
                         wide(&self.path).as_ptr(),
@@ -939,6 +963,8 @@ impl Access {
                     )
                 }
             } else {
+                // SAFETY: Both UTF-16 paths are NUL-terminated and remain live through
+                // MoveFileExW.
                 unsafe {
                     MoveFileExW(
                         wide(&temp.0).as_ptr(),
@@ -948,6 +974,7 @@ impl Access {
                 }
             }
         } else if expected.bytes.is_some() {
+            // SAFETY: wide keeps the NUL-terminated path alive through DeleteFileW.
             unsafe { DeleteFileW(wide(&self.path).as_ptr()) }
         } else {
             1
@@ -964,6 +991,8 @@ fn require_default_stream_only(file: &File) -> Result<()> {
     // Aligned bounded native output; unknown filesystems and extra streams are
     // read-only rather than losing unrecorded data during deletion and Undo.
     let mut buffer = vec![0u64; 8192];
+    // SAFETY: The live file lends its handle and the initialized u64 buffer provides the byte
+    // capacity and alignment requested.
     if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
@@ -976,12 +1005,16 @@ fn require_default_stream_only(file: &File) -> Result<()> {
         return Err(anyhow::Error::new(std::io::Error::last_os_error())
             .context("Named stream state could not be verified"));
     }
+    // SAFETY: The successful FileStreamInfo query wrote the first header into aligned storage
+    // larger than FILE_STREAM_INFO.
     let info = unsafe { &*buffer.as_ptr().cast::<FILE_STREAM_INFO>() };
     let offset = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
     let size = info.StreamNameLength as usize;
     if info.NextEntryOffset != 0 || size % 2 != 0 || size > buffer.len() * 8 - offset {
         bail!("Named streams or oversized stream metadata are not hunk-editable");
     }
+    // SAFETY: The UTF-16 field starts at its native aligned offset, and the checked even length
+    // fits the live buffer.
     let name = unsafe {
         std::slice::from_raw_parts(
             buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
@@ -1090,7 +1123,9 @@ pub(crate) fn object_security_digest(file: &File, complete: bool) -> Result<[u8;
     };
     if status != STATUS_SUCCESS {
         return Err(std::io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(status) } as i32
+            // SAFETY: This conversion takes the NTSTATUS value directly and accesses no caller-
+            // provided memory.
+            unsafe { RtlNtStatusToDosError(status) } as i32,
         )
         .into());
     }
@@ -1098,8 +1133,57 @@ pub(crate) fn object_security_digest(file: &File, complete: bool) -> Result<[u8;
         bail!("Invalid Windows object security descriptor length");
     }
     let descriptor =
+        // SAFETY: The initialized buffer holds MAX bytes; the returned descriptor length was
+        // checked against that capacity.
         unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size as usize) };
     Ok(Sha256::digest(descriptor).into())
+}
+
+/// Copy the occupied prefix of a descriptor-owned ACL; preserve the difference
+/// between a null ACL and a present ACL with zero ACEs.
+///
+/// # Safety
+/// A nonnull pointer must designate a valid ACL that remains live and
+/// unmodified through the copy.
+unsafe fn copy_acl(acl: *const windows_sys::Win32::Security::ACL) -> Result<Option<Vec<u8>>> {
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAclInformation, ACL_SIZE_INFORMATION,
+    };
+    if acl.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: The caller supplies a valid, live, nonnull ACL header.
+    let capacity = unsafe { (*acl).AclSize } as usize;
+    if !(8..=16384).contains(&capacity) {
+        bail!("Windows ACL exceeds the interactive metadata limit");
+    }
+    let mut usage = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: The ACL is live and usage is a writable output of the size and
+    // type required by AclSizeInformation.
+    if unsafe {
+        GetAclInformation(
+            acl,
+            (&mut usage as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of_val(&usage) as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let used = usage.AclBytesInUse as usize;
+    if !(8..=capacity).contains(&used) {
+        bail!("Invalid native ACL size");
+    }
+    // SAFETY: GetAclInformation measured the initialized header and ACEs of
+    // this same live ACL. Its unused allocation tail is outside the slice.
+    let mut minimal = unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), used) }.to_vec();
+    minimal[2..4].copy_from_slice(&(used as u16).to_le_bytes());
+    Ok(Some(minimal))
 }
 
 fn snapshot_security(file: &File) -> Result<(Vec<u8>, bool)> {
@@ -1113,6 +1197,8 @@ fn snapshot_security(file: &File) -> Result<(Vec<u8>, bool)> {
     let mut descriptor = std::ptr::null_mut();
     let mut sacl = std::ptr::null_mut();
     let mut full = true;
+    // SAFETY: file owns a live handle and each distinct output slot is writable. On success the
+    // component pointers borrow the returned descriptor.
     let mut status = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
@@ -1142,6 +1228,8 @@ fn snapshot_security(file: &File) -> Result<(Vec<u8>, bool)> {
         dacl = std::ptr::null_mut();
         sacl = std::ptr::null_mut();
         descriptor = std::ptr::null_mut();
+        // SAFETY: The handle is still live, and the retry supplies fresh output slots for the
+        // reduced information mask.
         status = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle(),
@@ -1166,59 +1254,52 @@ fn snapshot_security(file: &File) -> Result<(Vec<u8>, bool)> {
     struct Allocation(*mut std::ffi::c_void);
     impl Drop for Allocation {
         fn drop(&mut self) {
+            // SAFETY: GetSecurityInfo allocated this descriptor for LocalFree. This guard owns
+            // the sole release.
             unsafe { LocalFree(self.0) };
         }
     }
     let _owned = Allocation(descriptor);
-    fn copy_sid(sid: PSID) -> Result<Vec<u8>> {
+    // A nonnull SID must belong to the live descriptor returned below.
+    unsafe fn copy_sid(sid: PSID) -> Result<Vec<u8>> {
         if sid.is_null() {
             bail!("Windows file has no recorded owner/group");
         }
+        // SAFETY: The nonnull SID is an owner/group component of the live descriptor returned
+        // by GetSecurityInfo.
         let len = unsafe { GetLengthSid(sid) } as usize;
         if !(8..=68).contains(&len) {
             bail!("Windows security SID length exceeds its bound");
         }
+        // SAFETY: GetLengthSid measured this exact descriptor-owned SID and the descriptor
+        // remains allocated during the copy.
         Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) }.to_vec())
-    }
-    fn copy_acl(acl: *mut ACL) -> Result<Option<Vec<u8>>> {
-        if acl.is_null() {
-            Ok(None)
-        } else {
-            let size = unsafe { (*acl).AclSize } as usize;
-            if !(8..=16384).contains(&size) {
-                bail!("Windows ACL exceeds the interactive metadata limit");
-            }
-            let bytes = unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), size) };
-            let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-            let mut used = 8;
-            for _ in 0..count {
-                if used + 4 > bytes.len() {
-                    bail!("Truncated native ACL");
-                }
-                let len = u16::from_le_bytes([bytes[used + 2], bytes[used + 3]]) as usize;
-                if len < 4 || used + len > bytes.len() {
-                    bail!("Invalid native ACL size");
-                }
-                used += len;
-            }
-            let mut minimal = bytes[..used].to_vec();
-            minimal[2..4].copy_from_slice(&(used as u16).to_le_bytes());
-            Ok(Some(minimal))
-        }
     }
     let mut control = 0;
     let mut revision = 0;
+    // SAFETY: The successful GetSecurityInfo call returned the live descriptor, and both scalar
+    // outputs are writable.
     if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     if control & SE_DACL_PRESENT == 0 {
         bail!("Absent Windows DACL metadata cannot be preserved exactly");
     }
+    // SAFETY: Successful GetSecurityInfo supplies all four components of the
+    // same descriptor. Its Allocation guard outlives these copies.
+    let (owner, group, dacl, sacl) = unsafe {
+        (
+            copy_sid(owner)?,
+            copy_sid(group)?,
+            copy_acl(dacl)?,
+            copy_acl(sacl)?,
+        )
+    };
     let permissions = Permissions {
-        owner: copy_sid(owner)?,
-        group: copy_sid(group)?,
-        dacl: copy_acl(dacl)?,
-        sacl: copy_acl(sacl)?,
+        owner,
+        group,
+        dacl,
+        sacl,
         sacl_protected: control & SE_SACL_PROTECTED != 0,
         full_sacl: full,
         protected: control & SE_DACL_PROTECTED != 0,
@@ -1238,6 +1319,8 @@ fn apply_security(file: &File, permissions: &Permissions) -> Result<()> {
     }
     fn aligned(bytes: &[u8]) -> Vec<u32> {
         let mut words = vec![0u32; bytes.len().div_ceil(4)];
+        // SAFETY: The fresh word buffer has at least bytes.len() writable bytes and cannot
+        // overlap the input slice.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -1270,6 +1353,8 @@ fn apply_security(file: &File, permissions: &Permissions) -> Result<()> {
         };
     // SID/ACL component sizes and alignment are verified above. All backing
     // buffers remain live for this synchronous native metadata operation.
+    // SAFETY: Both SIDs and optional ACLs were validated and copied into aligned buffers that
+    // outlive this call on the borrowed handle.
     let status = unsafe {
         SetSecurityInfo(
             file.as_raw_handle(),
@@ -1305,6 +1390,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn native_acl_copy_excludes_reserved_capacity() {
+        use windows_sys::Win32::Security::{InitializeAcl, ACL, ACL_REVISION};
+        let mut storage = [0u32; 16];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        // SAFETY: storage provides 64 writable aligned bytes for this ACL.
+        assert_ne!(unsafe { InitializeAcl(acl, 64, ACL_REVISION) }, 0);
+        // SAFETY: InitializeAcl populated this valid empty ACL in live storage.
+        let copied = unsafe { copy_acl(acl) }.unwrap().unwrap();
+        assert_eq!(copied.len(), std::mem::size_of::<ACL>());
+        assert_eq!(
+            u16::from_le_bytes([copied[2], copied[3]]) as usize,
+            copied.len()
+        );
     }
     #[test]
     fn native_windows_metadata_is_preserved_or_unverifiable_state_refuses_all_writes() {
@@ -1431,6 +1531,8 @@ mod tests {
         // Private NTFS fixture: mutate only the owned empty directory through
         // its attribute HANDLE; no signals, settings, or user paths are used.
         assert_ne!(
+            // SAFETY: The synchronous fixture handle and bounded input buffer live through the
+            // call; returned is writable and no output buffer is requested.
             unsafe {
                 DeviceIoControl(
                     attribute.as_raw_handle(),
