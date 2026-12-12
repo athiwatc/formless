@@ -346,6 +346,14 @@ impl App {
                 self.vim_input.reset();
                 self.palette_hidden = None;
                 self.forecast.revision = self.forecast.revision.wrapping_add(1);
+                if command.source == user_commands::Source::Project {
+                    self.input.project_review_pending = true;
+                    self.notes.push(format!(
+                        "Project command /{} expanded. Review the draft and press Enter to send.",
+                        command.name
+                    ));
+                    return false;
+                }
                 true
             }
             Err(error) => {
@@ -372,7 +380,14 @@ impl App {
             .map(|(_, command)| PaletteItem {
                 insert: format!("/{} ", command.name),
                 label: command.usage(),
-                desc: command.description.clone(),
+                desc: format!(
+                    "({}) {}",
+                    match command.source {
+                        user_commands::Source::Project => "project",
+                        user_commands::Source::Global => "yours",
+                    },
+                    display_label(&command.description)
+                ),
                 runnable: true,
             })
             .collect()
@@ -435,6 +450,7 @@ mod refresh_tests {
                 .any(|line| line == &format!("  {label}  User command")));
             let rows = fixture.app.user_command_palette("work");
             assert_eq!(rows[0].label, label);
+            assert!(rows[0].desc.starts_with("(project)"));
             assert_eq!(rows[0].insert, "/workflow ");
         }
     }
@@ -505,7 +521,7 @@ mod refresh_tests {
         expire(&fixture.app);
         assert_eq!(
             fixture.app.user_command_palette("work")[0].desc,
-            "Updated workflow"
+            "(project) Updated workflow"
         );
         assert_eq!(fixture.app.user_commands.borrow().loads, 2);
         let added = path.with_file_name("worker.md");
@@ -535,7 +551,7 @@ mod refresh_tests {
             .any(|line| line.contains("Help sees this")));
         std::fs::write(&path, "Newest $ARGUMENTS").unwrap();
         fixture.app.input.set("/workflow exact");
-        assert!(fixture.app.expand_user_command());
+        assert!(!fixture.app.expand_user_command());
         assert_eq!(fixture.app.input.expanded(), "Newest exact");
         // A changed Session/project binding loads once even without a slash.
         let other = fixture.root.join("other");
@@ -586,7 +602,7 @@ mod refresh_tests {
         assert!(!note.contains("private-argument"), "{note}");
         std::fs::write(&path, "Cost $$5 and $$9.99; explain `echo $$1`").unwrap();
         fixture.app.input.set("/workflow");
-        assert!(fixture.app.expand_user_command());
+        assert!(!fixture.app.expand_user_command());
         assert_eq!(
             fixture.app.input.expanded(),
             "Cost $5 and $9.99; explain `echo $1`"
