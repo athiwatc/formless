@@ -54,16 +54,25 @@ const THUMB_PX: u32 = 800;
 /// Both protocols use bounded decoded previews. Small iTerm images keep
 /// their original format (including animations); kitty requires PNG.
 fn preview_bytes(proto: Protocol, data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-    let img = image::load_from_memory(data).ok()?;
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
     let oversized = img.width().max(img.height()) > THUMB_PX;
     if !oversized && (proto == Protocol::ITerm || data.starts_with(b"\x89PNG\r\n\x1a\n")) {
         return Some(std::borrow::Cow::Borrowed(data));
     }
-    let img = if oversized {
+    let mut img = if oversized {
         img.thumbnail(THUMB_PX, THUMB_PX)
     } else {
         img
     };
+    // The PNG transcode does not carry the retained EXIF orientation tag.
+    img.apply_orientation(orientation);
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .ok()?;
@@ -251,6 +260,31 @@ mod tests {
         }
         assert!(k.contains(",m=1;") && k.contains("\x1b_Gm=0;"));
         assert_eq!(detect("off"), None);
+    }
+
+    #[test]
+    fn photo_metadata_rotation_survives_terminal_transcoding() {
+        use image::ImageEncoder;
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+        encoder
+            .set_exif_metadata(
+                b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+            )
+            .unwrap();
+        encoder
+            .write_image(
+                &vec![128; 960 * 480 * 3],
+                960,
+                480,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        for proto in [Protocol::ITerm, Protocol::Kitty] {
+            let seq = sequence(proto, &jpeg, 30).unwrap();
+            let thumb = image::load_from_memory(&payload(proto, &seq)).unwrap();
+            assert_eq!((thumb.width(), thumb.height()), (400, 800));
+        }
     }
 
     /// A JPEG is transcoded to PNG for kitty, so it actually appears, and
