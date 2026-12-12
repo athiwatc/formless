@@ -3420,7 +3420,9 @@ pub enum Request {
         params: serde_json::Map<String, serde_json::Value>,
     },
     /// Servers configured in Claude Desktop, Cursor or VS Code (`cwd` adds
-    /// that project's `.cursor` / `.vscode`), to review and add.
+    /// that project's `.cursor` / `.vscode`), to review and add. With
+    /// `include_errors`, the response includes candidates, per-source errors,
+    /// and searched source/file pairs; otherwise it returns the legacy array.
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,

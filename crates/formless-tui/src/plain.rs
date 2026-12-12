@@ -1302,6 +1302,14 @@ pub fn run(paths: Paths) -> Result<()> {
     run_with(paths, ChatStart::Recent, "plain mode")
 }
 
+fn plain_mcp_command_message(command: &str) -> Option<&'static str> {
+    command
+        .starts_with("/mcp")
+        .then_some("MCP commands are not available in plain mode; use the full TUI, web, or CLI.")
+}
+
+const PLAIN_HELP: &str = "Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /mcp, /mcp catalog, /mcp import, /mcp log, /mcp tools and /mcp:SERVER:PROMPT are recognized but unavailable in plain mode, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.";
+
 /// Which Session a line-mode chat opens on.
 pub enum ChatStart {
     /// The most recently used one (or a new one when there are none).
@@ -1581,6 +1589,10 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             continue;
         }
+        if let Some(message) = plain_mcp_command_message(&text) {
+            say(message);
+            continue;
+        }
         let templates = templates::load(&paths, &session);
         for note in crate::user_commands_ui::diagnostic_notes(&templates, &mut template_diagnostics)
         {
@@ -1680,7 +1692,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             "/quit" | "/exit" => break,
             "/help" => {
-                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
+                say(PLAIN_HELP);
                 say(PLAIN_CONTROL_HELP);
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
@@ -1801,6 +1813,32 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_mode_recognizes_and_rejects_mcp_slash_commands() {
+        for command in [
+            "/mcp",
+            "/mcp catalog",
+            "/mcp import",
+            "/mcp log",
+            "/mcp tools",
+            "/mcp:server:prompt",
+            "/mcpanything",
+        ] {
+            assert!(plain_mcp_command_message(command).is_some(), "{command}");
+        }
+        assert!(plain_mcp_command_message("/message").is_none());
+        for command in [
+            "/mcp",
+            "/mcp catalog",
+            "/mcp import",
+            "/mcp log",
+            "/mcp tools",
+            "/mcp:SERVER:PROMPT",
+        ] {
+            assert!(PLAIN_HELP.contains(command), "{command}");
+        }
+    }
 
     fn retrying_event() -> Event {
         serde_json::from_value(serde_json::json!({

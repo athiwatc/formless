@@ -669,6 +669,7 @@ pub struct SourceProblem {
 pub struct CandidateScan {
     pub candidates: Vec<Candidate>,
     pub errors: Vec<SourceProblem>,
+    pub searched: Vec<(String, PathBuf)>,
 }
 
 /// Config files other apps keep MCP servers in: Claude Desktop, Cursor
@@ -696,6 +697,16 @@ pub fn sources(home: &Path, project: Option<&Path>) -> Vec<(String, PathBuf)> {
 
 /// Every server in the given config files, with failures retained per source.
 pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) -> CandidateScan {
+    candidates_with_configured_names(files, workspace_folder, std::iter::empty())
+}
+
+/// A natural destination may be explicitly replaced. A synthesized suffix
+/// must be free in both the import batch and the current configuration.
+pub(crate) fn candidates_with_configured_names<'a>(
+    files: &[(String, PathBuf)],
+    workspace_folder: Option<&Path>,
+    configured_names: impl Iterator<Item = &'a String>,
+) -> CandidateScan {
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for (source, file) in files {
@@ -740,7 +751,11 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
             }
         }
     }
-    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
+    let reserved_names: HashSet<String> = candidates
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(configured_names.cloned())
+        .collect();
     let mut used_names = HashSet::new();
     for candidate in &mut candidates {
         let base = candidate.name.clone();
@@ -759,7 +774,11 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
         used_names.insert(name.clone());
         candidate.name = name;
     }
-    CandidateScan { candidates, errors }
+    CandidateScan {
+        candidates,
+        errors,
+        searched: files.to_vec(),
+    }
 }
 
 /// One server entry in the common JSON shape: `{command, args, env, cwd}`
@@ -1083,16 +1102,15 @@ mod tests {
         .unwrap();
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let got = candidates(
-            &[
-                ("Claude Desktop".into(), claude),
-                ("VS Code (project)".into(), vscode),
-                ("Cursor".into(), dir.join("missing.json")),
-            ],
-            Some(&workspace),
-        );
+        let searched = vec![
+            ("Claude Desktop".into(), claude),
+            ("VS Code (project)".into(), vscode),
+            ("Cursor".into(), dir.join("missing.json")),
+        ];
+        let got = candidates(&searched, Some(&workspace));
         assert_eq!(got.candidates.len(), 3);
         assert!(got.errors.is_empty());
+        assert_eq!(got.searched, searched);
         let files = got.candidates.iter().find(|c| c.name == "files").unwrap();
         assert_eq!(files.server.args, ["-y", "@x/fs", "/tmp"]);
         assert_eq!(files.server.env.get("A").map(String::as_str), Some("1"));

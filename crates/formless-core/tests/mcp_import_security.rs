@@ -10,13 +10,13 @@ use formless_protocol::Request;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn fixture(_env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::PathBuf) {
+fn fixture(env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::PathBuf) {
     let base = std::env::temp_dir().join(format!("fl-mcp-review-{}", uuid::Uuid::new_v4()));
     let home = base.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    _env.set("HOME", &home);
-    _env.set("USERPROFILE", &home);
-    _env.set("APPDATA", home.join("AppData/Roaming"));
+    env.set("HOME", &home);
+    env.set("USERPROFILE", &home);
+    env.set("APPDATA", home.join("AppData/Roaming"));
     let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
     let mut cfg = Config::default();
     cfg.naming.enabled = false;
@@ -54,6 +54,34 @@ async fn release(_env: &credential_env::EnvGuard, paths: &Paths, daemon: Arc<Dae
     .await
     .expect("MCP fixture tasks outlived isolation");
     let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn candidate_reply_reports_the_locations_searched() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let result = daemon
+        .handle(Request::McpImportCandidates {
+            cwd: Some(project.to_string_lossy().into_owned()),
+            include_errors: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result["safe_import"], true);
+    let searched = result["searched"].as_array().unwrap();
+    assert_eq!(searched.len(), 4);
+    assert_eq!(searched[2]["source"], "Cursor (project)");
+    assert_eq!(
+        searched[2]["file"],
+        project.join(".cursor/mcp.json").display().to_string()
+    );
+    assert_eq!(searched[3]["source"], "VS Code (project)");
+    assert_eq!(
+        searched[3]["file"],
+        project.join(".vscode/mcp.json").display().to_string()
+    );
+    assert!(result["candidates"].as_array().unwrap().is_empty());
+    release(&env, &paths, daemon).await;
 }
 
 #[tokio::test]
@@ -161,6 +189,13 @@ async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
         })
         .await
         .unwrap();
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "foo-3".into(),
+            server: json!({"command":"unrelated-suffix-server","disabled":true}),
+        })
+        .await
+        .unwrap();
     let cwd = Some(project.to_string_lossy().into_owned());
     let legacy_request: Request = serde_json::from_value(json!({
         "type": "mcp_import_candidates",
@@ -172,21 +207,22 @@ async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
     let candidates = legacy.as_array().unwrap();
     let expected = [
         ("foo", "foo", "plain-name-server", false),
-        ("foo ", "foo-3", "duplicate-name-server", false),
+        ("foo ", "foo-4", "duplicate-name-server", false),
         ("foo-2", "foo-2", "natural-suffix-server", true),
     ];
-    for (original_name, name, command, replace) in expected {
+    for (original_name, name, command, exists) in expected {
         let candidate = candidates
             .iter()
             .find(|candidate| candidate["original_name"] == original_name)
             .unwrap();
         assert_eq!(candidate["name"], name);
+        assert_eq!(candidate["exists"], exists);
         let imported = daemon
             .handle(Request::ImportMcpCandidate {
                 candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
                 skip_secrets: true,
                 allow_unresolved: false,
-                replace,
+                replace: true,
             })
             .await
             .unwrap();
@@ -195,6 +231,55 @@ async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
         let server = &config.mcp.servers[name];
         assert_eq!(server.command, command);
         assert!(server.disabled && !server.trusted);
+    }
+    assert_eq!(
+        Config::load_file_only(&paths).unwrap().mcp.servers["foo-3"].command,
+        "unrelated-suffix-server"
+    );
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn stale_replacement_cannot_overwrite_a_new_or_changed_destination() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    std::fs::write(
+        project.join(".cursor/mcp.json"),
+        json!({"mcpServers":{
+            "docs":{"command":"original"}, "docs ":{"command":"other"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let set_server = |name: &str, command: &str| Request::AddMcpServer {
+        name: name.into(),
+        server: json!({"command":command,"disabled":true}),
+    };
+    daemon.handle(set_server("docs", "previous")).await.unwrap();
+    let natural = candidate(&daemon, &project, "docs").await;
+    let generated = candidate(&daemon, &project, "docs-2").await;
+    for (name, reviewed) in [("docs", natural), ("docs-2", generated)] {
+        daemon
+            .handle(set_server(name, "concurrently-configured"))
+            .await
+            .unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        store.approve_mcp_server(name).unwrap();
+        let err = daemon
+            .handle(Request::ImportMcpCandidate {
+                candidate_id: reviewed["candidate_id"].as_str().unwrap().into(),
+                skip_secrets: true,
+                allow_unresolved: false,
+                replace: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("destination changed"), "{err}");
+        assert_eq!(
+            Config::load_file_only(&paths).unwrap().mcp.servers[name].command,
+            "concurrently-configured"
+        );
+        assert!(store.mcp_server_approved(name).unwrap());
     }
     release(&env, &paths, daemon).await;
 }

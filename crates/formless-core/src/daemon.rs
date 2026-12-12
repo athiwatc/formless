@@ -1602,6 +1602,13 @@ impl MessageSearchMaintenance {
     }
 }
 
+#[derive(Clone)]
+struct ReviewedMcpImport {
+    created: std::time::Instant,
+    candidate: crate::mcp_catalog::Candidate,
+    destination: Option<crate::config::McpServerCfg>,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1764,8 +1771,7 @@ pub struct Daemon {
     config: StdMutex<Option<(ConfigStamp, Config)>>,
     /// Central configuration serialization, including edits/cache publication and immutable Run admission.
     config_edit: StdMutex<()>,
-    mcp_import_candidates:
-        StdMutex<HashMap<String, (std::time::Instant, crate::mcp_catalog::Candidate)>>,
+    mcp_import_candidates: StdMutex<HashMap<String, ReviewedMcpImport>>,
     /// In-flight and reviewed Send keys; successful legacy receipts are durable in Store.
     sent_keys: StdMutex<HashMap<(SendKey, SendReceiptKind), SentEntry>>,
     reference_detaches: reviewed_reference_detach::Receipts,
@@ -5855,13 +5861,14 @@ impl Daemon {
                 allow_unresolved,
                 replace,
             } => {
-                let candidate = self
+                let reviewed = self
                     .mcp_import_candidates
                     .locked()
                     .get(&candidate_id)
-                    .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
-                    .map(|(_, c)| c.clone())
+                    .filter(|r| r.created.elapsed() < std::time::Duration::from_secs(600))
+                    .cloned()
                     .context("candidate expired; list and review imports again")?;
+                let candidate = reviewed.candidate;
                 let mut current = crate::mcp_catalog::candidates(
                     &[(candidate.source.clone(), candidate.file.clone())],
                     candidate.workspace_folder.as_deref(),
@@ -5893,7 +5900,15 @@ impl Daemon {
                 server.disabled = true;
                 server.trusted = false;
                 let mut out = self
-                    .add_mcp_server_with_replace(&name, server, "user", replace)
+                    .add_mcp_server_if(&name, server, "user", |existing| {
+                        if existing != reviewed.destination.as_ref() {
+                            bail!("import destination changed; list and review imports again");
+                        }
+                        if existing.is_some() && !replace {
+                            bail!("server already configured");
+                        }
+                        Ok(())
+                    })
                     .await?;
                 out["disabled"] = json!(true);
                 out["trusted"] = json!(false);
@@ -5963,18 +5978,29 @@ impl Daemon {
                 let project = cwd.map(std::path::PathBuf::from);
                 let files = crate::mcp_catalog::sources(&home, project.as_deref());
                 let mut references = self.mcp_import_candidates.locked();
-                references.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(600));
+                references.retain(|_, r| r.created.elapsed() < std::time::Duration::from_secs(600));
                 if references.len() > 1024 {
                     references.clear();
                 }
-                let scan = crate::mcp_catalog::candidates(&files, project.as_deref());
+                let scan = crate::mcp_catalog::candidates_with_configured_names(
+                    &files,
+                    project.as_deref(),
+                    cfg.mcp.servers.keys(),
+                );
                 let list: Vec<Value> = scan
                     .candidates
                     .iter()
                     .map(|c| {
                         let mut v = c.to_json();
                         let id = uuid::Uuid::new_v4().to_string();
-                        references.insert(id.clone(), (std::time::Instant::now(), c.clone()));
+                        references.insert(
+                            id.clone(),
+                            ReviewedMcpImport {
+                                created: std::time::Instant::now(),
+                                candidate: c.clone(),
+                                destination: cfg.mcp.servers.get(&c.name).cloned(),
+                            },
+                        );
                         v["candidate_id"] = json!(id);
                         v["exists"] = json!(cfg.mcp.servers.contains_key(&c.name));
                         v
@@ -5985,11 +6011,19 @@ impl Daemon {
                     .iter()
                     .map(|error| json!({"source": error.source, "message": error.message}))
                     .collect::<Vec<_>>();
+                let searched = scan
+                    .searched
+                    .iter()
+                    .map(|(source, file)| {
+                        json!({"source": source, "file": file.display().to_string()})
+                    })
+                    .collect::<Vec<_>>();
                 if include_errors {
                     Ok(json!({
                         "safe_import": true,
                         "candidates": list,
-                        "errors": errors
+                        "errors": errors,
+                        "searched": searched
                     }))
                 } else {
                     Ok(json!(list))
@@ -18703,16 +18737,16 @@ impl Daemon {
         server: crate::config::McpServerCfg,
         actor: &str,
     ) -> Result<Value> {
-        self.add_mcp_server_with_replace(name, server, actor, true)
+        self.add_mcp_server_if(name, server, actor, |_| Ok(()))
             .await
     }
 
-    async fn add_mcp_server_with_replace(
+    async fn add_mcp_server_if(
         &self,
         name: &str,
         server: crate::config::McpServerCfg,
         actor: &str,
-        replace: bool,
+        check_destination: impl FnOnce(Option<&crate::config::McpServerCfg>) -> Result<()>,
     ) -> Result<Value> {
         if name.is_empty()
             || name.contains("__")
@@ -18725,9 +18759,7 @@ impl Daemon {
             ));
         }
         let cfg = self.with_config_edit(|cfg| {
-            if !replace && cfg.mcp.servers.contains_key(name) {
-                bail!("server already configured");
-            }
+            check_destination(cfg.mcp.servers.get(name))?;
             self.with_store(|st| st.revoke_mcp_server(name))?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
