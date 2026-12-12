@@ -8217,7 +8217,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8230,18 +8230,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8286,13 +8299,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8392,26 +8405,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -11217,9 +11251,7 @@ impl Daemon {
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
@@ -11230,7 +11262,12 @@ impl Daemon {
             payload["result"] = json!(r);
             payload["ok"] = json!(!r.starts_with("error:"));
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11240,6 +11277,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
