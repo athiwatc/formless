@@ -45,10 +45,10 @@ def theme(page, value):
     page.evaluate("v=>{const el=document.querySelector('#theme');el.value=v;el.dispatchEvent(new Event('change',{bubbles:true}));}", value)
 
 def open_page(browser, url, loader=None, fake=False):
-    context = browser.new_context(viewport={'width':1000,'height':700}, color_scheme='dark', accept_downloads=True)
-    context.route('**/app.js', expose)
+    context = browser.new_context(viewport={'width':1000,'height':700}, color_scheme='dark', accept_downloads=True, service_workers='block')
+    context.route('**/app.js*', expose)
     if loader:
-        context.route('**/vendor/mermaid.min.js', loader)
+        context.route('**/vendor/mermaid.min.js*', loader)
     if fake:
         context.add_init_script('''
         window.__renders=[];window.__parses=0;window.__delay=false;window.__pending=[];
@@ -60,7 +60,7 @@ def open_page(browser, url, loader=None, fake=False):
           return window.__delay?new Promise(resolve=>window.__pending.push(()=>resolve(result))):Promise.resolve(result);
         }};
         ''')
-        context.route('**/vendor/mermaid.min.js', lambda r:r.fulfill(status=200, content_type='text/javascript', body='window.mermaid=window.__fakeMermaid;'))
+        context.route('**/vendor/mermaid.min.js*', lambda r:r.fulfill(status=200, content_type='text/javascript', body='window.mermaid=window.__fakeMermaid;'))
     page=context.new_page()
     errors=[]
     page.on('pageerror', lambda e:errors.append(str(e)))
