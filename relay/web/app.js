@@ -15,6 +15,7 @@
 
 (function () {
   const PROTOCOL = 1;
+  const BUILD_ID = document.querySelector('meta[name="formless-build"]')?.content || "unknown";
   const $ = (id) => document.getElementById(id);
 
   /** Tiny DOM builder: h("div", {class, onclick, ...attrs}, ...children). */
@@ -1647,8 +1648,56 @@
   }
 
   // Installable app shell (SPEC §12): the page opens offline and says so.
+  let serviceWorkerRegistration = null;
+  let activatedServiceWorkerBuild = null;
+  let reloadForServiceWorkerUpdate = false;
+  function showServiceWorkerUpdate(registration, activated = false) {
+    if (!activated && (!navigator.serviceWorker.controller || !registration.waiting)) return;
+    $("update-banner").classList.remove("hidden");
+    $("update-reload").onclick = () => {
+      const waiting = registration.waiting;
+      if (!waiting) {
+        window.location.reload();
+        return;
+      }
+      reloadForServiceWorkerUpdate = true;
+      const reloadWhenActivated = () => {
+        if (waiting.state !== "activated") return;
+        waiting.removeEventListener("statechange", reloadWhenActivated);
+        reloadAfterServiceWorkerUpdate();
+      };
+      waiting.addEventListener("statechange", reloadWhenActivated);
+      waiting.postMessage({ type: "formless-activate-update" });
+    };
+  }
+  function watchServiceWorkerUpdates(registration) {
+    serviceWorkerRegistration = registration;
+    const watchInstalling = () => {
+      const installing = registration.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed") showServiceWorkerUpdate(registration);
+      });
+    };
+    registration.addEventListener("updatefound", watchInstalling);
+    watchInstalling();
+    showServiceWorkerUpdate(registration);
+    if (activatedServiceWorkerBuild && activatedServiceWorkerBuild !== BUILD_ID) {
+      showServiceWorkerUpdate(registration, true);
+    }
+  }
+  function reloadAfterServiceWorkerUpdate() {
+    if (!reloadForServiceWorkerUpdate) return;
+    reloadForServiceWorkerUpdate = false;
+    window.location.reload();
+  }
   function handleServiceWorkerMessage(event) {
-    if (event.data?.type === "formless-open-notification-session") {
+    if (event.data?.type === "formless-update-activated") {
+      activatedServiceWorkerBuild = event.data.buildId;
+      if (activatedServiceWorkerBuild !== BUILD_ID && serviceWorkerRegistration) {
+        showServiceWorkerUpdate(serviceWorkerRegistration, true);
+      }
+    } else if (event.data?.type === "formless-open-notification-session") {
       openNotificationSession(event.data.session).catch(() => {});
     } else if (event.data?.type === "formless-focus-pending") {
       focusPending();
@@ -1663,7 +1712,8 @@
     }
   }
   if ("serviceWorker" in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register("sw.js").catch(() => {});
+    navigator.serviceWorker.addEventListener("controllerchange", reloadAfterServiceWorkerUpdate);
+    navigator.serviceWorker.register("sw.js").then(watchServiceWorkerUpdates).catch(() => {});
     navigator.serviceWorker.addEventListener("message", handleServiceWorkerMessage);
   }
   window.addEventListener("offline", () => renderAll());
@@ -3912,7 +3962,7 @@
   // Mermaid measures text in a live off-screen copy whose inline styles the
   // CSP blocks (console noise only); .mermaid-measure supplies the same font
   // from app.css so the measured boxes match the final image.
-  const MERMAID_SRC = "vendor/mermaid.min.js";
+  const MERMAID_SRC = "/vendor/mermaid.min.js?v=" + BUILD_ID;
   const MERMAID_FONT = "ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"; // = .mermaid-measure
   const mermaidCache = new Map();
   let mermaidReady = null;
@@ -8428,6 +8478,7 @@
         help(key))])));
     const grid = h("div", { class: "settings-grid" });
     const c = S.settings;
+    grid.append(clientVersionInfo());
     if (c && !c.error) {
       const groups = new Map();
       for (const row of settingsRows(c)) {
@@ -8590,6 +8641,30 @@
       const target = focusVisible(replacement) ? replacement : $("settings-filter");
       if (focusVisible(target)) target.focus({ preventScroll: true });
     }
+  }
+
+  function clientVersionInfo() {
+    return h("section", null, h("h3", null, "Web client"), h("dl", { class: "kv" },
+      h("dt", null, "build"), h("dd", null, BUILD_ID === "unknown" ? BUILD_ID : BUILD_ID.slice(0, 12)),
+      h("dt", null, "protocol"), h("dd", null, String(PROTOCOL))));
+  }
+
+  function protocolMismatchMessage(error) {
+    return "This web client uses protocol " + PROTOCOL + " and cannot communicate with the daemon or relay. "
+      + (error.message || "The client and daemon protocols differ.")
+      + " Reload the page; if the mismatch continues, update or restart Formless.";
+  }
+
+  function reportVersionMismatchFrame(value, expected, layer) {
+    if (!value || !Number.isSafeInteger(value.v) || value.v === expected) return false;
+    showProtocolMismatch(new Error(layer + " frame version " + value.v + " is incompatible; this client requires version " + expected + "."));
+    return true;
+  }
+
+  function showProtocolMismatch(error) {
+    const banner = $("protocol-mismatch");
+    banner.textContent = protocolMismatchMessage(error);
+    banner.classList.remove("hidden");
   }
   /** The Settings filter: rows whose label, key, value or description
    * contain the words stay (matches marked); sections with none left hide,
@@ -10277,9 +10352,9 @@
     draw();
   }
   /** "+ New session": with templates saved, pick one (or blank) first. */
-  async function pickNewSession() {
+  async function pickNewSession({ confirmBlank = false } = {}) {
     const list = (await request({ type: "list_session_templates" }).catch(() => [])) || [];
-    if (!list.length) return newSession();
+    if (!list.length && !confirmBlank) return newSession();
     const opts = ["", ...list.map((t) => t.name)];
     const body = h("div", { class: "questions" }, opts.map((name, i) => h("label", { class: "q-option" },
       h("input", { type: "radio", name: "tpl", value: name, checked: i === 0 }),
@@ -10832,8 +10907,15 @@
       return;
     }
     const input = $("input");
-    const draftSnapshot = normalizeTextareaValue(input.value);
-    const text = input.value.trim();
+    const captures = !S.editMessageId && S.captureDrafts?.get(sessionCacheKey(S.storageScope, S.current));
+    if (queued && captures?.length) {
+      note("Queue cannot include local captures. Use Send or remove the captures first.", true);
+      return;
+    }
+    let draftSnapshot = normalizeTextareaValue(input.value);
+    // Files live only in this tab. Do not persist a filename as a shared
+    // draft when staging a capture that may be removed or lost on reload.
+    const text = input.value.trim() || captures?.[0]?.file.name;
     if (!text) return;
     if (text.startsWith("/") && !S.editMessageId && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
       input.value = "";
@@ -10878,7 +10960,19 @@
       closeMentions();
       const toolNames = new Set((S.tools || []).map((tool) => tool.name));
       const sessionKey = sessionCacheKey(scope, sid);
-      if (S.captureDrafts?.has(sessionKey) && !await uploadCaptureDrafts(sessionKey, sid, scope, text)) return;
+      if (captures?.length) {
+        if (!await uploadCaptureDrafts(sessionKey, sid, scope, draftSnapshot)) return;
+        if (!draftSnapshot.trim()) {
+          // Only now are these pending attachments on the daemon. Preserve
+          // a retryable caption if forecast approval or outbox storage fails.
+          // A newer shared draft can land before its storage event.
+          // Never overwrite it with a generated filename.
+          const shared = prefs.get(draftStorageKey(scope, sid), null);
+          if (shared === null || normalizeTextareaValue(shared) === draftSnapshot) saveCurrentDraft(text);
+          draftSnapshot = input.value = text;
+          autosize();
+        }
+      }
       const already = mentionAttached[sessionKey] || new Set();
       const fresh = [];
       let attachmentError = "";
@@ -12127,6 +12221,10 @@
       stripLaunchParams(["view"]);
     }
     if (shareLaunchActive) setView("chat");
+    if (launchAction === "new-session") {
+      stripLaunchParams(["action"]);
+      if (!shareToken && !launchShareError) await pickNewSession({ confirmBlank: true });
+    }
     if (launchAction === "focus-pending") {
       focusPending();
       stripLaunchParams(["action"]);
@@ -12190,7 +12288,7 @@
     S.local = false;
     activateStorageScope();
     keyBytes.fill(0);
-    S.relayModule = await import("./transport.mjs");
+    S.relayModule = await import("./transport.mjs?v=" + BUILD_ID);
     // This bound covers retained byte-backed transport copies; rendered
     // application data/DOM and platform-native buffers are separate owners.
     if (!S.relayMemory) S.relayMemory = new S.relayModule.MemoryBudget(512 * 1024 * 1024);
@@ -12259,10 +12357,22 @@
       try {
         const frame = String(event.data);
         S.relayModule.wireBytes(frame);
+        let incoming;
+        try { incoming = JSON.parse(frame); } catch (_) {}
+        if (incoming?.relay === "delivery"
+          && reportVersionMismatchFrame(incoming.fragment, S.relayModule.LIMITS.version, "Relay transport")) {
+          try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+          return;
+        }
         if (!S.relayLink) {
-          const packet = JSON.parse(frame);
+          const packet = incoming || JSON.parse(frame);
           const welcome = packet.relay === "control" && typeof packet.f === "string" && JSON.parse(packet.f);
-          if (!welcome || welcome.relay !== "transport" || welcome.v !== 1 || welcome.g !== packet.g || !/^[a-f0-9]{32}$/.test(packet.g)) throw new Error("bounded relay transport required");
+          if (welcome && welcome.relay === "transport"
+            && reportVersionMismatchFrame(welcome, S.relayModule.LIMITS.version, "Relay transport")) {
+            try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+            return;
+          }
+          if (!welcome || welcome.relay !== "transport" || welcome.v !== S.relayModule.LIMITS.version || welcome.g !== packet.g || !/^[a-f0-9]{32}$/.test(packet.g)) throw new Error("bounded relay transport required");
           const endpoint = new S.relayModule.WireEndpoint({
             generation: packet.g,
             memory: S.relayMemory,
@@ -12313,11 +12423,20 @@
         renderHistory();
         return;
       }
-      let hs = null;
-      try {
-        const v = JSON.parse(frame);
-        if (v.v === FRAME_VERSION && typeof v.hello === "string") hs = v;
-      } catch (_) {}
+      let value = null;
+      try { value = JSON.parse(frame); } catch (_) {}
+      const handshakeFrame = value && (value.hello !== undefined || value.confirm !== undefined);
+      const encryptedFrame = value && (value.seq !== undefined || value.iv !== undefined || value.ct !== undefined);
+      if (!S.channel && (handshakeFrame || encryptedFrame)
+        && reportVersionMismatchFrame(value, FRAME_VERSION, "Relay handshake")) {
+        try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+        return;
+      }
+      if (S.channel && encryptedFrame && reportVersionMismatchFrame(value, FRAME_VERSION, "Encrypted relay")) {
+        try { ws.close(4004, "protocol version mismatch"); } catch (_) {}
+        return;
+      }
+      const hs = value && value.v === FRAME_VERSION && typeof value.hello === "string" ? value : null;
       // With a channel up, a hello is a stray or replayed one: ignored, so
       // it can neither rekey one side nor break the channel (#904).
       if (S.channel) {
@@ -12369,6 +12488,7 @@
       }
       resetRelayConnection(ws, "relay connection closed", true);
       if (!$("app").classList.contains("hidden")) renderAll();
+      if (ev && ev.code === 4004) return;
       if (S.userClosed) return;
       // Reconnect with backoff; the relay and daemon are both stateless here.
       scheduleReconnect(() => { if (!S.userClosed && S.ws === ws) openRelay(); });
@@ -12386,6 +12506,7 @@
         const err = new Error(msg.error || "daemon error");
         err.code = (msg.result && msg.result.code) || null;
         err.daemonResponse = true;
+        if (err.code === "protocol_mismatch") showProtocolMismatch(err);
         p.reject(err);
       }
     } else if (msg.kind === "event") onEvent(msg);
@@ -12467,7 +12588,7 @@
       try { msg = JSON.parse(String(e.data)); } catch (_) { return; }
       onMessage(msg);
     };
-    ws.onclose = (e) => {
+    ws.onclose = async (e) => {
       if (S.ws !== ws) return;
       clearTimeout(S.stableTimer);
       const wasOpen = S.channel != null;
@@ -12477,9 +12598,19 @@
       for (const p of S.pending.values()) p.reject(new Error("local daemon connection closed"));
       S.pending.clear();
       if (S.userClosed) return;
-      if (e.code === 1008 || (!wasOpen && !S.localConnected)) {
-        if (e.code === 1008) setLocalSession(null);
+      if (e.code === 1008) {
+        setLocalSession(null);
         $("pair-error").textContent = LOCAL_SIGN_IN_REQUIRED;
+        showPair();
+        return;
+      }
+      if (!wasOpen && !S.localConnected) {
+        const reachable = await fetch(new URL("/auth", location.origin), { method: "GET", credentials: "omit", redirect: "error", cache: "no-store" })
+          .then(() => true, () => false);
+        if (S.ws !== ws || S.userClosed) return;
+        $("pair-error").textContent = reachable
+          ? LOCAL_SIGN_IN_REQUIRED
+          : "Could not reach the local daemon.";
         showPair();
         return;
       }
@@ -12756,6 +12887,7 @@
           : (images.length === 1 ? "Attach optimized image" : "Attach optimized images");
       } });
       children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
+      children.push(h("p", null, "The daemon strips photo metadata from JPEG, PNG and WebP by default, even when you keep the original format."));
       children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
         h("span", null, "Upload original image bytes unchanged instead (some providers may not support them).")));
     }
@@ -12840,8 +12972,12 @@
       note("The daemon did not advertise attachment limits.", true);
       return rejectBatch();
     }
-    const pendingBytes = attachments.reduce((total, attachment) =>
-      Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+    const pendingBytes = attachments.reduce((total, attachment) => {
+      const source = attachment.source_bytes === undefined ? attachment.bytes : attachment.source_bytes;
+      if (!Number.isSafeInteger(attachment.bytes) || attachment.bytes < 0
+        || !Number.isSafeInteger(source) || source < 0) return NaN;
+      return total + Math.max(attachment.bytes, source);
+    }, 0);
     if (!Number.isSafeInteger(pendingBytes)
       || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
       note("Could not determine attachment sizes.", true);
@@ -13063,6 +13199,7 @@
         previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
         h("span", { class: "attach-name" }, name, warning ? " · ⚠ name and size only" : ""),
+        a.metadata_notice === "photo metadata stripped" ? h("span", { class: "attach-metadata muted", role: "status" }, "photo metadata stripped") : null,
         uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
         h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
           const sid = S.current;
@@ -13104,8 +13241,6 @@
       attachFiles([...e.dataTransfer.files]);
     });
   }
-  // A real button so Tab, Enter and Space reach it (#1740); its click is
-  // the user gesture that opens the hidden file picker.
   // Page images are already JPEGs. PDF offsets count bytes, including the
   // binary image streams, so file size and page order survive serialization.
   async function scanPdf(pages, limit) {
@@ -13222,11 +13357,12 @@
   function drawCaptureDrafts() {
     const box = $("capture-drafts");
     const key = sessionCacheKey(S.storageScope, S.current);
-    const items = S.captureDrafts?.get(key);
+    const items = S.editMessageId ? null : S.captureDrafts?.get(key);
     if (box.captureKey === key && box.captureItems === items) return;
     box.captureKey = key;
     box.captureItems = items;
     box.replaceChildren();
+    if (items?.length) box.append(h("div", { class: "muted" }, "Optional caption: Send uses the first file name if left blank."));
     for (const item of items || []) {
       const label = item.file.name + (item.duration ? " · " + Math.ceil(item.duration) + "s" : "");
       box.append(
@@ -13243,8 +13379,11 @@
               "aria-label": "Remove " + label,
               onclick: () => {
                 if (S.submitting.size) return;
+                const index = items.indexOf(item);
                 discardCaptureDraft(key, item);
                 drawCaptureDrafts();
+                const remaining = box.querySelectorAll("button");
+                (remaining[Math.min(index, remaining.length - 1)] || $("input")).focus();
               }
             },
             "Remove"
@@ -13261,7 +13400,7 @@
     if (rest.length) S.captureDrafts.set(key, rest);
     else S.captureDrafts.delete(key);
   }
-  async function uploadCaptureDrafts(key, sid, scope, text) {
+  async function uploadCaptureDrafts(key, sid, scope, draftSnapshot) {
     const entries = [...S.captureDrafts.get(key)];
     if (!S.daemonOnline || !S.channel) {
       note("Reconnect to send the captured files. They are still in this tab.", true);
@@ -13282,13 +13421,15 @@
       note("Some captures were not attached. Review the draft before sending.", true);
       return false;
     }
-    return scope === S.storageScope && sid === S.current && $("input").value.trim() === text;
+    return scope === S.storageScope && channel === S.channel && sid === S.current && !S.editMessageId
+      && normalizeTextareaValue($("input").value) === draftSnapshot;
   }
 
   function openCaptureSheet() {
     const sid = S.current,
       scope = S.storageScope,
       key = sessionCacheKey(scope, sid);
+    if (S.submitting.size) return note("Wait for the current message before adding a capture.", true);
     if (!sid || currentTopicAttempt() || S.editMessageId) {
       note("Open an editable Session composer first.", true);
       return;
@@ -13345,11 +13486,6 @@
         ...items,
         { file, duration, url: duration ? URL.createObjectURL(file) : null }
       ]);
-      if (!input.value.trim()) {
-        markCaptureText(scope, sid);
-        input.value = file.name;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      }
       drawCaptureDrafts();
       cleanup();
     };
@@ -13411,31 +13547,37 @@
       }
     });
     const list = h("ol", { "aria-label": "Scan page order" });
-    const drawPages = () => {
+    const drawPages = (focusIndex, focusAction) => {
       list.replaceChildren(
         ...pages.map((page, i) => {
           const move = delta => {
             const j = i + delta;
             if (j >= 0 && j < pages.length) {
               [pages[i], pages[j]] = [pages[j], pages[i]];
-              drawPages();
+              drawPages(j, delta < 0 ? 0 : 1);
+              message("Moved page to position " + (j + 1) + " of " + pages.length + ".");
             }
           };
           return h(
             "li",
-            null,
+            { "aria-label": "Page " + (i + 1) + ": " + page.name },
             h("img", { src: page.url, alt: "Page " + (i + 1), width: 48 }),
-            " " + page.name + " ",
+            h("span", null, page.name),
             button("Move up", () => move(-1)),
             button("Move down", () => move(1)),
             button("Remove page", () => {
               URL.revokeObjectURL(page.url);
               pages.splice(i, 1);
-              drawPages();
+              drawPages(Math.min(i, pages.length - 1), 2);
+              message("Removed page. " + pages.length + " remaining.");
             })
           );
         })
       );
+      if (focusIndex !== undefined) {
+        const action = list.children[focusIndex]?.querySelectorAll("button")[focusAction];
+        (action || scan).focus();
+      }
     };
     const picker = (multiple, read) =>
       h("input", {
@@ -13544,10 +13686,12 @@
       { class: "backdrop", role: "dialog", "aria-modal": "true", "aria-label": "Capture" },
       body
     );
-    openDialog(dialog, { initialFocus: microphone, onDismiss: cleanup });
+    openDialog(dialog, { trigger: $("capture-btn"), initialFocus: microphone, onDismiss: cleanup });
   }
 
   $("capture-btn").addEventListener("click", openCaptureSheet);
+  // A real button so Tab, Enter and Space reach it (#1740); its click is
+  // the user gesture that opens the hidden file picker.
   $("attach-btn").addEventListener("click", () => $("attach-input").click());
   $("attach-input").addEventListener("change", (e) => { attachFiles([...e.target.files]); e.target.value = ""; });
   $("input").addEventListener("paste", (e) => {

@@ -101,6 +101,7 @@ test('large-image review shows the size and explicit original choice before uplo
   vm.runInContext([fn('isImageAttachment'), fn('attachmentSize'), fn('chooseAttachmentOptions')].join('\n'), c);
   const result = await c.chooseAttachmentOptions([new File([new Uint8Array(12 * 1024 * 1024)], 'camera.jpg', { type: 'image/jpeg' })]);
   assert.match(textContent(options.body), /camera\.jpg.*12\.0 MiB/);
+  assert.match(textContent(options.body), /strips photo metadata.*original format/);
   assert.equal(options.cancelLabel, 'Cancel');
   assert.equal(options.ok, 'Attach optimized image');
   const checkbox = find(options.body, 'input');
@@ -138,7 +139,7 @@ test('pending image chips show thumbnails and per-file progress or failure', () 
     replaceChildren(...nodes) { children.splice(0, children.length, ...nodes); },
   };
   const c = vm.createContext({
-    S: { current: 'session-1', chips: { 'session-1': [{ id: 'sent-later', name: 'phone.jpg', mime: 'image/jpeg', bytes: 1200 }] } },
+    S: { current: 'session-1', chips: { 'session-1': [{ id: 'sent-later', name: 'phone.jpg', mime: 'image/jpeg', bytes: 1200, metadata_notice: 'photo metadata stripped' }] } },
     attachmentTransfers: new Map([['session-1', [
       { id: 'upload-1', name: 'next.jpg', mime: 'image/jpeg', bytes: 800, progress: 40, error: '', uploading: true, previewUrl: 'blob:progress' },
       { id: 'upload-2', name: 'broken.heic', mime: 'image/heic', bytes: 900, progress: 0, error: 'Could not convert HEIC', uploading: true, previewUrl: null },
@@ -153,6 +154,8 @@ test('pending image chips show thumbnails and per-file progress or failure', () 
   c.renderChips();
   assert.equal(children.length, 3);
   assert.equal(find(children[0], 'img').props.src, 'blob:stored');
+  assert.match(textContent(children[0]), /photo metadata stripped/);
+  assert.doesNotMatch(textContent(children[1]), /photo metadata stripped/);
   assert.equal(find(children[1], 'img').props.src, 'blob:progress');
   assert.match(textContent(children[1]), /Uploading 40%/);
   assert.equal(find(children[1], 'button').props.disabled, true);

@@ -408,14 +408,97 @@ export const SECURITY_HEADERS = {
   "cross-origin-opener-policy": "same-origin",
 };
 
-function withSecurityHeaders(response, protocol) {
+export const WEB_ASSETS = [
+  "/", "/app.js", "/transport.mjs", "/app.css", "/vendor/mermaid.min.js",
+  "/sw.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
+  "/icon-maskable-192.png", "/icon-maskable-512.png",
+];
+const VERSIONED_WEB_ASSETS = new Set(WEB_ASSETS.filter((path) => path !== "/" && path !== "/sw.js"));
+const webBuildIds = new WeakMap();
+
+async function webBuildId(env, request) {
+  const binding = env.ASSETS;
+  const revisionSource = env.WEB_ASSETS_REVISION;
+  const revision = typeof revisionSource === "function" ? await revisionSource() : revisionSource;
+  let entry = webBuildIds.get(binding);
+  if (!entry || entry.revision !== revision) {
+    entry = { revision, promise: (async () => {
+      const parts = [];
+      let size = 0;
+      for (const path of WEB_ASSETS) {
+        const response = await binding.fetch(new Request(new URL(path, request.url)));
+        if (!response.ok) throw new Error("missing web asset " + path);
+        const name = new TextEncoder().encode(path + "\0");
+        const body = new Uint8Array(await response.clone().arrayBuffer());
+        const separator = new Uint8Array([255]);
+        parts.push(name, body, separator);
+        size += name.length + body.length + separator.length;
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    })() };
+    webBuildIds.set(binding, entry);
+    entry.promise.catch(() => {
+      if (webBuildIds.get(binding) === entry) webBuildIds.delete(binding);
+    });
+  }
+  return entry.promise;
+}
+
+function withSecurityHeaders(response, protocol, { buildId, cacheControl } = {}) {
   // The assets binding may return an immutable header guard.
   const result = new Response(response.body, response);
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     if (name === "strict-transport-security" && protocol !== "https:") continue;
     result.headers.set(name, value);
   }
+  if (buildId) result.headers.set("x-formless-build-id", buildId);
+  if (cacheControl) result.headers.set("cache-control", cacheControl);
   return result;
+}
+
+async function frontendResponse(request, env, protocol, buildId) {
+  const url = new URL(request.url);
+  const hasVersion = url.searchParams.has("v");
+  const requestedVersion = url.searchParams.get("v");
+  if (VERSIONED_WEB_ASSETS.has(url.pathname) && hasVersion && requestedVersion !== buildId) {
+    return withSecurityHeaders(new Response("web asset version mismatch", { status: 404 }), protocol, { buildId });
+  }
+  const dynamic = ["/", "/index.html", "/sw.js", "/manifest.webmanifest"].includes(url.pathname);
+  let assetRequest = request;
+  if (dynamic) {
+    const headers = new Headers(request.headers);
+    headers.delete("if-none-match");
+    headers.delete("if-modified-since");
+    assetRequest = new Request(request, { headers });
+  }
+  let response = await env.ASSETS.fetch(assetRequest);
+  if (response.ok && dynamic) {
+    const template = await response.text();
+    const headers = new Headers(response.headers);
+    const stamped = template.replaceAll("__FORMLESS_BUILD_ID__", buildId);
+    if (stamped !== template) {
+      headers.delete("content-length");
+      headers.delete("etag");
+      headers.delete("last-modified");
+    }
+    response = new Response(stamped, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  const immutableAsset = VERSIONED_WEB_ASSETS.has(url.pathname) && response.ok && hasVersion && requestedVersion === buildId;
+  return withSecurityHeaders(response, protocol, {
+    buildId,
+    cacheControl: immutableAsset ? "public, max-age=31536000, immutable" : undefined,
+  });
 }
 
 export default {
@@ -437,7 +520,7 @@ export default {
       const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
       return stub.fetch(request);
     }
-    const asset = await env.ASSETS.fetch(request);
-    return withSecurityHeaders(asset, url.protocol);
+    const buildId = await webBuildId(env, request);
+    return frontendResponse(request, env, url.protocol, buildId);
   },
 };
