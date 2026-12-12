@@ -178,6 +178,7 @@ fn commands_list_mirrors_current_metadata_overrides_and_builtin_shadowing_withou
         // runner must finish without opening this named pipe.
         let path = f.project.join("blocked-attachment");
         let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: path owns the NUL-terminated pathname through mkfifo; 0600 is a valid mode.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     }
     let value = f.json(&["commands", "list", "--json"]);
