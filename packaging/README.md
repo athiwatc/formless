@@ -89,8 +89,10 @@ jobs, but creates no release and does not update Homebrew, AUR, winget or Docker
 registries. Dispatch runs also skip repository provenance attestations; main
 and version-tag pushes retain them.
 Dispatches on other refs are unsupported and publish nothing.
-Pushes to `main` still publish the normal prerelease; version-tag pushes still
-use the regular stable/prerelease pipeline.
+Pushes to `main` publish a Linux and Windows preview without waiting for
+macOS. To build macOS preview artifacts, dispatch `release` on `main`; the
+result is a draft, not an automatic public preview. Version-tag pushes still
+use the regular stable/prerelease pipeline, including macOS.
 
 The baseline token has only `contents: read`; checkout does not persist its
 credentials. It never creates a tag/release, logs into or pushes a container or
