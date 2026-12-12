@@ -6661,9 +6661,11 @@ platform APIs leave the feature inactive and do not retry automatically.
   pairing and Session, until Send starts the normal attachment budget and upload
   flow. Reloading loses unuploaded files. Inserted capture text is saved as
   a local draft without automatic forecasts or file lookups until cleared or
-  submitted. Send still applies the configured forecast confirmation. A blank
-  caption defaults to the first captured file's name on Send, not when staging
-  the file. Queue leaves local captures in the composer without uploading.
+  submitted. A leading slash in that draft stays literal on Send or Queue,
+  even after edits. Send still applies the configured forecast confirmation.
+  A blank caption defaults to the first captured file's name on Send, not
+  when staging the file. Queue leaves local files in the composer without
+  uploading.
   Installed browsers that implement Web Share Target can share a title,
   text, URL, image, text file or PDF to Formless. The service worker stores
   the incoming content in the browser's IndexedDB until the client connects.

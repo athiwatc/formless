@@ -254,6 +254,39 @@ test('leading-slash shared text submits literally until the user edits it', asyn
   assert.equal(c.isSharedSlashDraft('test-room', 'A', '/tmp/notes --edited'), false);
 });
 
+test('edited slash scans stay literal across reload and tab-only storage until submitted or cleared', async () => {
+  for (const memoryOnly of [false, true]) {
+    const prefs = memoryPrefs(), save = prefs.set, commands = [];
+    if (memoryOnly) prefs.set = (key, value) => !key.startsWith('local-capture:') && save(key, value);
+    const create = () => setup(['submit', 'paletteItems'], {
+      prefs, crypto: { randomUUID: () => 'sample-id' }, closeMentions() {}, mentionsIn: () => [],
+      palette: { hidden: null }, matchCommands: () => [{}], slash: cmd => commands.push(cmd),
+    });
+    const initial = create();
+    initial.markCaptureText('test-room', 'A');
+    initial.saveDraft('A', '/sample-code');
+    const c = memoryOnly ? initial : create();
+    c.restoreDraft('A');
+    assert.equal(c.$('input').value, '/sample-code');
+    assert.equal(c.paletteItems().length, 0);
+    c.$('input').value += ' caption';
+    c.clearEditedSharedSlashDraft('test-room', 'A', c.$('input').value);
+    c.saveDraft('A', c.$('input').value);
+    c.S.daemonOnline = false;
+    await c.submit(false);
+    assert.deepEqual(commands, []);
+    assert.equal(c.loadOutbox('test-room')[0].content, '/sample-code caption');
+    assert.equal(c.hasCaptureText('test-room', 'A'), false);
+    c.markCaptureText('test-room', 'A');
+    c.saveDraft('A', '/another-scan');
+    c.saveDraft('A', '');
+    c.$('input').value = '/sample-manual';
+    assert.equal(c.paletteItems().length, 1);
+    await c.submit(false);
+    assert.deepEqual(commands, ['sample-manual']);
+  }
+});
+
 test('a later ordinary share carries literal-slash intent into the combined draft', async () => {
   let commands = 0;
   const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'submit'], {

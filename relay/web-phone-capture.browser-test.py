@@ -44,6 +44,8 @@ try:
             $("pair").classList.add("hidden");
             Object.assign(S, {current:"capture", storageScope:"test", daemonOnline:true, channel:{}, local:true});
             window.uploadFrames = [];
+            window.dispatched = [];
+            slash = cmd => dispatched.push(cmd);
             const attachments = [];
             let current;
             request = async frame => {
@@ -215,6 +217,31 @@ try:
               ctx.drawImage(img,0,0); return [...ctx.getImageData(0,0,1,1).data].slice(0,3);
             }""", base64.b64encode(jpg).decode()))
         assert len(colors) == 2 and colors[0][2] > 240 and colors[1][0] > 240, colors
+        # Editing a scan must not turn its leading slash into a command.
+        composer = page.locator("#input")
+        page.evaluate("window.fixtureCode='/sample-code'")
+        for mode in ["send", "queue", "clear"]:
+            open_sheet()
+            dialog.get_by_label("Scan a code from a photo").set_input_files(red)
+            dialog.get_by_role("button", name="Insert barcode").click()
+            assert composer.input_value() == "/sample-code"
+            if mode == "clear":
+                composer.fill("")
+                composer.fill("/sample-manual")
+                send.click()
+                assert page.evaluate("dispatched") == ["sample-manual"]
+                break
+            composer.fill("/sample-code caption")
+            if mode == "queue":
+                composer.press("Control+Enter")
+            else:
+                send.click()
+            page.wait_for_function("idle()")
+            assert page.evaluate("dispatched") == []
+            sent = page.evaluate("uploadFrames.filter(f=>f.type==='send_outbox_message').at(-1)")
+            assert sent["mode"] == mode and sent["content"] == "/sample-code caption", sent
+            assert composer.input_value() == ""
+        page.evaluate("window.fixtureCode=''")
         # Removing the last capture leaves neither a phantom file caption
         # nor focus on a disconnected button. Empty captions still send.
         assert page.locator("#input").input_value() == ""

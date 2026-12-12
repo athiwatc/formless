@@ -118,8 +118,8 @@
     const marked = sharedSlashDraftValue(scope, sessionId);
     return marked !== null && normalizeTextareaValue(marked) === normalizeTextareaValue(value);
   }
-  // A scanned value is a local draft, not a request for a forecast or a
-  // file search. Remember this across edits, Session switches and reloads.
+  // Scans are literal drafts, not commands, forecasts or file searches.
+  // Keep that intent across edits, Session switches and reloads.
   function markCaptureText(scope, sessionId) {
     const key = draftStorageKey(scope, sessionId);
     if (!prefs.set("local-capture:" + key, true)) {
@@ -5035,7 +5035,7 @@
    * typed, nothing once its arguments start. */
   function paletteItems() {
     const v = $("input").value;
-    if (!v.startsWith("/") || v === palette.hidden || S.editMessageId) return [];
+    if (!v.startsWith("/") || v === palette.hidden || S.editMessageId || hasCaptureText(S.storageScope, S.current)) return [];
     const q = v.slice(1);
     if (/\s/.test(q) && !COMMANDS.some((c) => c.name.startsWith(q.trimEnd()))) return [];
     return matchCommands(q.trimEnd());
@@ -10917,7 +10917,8 @@
     // draft when staging a capture that may be removed or lost on reload.
     const text = input.value.trim() || captures?.[0]?.file.name;
     if (!text) return;
-    if (text.startsWith("/") && !S.editMessageId && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
+    if (text.startsWith("/") && !S.editMessageId && !hasCaptureText(S.storageScope, S.current)
+        && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
       input.value = "";
       saveDraft(S.current, "");
       autosize();
@@ -13652,7 +13653,6 @@
                 input.setRangeText(rawValue, ...cursor, "end");
                 // A barcode is captured text, including when it starts with a slash.
                 markCaptureText(scope, sid);
-                if (input.value.trimStart().startsWith("/")) rememberSharedSlashDraft(scope, sid, input.value);
                 input.dispatchEvent(new Event("input", { bubbles: true }));
                 cleanup();
                 input.focus();
