@@ -325,7 +325,9 @@ async fn current_context_compaction_and_routing_share_checkpoint_tools_image_and
         .session_context(&sid, &provider, "model", 100_000, 0.5)
         .unwrap()
         .0;
-    assert!(!serde_json::to_string(&ctx).unwrap().contains("OLD HISTORY"));
+    assert!(!serde_json::to_string(ctx.as_slice())
+        .unwrap()
+        .contains("OLD HISTORY"));
     assert!(ctx[0]["content"]
         .as_str()
         .unwrap()

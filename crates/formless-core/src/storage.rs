@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -3556,6 +3557,25 @@ impl Store {
             .query_map(params![session_id, limit], Self::row_msg)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Read the last checkpoint and the messages covered by the next one from
+    /// one snapshot. Callers format the transcript after releasing the reader.
+    pub(crate) fn compaction_slice(
+        &self,
+        session_id: &str,
+        through: i64,
+    ) -> Result<(String, Vec<MessageInfo>)> {
+        self.read_transaction(|st| {
+            let (summary, after) = st.latest_checkpoint(session_id)?.unwrap_or_default();
+            let mut stmt = st.conn.prepare(
+                "SELECT * FROM messages WHERE session_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq",
+            )?;
+            let messages = stmt
+                .query_map(params![session_id, after, through], Self::row_msg)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((summary, messages))
+        })
     }
 
     /// Messages with `seq > after`, in order (incremental context builds).
@@ -9992,7 +10012,8 @@ pub fn estimate_tokens(text: &str) -> usize {
     crate::tokens::text(text)
 }
 
-pub type BuiltContext = (Vec<Value>, bool, i64);
+pub type BuiltContext<T = Vec<Value>> = (T, bool, i64);
+pub(crate) type SharedContext = BuiltContext<Arc<Vec<Value>>>;
 
 #[cfg(test)]
 #[path = "module_snapshot_tests.rs"]
@@ -10061,9 +10082,11 @@ pub struct ContextCache {
     /// (store rewrite count, checkpoint generation, up_to, system prompt).
     /// The generation invalidates local caching but never enters the wire.
     key: Option<(u64, String, i64, String)>,
-    ctx: Vec<Value>,
-    /// Token estimate per `ctx` element.
-    tokens: Vec<usize>,
+    ctx: Arc<Vec<Value>>,
+    base_system: Value,
+    total_tokens: usize,
+    system_tokens: usize,
+    last_tokens: usize,
     /// Seqs of the post-checkpoint messages, in order.
     live_seqs: Vec<i64>,
     /// User-message IDs represented as individual messages in the cached context.
@@ -10126,13 +10149,13 @@ impl ContextCache {
 
     /// Re-evaluate the decision with the complete calibrated prompt, including
     /// frozen schemas/images. A ratio below one can undo a raw heuristic trigger.
-    pub fn with_prompt_tokens(
+    pub fn with_prompt_tokens<T>(
         &self,
-        built: BuiltContext,
+        built: BuiltContext<T>,
         estimated: usize,
         window: u32,
         fraction: f64,
-    ) -> BuiltContext {
+    ) -> BuiltContext<T> {
         let (ctx, _, up_to) = built;
         match self.turn_cut() {
             Some(cut) if estimated as f64 > window as f64 * fraction => (ctx, true, cut),
@@ -10148,6 +10171,26 @@ impl ContextCache {
         context_tokens: u32,
         trigger_fraction: f64,
     ) -> Result<BuiltContext> {
+        let (context, needs, up_to) = self.build_shared(
+            store,
+            session_id,
+            system_prompt,
+            context_tokens,
+            trigger_fraction,
+            None,
+        )?;
+        Ok(((*context).clone(), needs, up_to))
+    }
+
+    pub(crate) fn build_shared(
+        &mut self,
+        store: &Store,
+        session_id: &str,
+        system_prompt: &str,
+        context_tokens: u32,
+        trigger_fraction: f64,
+        policy: Option<&crate::pipeline::CompiledRunOptions>,
+    ) -> Result<SharedContext> {
         let system_prompt =
             crate::main_topic_suggestions::system_prompt(store, session_id, system_prompt)?;
         let (checkpoint, summary, up_to) = store
@@ -10218,14 +10261,16 @@ impl ContextCache {
             }
             // A harness note right after a user message joins it, so strictly
             // alternating templates never see two user turns in a row.
-            if m.role == "system-note" {
-                if let Some(last) = self.ctx.last_mut().filter(|l| l["role"] == "user") {
+            if m.role == "system-note" && self.ctx.last().is_some_and(|last| last["role"] == "user")
+            {
+                if let Some(last) = Arc::make_mut(&mut self.ctx).last_mut() {
                     if let (Some(prev), Some(note)) =
                         (last["content"].as_str(), msg["content"].as_str())
                     {
                         last["content"] = json!(format!("{prev}\n\n{note}"));
                         let n = crate::tokens::value(last);
-                        *self.tokens.last_mut().expect("tokens track ctx") = n;
+                        self.total_tokens = self.total_tokens - self.last_tokens + n;
+                        self.last_tokens = n;
                         continue;
                     }
                 }
@@ -10253,20 +10298,27 @@ impl ContextCache {
         }
         // Plan state is read on every projection, outside the cached base and
         // persisted prompt. Forecasts, compaction and dispatch share this path.
-        let mut context = self.ctx.clone();
-        let mut tokens: usize = self.tokens.iter().sum();
-        if plan_context::append(store, session_id, &mut context)? {
-            let projected = crate::provenance::project(&context[..1]);
+        let mut header = self.base_system.clone();
+        let header_slice = std::slice::from_mut(&mut header);
+        let mut tokens = self.total_tokens;
+        if plan_context::append(store, session_id, header_slice)? {
+            let projected = crate::provenance::project(header_slice);
             tokens = tokens
-                .saturating_sub(self.tokens.first().copied().unwrap_or(0))
+                .saturating_sub(self.system_tokens)
                 .saturating_add(crate::tokens::value(&projected[0]));
+        }
+        if let Some(policy) = policy {
+            policy.project_context(header_slice)?;
+        }
+        if self.ctx[0] != header {
+            Arc::make_mut(&mut self.ctx)[0] = header;
         }
         let over = (tokens as f64) > (context_tokens as f64 * trigger_fraction);
         let (needs, compact_up_to) = match self.turn_cut() {
             Some(cut) if over => (true, cut),
             _ => (false, up_to),
         };
-        Ok((context, needs, compact_up_to))
+        Ok((Arc::clone(&self.ctx), needs, compact_up_to))
     }
 
     /// Where to compact: the end of a whole turn (just before a user
@@ -10289,10 +10341,16 @@ impl ContextCache {
     }
 
     fn push(&mut self, msg: Value) {
-        self.tokens.push(crate::tokens::value(
-            &crate::provenance::project(&[msg.clone()]).last().unwrap(),
-        ));
-        self.ctx.push(msg);
+        let projected = crate::provenance::project(std::slice::from_ref(&msg));
+        let tokens =
+            crate::tokens::value(projected.last().expect("projection includes the message"));
+        if self.ctx.is_empty() {
+            self.system_tokens = tokens;
+            self.base_system = msg.clone();
+        }
+        self.last_tokens = tokens;
+        self.total_tokens += tokens;
+        Arc::make_mut(&mut self.ctx).push(msg);
     }
 }
 
@@ -11596,6 +11654,73 @@ mod context_watermark_tests {
             ),
             vec![old_steer.id]
         );
+    }
+
+    #[test]
+    fn shared_context_keeps_settled_content_between_steps() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store
+            .append_message_meta(&session, "user", "settled message", None)
+            .unwrap();
+        let mut cache = ContextCache::default();
+        let (first, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        let (same, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let settled = first[1]["content"].as_str().unwrap().as_ptr();
+        drop(first);
+        drop(same);
+
+        store
+            .append_message_meta(&session, "assistant", "new answer", None)
+            .unwrap();
+        let (appended, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended[1]["content"].as_str().unwrap().as_ptr(), settled);
+        assert_eq!(appended.len(), 3);
+
+        // A live provider snapshot must stay immutable during a concurrent build.
+        store
+            .append_message_meta(&session, "user", "concurrent request", None)
+            .unwrap();
+        let (concurrent, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended.len(), 3);
+        assert_eq!(concurrent.len(), 4);
+    }
+
+    #[test]
+    fn compaction_slice_reads_only_the_uncheckpointed_range() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store.conn.execute(
+            "WITH RECURSIVE seqs(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM seqs WHERE seq<20000)
+             INSERT INTO messages(id,session_id,seq,role,content,created_at)
+             SELECT printf('m%d',seq),?1,seq,'user',printf('message %d',seq),'fixture' FROM seqs",
+            [&session],
+        ).unwrap();
+        for end in [5000, 10000, 19994] {
+            store
+                .save_checkpoint(&session, &format!("through {end}"), end)
+                .unwrap();
+        }
+        let (summary, rows) = store.compaction_slice(&session, 19997).unwrap();
+        assert_eq!(summary, "through 19994");
+        assert_eq!(
+            rows.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [19995, 19996, 19997]
+        );
+        assert!(store
+            .compaction_slice(&session, 19990)
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     #[test]

@@ -202,7 +202,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(crate::provenance::DATA_NOTE));
-        assert!(!cache.ctx[0]["content"]
+        assert!(!cache.base_system["content"]
             .as_str()
             .unwrap()
             .contains("first step"));
