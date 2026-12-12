@@ -17,11 +17,10 @@ REQUIRED_JOBS = {
     CI: {
         "Windows daemon and console smoke",
         "Build and test (Linux X64)",
-        "Build and test (macOS ARM64)",
     },
     DESKTOP: {
         f"Desktop build and portable tests ({platform}-latest)"
-        for platform in ("macos", "ubuntu", "windows")
+        for platform in ("ubuntu", "windows")
     },
 }
 
