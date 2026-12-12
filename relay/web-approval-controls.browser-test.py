@@ -94,6 +94,21 @@ def check(page):
     assert 'source⟨U+200B⟩name (s)' in exact_review
     assert 'Unpriced: named/model⟨U+E0061⟩' in exact_review
     assert SUMMARY in exact_review
+    promotion = {
+        'type': 'promotion_approval_requested', 'promotion_id': 'fixture-promotion',
+        'tool_name': 'held_target', 'version': 2, 'reason': 'local candidate',
+        'capabilities': ['fs:read:/tmp'], 'memory_mb': 64,
+    }
+    page.evaluate('event => __fixture.queue(event)', promotion)
+    promotion_text = page.locator('#modal-body').text_content()
+    assert 'Tool held_target v2 is ready to be promoted.' in promotion_text, promotion_text
+    assert 'v0 is ready' not in promotion_text, promotion_text
+    assert page.locator('#modal-approve').is_visible()
+    assert page.locator('#modal-deny').is_visible()
+    assert not page.locator('#modal-once').is_visible()
+    screenshot = os.environ.get('FORMLESS_APPROVAL_SCREENSHOT')
+    if screenshot:
+        page.screenshot(path=screenshot)
 
 
 def main():
@@ -117,7 +132,7 @@ def main():
         finally:
             server.shutdown()
             thread.join(timeout=5)
-    print('PASS approval markers, prose shaping, scope labels and raw decisions')
+    print('PASS approval markers, prose shaping, scope labels, raw decisions and pending promotion version')
 
 
 if __name__ == '__main__':

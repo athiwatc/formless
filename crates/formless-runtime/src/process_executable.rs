@@ -253,16 +253,18 @@ fn grant_program(grant: &str, cwd: &Path, env: &ChildEnv) -> Result<Program, Str
     }
     resolve(grant, cwd, env)
 }
-pub(super) fn allowed(
-    grants: &[String],
+pub(super) fn matching_grants<'a>(
+    grants: &'a [String],
     requested: &str,
     first_arg: Option<&str>,
     actual: &Program,
     cwd: &Path,
     env: &ChildEnv,
-) -> bool {
-    grants.is_empty()
-        || grants.iter().any(|grant| {
+) -> Vec<&'a str> {
+    grants
+        .iter()
+        .map(String::as_str)
+        .filter(|grant| {
             let (name, subcommands) = process_grant(grant);
             if subcommands.is_some_and(|subs| !first_arg.is_some_and(|arg| subs.contains(&arg))) {
                 return false;
@@ -272,6 +274,7 @@ pub(super) fn allowed(
             }
             grant_program(name, cwd, env).is_ok_and(|grant| grant.canonical == actual.canonical)
         })
+        .collect()
 }
 
 /// Reject impossible names/subcommands before probing executable paths. A path

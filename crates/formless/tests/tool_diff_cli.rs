@@ -31,6 +31,15 @@ async fn cli(paths: &Paths, args: &[&str]) -> Output {
         .await
         .unwrap()
 }
+fn without_capability_audit_window_bounds(mut detail: Value) -> Value {
+    let audit = detail
+        .get_mut("capability_audit")
+        .and_then(Value::as_object_mut)
+        .expect("tool detail includes a capability audit");
+    audit.remove("window_start");
+    audit.remove("window_end");
+    detail
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_diff_cli_preserves_daemon_reports_defaults_and_rollback_target() {
     let token = format!(
@@ -127,7 +136,9 @@ async fn tool_diff_cli_preserves_daemon_reports_defaults_and_rollback_target() {
     }
     let store = Store::open(&paths.db_file()).unwrap();
     store.rollback_tool(&id, 1).unwrap();
-    let before = serde_json::to_value(store.tool_detail(&id).unwrap()).unwrap();
+    let before = without_capability_audit_window_bounds(
+        serde_json::to_value(store.tool_detail(&id).unwrap()).unwrap(),
+    );
     let output = cli(&paths, &["tools", "diff", "fixture_diff"]).await;
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
@@ -160,7 +171,9 @@ async fn tool_diff_cli_preserves_daemon_reports_defaults_and_rollback_target() {
         expected
     );
     assert_eq!(
-        serde_json::to_value(store.tool_detail(&id).unwrap()).unwrap(),
+        without_capability_audit_window_bounds(
+            serde_json::to_value(store.tool_detail(&id).unwrap()).unwrap(),
+        ),
         before
     );
 }

@@ -6475,6 +6475,45 @@ impl Daemon {
                     None => Ok(json!({"resolved": false})),
                 }
             }
+            Request::DecideCapabilityNarrowing {
+                id,
+                version,
+                proposal,
+                action,
+            } => match action {
+                formless_protocol::CapabilityNarrowingAction::Accept => {
+                    let attempt_id = self.begin_capability_narrowing(&id, version, &proposal)?;
+                    Ok(json!({"started": true, "attempt_id": attempt_id}))
+                }
+                action => {
+                    let (tool, current_version) =
+                        self.with_store(|st| st.get_tool_current(&id))?
+                            .context(RequestFailure::not_found("Tool not found"))?;
+                    if current_version.version != version {
+                        return Err(anyhow!(
+                            "Tool changed since the narrowing proposal was shown"
+                        ));
+                    }
+                    let audit = self.with_store(|st| {
+                        st.capability_audit(&id, version, &tool.capabilities, 30)
+                    })?;
+                    if audit.suggested_narrowing.as_deref() != Some(proposal.as_slice()) {
+                        return Err(anyhow!(
+                            "Narrowing proposal is stale or no longer supported"
+                        ));
+                    }
+                    let decision = match action {
+                        formless_protocol::CapabilityNarrowingAction::Reject => "rejected",
+                        formless_protocol::CapabilityNarrowingAction::Ignore => "dismissed",
+                        formless_protocol::CapabilityNarrowingAction::Accept => unreachable!(),
+                    };
+                    self.with_store(|st| {
+                        st.remember_capability_narrowing_decision(&id, version, &proposal, decision)
+                    })?;
+                    self.broadcast(Event::ToolUpdated { tool: tool.clone() });
+                    Ok(json!({"decision": decision}))
+                }
+            },
             Request::ExportTool { id } => {
                 let bundle = self
                     .export_tool_bundle(&id)?
@@ -16832,6 +16871,31 @@ impl Daemon {
                 None => note,
             });
         }
+        let previous_version_evidence = if ver.version > 1 {
+            self.with_reader(|st| {
+                let Some(previous) = st.tool_version_capabilities(&info.id, ver.version - 1)?
+                else {
+                    return Ok(None);
+                };
+                let previous = Capabilities::parse(&previous).map_err(anyhow::Error::msg)?;
+                let current = Capabilities::parse(&ver.capabilities).map_err(anyhow::Error::msg)?;
+                if previous.covers(&current) {
+                    Ok(None)
+                } else {
+                    st.capability_exercise_summary_for_version(&info.id, ver.version - 1, 30)
+                }
+            })
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        if let Some(evidence) = previous_version_evidence {
+            detail = Some(match detail.take() {
+                Some(existing) => format!("{existing}\n\n{evidence}"),
+                None => evidence,
+            });
+        }
         let description = crate::descriptions::screen(&info.description);
         let review = self
             .with_reader(|st| {
@@ -17326,7 +17390,7 @@ impl Daemon {
         cfg: &Config,
     ) {
         let _ = self.with_store(|st| {
-            st.record_invocation(
+            let id = st.record_invocation(
                 &info.id,
                 version,
                 Some(session_id),
@@ -17339,7 +17403,8 @@ impl Daemon {
                 error,
                 duration_ms,
                 cfg.metrics.retention_per_tool,
-            )
+            )?;
+            st.mark_invocation_not_executed(&id)
         });
     }
 
@@ -17672,6 +17737,29 @@ impl Daemon {
                     return Err(e);
                 }
             };
+            let effective_capabilities = match formless_runtime::caps::effective_capability_bindings(
+                &ver.capabilities,
+                &input,
+            ) {
+                Ok(effective) => effective,
+                Err(e) => {
+                    self.record_inv(
+                        &info,
+                        ver.version,
+                        &session_id,
+                        &run_id,
+                        parent.as_deref(),
+                        "failure",
+                        "validation",
+                        &input_text,
+                        "",
+                        &e,
+                        dur(&started),
+                        &cfg,
+                    );
+                    return Err(e);
+                }
+            };
             let approved = preapproved
                 || self
                     .ensure_approval(
@@ -17740,6 +17828,15 @@ impl Daemon {
                 self.mark_run_untracked_writes(&session_id, &run_id);
             }
             if let Some(server) = caps.mcp.first().cloned() {
+                let exercised = [format!("mcp:{server}")];
+                let _ = self.with_store(|st| {
+                    st.set_invocation_capability_evidence(
+                        &inv_id,
+                        &effective_capabilities,
+                        &exercised,
+                        true,
+                    )
+                });
                 // An MCP tool: the server runs it ((SPEC §7.9)). Cancelling
                 // the Invocation drops the request, which tells the server.
                 let tool = crate::mcp::server_tool_name(&ver.code)
@@ -17835,6 +17932,14 @@ impl Daemon {
             };
             match outcome {
                 Ok(Ok(mut out)) => {
+                    let _ = self.with_store(|st| {
+                        st.set_invocation_capability_evidence(
+                            &inv_id,
+                            &effective_capabilities,
+                            &out.exercised_capabilities,
+                            out.capability_evidence_complete,
+                        )
+                    });
                     // Emitted artifact reference (streamed output, §7.5).
                     if let Some(mut emitted) = ops.emitted.locked().take() {
                         let path = match emitted.settle(&ops.artifact_dir) {
@@ -17895,6 +18000,14 @@ impl Daemon {
                     Ok((out.output, inv_id.clone()))
                 }
                 Ok(Err(e)) => {
+                    let _ = self.with_store(|st| {
+                        st.set_invocation_capability_evidence(
+                            &inv_id,
+                            &effective_capabilities,
+                            &e.exercised_capabilities,
+                            e.capability_evidence_complete,
+                        )
+                    });
                     let (status, tag) = match e.kind {
                         ExecErrorKind::Cancelled => ("cancelled", "user-cancelled"),
                         ExecErrorKind::Resource => ("failure", "resource"),
@@ -25165,6 +25278,7 @@ mod live_snapshot_tests {
         daemon.broadcast(Event::PromotionApprovalRequested {
             promotion_id: "promo".into(),
             tool_name: "reader".into(),
+            version: None,
             reason: "widening".into(),
             capabilities: vec![],
             memory_mb: 64,

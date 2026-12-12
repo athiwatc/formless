@@ -35,15 +35,20 @@ parser.add_argument('--app',type=Path,help='Optional baseline JS for negative co
 args=parser.parse_args()
 hook=r'''
   const fixturePending=[];
-  act=async req=>req.type==='get_tool'?new Promise(resolve=>fixturePending.push({id:req.id,resolve})):null;
+  const fixtureDecisions=[];
+  act=async req=>{
+    if(req.type==='get_tool')return new Promise(resolve=>fixturePending.push({id:req.id,resolve}));
+    fixtureDecisions.push(req);return {started:true,attempt_id:'narrowing-fixture'};
+  };
   const fixtureTool=id=>({id,name:'Fixture '+id,description:'inert fixture',current_version:1,invocations:0,
-    capabilities:[],memory_mb:16,tags:[],updated_at:'2026-11-01T00:00:00Z'});
+    capabilities:['fs:read:$input.root'],memory_mb:16,tags:[],updated_at:'2026-11-01T00:00:00Z'});
   window.__fixture={
     setup(){ $('pair').classList.add('hidden');$('app').classList.remove('hidden');
       S.tools=['A','B'].map(fixtureTool);S.daemonOnline=true;S.modules=[];S.modelStats=[]; },
     start(view,id){S.view=view;if(view==='metrics')S.metricTool=id;renderChrome();void selectTool(id,true);},
-    reply(index,ok){const p=fixturePending.splice(index,1)[0];p.resolve(ok?{tool:fixtureTool(p.id),versions:[],metrics:{},uses:[]}:null);},
+    reply(index,ok){const p=fixturePending.splice(index,1)[0];p.resolve(ok?{tool:fixtureTool(p.id),versions:[],metrics:{},uses:[],capability_audit:{window_days:30,window_start:'2026-10-02T00:00:00Z',window_end:'2026-11-01T00:00:00Z',invocations:2,evidence_eligible_invocations:1,evidence_complete_invocations:1,evidence_incomplete_invocations:0,evidence_excluded_invocations:0,evidence_unrecorded_invocations:1,network_scope_caution:'Observed hosts are evidence, not a safe narrowing target. This exercised broad/wildcard network grant is retained because replacing it with an exact host can add private/local-address access.',capabilities:[{declared:'fs:read:$input.root',declared_versions:[1],exercised:['fs:read:/workspace'],eligible_invocations:1,exercised_invocations:1,unused_invocations:0,unknown_invocations:1},{declared:'net',declared_versions:[1],exercised:['net:api.example.com'],eligible_invocations:1,exercised_invocations:1,unused_invocations:0,unknown_invocations:0}],suggested_narrowing:['fs:read:$input.root']}}:null);},
     pending(){return fixturePending.map(p=>p.id);},
+    decisions(){return fixtureDecisions;},
     selected(){return S.selectedTool;}
   };
 '''
@@ -58,6 +63,19 @@ def check(page):
     assert 'Could not load' not in page.locator('#tool-detail').inner_text()
     page.evaluate('__fixture.reply(0,true)')
     page.wait_for_function('document.querySelector("#tool-detail h3")?.textContent.includes("Fixture A")')
+    assert 'fs:read:/workspace' in page.locator('#tool-detail').inner_text()
+    assert 'Observed hosts are evidence, not a safe narrowing target.' in page.locator('#tool-detail').inner_text()
+    assert '1 eligible' in page.locator('#tool-detail').inner_text()
+    assert 'unrecorded' in page.locator('#tool-detail').inner_text()
+    detail=page.locator('#tool-detail')
+    detail.get_by_role('button',name='Accept & replay').click()
+    page.wait_for_function('__fixture.decisions().length===1')
+    detail.get_by_role('button',name='Reject',exact=True).click()
+    page.wait_for_function('__fixture.decisions().length===2')
+    detail.get_by_role('button',name='Ignore',exact=True).click()
+    page.wait_for_function('__fixture.decisions().length===3')
+    assert page.evaluate('__fixture.decisions().map(d=>d.action)')==['accept','reject','ignore']
+    assert page.evaluate('__fixture.decisions()[0].proposal')==['fs:read:$input.root']
     page.evaluate('__fixture.start("tools","A");__fixture.reply(0,false)')
     assert 'Fixture A' in page.locator('#tool-detail').inner_text(), 'cached detail retained after failed refresh'
     assert page.locator('#tool-detail').get_by_role('button',name='Retry',exact=True).count()==0
@@ -81,5 +99,5 @@ def check(page):
     page.wait_for_function('document.querySelector("#tool-detail h3")?.textContent.includes("Fixture A")')
     page.evaluate('__fixture.reply(0,false)')
     assert 'Could not load' not in page.locator('#tool-detail').inner_text(), 'late same-id failure cannot replace newer success'
-    print('PASS Tools/Metrics failed first load, native Retry, successful replacement, cached refresh, stale/same-id completions and selection change')
+    print('PASS Tools/Metrics retry and refresh behavior; capability narrowing accept/reject/ignore requests retain the proposed dynamic template')
 run(Path(__file__).resolve().parent,hook,check,args.app)
