@@ -772,7 +772,10 @@ async fn mcp_login_is_bound_to_its_server_address() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("was made for"), "{err:#}");
-    let lines = formless_core::mcp_auth::logout(&paths, "srv").join("\n");
+    let lines = formless_core::mcp_auth::logout_async(&paths, "srv")
+        .await
+        .unwrap()
+        .join("\n");
     assert!(lines.contains("no revocation endpoint"), "{lines}");
     assert!(formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv").is_none());
 }
