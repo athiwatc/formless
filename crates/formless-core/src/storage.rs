@@ -2318,7 +2318,7 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
         return Err(anyhow!("unsupported backup schema v{version}"));
     }
     let conn = Connection::open_in_memory()?;
-    register_utf8_bytes(&conn)?;
+    register_text_functions(&conn)?;
     for (target, step) in MIGRATIONS {
         if target <= version {
             step(&conn)?;
@@ -2327,7 +2327,17 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
     Ok(conn)
 }
 
-fn register_utf8_bytes(conn: &Connection) -> Result<()> {
+fn register_text_functions(conn: &Connection) -> Result<()> {
+    // SQLite's built-in lower() is ASCII-only. Mirror the catalog query's
+    // Rust lowercase mapping, without changing collation or indexed sort.
+    conn.create_scalar_function(
+        "formless_catalog_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+    )?;
     // SQLite's octet_length counts bytes in the database encoding. Rusqlite
     // exposes TEXT as UTF-8, so this uses the same units as Rust's str::len
     // even for restored UTF-16 profiles, including embedded NULs.
@@ -2358,7 +2368,7 @@ fn migrate(
     file: Option<&Path>,
     record_phase: &mut impl FnMut(&'static str, std::time::Instant),
 ) -> Result<()> {
-    register_utf8_bytes(conn)?;
+    register_text_functions(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
         return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
@@ -3005,7 +3015,7 @@ impl Store {
         let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
-        register_utf8_bytes(&conn)?;
+        register_text_functions(&conn)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
             conn,
@@ -3169,10 +3179,10 @@ impl Store {
             filter_params.push(rusqlite::types::Value::Text(query.to_lowercase()));
             let parameter = filter_params.len();
             conditions.push(format!(
-                "(instr(s.id, ?{parameter}) = 1 OR instr(lower(s.name), ?{parameter}) > 0
-                  OR instr(lower(COALESCE(s.preview, '')), ?{parameter}) > 0
+                "(instr(s.id, ?{parameter}) = 1 OR instr(formless_catalog_lower(s.name), ?{parameter}) > 0
+                  OR instr(formless_catalog_lower(COALESCE(s.preview, '')), ?{parameter}) > 0
                   OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags) THEN s.tags ELSE '[]' END) tag
-                             WHERE instr('#' || lower(tag.value), ?{parameter}) > 0))"
+                             WHERE tag.type = 'text' AND instr('#' || formless_catalog_lower(tag.value), ?{parameter}) > 0))"
             ));
         }
         let filters = conditions.join(" AND ");

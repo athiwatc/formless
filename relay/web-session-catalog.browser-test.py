@@ -29,6 +29,7 @@ HOOK = r"""
     const calls = window.catalogCalls = [];
     request = async r => {
       if (r.type === "session_usage") return {runs: 0, total: {steps: 0}};
+      if (r.type === "add_job") throw new Error("paging must not submit a job");
       if (r.type !== "list_sessions_page") return {};
       calls.push(r);
       const q = (r.query || "").toLowerCase();
@@ -45,6 +46,12 @@ HOOK = r"""
     };
     window.catalogState = () => [S.sessions.length, S.catalog.cursor, S.current];
     window.switchSession = openSwitcher;
+    window.openFirst = async () => {
+      await openSession(rows[0].id);
+      await refreshSessions();
+      return [rows[0].id, rows[75].id];
+    };
+    window.openJob = () => { void newJob(); };
     window.addNameCollision = () => { rows[0].name = rows[9998].id; };
     await refreshSessions();
     return [rows[9998].id, rows[9999].id];
@@ -101,8 +108,26 @@ def run():
             expect(page.locator(".switcher [role=option]").first).to_contain_text("Session 9998")
             query.press("Enter")
             page.wait_for_function("id => catalogState()[2] === id", arg=target)
+            # Refresh evicts the old target. History should resolve it, not
+            # mistake the new partial list for a deletion.
+            first, older = page.evaluate("openFirst()")
+            assert page.evaluate("catalogState()") == [50, "50", first]
+            page.go_back()
+            page.wait_for_function("id => catalogState()[2] === id", arg=target)
+            page.go_forward()
+            page.wait_for_function("id => catalogState()[2] === id", arg=first)
+            page.evaluate("openJob()")
+            dialog = page.get_by_role("dialog", name="New job")
+            picker = dialog.get_by_role("combobox", name="Session", exact=True)
+            picker.select_option(value=first)
+            dialog.get_by_role("button", name="Load more Sessions").click()
+            expect(picker.get_by_role("option", name="Session 75", exact=True)).to_have_count(1)
+            expect(picker).to_have_value(first)
+            picker.select_option(value=older)
+            expect(picker).to_have_value(older)
+            dialog.get_by_role("button", name="Cancel").click()
             assert not errors, errors
-            print("PASS 10,000 Sessions: two pages and off-page prefix/link in four calls, then exact ID priority")
+            print("PASS 10,000 Sessions: two pages and off-page prefix/link in four calls, exact ID priority, Back/Forward, New job paging")
             browser.close()
     finally:
         server.shutdown()

@@ -27,7 +27,7 @@ function fixture() {
   };
   vm.runInContext(functions + ['onEvent', 'branchSummaryEvent', 'openNotificationSession', 'loadAll',
     'invalidateBranchSummary', 'branchSummaryStampMatches', 'summariseBranchCommand', 'compareSessionsCommand',
-    'moveSelection', 'openSwitcher'].map(fromApp).join('\n'), c);
+    'moveSelection', 'openSwitcher', 'installAppHistory', 'newJob'].map(fromApp).join('\n'), c);
   return { c, S, calls, errors, opened, focused };
 }
 const page = (ids, cursor) => ({ sessions: ids.map(id => ({id})), next_cursor: cursor });
@@ -270,4 +270,121 @@ test('a newer same-Session selection cancels pending startup message focus', asy
   select('target');
   done(); await read;
   assert.deepEqual(focused, []);
+});
+
+async function historyFixture(routes = [['a'], ['b']], reconnect = false) {
+  const fixtureState = fixture();
+  const {c, S, calls} = fixtureState;
+  const states = [], steps = [], notices = [];
+  let pop;
+  Object.assign(c, {
+    window: {addEventListener(name, fn) { if (name === 'popstate') pop = fn; }},
+    history: {pushState: state => states.push(state), replaceState: state => states[0] = state,
+      go: delta => steps.push(delta)},
+    crypto: {getRandomValues: view => view}, queueMicrotask, location: {pathname:'/', search:''},
+    getComputedStyle: () => ({position:'static'}), $: () => ({classList:{contains:()=>false}}),
+    dialogStack: [], setSidebar() {}, setView: view => S.view = view, note: msg => notices.push(msg),
+  });
+  S.storageScope = 'fixture';
+  S.sessions = page(routes.map(r => r[0])).sessions;
+  c.sessionCatalog();
+  S.navigation = c.installAppHistory();
+  for (const [id, view = 'chat'] of routes) {
+    S.current = id; S.view = view; S.navigation.changed(); await tick();
+  }
+  if (reconnect) S.channel = {};
+  const read = c.refreshSessions();
+  calls[0].resolve(page(['first'], 'next')); await read;
+  return {...fixtureState, steps, notices, visit: i => pop({state:states[i]})};
+}
+
+test('Back and Forward restore exact off-page Sessions after refresh and reconnect', async () => {
+  for (const reconnect of [false, true]) {
+    const {S, c, calls, opened, visit, steps} = await historyFixture(undefined, reconnect);
+    const back = visit(0);
+    assert.equal(calls[1].req.query, 'a');
+    calls[1].resolve(page(['a'], null)); await back;
+    const read = c.refreshSessions();
+    calls[2].resolve(page(['first'], 'next')); await read;
+    const forward = visit(1);
+    assert.equal(calls[3].req.query, 'b');
+    calls[3].resolve(page(['b'], null)); await forward;
+    assert.deepEqual(opened, ['a', 'b']);
+    assert.deepEqual(steps, []);
+    assert.equal(S.catalog.cursor, 'next');
+  }
+});
+
+test('history skips a confirmed deletion, not an unknown next row or an ambiguous ID', async () => {
+  const {calls, opened, visit, steps, notices} = await historyFixture([['a'], ['gone'], ['c']]);
+  const back = visit(1);
+  calls[1].resolve(page([], null)); await back;
+  assert.deepEqual(steps, [-1]);
+  const previous = visit(0);
+  for (let i = 2; i < 6; ++i) {
+    assert.equal(calls[i].req.query, 'a');
+    calls[i].resolve(page(['other'], 'more-' + i)); await tick();
+  }
+  await previous;
+  assert.match(notices[0], /Too many/);
+  assert.deepEqual(steps, [-1, 1]);
+  assert.deepEqual(opened, []);
+});
+
+test('a newer navigation or reconnect wins while an off-page history read is pending', async () => {
+  for (const newer of ['forward', 'reconnect', 'selection']) {
+    const {S, c, calls, opened, visit, steps} = await historyFixture();
+    const back = visit(0);
+    if (newer === 'forward') await visit(1);
+    if (newer === 'reconnect') S.channel = {};
+    if (newer === 'selection') c.openSession('first');
+    calls[1].resolve(page(['a'], null)); await back;
+    assert.deepEqual(opened, newer === 'selection' ? ['first'] : []);
+    assert.deepEqual(steps, []);
+    assert.ok(!ids(S).includes('a'));
+  }
+  const {c, S, calls, visit, opened} = await historyFixture([['b'], ['b','tools']]);
+  const link = c.openNotificationSession('late');
+  await visit(0);
+  calls[1].resolve(page(['late'], null)); await link;
+  assert.deepEqual(opened, []);
+  assert.equal(S.view, 'chat');
+});
+
+test('New job loads another page without submitting, changing the target, or accepting stale rows', async () => {
+  const {c, S, calls} = fixture();
+  const read = c.refreshSessions();
+  calls[0].resolve(page(['a', 'b'], 'next')); await read;
+  let picker, more, form;
+  Object.assign(c, {
+    DAYS: ['Monday'], describeCron: () => '', field: (_, node) => node,
+    ask: opts => { form = opts; }, recordValue: node => node.value, showAskError: () => {},
+    h(tag, attrs, ...kids) {
+      const options = kids.flat();
+      const el = {value: attrs?.value ?? options[0]?.value ?? '', options, isConnected:true,
+        append: child => options.push(child), remove() { this.isConnected = false; },
+        classList:{toggle() {}}, setAttribute() {}, addEventListener() {}};
+      if (tag === 'select' && options[0]?.value === '') picker = el;
+      if (tag === 'button') more = Object.assign(el, attrs);
+      return el;
+    },
+  });
+  await c.newJob();
+  assert.equal(more.type, 'button');
+  picker.value = 'b';
+  const loading = more.onclick(); await more.onclick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].req.cursor, 'next');
+  calls[1].resolve({sessions:[{id:'a'}, {id:'c'}, {id:'hidden', archived:true}], next_cursor:'last'});
+  await loading;
+  assert.equal(picker.value, 'b');
+  assert.deepEqual(Array.from(picker.options, x=>x.value), ['', 'a', 'b', 'c']);
+  picker.value = 'c';
+  const late = more.onclick();
+  S.channel = {};
+  calls[2].resolve(page(['stale'], null)); await late;
+  assert.equal(picker.value, 'c');
+  assert.deepEqual(Array.from(picker.options, x=>x.value), ['', 'a', 'b', 'c']);
+  assert.throws(() => form.saveRequest(), /connection changed/);
+  assert.ok(calls.every(call => call.req.type === 'list_sessions_page'));
 });

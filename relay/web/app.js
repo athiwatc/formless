@@ -1890,6 +1890,7 @@
 
   function setView(view) {
     if (S.view !== view) {
+      S.catalogRoute = Symbol();
       if (S.view === "chat") reading.anchor = captureReadingAnchor() || reading.anchor;
       if (eventPaint?.newContent) reading.pendingContent = true;
       cancelEventRender();
@@ -10742,8 +10743,28 @@
     const day = h("select", null, DAYS.map((d, i) => h("option", { value: String(i), selected: i === 1 }, d)));
     const at = h("input", { type: "datetime-local" });
     const cron = h("input", { type: "text", placeholder: "every weekday at 9am, or 0 9 * * 1-5", spellcheck: "false" });
+    const catalog = S.catalog;
+    const option = s => h("option", { value: s.id }, s.name);
     const session = h("select", null, h("option", { value: "" }, "A new Session each time"),
-      S.sessions.filter((s) => !s.archived).map((s) => h("option", { value: s.id }, s.name)));
+      S.sessions.filter(s => !s.archived).map(option));
+    const selectedSession = () => {
+      if (catalog && !catalogCurrent(catalog)) throw new Error("The connection changed. Close and reopen New job.");
+      return session.value || null;
+    };
+    const more = catalog?.cursor ? h("button", { type: "button", class: "btn small", onclick: async () => {
+      if (more.disabled) return;
+      if (!catalogCurrent(catalog)) return showAskError("The connection changed. Close and reopen New job.");
+      more.disabled = true;
+      const loaded = await refreshSessions(true);
+      if (!more.isConnected) return;
+      if (!catalogCurrent(catalog)) return showAskError("The connection changed. Close and reopen New job.");
+      more.disabled = false;
+      if (!loaded) return;
+      // Append only: never rebuild or change the current selection.
+      const shown = new Set(Array.from(session.options, o => o.value));
+      for (const row of S.sessions) if (!row.archived && !shown.has(row.id)) session.append(option(row));
+      if (!catalog.cursor) more.remove();
+    } }, "Load more Sessions") : null;
     const preview = h("div", { class: "muted", role: "status", "aria-live": "polite" });
     let previewTimer = null;
     let previewSeq = 0;
@@ -10803,13 +10824,13 @@
     when.addEventListener("change", sync);
     sync();
     const body = h("div", { class: "try-form" }, field("Task", prompt), field("Schedule", when),
-      fields.time, fields.day, fields.at, fields.cron, preview, field("Session", session),
+      fields.time, fields.day, fields.at, fields.cron, preview, field("Session", session), ...(more ? [more] : []),
       h("p", { class: "muted" }, "It runs with the Session's model; pick a Session set to the model or Role you want."));
     const j = await ask({ title: "New job", body, ok: "Schedule", saveRequest: () => {
       const task = recordValue(prompt, "The job needs a task.");
       const s = schedule();
       if (!s.cron && !s.at) recordValue(when.value === "once" ? at : cron, "Pick when it runs.");
-      return { type: "add_job", prompt: task, session_id: session.value || null, cron: s.cron || null, at: s.at || null };
+      return { type: "add_job", prompt: task, session_id: selectedSession(), cron: s.cron || null, at: s.at || null };
     } });
     if (j) { note("Scheduled: next run " + uiFormat(new Date(j.next_run))); refreshSettings(); }
   }
@@ -12594,8 +12615,8 @@
     }
     if (S.catalog && !catalogCurrent(S.catalog)) sessionCatalog();
     if (!S.sessions.some(s => s.id === session)) {
-      const owner = sessionCatalog(), ticket = S.messageFocusTicket = Symbol();
-      const current = () => catalogCurrent(owner) && S.messageFocusTicket === ticket;
+      const owner = sessionCatalog(), ticket = S.messageFocusTicket = Symbol(), route = S.catalogRoute;
+      const current = () => catalogCurrent(owner) && S.messageFocusTicket === ticket && S.catalogRoute === route;
       try {
         const match = await catalogSession(session, current);
         if (!current()) return;
@@ -13509,8 +13530,9 @@
   async function loadAll() {
     if (runningPanelExposed()) refreshRunning("exposure");
     const owner = sessionCatalog(), ticket = S.messageFocusTicket = Symbol();
-    const link = S.linkedSession, destination = S.linkedMessage;
-    const current = () => catalogCurrent(owner) && S.messageFocusTicket === ticket;
+    const link = S.linkedSession, destination = S.linkedMessage, route = S.catalogRoute;
+    const current = () => catalogCurrent(owner) && S.messageFocusTicket === ticket &&
+      (!link || !S.current || S.catalogRoute === route);
     await refreshSessions();
     if (!catalogCurrent(owner)) return;
     await refreshTopics(true);
@@ -15141,10 +15163,10 @@
         let bytes = null;
         try { bytes = b64ToBytes(frag.k); } catch (_) {}
         if (bytes && bytes.length === 32) {
-          const owner = sessionCatalog(), ticket = S.messageFocusTicket = Symbol();
+          const owner = sessionCatalog(), ticket = S.messageFocusTicket = Symbol(), route = S.catalogRoute;
           roomFor(bytes).then((room) => {
             bytes.fill(0);
-            if (!catalogCurrent(owner) || S.messageFocusTicket !== ticket) return;
+            if (!catalogCurrent(owner) || S.messageFocusTicket !== ticket || S.catalogRoute !== route) return;
             if (room !== S.room) return note("That link is for another daemon: open it in a new tab.", true);
             void openNotificationSession(frag.s, frag.m ? messageDestination(frag) : null);
           });
@@ -15265,18 +15287,44 @@
         queueMicrotask(record);
       }
     };
-    window.addEventListener("popstate", event => {
+    window.addEventListener("popstate", async event => {
       if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
       const next = trail[event.state.position];
       if (!next) return;
+      const routeTicket = S.catalogRoute = Symbol();
       const from = position;
       position = event.state.position;
       const direction = Math.sign(position - from);
       // A deleted Session or an already dismissed dialog cannot be restored.
       // Traverse in the user's direction, without recording a replacement
       // route that would send Back (or Forward) into the same entry again.
-      const stale = route => route.dismissed || route.dialogs > dialogStack.length ||
-        !S.sessions.some(s => s.id === route.session);
+      const owner = S.catalog && sessionCatalog();
+      const partial = owner && (!owner.loaded || owner.cursor);
+      const unavailable = route => route.dismissed || route.dialogs > dialogStack.length;
+      const missing = route => !S.sessions.some(s => s.id === route.session);
+      let absent = false;
+      // A partial first page is not proof of deletion. Resolve just the
+      // requested destination; another Back/Forward or view change wins.
+      if (direction && partial && !unavailable(next) && missing(next)) {
+        const ticket = S.messageFocusTicket = Symbol();
+        const current = () => catalogCurrent(owner) && S.catalogRoute === routeTicket &&
+          S.messageFocusTicket === ticket && position === event.state.position && trail[position] === next;
+        try {
+          const match = await catalogSession(next.session, current);
+          if (!current()) return;
+          if (match && missing(next)) throw new Error("Session list changed. Try this history entry again.");
+          absent = !match;
+        } catch (error) {
+          if (!current()) return;
+          note(error.message, true);
+          // Ambiguous or failed reads do not retire a valid history entry.
+          returningTo = from;
+          history.go(from - position);
+          return;
+        }
+      }
+      // Let a subsequent popstate check any other off-page destination.
+      const stale = route => unavailable(route) || (missing(route) && (!partial || (route === next && absent)));
       if (direction && stale(next)) {
         returningTo = null;
         let cursor = position + direction;
