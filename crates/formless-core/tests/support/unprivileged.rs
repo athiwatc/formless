@@ -21,7 +21,7 @@ impl Drop for Process {
     }
 }
 
-pub fn run(test_name: &str, body: impl FnOnce()) {
+fn new_fixture() -> Fixture {
     // Use the public Unix temporary root even when root's inherited TMPDIR is
     // private. Only a fresh dummy directory becomes readable/traversable. The
     // real checkout/target can remain 0700, and no host account is looked up.
@@ -32,6 +32,32 @@ pub fn run(test_name: &str, body: impl FnOnce()) {
         .mode(0o700)
         .create(&fixture.0)
         .unwrap();
+    fixture
+}
+
+// A sibling fork can inherit the writable copy until exec, causing ETXTBSY.
+// Calls sharing this module must serialize only copy through spawn.
+static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn copy_and_spawn(
+    fixture: &Fixture,
+    source: fn() -> std::io::Result<PathBuf>,
+    configure: impl FnOnce(&mut Command),
+) -> Process {
+    let _launch = LAUNCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let executable = fixture.0.join("permission-test");
+    std::fs::copy(source().unwrap(), &executable).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::new(executable);
+    configure(&mut command);
+    Process(command.spawn().unwrap())
+}
+
+pub fn run(test_name: &str, body: impl FnOnce()) {
+    let fixture = new_fixture();
     let uid = std::fs::metadata(&fixture.0).unwrap().uid();
     if uid != 0 {
         drop(fixture);
@@ -49,17 +75,13 @@ pub fn run(test_name: &str, body: impl FnOnce()) {
         std::env::var_os("FORMLESS_PERMISSION_FIXTURE_CHILD").is_none(),
         "permission child still has uid 0; refusing recursive spawn"
     );
-    let executable = fixture.0.join("permission-test");
-    std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o555)).unwrap();
-    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o755)).unwrap();
     // An inherited output descriptor needs no filesystem write privilege in
     // the child. Keeping output in a file also avoids pipe-buffer deadlocks.
     let log = fixture.0.join("output");
     let output = std::fs::File::create(&log).unwrap();
     let completed = format!("permission-fixture-completed:{}", uuid::Uuid::new_v4());
-    let mut child = Process(
-        Command::new(executable)
+    let mut child = copy_and_spawn(&fixture, std::env::current_exe, |command| {
+        command
             .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
             .env("FORMLESS_PERMISSION_FIXTURE_CHILD", test_name)
             .env("FORMLESS_PERMISSION_FIXTURE_COMPLETED", &completed)
@@ -71,10 +93,8 @@ pub fn run(test_name: &str, body: impl FnOnce()) {
             .uid(65534)
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(output);
+    });
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
