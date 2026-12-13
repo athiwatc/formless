@@ -14,11 +14,10 @@
 // Initial/handshake/lifecycle controls are bounded separately. No legacy raw
 // broadcast fallback is admitted; matching endpoint versions are required.
 //
-// Web Push (opt-in): a browser sends {"relay":"push_subscribe","sub"} or
-// {"relay":"push_unsubscribe","endpoint","id"?} in the clear (a subscription is
-// not Session data); the room keeps them. The daemon sends {"relay":"push"}
-// when an approval or question waits, and the room sends each subscription
-// a payload-free VAPID push (push.mjs).
+// Web Push (opt-in): a browser sends its subscription and refusal-ack version
+// in the clear (the subscription is not Session data); the room keeps it.
+// The daemon sends {"relay":"push"} when approval or a question waits, and
+// the room sends each subscription a payload-free VAPID push (push.mjs).
 
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
 import { isConfigFailure, loadVapid, sendPush, validSubscription } from "./push.mjs";
@@ -46,6 +45,11 @@ function pushFor(env) {
     return c;
   });
   return pushConfig;
+}
+
+function pushService(endpoint) {
+  try { return new URL(endpoint).hostname.slice(0, 128); }
+  catch (_) { return "unknown service"; }
 }
 
 export class RelayRoom {
@@ -219,33 +223,57 @@ export class RelayRoom {
   }
 
   async pushOnce() {
-    const { vapid } = await pushFor(this.env);
-    if (!vapid) return;
+    const config = await pushFor(this.env);
+    if (!config.vapid) return {
+      state: config.state,
+      reason: config.reason || "Push notifications are not configured on this relay.",
+    };
     const subs = await this.state.storage.list({ prefix: "push:", limit: MAX_SUBSCRIPTIONS });
-    const eligible = [...subs].filter(([, sub]) => validSubscription(sub, this.env.ALLOW_LOCAL_PUSH === "1", this.env.PUSH_HOSTS));
+    const entries = [...subs];
+    const outcomes = new Array(entries.length);
     let index = 0;
     const deliver = async () => {
-      while (index < eligible.length) {
-        const [key, sub] = eligible[index++];
+      while (index < entries.length) {
+        const current = index++;
+        const [key, sub] = entries[current];
+        const service = pushService(sub?.endpoint);
+        if (!validSubscription(sub, this.env.ALLOW_LOCAL_PUSH === "1", this.env.PUSH_HOSTS)) {
+          outcomes[current] = { service, outcome: "invalid" };
+          continue;
+        }
         try {
-          const status = await sendPush(sub, vapid);
-          if (status === 404 || status === 410) await this.state.storage.delete(key);
-          else if (isConfigFailure(status) && !refused) {
+          const status = await sendPush(sub, config.vapid);
+          if (isConfigFailure(status) && !refused) {
             refused = "a push service answered " + status + ": check that VAPID_PUBLIC_KEY and VAPID_PRIVATE_JWK are one pair";
             console.error("relay: " + refused);
           } else if (status < 300) refused = null;
+          outcomes[current] = {
+            service,
+            outcome: status < 300 ? "delivered" : status === 404 || status === 410 ? "expired" : isConfigFailure(status) ? "rejected" : "failed",
+            status,
+          };
+          if (status === 404 || status === 410) await this.state.storage.delete(key);
         } catch (error) {
           console.error(error?.name === "TimeoutError" ? "relay: push timed out" : "relay: push failed");
+          outcomes[current] ||= { service, outcome: error?.name === "TimeoutError" ? "timeout" : "failed" };
         }
       }
     };
-    await Promise.allSettled(Array.from({ length: Math.min(MAX_PUSH_IN_FLIGHT, eligible.length) }, deliver));
+    await Promise.allSettled(Array.from({ length: Math.min(MAX_PUSH_IN_FLIGHT, entries.length) }, deliver));
+    return {
+      state: "ok",
+      subscriptions: outcomes.map((outcome, index) => ({ device: index + 1, ...outcome })),
+    };
   }
   async boundedPush(ws,sid,request,work){
-    if(this.pushJobs.has(sid)||this.pushJobs.size>=4)return this.sendControl(ws,{relay:"push_refused",reason:"busy",...request});
+    if(this.pushJobs.has(sid)||this.pushJobs.size>=4)return this.refusePush(ws,"busy",request);
     this.pushJobs.add(sid);
     try{return await work();}
     finally{this.pushJobs.delete(sid);}
+  }
+  refusePush(ws,reason,request={}){
+    const {errorAck,...details}=request;
+    return this.sendControl(ws,{relay:errorAck?"push_error":"push_refused",reason,...details});
   }
 
   async webSocketMessage(ws,message){
@@ -293,14 +321,28 @@ export class RelayRoom {
         if(target)this.requestClose(target,packet.code===4002?4002:4001,"disconnected by daemon");return;
       }
       if(att.role==="client"&&current?.ready&&packet?.relay==="push_subscribe"){
-        if(!validSubscription(packet.sub,this.env.ALLOW_LOCAL_PUSH==="1",this.env.PUSH_HOSTS)){
-          return this.sendControl(ws,{relay:"push_refused",reason:"invalid",operation:"subscribe"});
+        const errorAck=packet.errorAck==="push_error";
+        const config=await pushFor(this.env);
+        if(!config.vapid){
+          return this.refusePush(ws,"unconfigured",{errorAck,detail:config.reason||"Push notifications are not configured on this relay.",operation:"subscribe"});
         }
-        return await this.boundedPush(ws,n.sid,{operation:"subscribe"},async()=>{
+        if(!validSubscription(packet.sub,this.env.ALLOW_LOCAL_PUSH==="1",this.env.PUSH_HOSTS)){
+          return this.refusePush(ws,"invalid",{errorAck,operation:"subscribe"});
+        }
+        return await this.boundedPush(ws,n.sid,{errorAck,operation:"subscribe"},async()=>{
           const key=await this.subKey(packet.sub.endpoint);
-          const subs=await this.state.storage.list({prefix:"push:",limit:MAX_SUBSCRIPTIONS});
-          if(subs.size>=MAX_SUBSCRIPTIONS&&!subs.has(key))return this.sendControl(ws,{relay:"push_refused",reason:"capacity",operation:"subscribe"});
-          await this.state.storage.put(key,packet.sub);
+          const previousEndpoint=typeof packet.previousEndpoint==="string"?packet.previousEndpoint:null;
+          const previousKey=previousEndpoint&&previousEndpoint!==packet.sub.endpoint?await this.subKey(previousEndpoint):null;
+          const stored=await this.state.storage.transaction(async storage=>{
+            const existing=await storage.get(key);
+            const previous=previousKey&&previousKey!==key?await storage.get(previousKey):null;
+            const subs=await storage.list({prefix:"push:",limit:MAX_SUBSCRIPTIONS});
+            if(subs.size>=MAX_SUBSCRIPTIONS&&!existing&&!previous)return false;
+            if(previousKey&&previousKey!==key&&previous)await storage.delete(previousKey);
+            await storage.put(key,packet.sub);
+            return true;
+          });
+          if(!stored)return this.refusePush(ws,"capacity",{errorAck,operation:"subscribe"});
           this.sendControl(ws,{relay:"push_subscribed"});
         });
       }
@@ -316,6 +358,18 @@ export class RelayRoom {
         return await this.boundedPush(ws,n.sid,request,async()=>{
           await this.state.storage.delete(await this.subKey(packet.endpoint));
           this.sendControl(ws,{relay:"push_unsubscribed",id});
+        });
+      }
+      if(att.role==="client"&&current?.ready&&packet?.relay==="push_test"){
+        const id=packet.id;
+        if(typeof id!=="string"||!/^[a-f0-9-]{36}$/.test(id)){
+          return this.sendControl(ws,{relay:"push_refused",reason:"invalid",operation:"test"});
+        }
+        return await this.boundedPush(ws,n.sid,{operation:"test",id},async()=>{
+          let result;
+          try { result=await this.pushOnce(); }
+          catch (_) { result={state:"error",reason:"Could not check notification delivery outcomes."}; }
+          this.sendControl(ws,{relay:"push_test_result",id,...result});
         });
       }
       const p=peers.find(p=>p.cid===cid);if(!p||p.ready)throw new TransportError("unexpected unready control");
@@ -343,25 +397,108 @@ export class RelayRoom {
 /** Security headers for every frontend response (also used by dev.mjs). */
 export const SECURITY_HEADERS = {
   "content-security-policy":
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; " +
     "connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; " +
     "form-action 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "cache-control": "no-cache",
   "strict-transport-security": "max-age=31536000; includeSubDomains",
-  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  "permissions-policy": "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()",
   "cross-origin-opener-policy": "same-origin",
 };
 
-function withSecurityHeaders(response, protocol) {
+export const WEB_ASSETS = [
+  "/", "/app.js", "/locale-policy.js", "/transport.mjs", "/app.css", "/vendor/mermaid.min.js",
+  "/sw.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
+  "/icon-maskable-192.png", "/icon-maskable-512.png",
+];
+const VERSIONED_WEB_ASSETS = new Set(WEB_ASSETS.filter((path) => path !== "/" && path !== "/sw.js"));
+const webBuildIds = new WeakMap();
+
+async function webBuildId(env, request) {
+  const binding = env.ASSETS;
+  const revisionSource = env.WEB_ASSETS_REVISION;
+  const revision = typeof revisionSource === "function" ? await revisionSource() : revisionSource;
+  let entry = webBuildIds.get(binding);
+  if (!entry || entry.revision !== revision) {
+    entry = { revision, promise: (async () => {
+      const parts = [];
+      let size = 0;
+      for (const path of WEB_ASSETS) {
+        const response = await binding.fetch(new Request(new URL(path, request.url)));
+        if (!response.ok) throw new Error("missing web asset " + path);
+        const name = new TextEncoder().encode(path + "\0");
+        const body = new Uint8Array(await response.clone().arrayBuffer());
+        const separator = new Uint8Array([255]);
+        parts.push(name, body, separator);
+        size += name.length + body.length + separator.length;
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    })() };
+    webBuildIds.set(binding, entry);
+    entry.promise.catch(() => {
+      if (webBuildIds.get(binding) === entry) webBuildIds.delete(binding);
+    });
+  }
+  return entry.promise;
+}
+
+function withSecurityHeaders(response, protocol, { buildId, cacheControl } = {}) {
   // The assets binding may return an immutable header guard.
   const result = new Response(response.body, response);
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     if (name === "strict-transport-security" && protocol !== "https:") continue;
     result.headers.set(name, value);
   }
+  if (buildId) result.headers.set("x-formless-build-id", buildId);
+  if (cacheControl) result.headers.set("cache-control", cacheControl);
   return result;
+}
+
+async function frontendResponse(request, env, protocol, buildId) {
+  const url = new URL(request.url);
+  const hasVersion = url.searchParams.has("v");
+  const requestedVersion = url.searchParams.get("v");
+  if (VERSIONED_WEB_ASSETS.has(url.pathname) && hasVersion && requestedVersion !== buildId) {
+    return withSecurityHeaders(new Response("web asset version mismatch", { status: 404 }), protocol, { buildId });
+  }
+  const dynamic = ["/", "/index.html", "/sw.js", "/manifest.webmanifest"].includes(url.pathname);
+  let assetRequest = request;
+  if (dynamic) {
+    const headers = new Headers(request.headers);
+    headers.delete("if-none-match");
+    headers.delete("if-modified-since");
+    assetRequest = new Request(request, { headers });
+  }
+  let response = await env.ASSETS.fetch(assetRequest);
+  if (response.ok && dynamic) {
+    const template = await response.text();
+    const headers = new Headers(response.headers);
+    const stamped = template.replaceAll("__FORMLESS_BUILD_ID__", buildId);
+    if (stamped !== template) {
+      headers.delete("content-length");
+      headers.delete("etag");
+      headers.delete("last-modified");
+    }
+    response = new Response(stamped, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  const immutableAsset = VERSIONED_WEB_ASSETS.has(url.pathname) && response.ok && hasVersion && requestedVersion === buildId;
+  return withSecurityHeaders(response, protocol, {
+    buildId,
+    cacheControl: immutableAsset ? "public, max-age=31536000, immutable" : undefined,
+  });
 }
 
 export default {
@@ -375,7 +512,7 @@ export default {
     if (url.pathname === "/health") {
       const push = await pushFor(env);
       const state = push.state === "ok" && refused ? "misconfigured" : push.state;
-      const response = Response.json({ ok: true, service: "formless-relay", version: 2, push: state, push_problem: push.reason || refused || undefined });
+      const response = Response.json({ ok: true, service: "formless-relay", version: 2, mux: 1, push: state, push_problem: push.reason || refused || undefined });
       return withSecurityHeaders(response, url.protocol);
     }
     const m = url.pathname.match(/^\/relay\/([a-f0-9]{32})$/);
@@ -383,7 +520,7 @@ export default {
       const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
       return stub.fetch(request);
     }
-    const asset = await env.ASSETS.fetch(request);
-    return withSecurityHeaders(asset, url.protocol);
+    const buildId = await webBuildId(env, request);
+    return frontendResponse(request, env, url.protocol, buildId);
   },
 };

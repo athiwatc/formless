@@ -682,7 +682,7 @@ where
             let Wire { text, _lease } = wire;
             let result = tokio::select! {
                 _=cancel.cancelled()=>None,
-                result=tokio::time::timeout(ACK_TIMEOUT,sink.send(tokio_tungstenite::tungstenite::Message::Text(text)))=>Some(result)
+                result=tokio::time::timeout(ACK_TIMEOUT,sink.send(tokio_tungstenite::tungstenite::Message::text(text)))=>Some(result)
             };
             match result {
                 Some(Ok(Ok(()))) => drop(_lease),

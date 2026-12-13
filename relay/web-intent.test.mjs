@@ -1,4 +1,4 @@
-import { installEventRenderFixture, installHistoryFixture } from './test-web-render.mjs';
+import { createRenderFixture, installEventRenderFixture, installHistoryFixture } from './test-web-render.mjs';
 // Run with node --test relay/web-intent.test.mjs. Exercise the shipped handlers
 // with controlled daemon replies, without a browser or network dependency.
 import { readFileSync } from 'node:fs';
@@ -7,8 +7,29 @@ import { webcrypto, createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
+const cssSource = readFileSync(new URL('./web/app.css', import.meta.url), 'utf8');
 test('web actions avoid native synchronous prompt and confirm calls', () => {
   assert.doesNotMatch(source.replace(/^\s*\/\/.*$/gm, ''), /\b(?:prompt|confirm)\s*\(/);
+});
+test('Skill review displays executable-content flag reasons', async () => {
+  let review;
+  const c = setup(['reviewSkill'], {
+    act: async request => {
+      assert.equal(request.type, 'get_skill');
+      assert.equal(request.name, 'reference');
+      return {
+        skill: { name: 'reference', version: 1 },
+        body: 'Read the reference.',
+        files: ['bin/fake-elf'],
+        script_flags: [{ path: 'bin/fake-elf', reasons: ['ELF magic'] }],
+      };
+    },
+    ask: async options => { review = options; },
+    descriptionReviewCard: () => null,
+  });
+  await c.reviewSkill('reference');
+  assert.match(review.text, /bin\/fake-elf: ELF magic/);
+  assert.match(review.text, /never run on the host/);
 });
 const fn = (name) => {
   const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
@@ -46,13 +67,19 @@ function setup(names, extras = {}) {
     if (!elements.has(id)) elements.set(id, { value: '', style: {}, textContent: '', classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } }, attrs: {}, setAttribute(k,v) { this.attrs[k]=v; }, getAttribute(k) { return this.attrs[k] ?? null; }, removeAttribute(k) { delete this.attrs[k]; }, replaceChildren() {}, select() {}, focus() {} });
     return elements.get(id);
   };
-  const context = vm.createContext({ $, TextEncoder, tr: text => text, prefs, navigator: { locks: testLocks() }, queueMicrotask: callback => Promise.resolve().then(callback), mentionAttached: {}, S: { approvalHelpSeen: true, current: 'A', storageScope: 'test-room', chips: {}, attachmentInventories: {}, drafts: {}, outbox: [], outboxFlushing: false, outboxFlushRequested: false, submitting: new Set(), shareApplyPending: false, running: new Set(), liveRun: null, daemonOnline: true, channel: {}, local: true, messages: [], sessions: [], view: 'chat', tools: [] },
+  const context = vm.createContext({ $, TextEncoder, tr: text => text, prefs, navigator: { locks: testLocks() }, queueMicrotask: callback => Promise.resolve().then(callback), mentionAttached: {}, S: { approvalHelpSeen: true, current: 'A', storageScope: 'test-room', chips: {}, attachmentInventories: {}, drafts: {}, outbox: [], outboxFlushing: false, outboxFlushRequested: false, submitting: new Set(), shareApplyPending: false, running: new Set(), liveRun: null, daemonOnline: true, channel: {}, local: true, pullId: null, pullActivity: null, pullTracking: { generation: 0, order: 0, active: [], finished: [] }, messages: [], sessions: [], view: 'chat', tools: [] },
     forecastRevision: 0, scheduleForecast() {}, invalidateBranchSummary() {}, branchSummaryEvent() {}, setTimeout: f => f(), rememberFocus() {}, restoreFocus() {},
     // These tests isolate intent/data behavior; real focus/inert behavior runs
     // against the complete shipped UI in web-focus.browser-test.py.
-    document: { activeElement: null }, popoverTrigger: null, focusBefore: {}, openDialog() {}, closeDialog() {}, activeDialog: () => null,
+    document: { activeElement: null }, dialogStack: [], popoverTrigger: null, focusBefore: {}, openDialog() {}, closeDialog() {}, activeDialog: () => null,
     renderChips() {}, renderOutbox() {}, renderComposer() {}, setView() {}, note() {}, ask: async () => null, autosize() {}, currentTopicAttempt: () => null,
     renderTopicNavigation() {}, topicSessionIds: () => new Set(),
+    isImageAttachment: file => (file.type || '').startsWith('image/'),
+    chooseAttachmentOptions: async () => ({ preserveOriginal: false }),
+    hasPendingAttachmentTransfers: () => false,
+    attachmentTransferSequence: 0,
+    addAttachmentTransfer() {},
+    removeAttachmentTransfer() {},
     ...extras,
     request: async req => req.type === 'ping'
       ? { features: extras.pingFeatures || ['durable_outbox_v1'] }
@@ -65,8 +92,8 @@ function setup(names, extras = {}) {
   if (names.some(name => ['rateButtons', 'retryRun'].includes(name))) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
-  const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const storageFunctions = ['markCaptureText','hasCaptureText','clearCaptureText','outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
+  const dependencies = [...(names.includes('attachmentTags') ? ['attachmentReadWarning'] : []), ...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview','hasCaptureText','draftStorageKey'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -74,10 +101,197 @@ function setup(names, extras = {}) {
     assert.ok(start >= 0 && end > start, 'approval text helpers');
     vm.runInContext(source.slice(start, end), context);
   }
+  if (names.includes('renderApproval')) dependencies.push('approvalSource');
   const implementations = names.includes('applyIncomingShare') ? [...names, 'applyIncomingShareRecord'] : names;
   vm.runInContext([...new Set([...dependencies, ...implementations])].map(fn).join('\n'), context);
   return context;
 }
+test('pull commands preserve provider selection and resolve explicit or implicit cancellation', () => {
+  const c = setup(['parsePullCommand']);
+  const parsed = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(parsed(c.parsePullCommand('llama3 --provider remote', null)), {
+    type: 'ollama_pull', model: 'llama3', provider: 'remote',
+  });
+  assert.deepEqual(parsed(c.parsePullCommand('cancel', 'pull-active')), {
+    type: 'cancel_ollama_pull', pull_id: 'pull-active',
+  });
+  assert.deepEqual(parsed(c.parsePullCommand('cancel pull-explicit', null)), {
+    type: 'cancel_ollama_pull', pull_id: 'pull-explicit',
+  });
+});
+test('pull requests check tracked-pull support before dispatch', async () => {
+  const requests = [], notices = [];
+  const parsed = value => JSON.parse(JSON.stringify(value));
+  const c = setup(['hasPullJobsFeature', 'requestPull', 'pullTracking', 'beginPullRequest', 'acknowledgePull'], {
+    act: async request => {
+      requests.push(request);
+      return request.type === 'ping' ? { features: [] } : { pull_id: 'pull-1' };
+    },
+    note: (text, error) => notices.push({ text, error }),
+  });
+  assert.equal(await c.requestPull({ type: 'ollama_pull', model: 'llama3', provider: 'remote' }), null);
+  assert.deepEqual(parsed(requests), [{ type: 'ping' }]);
+  assert.match(notices[0].text, /does not support tracked Ollama pulls/);
+
+  requests.length = 0;
+  c.act = async request => {
+    requests.push(request);
+    return request.type === 'ping' ? { features: ['ollama_pull_jobs_v1'] } : { pull_id: 'pull-1' };
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(await c.requestPull({ type: 'ollama_pull', model: 'llama3' }))), { pull_id: 'pull-1' });
+  assert.equal(c.S.pullId, 'pull-1');
+  assert.deepEqual(parsed(requests), [{ type: 'ping' }, { type: 'ollama_pull', model: 'llama3' }]);
+});
+
+test('terminal progress before pull response does not restore its cancel ID', async () => {
+  const pullResponse = deferred(), pullRequested = deferred();
+  const c = setup([
+    'hasPullJobsFeature', 'requestPull', 'pullTracking', 'beginPullRequest',
+    'acknowledgePull', 'handlePullProgress', 'completePull',
+  ], {
+    act: async request => {
+      if (request.type === 'ping') return { features: ['ollama_pull_jobs_v1'] };
+      pullRequested.resolve();
+      return pullResponse.promise;
+    },
+    note() {}, renderStatus() {},
+  });
+  const request = c.requestPull({ type: 'ollama_pull', model: 'A' });
+  await pullRequested.promise;
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'A', status: 'success', done: true, pull_id: 'pull-1' });
+  pullResponse.resolve({ pull_id: 'pull-1' });
+  await request;
+  assert.equal(c.S.pullId, null);
+});
+
+test('pull cancellation follows initiation order and resumes the requested alias', () => {
+  const notices = [];
+  const c = setup(['handlePullProgress', 'pullTracking', 'beginPullRequest', 'acknowledgePull', 'completePull'], {
+    note: (text, error) => notices.push({ text, error }),
+    renderStatus() {},
+  });
+  const earlier = c.beginPullRequest();
+  const latest = c.beginPullRequest();
+  c.acknowledgePull(latest, 'pull-latest');
+  c.acknowledgePull(earlier, 'pull-earlier');
+  assert.equal(c.S.pullId, 'pull-latest');
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'B', requested_model: 'A', status: 'pulling', done: false, pull_id: 'pull-earlier', completed: 1, total: 2, expected_size: 20, warning: 'advisory' });
+  assert.equal(c.S.pullActivity.label, 'pulling B · 50%');
+  assert.equal(c.S.activity, undefined);
+  assert.ok(notices.some(notice => /expected size 20 bytes; advisory/.test(notice.text)));
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'B', requested_model: 'A', status: 'incomplete', done: true, pull_id: 'pull-latest', provider: 'remote', error: 'stream ended' });
+  assert.equal(c.S.pullId, 'pull-earlier');
+  assert.match(notices.pop().text, /\/pull A --provider remote/);
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'B', requested_model: 'A', status: 'success', done: true, pull_id: 'pull-earlier', provider: 'remote' });
+  assert.equal(c.S.pullId, null);
+  assert.equal(c.S.pullActivity, null);
+  assert.equal(c.S.activity, undefined);
+});
+
+test('terminal progress and acknowledgement are idempotent in either order', () => {
+  const c = setup(['handlePullProgress', 'pullTracking', 'beginPullRequest', 'acknowledgePull', 'completePull'], {
+    note() {}, renderStatus() {},
+  });
+  const ackFirst = c.beginPullRequest();
+  c.acknowledgePull(ackFirst, 'pull-ack-first');
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'A', status: 'success', done: true, pull_id: 'pull-ack-first' });
+  assert.equal(c.S.pullId, null);
+
+  const eventFirst = c.beginPullRequest();
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'A', status: 'success', done: true, pull_id: 'pull-event-first' });
+  c.acknowledgePull(eventFirst, 'pull-event-first');
+  assert.equal(c.S.pullId, null);
+});
+
+test('new browser connection clears pull state and invalidates old acknowledgements', () => {
+  const c = setup(['handlePullProgress', 'pullTracking', 'beginPullRequest', 'acknowledgePull', 'completePull', 'clearPullTracking'], {
+    note() {}, renderStatus() {},
+  });
+  const oldRequest = c.beginPullRequest();
+  c.acknowledgePull(oldRequest, 'pull-old');
+  c.handlePullProgress({ type: 'model_pull_progress', model: 'A', status: 'pulling', done: false, pull_id: 'pull-old' });
+  c.clearPullTracking();
+  c.acknowledgePull(oldRequest, 'pull-late');
+  assert.equal(c.S.pullId, null);
+  assert.equal(c.S.pullActivity, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(c.S.pullTracking.active)), []);
+  assert.match(fn('clearLiveState'), /clearPullTracking\(\)/);
+  assert.match(fn('openRelay'), /clearPullTracking\(\)/);
+  assert.match(fn('connectLocal'), /clearPullTracking\(\)/);
+});
+test('pull status stays compact, details are noted once per pull, and matching terminal clears it', () => {
+  let running = false;
+  const notices = [];
+  const c = setup(['renderStatus', 'handlePullProgress', 'pullTracking', 'completePull'], {
+    document: { activeElement: null, createTextNode: () => ({ textContent: '' }) },
+    statusRender: { root: null, spinner: null, text: null },
+    h: () => ({ hidden: false }),
+    updateText: (node, value) => { node.textContent = value; },
+    isRunning: () => running,
+    activityText: activity => activity.label,
+    note: (text, err) => notices.push({ text, err }),
+    storedSessionModel: () => null,
+  });
+  c.S.pullId = 'pull-1';
+  Object.assign(c.S, {
+    activity: null,
+    approvals: [],
+    contextFill: {},
+    notes: [],
+    others: [],
+    pendingQuestion: null,
+    questionOpen: false,
+    sessions: [],
+    unread: 0,
+    usage: {},
+  });
+
+  c.handlePullProgress({
+    type: 'model_pull_progress', model: 'llama3', status: 'pulling', done: false,
+    pull_id: 'pull-1', completed: 1, total: 2, expected_size: 100, warning: 'low disk',
+  });
+  assert.equal(c.statusRender.text.textContent, 'pulling llama3 · 50%');
+  assert.equal(c.$('state').className, 'state pulling');
+  assert.equal(c.S.activity, null);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /expected size 100 bytes.*low disk/);
+  c.handlePullProgress({
+    type: 'model_pull_progress', model: 'llama3', status: 'pulling', done: false,
+    pull_id: 'pull-1', completed: 3, total: 4, expected_size: 100, warning: 'low disk',
+  });
+  assert.equal(c.statusRender.text.textContent, 'pulling llama3 · 75%');
+  assert.equal(notices.length, 1);
+  c.S.pullId = 'pull-2';
+  running = true;
+  const runActivity = { label: 'rate limited · retrying in 8s (2/5) · Esc to stop', since: 0 };
+  c.S.activity = runActivity;
+  c.renderStatus();
+  c.handlePullProgress({
+    type: 'model_pull_progress', model: 'another-model', status: 'pulling', done: false,
+    pull_id: 'pull-2', completed: 1, total: 4, expected_size: 200, warning: 'low disk',
+  });
+  assert.equal(c.statusRender.text.textContent, runActivity.label);
+  assert.equal(c.$('state').className, 'state busy');
+  assert.equal(c.S.activity.label, runActivity.label);
+  assert.equal(c.S.pullActivity.label, 'pulling another-model · 25%');
+  assert.equal(notices.length, 2);
+  c.handlePullProgress({
+    type: 'model_pull_progress', model: 'llama3', status: 'success', done: true,
+    pull_id: 'pull-2',
+  });
+  assert.equal(c.statusRender.text.textContent, runActivity.label);
+  assert.equal(c.$('state').className, 'state busy');
+  assert.equal(c.S.activity.label, runActivity.label);
+  assert.equal(c.S.pullActivity, null);
+  assert.match(cssSource, /\.state\.pulling \[data-status-activity\] \{[^}]*text-overflow: ellipsis;/s);
+  assert.doesNotMatch(cssSource, /\.state \[data-status-activity\] \{[^}]*text-overflow: ellipsis;/s);
+  assert.doesNotMatch(cssSource, /\.state\.busy \[data-status-activity\] \{[^}]*text-overflow: ellipsis;/s);
+  running = false;
+  c.S.activity = { label: 'stale unrelated activity', since: 0 };
+  c.renderStatus();
+  assert.equal(c.statusRender.text.textContent, '● ready');
+  assert.equal(c.$('state').className, 'state');
+});
 test('queued edits submit the revision opened by the editor', () => {
   const notices = [];
   let rendered, dialog, input;
@@ -228,6 +442,39 @@ test('leading-slash shared text submits literally until the user edits it', asyn
   assert.equal(c.isSharedSlashDraft('test-room', 'A', '/tmp/notes --edited'), false);
 });
 
+test('edited slash scans stay literal across reload and tab-only storage until submitted or cleared', async () => {
+  for (const memoryOnly of [false, true]) {
+    const prefs = memoryPrefs(), save = prefs.set, commands = [];
+    if (memoryOnly) prefs.set = (key, value) => !key.startsWith('local-capture:') && save(key, value);
+    const create = () => setup(['submit', 'paletteItems'], {
+      prefs, crypto: { randomUUID: () => 'sample-id' }, closeMentions() {}, mentionsIn: () => [],
+      palette: { hidden: null }, matchCommands: () => [{}], slash: cmd => commands.push(cmd),
+    });
+    const initial = create();
+    initial.markCaptureText('test-room', 'A');
+    initial.saveDraft('A', '/sample-code');
+    const c = memoryOnly ? initial : create();
+    c.restoreDraft('A');
+    assert.equal(c.$('input').value, '/sample-code');
+    assert.equal(c.paletteItems().length, 0);
+    c.$('input').value += ' caption';
+    c.clearEditedSharedSlashDraft('test-room', 'A', c.$('input').value);
+    c.saveDraft('A', c.$('input').value);
+    c.S.daemonOnline = false;
+    await c.submit(false);
+    assert.deepEqual(commands, []);
+    assert.equal(c.loadOutbox('test-room')[0].content, '/sample-code caption');
+    assert.equal(c.hasCaptureText('test-room', 'A'), false);
+    c.markCaptureText('test-room', 'A');
+    c.saveDraft('A', '/another-scan');
+    c.saveDraft('A', '');
+    c.$('input').value = '/sample-manual';
+    assert.equal(c.paletteItems().length, 1);
+    await c.submit(false);
+    assert.deepEqual(commands, ['sample-manual']);
+  }
+});
+
 test('a later ordinary share carries literal-slash intent into the combined draft', async () => {
   let commands = 0;
   const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'submit'], {
@@ -279,11 +526,22 @@ test('the composer disables Send and submit refuses while share attachment work 
 
 test('discarding a permanently failed shared file is explicit and leaves the caption unsent', async () => {
   const oversized = new File(['too big'], 'oversized.pdf', { type: 'application/pdf' });
+  const unrelated = new File(['other'], 'other.pdf', { type: 'application/pdf' });
+  const transfers = new Map();
+  const revoked = [];
   const stored = [], prompts = [];
   let sends = 0;
-  const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'shareSendBlocked', 'submit'], {
+  const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'shareSendBlocked', 'submit', 'discardAttachmentTransfers'], {
     File, Blob,
-    attachFiles: async files => files,
+    attachmentTransfers: transfers,
+    URL: { revokeObjectURL: url => revoked.push(url) },
+    attachFiles: async files => {
+      transfers.set('A', [
+        { id: 'failed', sourceFile: files[0], previewUrl: 'blob:failed' },
+        { id: 'unrelated', sourceFile: unrelated, previewUrl: 'blob:unrelated' },
+      ]);
+      return files;
+    },
     ask: async options => { prompts.push(options); return true; },
     storeIncomingShare: async share => stored.push({ ...share, files: [...share.files] }),
     submit: () => { sends++; },
@@ -294,6 +552,12 @@ test('discarding a permanently failed shared file is explicit and leaves the cap
   assert.match(prompts[0].text, /will not be sent/);
   assert.equal(prompts[0].ok, 'Discard failed files');
   assert.deepEqual(stored.at(-1).files, []);
+  const remainingTransfers = transfers.get('A');
+  assert.equal(remainingTransfers.length, 1);
+  assert.equal(remainingTransfers[0].id, 'unrelated');
+  assert.equal(remainingTransfers[0].sourceFile, unrelated);
+  assert.equal(remainingTransfers[0].previewUrl, 'blob:unrelated');
+  assert.deepEqual(revoked, ['blob:failed']);
   assert.equal(c.$('input').value, 'caption');
   assert.equal(c.shareSendBlocked(), false);
   assert.equal(sends, 0);
@@ -598,8 +862,12 @@ test('staged share attachments restore as chips after the inbox record is comple
     'refreshAttachmentInventory', 'saveAttachmentInventory', 'loadAttachmentInventory', 'attachmentStorageKey',
   ], {
     prefs, File, Blob,
+    chooseAttachmentOptions: async () => ({ preserveOriginal: true }),
     uploadFile: async (sessionId, file) => ({ ...attachment, name: file.name, session_id: sessionId }),
-    request: async request => request.type === 'list_pending_attachments' ? { attachments: [attachment] } : {},
+    request: async request => request.type === 'list_pending_attachments' ? {
+      attachments: [attachment],
+      attachment_limits: { max_count: 10, max_total_bytes: 50 * 1048576, max_file_bytes: 20 * 1048576 },
+    } : {},
     storeIncomingShare: async () => {},
   });
   c.S.current = 'A';
@@ -629,6 +897,34 @@ test('app shortcut launch opens Main Chat and approvals', async () => {
   await c.handleLaunchRoute();
   assert.deepEqual(calls, ['main-chat', ['strip', 'action'], ['view', 'approvals'], ['strip', 'view']]);
   assert.equal(c.launchRouteHandled, true);
+});
+
+test('New Session shortcut opens the creation picker once and requires a choice even with no templates', async () => {
+  const calls = [];
+  const c = setup(['handleLaunchRoute'], {
+    launchRouteHandled: false,
+    launchAction: 'new-session', launchShareError: false, launchShareToken: null, launchView: null,
+    stripLaunchParams: keys => calls.push(['strip', ...keys]),
+    pickNewSession: async options => calls.push(['pick', options.confirmBlank]),
+  });
+  await c.handleLaunchRoute();
+  await c.handleLaunchRoute();
+  assert.deepEqual(calls, [['strip', 'action'], ['pick', true]]);
+});
+
+test('cancelling a blank Session shortcut leaves the registry untouched', async () => {
+  let asked = 0, created = 0;
+  const c = setup(['pickNewSession'], {
+    request: async () => [],
+    h: () => ({}),
+    ask: async () => { asked++; return false; },
+    newSession: async () => { created++; },
+  });
+  await c.pickNewSession({ confirmBlank: true });
+  assert.equal(asked, 1);
+  assert.equal(created, 0);
+  await c.pickNewSession();
+  assert.equal(created, 1);
 });
 
 test('incoming share overrides a restored Approvals view and opens Chat', async () => {
@@ -870,13 +1166,157 @@ test('passwordless PostgreSQL argv authenticates through the actual pg construct
 });
 test('file upload remains in original Session after switching', async () => {
   const wait = deferred(), calls = [];
-  const c = setup(['attachFiles'], { uploadFile: async (sid, file) => { calls.push(sid); await wait.promise; return { name: file.name }; }, refreshAttachmentInventory: async () => [] });
+  const c = setup(['attachFiles'], {
+    request: async req => req.type === 'list_pending_attachments' ? {
+      attachments: [], attachment_limits: { max_count: 10, max_total_bytes: 50 * 1048576, max_file_bytes: 20 * 1048576 },
+    } : {},
+    uploadFile: async (sid, file) => { calls.push(sid); await wait.promise; return { name: file.name }; },
+    refreshAttachmentInventory: async () => [],
+  });
   c.S.chips.B = [{ name: 'B-file' }];
-  const pending = c.attachFiles([{ name: 'one' }, { name: 'two' }]);
+  const pending = c.attachFiles([{ name: 'one', size: 1 }, { name: 'two', size: 1 }]);
   c.S.current = 'B'; wait.resolve(); await pending;
   assert.deepEqual(calls, ['A', 'A']);
   assert.equal(c.S.chips.A.length, 2);
   assert.equal(c.S.chips.B[0].name, 'B-file');
+});
+test('attachment batches use daemon limits before starting file reads', async () => {
+  const limits = { max_count: 2, max_total_bytes: 6, max_file_bytes: 6 };
+  for (const { attachments, files } of [
+    { attachments: [{ bytes: 1 }, { bytes: 1 }], files: [{ name: 'third.txt', size: 1 }] },
+    { attachments: [{ bytes: 4 }], files: [{ name: 'second.txt', size: 3 }] },
+    { attachments: [{ bytes: 2, source_bytes: 4 }], files: [{ name: 'after-photo.txt', size: 3 }] },
+  ]) {
+    const notes = [], uploads = [];
+    const c = setup(['attachFiles'], {
+      request: async request => request.type === 'list_pending_attachments'
+        ? { attachments, attachment_limits: limits } : {},
+      uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+      refreshAttachmentInventory: async () => [],
+      note: message => notes.push(message),
+    });
+    const failed = await c.attachFiles(files);
+    assert.deepEqual(Array.from(failed, file => file.name), files.map(file => file.name));
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total']);
+  }
+});
+test('one oversized shared file does not block eligible files', async () => {
+  const uploads = [];
+  const c = setup(['attachFiles'], {
+    request: async () => ({
+      attachments: [],
+      attachment_limits: { max_count: 1, max_total_bytes: 6, max_file_bytes: 4 },
+    }),
+    uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+    refreshAttachmentInventory: async () => [],
+  });
+  const failed = await c.attachFiles([{ name: 'large.txt', size: 5 }, { name: 'small.txt', size: 4 }]);
+  assert.deepEqual(uploads, ['small.txt']);
+  assert.deepEqual(Array.from(failed, file => file.name), ['large.txt']);
+});
+test('web image budgets account for optimized bytes and check originals separately', async () => {
+  for (const preserveOriginal of [false, true]) {
+    const uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
+      }),
+      chooseAttachmentOptions: async () => ({ preserveOriginal }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+      refreshAttachmentInventory: async () => [],
+    });
+    const failed = await c.attachFiles([
+      new File(['12345'], 'camera.png', { type: 'image/png' }),
+      new File(['ok'], 'small.txt', { type: 'text/plain' }),
+    ]);
+    assert.deepEqual(decodes, preserveOriginal ? [] : ['camera.png']);
+    assert.deepEqual(uploads, preserveOriginal ? ['small.txt'] : ['optimized.jpg', 'small.txt']);
+    assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
+  }
+});
+test('web skips photos with no room without blocking exact-fit files in the batch', async () => {
+  const photo = new File(['image'], 'photo.png', { type: 'image/png' });
+  const nextPhoto = new File(['other'], 'other.png', { type: 'image/png' });
+  const fixed = new File(['four'], 'fixed.txt');
+  const smaller = new File(['ok'], 'smaller.txt');
+  const budgetError = 'attachment budget exceeded: a message may contain at most 4 attachments and 6 bytes total';
+  for (const { files, expectedDecodes, expectedUploads, expectedFailures } of [
+    { files: [photo, fixed, nextPhoto], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [photo, nextPhoto] },
+    { files: [photo, nextPhoto, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [nextPhoto] },
+    { files: [fixed], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [] },
+    { files: [photo, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [] },
+  ]) {
+    const notes = [], uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 4, max_total_bytes: 6, max_file_bytes: 6 },
+      }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+      refreshAttachmentInventory: async () => [],
+      note: message => notes.push(message),
+    });
+    const failed = await c.attachFiles(files);
+    assert.deepEqual(decodes, expectedDecodes);
+    assert.deepEqual(uploads, expectedUploads);
+    assert.deepEqual(Array.from(failed), expectedFailures);
+    assert.deepEqual(notes, expectedFailures.length ? [budgetError] : []);
+  }
+});
+test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
+  const notes = [], uploads = [], decodes = [];
+  const c = setup(['attachFiles'], {
+    request: async () => ({
+      attachments: [{ bytes: 2 }],
+      attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
+    }),
+    prepareImageAttachment: async file => { decodes.push(file.name); return file; },
+    uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+    note: message => notes.push(message),
+  });
+  const files = [
+    new File(['ok'], 'small.txt', { type: 'text/plain' }),
+    new File(['jpg'], 'photo.jpg', { type: 'image/jpeg' }),
+  ];
+  const failed = await c.attachFiles(files);
+  assert.deepEqual(Array.from(failed, file => file.name), ['small.txt', 'photo.jpg']);
+  assert.deepEqual(decodes, ['photo.jpg']);
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 3 attachments and 6 bytes total']);
+});
+test('large inline image references show the daemon warning when attached by path', async () => {
+  const warning = 'This image exceeds the 4-byte inline limit and will be sent as a reference, not inline.';
+  const notes = [];
+  const c = setup(['attachMention'], {
+    request: async () => ({ reference: true, path: '/image.png', name: 'image.png', bytes: 5, inline_warning: warning }),
+    sessionCacheKey: (scope, session) => `${scope}:${session}`,
+    refreshAttachmentInventory: async () => [],
+    note: message => notes.push(message),
+  });
+  vm.runInContext('const mentionAttached = {};', c);
+  await c.attachMention('/image.png');
+  assert.deepEqual(notes, [`image.png: ${warning}`]);
+  assert.deepEqual(Array.from(c.S.chips.A, attachment => attachment.name), ['image.png']);
+});
+test('path attachment budget errors retain the shared message', async () => {
+  const message = 'attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total';
+  const notes = [];
+  const c = setup(['attachMention'], {
+    request: async () => { throw new Error(message); },
+    note: text => notes.push(text),
+  });
+  await c.attachMention('/image.png');
+  assert.deepEqual(notes, [message]);
 });
 test('slow mention attachment does not cross-post or overwrite new Session composer', async () => {
   const wait = deferred(), calls = [];
@@ -937,6 +1377,38 @@ test('an online attachment rejection preserves the draft and blocks sending', as
   assert.deepEqual(calls, ['attach_path']);
   assert.equal(c.$('input').value, draft);
   assert.match(notes[0], /Main Chat harnesses cannot accept attachments/);
+});
+
+test('typed path budget rejections preserve the shared attachment error', async () => {
+  const message = 'attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total';
+  const notes = [], calls = [];
+  const c = setup(['submit', 'saveDraft'], {
+    isRunning: () => false, askNotifyPermission() {}, closeMentions() {},
+    mentionsIn: () => ['image.png'],
+    note: text => notes.push(text),
+    request: async request => { calls.push(request); throw new Error(message); },
+  });
+  c.$('input').value = 'Review @image.png';
+  await c.submit(false);
+  assert.deepEqual(calls.map(request => request.type), ['attach_path']);
+  assert.deepEqual(notes, [message]);
+  assert.equal(c.$('input').value, 'Review @image.png');
+});
+
+test('typed @ path attachments display inline warnings', async () => {
+  const warning = 'This image exceeds the 4-byte inline limit and will be sent as a reference, not inline.';
+  const notes = [];
+  const c = setup(['submit', 'saveDraft'], {
+    isRunning: () => false, askNotifyPermission() {}, closeMentions() {},
+    mentionsIn: () => ['image.png'],
+    request: async () => ({ reference: true, name: 'image.png', inline_warning: warning }),
+    refreshAttachmentInventory: async () => [],
+    note: message => notes.push(message),
+  });
+  c.$('input').value = 'Review @image.png';
+  await c.submit(false);
+  assert.ok(notes.includes(`image.png: ${warning}`));
+  assert.equal(c.S.chips.A[0].name, 'image.png');
 });
 
 test('a later mention rejection still displays the files already staged for review', async () => {
@@ -1062,6 +1534,34 @@ test('metadata-only message updates preserve Settings and Tools state', async ()
     assert.equal(historyRenders, 0);
   }
 });
+test('metadata-only attachment expiry refreshes the open fork history', async () => {
+  let historyRenders = 0;
+  const c = setup(['onEvent', 'refreshEditedMessages'], {
+    act: async request => {
+      assert.deepEqual({ ...request }, { type: 'get_session', id: 'fork' });
+      return { messages: [
+        { id: 'attached', role: 'user', seq: 1, content: 'Sent file', meta: JSON.stringify({ attachments: [
+          { id: 'artifact', name: 'forked.bin', expired: true },
+        ] }) },
+      ] };
+    },
+    renderHistory: () => { historyRenders++; },
+    notifyFor() {},
+  });
+  vm.runInContext('let sessionSeq = 2; let metadataRefreshSeq = 0;', c);
+  c.S.current = 'fork';
+  c.S.view = 'chat';
+  const message = {
+    id: 'attached', role: 'user', seq: 1, content: 'Sent file',
+    meta: JSON.stringify({ attachments: [{ id: 'artifact', name: 'forked.bin' }] }),
+  };
+  c.S.messages = [message];
+
+  await c.onEvent({ type: 'messages_edited', session_id: 'fork', metadata_only: true });
+
+  assert.equal(JSON.parse(message.meta).attachments[0].expired, true);
+  assert.equal(historyRenders, 1);
+});
 test('ordinary MessagesEdited events keep their full-reload behavior', () => {
   const opened = [];
   const c = setup(['onEvent'], { openSession: id => opened.push(id), notifyFor() {} });
@@ -1108,6 +1608,22 @@ test('approval decisions stay pending until confirmed; failures remain retryable
   const retry = c.decide(true, 'once'); waits[1].resolve({ resolved: true }); await retry;
   assert.equal(c.S.approvals.length, 0); assert.equal(c.S.batchAnswers.b[1], 'once');
   assert.equal(notes.filter(x => x.startsWith('approved ')).length, 1);
+});
+test('only a confirmed Always deny points to Forget in web Approvals', async () => {
+  const notes = [], sent = [];
+  const c = setup(['decide'], {
+    request: async req => { sent.push(req); return { resolved: req.approval_id !== 'gone' }; },
+    renderApproval() {}, renderStatus() {}, note: x => notes.push(x), isRunning: () => false,
+    isBroad: () => false, pickedPaths: () => ({}),
+  });
+  c.S.approvalHelpSeen = true;
+  for (const [id, remember] of [['gone', true], ['once', false], ['remember', true]]) {
+    c.S.approvals = [{ kind: 'tool', id, tool_id: 'reader-id', tool_name: 'reader' }];
+    await c.decide(false, 'always', remember);
+  }
+  assert.deepEqual(sent.map(req => req.remember_denial), [true, false, true]);
+  assert.equal(notes.filter(line => line.includes('Remembered denials')).length, 1);
+  assert.match(notes.at(-1), /Approvals.*Remembered denials.*Forget/);
 });
 test('a stale approval response cannot be reported as an accepted denial', async () => {
   const notes = [];
@@ -1196,6 +1712,38 @@ function node(tag, attrs, ...children) {
 }
 const all = (n) => typeof n === 'object' && n ? [n, ...n.children.flatMap(all)] : [];
 const plainText = n => typeof n === 'string' ? n : (n?.children || []).map(plainText).join('');
+test('reloaded tool results retain distinct collapsed outcome labels', () => {
+  const c = setup(['toolResultChip', 'canvasRef'], {
+    h: node,
+    recordedDuration: () => '',
+    logicalLineCount: () => 1,
+    artifactRefs: () => [],
+    payload: content => node('pre', {}, content),
+    truncate: content => content,
+  });
+  const readLabel = message => {
+    const chip = c.toolResultChip(message.content, message.meta);
+    const summary = chip.children[0];
+    const title = summary.children.find(child => child?.attrs?.class === 'tname');
+    return { label: title.children[1], className: chip.attrs.class };
+  };
+  const results = [
+    [{ result_status: 'skipped', is_error: true }, 'persisted result', 'echo · skipped', false],
+    [{ result_status: 'not_run_interrupted', is_error: true }, 'persisted result', 'echo · not run (interrupted)', false],
+    [{ result_status: 'interrupted_before_decision', is_error: true }, 'persisted result', 'echo · not decided (interrupted)', false],
+    [{ result_status: 'not_run_truncated', is_error: true }, 'persisted result', 'echo · not run (truncated arguments)', false],
+    [{ is_error: true }, 'persisted result', 'echo · failed', true],
+    [{ is_error: true }, 'skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.', 'echo · skipped', false],
+    [{ is_error: true }, 'not run (interrupted): the Run was interrupted before this decided call started.', 'echo · not run (interrupted)', false],
+    [{ is_error: true }, 'not run (interrupted before a decision): the Run stopped before this call was decided.', 'echo · not decided (interrupted)', false],
+  ];
+  for (const [meta, content, expected, failed] of results) {
+    const message = { role: 'tool', content, meta: JSON.stringify({ name: 'echo', ...meta }) };
+    const rendered = readLabel(message);
+    assert.equal(rendered.label, expected);
+    assert.equal(rendered.className.includes('failed'), failed);
+  }
+});
 test('steering marks update from unrecorded to joined step without reloading the view', async () => {
   const transcript = node('div');
   let editedSnapshot = [];
@@ -1379,10 +1927,7 @@ test('editing a message preserves the draft in that Session', async () => {
 });
 
 test('hostile persisted Markdown has bounded nesting and preserves readable text', () => {
-  const c = setup(['link', 'inline', 'splitRow', 'blocks', 'list', 'markdown'], { h: node });
-  vm.runInContext(source.slice(source.indexOf('  const SAFE_URL'), source.indexOf('  function link')), c);
-  vm.runInContext(source.slice(source.indexOf('  const FENCE'), source.indexOf('  function splitRow')), c);
-  vm.runInContext('const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;', c);
+  const { client: c } = createRenderFixture();
   const corpus = [
     '> '.repeat(5000) + 'quote end',
     Array.from({ length: 1500 }, (_, i) => ' '.repeat(i * 2) + '- item').join('\n'),
@@ -1451,7 +1996,7 @@ test('parallel questions queue across Sessions; closing queued question preserve
 test('local and relay reconnect rebuild pending prompts/running and reject stale snapshot state', async () => {
   for (const transport of ['local', 'relay']) {
     let reply = deferred();
-    const c = setup(['openSession', 'onEvent', 'clearQuestions', 'clearLiveState', 'applySessionLiveState', 'addApproval', 'queueQuestion', 'removeQuestion'], {
+    const c = setup(['openSession', 'onEvent', 'clearQuestions', 'clearLiveState', 'pullTracking', 'clearPullTracking', 'applySessionLiveState', 'addApproval', 'queueQuestion', 'removeQuestion'], {
       act: () => reply.promise, request: async () => ({}), prefs: memoryPrefs(), rendered: new Map(),
       closeSidebar() {}, renderHistory() {}, renderRunTools() {}, renderStatus() {}, renderQueue() {}, renderPlan() {}, renderStep() {}, renderRunBanner() {}, renderAll() {},
       renderApproval() {}, renderComposer() {}, showQuestion() {}, cancelAsk() {}, notifyFor() {}, setActivity() {},
@@ -1491,7 +2036,7 @@ test('local and relay reconnect rebuild pending prompts/running and reject stale
 
 function liveSetup(extras = {}) {
   const wait = deferred();
-  const c = setup(['openSession', 'onEvent', 'clearQuestions', 'clearLiveState', 'applySessionLiveState', 'addApproval', 'queueQuestion', 'removeQuestion'], {
+  const c = setup(['openSession', 'onEvent', 'clearQuestions', 'clearLiveState', 'pullTracking', 'clearPullTracking', 'applySessionLiveState', 'addApproval', 'queueQuestion', 'removeQuestion'], {
     act: () => wait.promise, request: async () => ({}), prefs: memoryPrefs(), rendered: new Map(),
     closeSidebar() {}, renderHistory() {}, renderRunTools() {}, renderStatus() {}, renderQueue() {}, renderPlan() {}, renderStep() {}, renderRunBanner() {}, renderAll() {},
     renderApproval() {}, renderComposer() {}, showQuestion() {}, cancelAsk() {}, notifyFor() {}, setActivity() {},
@@ -1501,6 +2046,30 @@ function liveSetup(extras = {}) {
   c.S.running = new Set(); c.S.approvals = []; c.S.questions = []; c.S.liveTools = [];
   return { c, wait };
 }
+test('comparison watch follows only the current, capable subscription', async () => {
+  const sent = [], replies = [deferred(), deferred(), deferred()];
+  let n = 0;
+  const { c, wait } = liveSetup({ request: async req => {
+    if (req.type === 'subscribe') return replies[n++].promise;
+    if (req.type === 'watch_comparison_notices') sent.push(req.session_id);
+    return {};
+  } });
+  const opening = [c.openSession('A'), c.openSession('B')];
+  replies[0].resolve({ conn: 1, comparison_ack_v1: true }); // stale
+  replies[1].resolve({ conn: 2 }); // legacy
+  wait.resolve({ messages: [], running: false, pending_events: [] });
+  await Promise.all(opening);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  assert.equal(c.S.conn, 2);
+  const fresh = c.openSession('B');
+  replies[2].resolve({ conn: 3, comparison_ack_v1: true });
+  await fresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['B']);
+  assert.equal(c.S.conn, 3);
+});
+
 test('same-session foreground refresh preserves unsent text in a message edit', async () => {
   const { c, wait } = liveSetup();
   c.S.current = 'A';
@@ -1619,6 +2188,21 @@ test('live step events received during a same-session refresh supersede its olde
   assert.equal(c.S.step.arguments, '{"path":"out"}');
 });
 
+test('interrupted step resolution clears the pending call and reports the outcome', () => {
+  const notices = [];
+  const { c } = liveSetup({ note: text => notices.push(text) });
+  c.S.current = 'A';
+  c.S.step = { step_id: 'step-1' };
+  c.onEvent({ type: 'step_resolved', session_id: 'A', step_id: 'step-1', outcome: 'interrupted' });
+  assert.equal(c.S.step, null);
+  assert.deepEqual(notices, ['Run interrupted before this step was decided']);
+
+  c.S.step = { step_id: 'step-2' };
+  c.onEvent({ type: 'step_resolved', session_id: 'A', step_id: 'step-2', outcome: 'continue' });
+  assert.equal(c.S.step, null);
+  assert.deepEqual(notices, ['Run interrupted before this step was decided']);
+});
+
 test('global attention snapshot preserves another Session question and entered dialog', async () => {
   const cancelled = [], { c, wait } = liveSetup({ cancelAsk: tag => cancelled.push(tag) });
   c.onEvent({ type: 'user_question', question_id: 'qa', session_id: 'A', question: 'A?' });
@@ -1701,7 +2285,10 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
       h: (tag, attrs, ...kids) => Object.assign(node(tag, attrs, ...kids), tag === 'input' ? { checked: !!attrs.checked } : {}),
       modal: (_, body) => { table = body; }, refreshSettings() {},
       act: async req => {
-        if (req.type === 'mcp_import_candidates') return [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], missing_env: [] }];
+        if (req.type === 'mcp_import_candidates') {
+          assert.equal(req.include_errors, true);
+          return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], unresolved: [], exists: false }], errors: [] };
+        }
         imported = req; return { added: 'db', disabled: true };
       },
       ask: async opts => {
@@ -1713,7 +2300,175 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
     await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
     assert.equal(imported.type, 'import_mcp_candidate'); assert.equal(imported.candidate_id, 'opaque');
     assert.equal(imported.skip_secrets, skipSecrets); assert.equal(imported.server, undefined);
+    assert.equal(imported.allow_unresolved, false); assert.equal(imported.replace, false);
   }
+});
+
+test('import dialog uses the current Session cwd and reports searched locations when empty', async () => {
+  let request, table;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      request = req;
+      assert.equal(req.include_errors, true);
+      return {
+        safe_import: true,
+        candidates: [],
+        errors: [{ source: 'Cursor (project)', message: 'could not read /synthetic/other/.cursor/mcp.json' }],
+        searched: [{ source: 'Cursor (project)', file: '/synthetic/other/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.sessions = [
+    { id: 'A', cwd: '/synthetic/project' },
+    { id: 'B', cwd: '/synthetic/other' },
+  ];
+  c.S.current = 'B';
+  await c.showMcpImport();
+  assert.equal(request.cwd, '/synthetic/other');
+  assert.match(plainText(table), /no MCP servers found/);
+  assert.match(plainText(table), /Searched: Cursor \(project\): \/synthetic\/other\/\.cursor\/mcp\.json/);
+  assert.match(plainText(table), /could not read \/synthetic\/other\/\.cursor\/mcp\.json/);
+});
+
+test('empty import displays searched locations even without errors or a current Session', async () => {
+  let table, cwd;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      cwd = req.cwd;
+      return {
+        safe_import: true, candidates: [], errors: [],
+        searched: [{ source: 'Cursor', file: '/synthetic/home/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.current = null;
+  await c.showMcpImport();
+  assert.equal(cwd, null);
+  assert.match(plainText(table), /no MCP servers found\. Searched: Cursor: \/synthetic\/home\/\.cursor\/mcp\.json/);
+});
+
+test('import uses Main Chat outside the sessions page and discards stale project results', async () => {
+  for (const change of ['session', 'cwd', 'channel']) {
+    let request;
+    const c = setup(['showMcpImport'], {
+      h: node,
+      modal: () => assert.fail('stale results must not be displayed'),
+      act: async req => {
+        request = req;
+        if (change === 'session') c.S.current = 'B';
+        else if (change === 'cwd') c.S.mainChat.cwd = '/synthetic/new';
+        else c.S.channel = {};
+        return { safe_import: true, candidates: [{ name: 'stale' }], errors: [] };
+      },
+    });
+    c.S.sessions = [];
+    c.S.current = 'main';
+    c.S.mainChat = { id: 'main', cwd: '/synthetic/main' };
+    await c.showMcpImport();
+    assert.equal(request.cwd, '/synthetic/main');
+  }
+});
+
+test('import confirms the reviewed project path and submits only its candidate reference', async () => {
+  let table, submitted;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.cwd, '/synthetic/current');
+        return { safe_import: true, candidates: [{
+          candidate_id: 'reviewed', name: 'db', source: 'Cursor (project)',
+          target: 'fixture', file: req.cwd + '/.cursor/mcp.json',
+        }] };
+      }
+      submitted = req;
+      return { disabled: true };
+    },
+    ask: async opts => {
+      assert.match(plainText(opts.body), /From \/synthetic\/current\/\.cursor\/mcp\.json/);
+      return true;
+    },
+  });
+  c.S.current = 'B';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/other' }, { id: 'B', cwd: '/synthetic/current' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(submitted.type, 'import_mcp_candidate');
+  assert.equal(submitted.candidate_id, 'reviewed');
+  assert.equal(submitted.file, undefined);
+  assert.equal(submitted.cwd, undefined);
+});
+
+test('import does not submit a reviewed candidate after a Session switch during confirmation', async () => {
+  let table, message;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    toast: text => { message = text; },
+    act: async req => {
+      assert.equal(req.type, 'mcp_import_candidates');
+      return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'fixture' }] };
+    },
+    ask: async () => { c.S.current = 'B'; return true; },
+  });
+  c.S.current = 'A';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/A' }, { id: 'B', cwd: '/synthetic/B' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({});
+  assert.match(message, /Reopen MCP import/);
+});
+
+test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.include_errors, true);
+        return [{ candidate_id: 'legacy', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], missing_env: ['env.KEY'] }];
+      }
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async () => assert.fail('legacy daemon must not be asked to import unsafely'),
+  });
+  await c.showMcpImport();
+  assert.match(plainText(table), /Unresolved placeholders .*env[.]KEY/);
+  assert.match(plainText(table), /Safe MCP import support is unavailable/);
+  assert.equal(all(table).some(n => n.tag === 'button'), false);
+  assert.equal(imported, undefined);
+});
+
+test('import dialog reports source errors and requires explicit confirmation for unresolved placeholders', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') return {
+        safe_import: true,
+        candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], unresolved: ['args[0]'], exists: false }],
+        errors: [{ source: 'VS Code', message: 'could not parse fixture.json' }],
+      };
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async opts => {
+      assert.match(opts.text, /Unresolved placeholders: args\[0\]/);
+      assert.match(plainText(table), /VS Code: could not parse fixture.json/);
+      assert.match(plainText(table), /Unresolved placeholders/);
+      return true;
+    },
+  });
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(imported.allow_unresolved, true);
+  assert.equal(imported.replace, false);
 });
 
 test('persisted assistant stop reasons render explanatory notes when Session is reopened', () => {
@@ -1748,9 +2503,12 @@ test('dropped updates refresh durable usage and mark transient progress unavaila
   const replies = [], notes = [];
   let running = 0;
   const c = setup(['reconcileDropped'], {
-    S: { current: 'A', usage: { A: { steps: 1 } }, liveTools: [{ status: 'running', progress: { fraction: 0.9, label: 'stale' } }] },
+    S: {
+      current: 'A', activity: { label: 'active run', since: 0 }, pullActivity: null,
+      usage: { A: { steps: 1 } }, liveTools: [{ status: 'running', progress: { fraction: 0.9, label: 'stale' } }],
+    },
     note: s => notes.push(s), sessionName: id => id, renderStatus() {}, renderLive() {},
-    refreshRunning() { running++; }, setActivity(s) { notes.push(s); },
+    refreshRunning() { running++; },
     request(r) { const d = deferred(); replies.push({ r, d }); return d.promise; },
   });
   const gap = { session_id: 'A', run_id: 'run', kinds: ['run_usage', 'tool_progress', 'invocation_activity'] };
@@ -1772,6 +2530,8 @@ test('dropped updates refresh durable usage and mark transient progress unavaila
   c.reconcileDropped({ session_id: '', run_id: '', kinds: ['model_pull_progress'], model: 'model' });
   assert.ok(notes.some(n => /download progress unavailable for model/.test(n)));
   assert.ok(notes.some(n => /live text, reasoning or progress updates were skipped/.test(n)));
+  assert.equal(c.S.activity.label, 'active run');
+  assert.equal(c.S.pullActivity, null);
 });
 
 function forecastContext(names, extras = {}) {
@@ -1799,6 +2559,84 @@ test('forecast hints debounce and reject stale draft, model, Session and attachm
     if (change === 'files') c.S.chips.A = [{id:'new-file'}];
     wait.resolve({ hint: 'stale', warnings: [] }); await fire;
     assert.notEqual(c.$('forecast-hint').textContent, 'stale');
+  }
+});
+test('local capture text skips automatic forecasts and file lookups until submitted or cleared', async () => {
+  const prefs = memoryPrefs(), calls = [];
+  const options = { prefs, request: async frame => { calls.push(frame); return {}; }, closeMentions() {} };
+  const handlers = ['forecastStamp', 'scheduleForecast', 'markCaptureText', 'updateMentions', 'confirmForecast'];
+  const c = forecastContext(handlers, options);
+  c.$('input').value = 'ordinary';
+  c.scheduleForecast();
+  c.markCaptureText('test-room', 'A');
+  c.$('input').value = 'barcode';
+  c.saveDraft('A', 'barcode');
+  c.scheduleForecast();
+  await c.updateMentions();
+  await c.fire();
+  assert.deepEqual(calls, [], 'marking a capture cancels an outstanding draft preview');
+  const afterReload = forecastContext(handlers, options);
+  afterReload.$('input').value = afterReload.loadDraft('test-room', 'A') + ' with caption';
+  afterReload.saveDraft('A', afterReload.$('input').value);
+  afterReload.scheduleForecast();
+  await afterReload.fire();
+  assert.deepEqual(calls, []);
+  assert.equal(afterReload.hasCaptureText('other-room', 'A'), false);
+  assert.equal(afterReload.hasCaptureText('test-room', 'B'), false);
+  const confirming = afterReload.confirmForecast('A', afterReload.$('input').value);
+  afterReload.scheduleForecast(); // a composer repaint must not invalidate explicit Send
+  assert.equal(await confirming, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].for_send, true, 'explicit Send still runs the normal confirmation gate');
+  afterReload.clearSubmittedDraft('test-room', 'A', afterReload.$('input').value);
+  assert.equal(afterReload.hasCaptureText('test-room', 'A'), false);
+  afterReload.markCaptureText('test-room', 'A');
+  afterReload.saveDraft('A', 'another note');
+  afterReload.saveDraft('A', '');
+  assert.equal(afterReload.hasCaptureText('test-room', 'A'), false);
+  afterReload.$('input').value = 'ordinary again';
+  afterReload.scheduleForecast();
+  await afterReload.fire();
+  assert.equal(calls[1].input.draft, 'ordinary again');
+});
+test('a capture stays in memory when its local-only marker could not be saved', () => {
+  const prefs = memoryPrefs();
+  const save = prefs.set;
+  prefs.set = (key, value) => key.startsWith('local-capture:') ? false : save(key, value);
+  const c = setup(['markCaptureText'], { prefs });
+  c.markCaptureText('test-room', 'A');
+  assert.equal(c.saveDraft('A', 'local note'), false);
+  assert.equal(c.hasCaptureText('test-room', 'A'), true);
+  assert.equal(c.loadDraft('test-room', 'A'), 'local note');
+  assert.equal(prefs.get(c.draftStorageKey('test-room', 'A'), null), null);
+});
+test('clearing or sending a memory-only capture preserves the newer draft in another tab', () => {
+  for (const action of ['clear', 'submit']) {
+    const prefs = memoryPrefs(), save = prefs.set;
+    prefs.set = (key, value) => key.startsWith('local-capture:') ? false : save(key, value);
+    const c = setup(['markCaptureText'], { prefs });
+    c.saveDraft('A', 'earlier text');
+    c.markCaptureText('test-room', 'A');
+    c.saveDraft('A', 'local capture');
+    const sibling = setup(['saveDraft'], { prefs });
+    sibling.saveDraft('A', 'newer shared text');
+    c.onStorage({ key: 'formless.draft:test-room:A', newValue: JSON.stringify('newer shared text') });
+    assert.equal(c.loadDraft('test-room', 'A'), 'local capture');
+    assert.equal(c.saveDraft('A', 'local capture plus caption'), false);
+    c.clearSubmittedDraft('test-room', 'A', 'local capture');
+    assert.equal(c.loadDraft('test-room', 'A'), 'local capture plus caption', 'late cleanup preserves the newer local edit');
+    if (action === 'clear') {
+      c.$('input').value = '';
+      c.saveDraft('A', '');
+      assert.equal(c.$('input').value, 'newer shared text');
+    } else {
+      c.clearSubmittedDraft('test-room', 'A', 'local capture plus caption');
+    }
+    assert.equal(c.loadDraft('test-room', 'A'), 'newer shared text');
+    assert.equal(sibling.loadDraft('test-room', 'A'), 'newer shared text');
+    assert.equal(c.hasCaptureText('test-room', 'A'), false);
+    assert.equal(c.saveDraft('A', 'ordinary draft'), true);
+    assert.equal(sibling.loadDraft('test-room', 'A'), 'ordinary draft');
   }
 });
 test('current forecast hint shows compaction without changing the draft', async () => {
@@ -2237,19 +3075,115 @@ test('deferred enqueue removes an unchanged shared draft superseded by a failed 
   assert.equal(c.$('input').value, '');
 });
 
+test('both MCP spellings preserve raw arguments and stage an editable draft without submitting it', async () => {
+  const raw = '"a=b" title=\'two  words\' ""';
+  const text = 'MCP prompt from fixture:summary\n\n[user] Review the notes';
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return { text }; },
+    });
+    c.$('input').value = prefix + ' ' + raw;
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: raw }]);
+    assert.equal(c.$('input').value, text);
+    assert.equal(c.loadDraft('test-room', 'A'), text);
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('MCP commands retain an escaped final space without changing ordinary command trimming', async () => {
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return null; },
+      ALIASES: {}, COMMANDS: [{ name: 'local', run: arg => calls.push(arg) }],
+    });
+    c.$('input').value = '  ' + prefix + ' path=end\\ ';
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: 'path=end\\ ' }]);
+    c.$('input').value = '  /local trimmed   ';
+    await c.submit(false);
+    assert.equal(calls[1], 'trimmed');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('pending MCP previews never replace another Session, connection, edit or newer draft', async () => {
+  for (const change of [
+    c => { c.S.current = 'B'; },
+    c => { c.S.storageScope = 'next-room'; },
+    c => { c.S.channel = {}; },
+    c => { c.S.sessionLoad = { id: 'A', status: 'pending' }; },
+    c => { c.S.editMessageId = 'editing'; },
+    c => { c.$('input').value = 'local draft'; },
+    c => { c.saveDraft('A', 'draft in another tab'); },
+  ]) {
+    const gate = deferred();
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], { act: () => gate.promise });
+    c.$('input').value = '/prompt fixture:summary';
+    const pending = c.submit(false);
+    change(c);
+    const input = c.$('input').value, draft = c.loadDraft('test-room', 'A');
+    gate.resolve({ text: 'MCP prompt from fixture:summary\n\n[user] Hello' });
+    await pending;
+    assert.equal(c.$('input').value, input);
+    assert.equal(c.loadDraft('test-room', 'A'), draft);
+    assert.equal(c.loadDraft('test-room', 'B'), '');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('switching away and back discards a pending MCP preview', async () => {
+  const gate = deferred();
+  const { c } = liveSetup({
+    act: async req => req.type === 'prepare_mcp_prompt' ? gate.promise : { messages: [], running: false },
+  });
+  vm.runInContext(['stageMcpPrompt', 'slash', 'submit'].map(fn).join('\n'), c);
+  c.$('input').value = '/mcp:fixture:review';
+  const pending = c.submit(false);
+  await c.openSession('B');
+  await c.openSession('A');
+  gate.resolve({ text: 'MCP prompt from fixture:review\n\n[user] Review the notes' });
+  await pending;
+  assert.equal(c.S.current, 'A');
+  assert.equal(c.$('input').value, '');
+  assert.equal(c.loadDraft('test-room', 'A'), '');
+  assert.equal(c.loadDraft('test-room', 'B'), '');
+  assert.equal(c.S.outbox.length, 0);
+});
+
+test('only the latest pending MCP preview can become the draft', async () => {
+  const first = deferred(), second = deferred();
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+    act: req => req.name === 'first' ? first.promise : second.promise,
+  });
+  c.$('input').value = '/prompt fixture:first';
+  const pending = c.submit(false);
+  c.$('input').value = '/mcp:fixture:second';
+  const latest = c.submit(false);
+  first.resolve({ text: 'First preview' });
+  await pending;
+  assert.equal(c.$('input').value, '');
+  second.resolve({ text: 'Second preview' });
+  await latest;
+  assert.equal(c.$('input').value, 'Second preview');
+  assert.equal(c.S.outbox.length, 0);
+});
+
 test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespace', async () => {
   const prompt = 'First line\r\n  preserve  these spaces\r\nLast line';
   const textareaPrompt = prompt.replace(/\r\n?/g, '\n');
   const prefs = memoryPrefs(), set = prefs.set.bind(prefs), calls = [];
   prefs.set = (key, value) => key.startsWith('draft:') ? false : set(key, value);
   const enqueueStarted = deferred(), enqueueGate = deferred();
-  const c = setup(['slash', 'submit'], {
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
     prefs,
     crypto: { randomUUID: () => 'mcp-crlf-prompt' },
     askNotifyPermission() {}, closeMentions() {}, mentionsIn: () => [], renderOutbox() {},
     act: async request => {
       calls.push(request);
-      return request.type === 'get_mcp_prompt' ? { text: prompt } : null;
+      return request.type === 'prepare_mcp_prompt' ? { text: prompt } : null;
     },
     request: async request => {
       calls.push(request);
@@ -2272,15 +3206,19 @@ test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespa
     await enqueueGate.promise;
     return enqueue(...args);
   };
+  await c.submit(false);
+  assert.deepEqual(calls.filter(request => request.type === 'prepare_mcp_prompt').map(request => request.raw_arguments), ['']);
+  assert.equal(input.value, textareaPrompt);
+  assert.equal(c.S.outbox.length, 0);
   const submitting = c.submit(false);
   await enqueueStarted.promise;
   assert.equal(input.value, textareaPrompt);
-  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), prompt);
+  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), textareaPrompt);
   c.S.daemonOnline = false;
   c.S.channel = null;
   enqueueGate.resolve();
   await submitting;
-  assert.equal(calls.some(request => request.type === 'get_mcp_prompt'), true);
+  assert.equal(calls.some(request => request.type === 'prepare_mcp_prompt'), true);
   assert.equal(c.S.outbox[0].content, textareaPrompt.trim());
   assert.match(c.S.outbox[0].content, /  preserve  these spaces/);
   assert.equal(input.value, '');
@@ -2879,6 +3817,25 @@ test('Session sidebar ordering matches daemon archive, pin and timestamp columns
   assert.equal(compareSessions(values[0], {...values[0], id: 'equal-timestamp'}), 0);
 });
 
+test('deleting the current Session opens the newest remaining Session in the leading group, not the first by name', () => {
+  const opened = [], list = node('ul');
+  const c = setup(['onEvent', 'renderSessions', 'compareSessions', 'compareListNames', 'sessionRows', 'renderSessionBulkBar'], {
+    $: () => list, h: node, relTime: () => '', openSession: id => opened.push(id), notifyFor() {}, renderAll() {},
+  });
+  c.S.settings = { tui: { language: 'en' } };
+  c.S.sessionSortByName = true;
+  c.S.sessions = [
+    { id: 'newer-pin', name: 'Zebra', pinned: true, updated_at: '2026-11-16' },
+    { id: 'older-pin', name: 'Apple', pinned: true, updated_at: '2026-11-15' },
+    { id: 'regular', name: 'Banana', updated_at: '2026-11-17' },
+    { id: 'A', name: 'Current' },
+  ];
+  c.renderSessions();
+  assert.deepEqual(list.children.filter(row => row.attrs?.['data-session-id']).map(row => row.attrs['data-session-id']), ['older-pin', 'newer-pin', 'regular', 'A']);
+  c.onEvent({ type: 'session_deleted', id: 'A' });
+  assert.deepEqual(opened, ['newer-pin']);
+});
+
 function storedComparisonFixture() {
   const usage={scope:'whole Runs after fork boundary; straddling usage unallocated',recorded_prompt_tokens:21,recorded_completion_tokens:8,recorded_cached_tokens:3,recorded_cache_write_tokens:2,requests:1,unallocated_requests:1,unallocated_prompt_tokens:9,unallocated_completion_tokens:4,unknown_runs:1,usage_complete:false,cost:null,priced_cost_subtotal:0.25,unallocated_priced_cost_subtotal:0.5,known_records_cost_range:[0.25,0.75],estimated_requests:1,unpriced:['private/model'],warnings:['Missing provider usage']};
   return {left:{session:{id:'left',name:'Left'},usage},right:{session:{id:'right',name:'Right'},usage},common_ancestor:'parent',fork_point_seq:3,diff_from_seq:0,prefix_changed:true,warnings:['Prefix edited'],messages:[{kind:'left_only',left:{id:'m1',seq:4,role:'assistant',content:'private answer\n<script>data only</script>'},right:null}]};
@@ -2891,12 +3848,16 @@ test('invocation served-model details use the actual mechanism label', () => {
   assert.equal(context.servedModelText({ name: 'picked-model', via: 'routing:picked-model' }), 'via picked-model (routing:picked-model)');
 });
 
-test('model comparison event labels a fork with its served model', () => {
-  const shown = [];
+test('model comparison labels served models and confirms deletion of sibling forks', async () => {
+  const shown = [], deleted = [];
+  let confirmed = false;
   const c = setup(['onEvent'], {
     h: (tag, attrs, ...children) => ({ tag, attrs, children }),
     modal: (title, body) => shown.push({ title, body }),
     markdown: content => content,
+    ask: async () => confirmed,
+    act: async req => { deleted.push(req.id); return true; },
+    refreshSessions() {},
     branchSummaryEvent() {},
     notifyFor() {},
   });
@@ -2909,6 +3870,45 @@ test('model comparison event labels a fork with its served model', () => {
   assert.equal(shown[0].title, 'Compare: requested → served (via fallback) vs unchanged');
   assert.ok(plainText(shown[0].body.children[0][0]).includes('requested → served (via fallback)'));
   assert.ok(plainText(shown[0].body.children[0][1]).includes('unchanged'));
+  const keep = shown[0].body.children[0][0].children.at(-1).attrs.onclick;
+  const event = {currentTarget: {closest: () => ({})}};
+  await keep(event);
+  assert.deepEqual(deleted, []);
+  confirmed = true;
+  await keep(event);
+  assert.deepEqual(deleted, ['other']);
+
+  c.onEvent({type: 'comparison_ready', session_id: 'A', results: [
+    {model: 'alpha', session_id: 'A', status: 'completed', duration_ms: 1},
+    {model: 'beta', session_id: 'B', status: 'unavailable', duration_ms: 0},
+  ]});
+  const [adopted, missing] = shown[1].body.children[0];
+  assert.equal(adopted.children.at(-1), null, 'cannot delete the adopted report destination');
+  assert.equal(missing.children.at(-2), null, 'cannot continue in a removed fork');
+  assert.equal(missing.children.at(-1), null, 'cannot keep a removed fork');
+});
+
+test('comparison ACK follows presentation, ignores other Sessions and retries only the receipt on replay', () => {
+  const events = [];
+  const c = setup(['onEvent'], {
+    h: node, markdown: text => text, notifyFor() {},
+    modal: title => events.push(title),
+    note: text => events.push(text),
+    request: async req => events.push([req.type, req.comparison_id, c.S.conn]),
+  });
+  const ready = {type:'comparison_ready', session_id:'A', comparison_id:'cmp1:g', ack_required:true, results:[
+    {model:'alpha',session_id:'fork1',status:'completed',duration_ms:1},
+    {model:'beta',session_id:'fork2',status:'paused',duration_ms:1}
+  ]};
+  c.S.conn = 1;
+  c.onEvent({...ready, session_id:'B'});
+  assert.deepEqual(events, []);
+  c.onEvent(ready);
+  c.S.conn = 2;
+  c.onEvent(ready);
+  assert.deepEqual(events, ['Compare: alpha vs beta', ['ack_comparison_notice','cmp1:g',1], ['ack_comparison_notice','cmp1:g',2]]);
+  c.onEvent({...ready, comparison_id:'cmp1:large', error:'Read individual Runs', results:[]});
+  assert.deepEqual(events.slice(-2), ['Read individual Runs', ['ack_comparison_notice','cmp1:large',2]]);
 });
 
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
@@ -2930,11 +3930,27 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[];const c=setup(['compareModelsCommand'],{act:async req=>{calls.push(req);return null;},note(){},refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true, comparison_id:"cmp1:example"};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.equal(prompts.length,1);
+  assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt',ack_notice:true}]);
+  assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(notes.some(text => text.includes('formless sessions comparison cmp1:example')));
+  assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
-  assert.match(source,/name: "compare-models",[^\n]*run: compareModelsCommand/);
+  assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
+});
+
+test('model comparison can be cancelled before launch', async () => {
+  const calls=[],prompts=[];
+  const c=setup(['compareModelsCommand'],{
+    ask:async options=>{prompts.push(options);return false;},
+    act:async request=>{calls.push(request);return {started:true};},
+  });
+  await c.compareModelsCommand('cheap costly');
+  assert.equal(prompts.length,1);
+  assert.equal(calls.length,0);
 });
 
 
@@ -2966,7 +3982,7 @@ function summaryQueue() {
 function summaryHarness() {
   const requests=summaryQueue(),dialogs=summaryQueue(),calls=[],prompts=new Map(),notes=[],events=[];
   const document={createTreeWalker(root){const items=[];function walk(n){if(!n||typeof n==='string')return;(n.children||[]).forEach((child,i)=>{if(typeof child==='string')items.push({get data(){return n.children[i];},set data(value){n.children[i]=value;}});else walk(child);});}walk(root);return{nextNode:()=>items.shift()||null};}};
-  const c=setup(['invalidateBranchSummary','branchSummaryStampMatches','branchSummaryCurrent','branchSummaryEvent','branchSummaryHash','branchSummaryPreviewMatches','branchSummaryReviewText','summariseBranchCommand','resolveSessionRef','showBidi','clearLiveState'],{crypto:webcrypto,TextEncoder,h:node,document,NodeFilter:{SHOW_TEXT:4},sessionSeq:0,clearQuestions(){},renderApproval(){},note:text=>notes.push(text),onEvent:ev=>events.push(ev),
+  const c=setup(['invalidateBranchSummary','branchSummaryStampMatches','branchSummaryCurrent','branchSummaryEvent','branchSummaryHash','branchSummaryPreviewMatches','branchSummaryReviewText','summariseBranchCommand','resolveSessionRef','showBidi','clearLiveState','pullTracking','clearPullTracking'],{crypto:webcrypto,TextEncoder,h:node,document,NodeFilter:{SHOW_TEXT:4},sessionSeq:0,clearQuestions(){},renderApproval(){},note:text=>notes.push(text),onEvent:ev=>events.push(ev),
     ask(opts){const d=deferred(),prompt={opts,...d};prompts.set(opts.tag,prompt);dialogs.push(prompt);return d.promise;},
     cancelAsk(tag){const prompt=prompts.get(tag);if(prompt){prompts.delete(tag);prompt.resolve(null);}},
     act(request){const d=deferred();calls.push(JSON.parse(JSON.stringify(request)));requests.push({request,...d});return d.promise;}});
@@ -3049,7 +4065,7 @@ test('relay reconnect registers only existing push opt-in on the current authent
   const current=c.restorePushSubscription(ws);
   registration.resolve({pushManager:{getSubscription:async()=>subscription}});
   await current;
-  assert.deepEqual(frames,[{relay:'push_subscribe',sub:{endpoint:'https://push.example/private'}}]);
+  assert.deepEqual(frames,[{relay:'push_subscribe',sub:{endpoint:'https://push.example/private'},errorAck:'push_error'}]);
   c.S.pushRegistration.finish(ws);
   for(const change of ['socket','room','channel']){
     const held=deferred();c.navigator.serviceWorker.getRegistration=()=>held.promise;
@@ -3064,6 +4080,408 @@ test('relay reconnect registers only existing push opt-in on the current authent
   await c.restorePushSubscription(ws);assert.equal(frames.length,1,'no existing opt-in creates no subscription');
 });
 
+test('a rotated subscription waits for and follows an outstanding relay acknowledgement', async () => {
+  const old = { endpoint: 'https://fcm.googleapis.com/old-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/old-token' }) };
+  const rotated = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/new-token' }) };
+  let current = old;
+  const frames = [];
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => current } }) } },
+  });
+  const ws = {
+    readyState: 1,
+    addEventListener() {},
+    removeEventListener() {},
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  await c.restorePushSubscription(ws);
+  const first = c.S.pushRegistration;
+  current = rotated;
+  const restore = c.restorePushSubscription(ws);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(frames.length, 1);
+  first.finish(ws, 'accepted');
+  await restore;
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [old.endpoint, rotated.endpoint]);
+});
+
+test('reconnect rereads PushManager subscription after waiting for an earlier registration', async () => {
+  const relayEndpoint = 'https://push.invalid/fixture/reconnect-relay-a';
+  const intermediateEndpoint = 'https://push.invalid/fixture/reconnect-intermediate-b';
+  const waitingEndpoint = 'https://push.invalid/fixture/reconnect-waiting-b';
+  const currentEndpoint = 'https://push.invalid/fixture/reconnect-current-c';
+  const initial = { endpoint: relayEndpoint, toJSON: () => ({ endpoint: relayEndpoint }) };
+  const waiting = { endpoint: waitingEndpoint, toJSON: () => ({ endpoint: waitingEndpoint }) };
+  const currentSubscription = { endpoint: currentEndpoint, toJSON: () => ({ endpoint: currentEndpoint }) };
+  let current = initial;
+  let rotation = {
+    state: 'acknowledged', relayEndpoint, sourceEndpoint: relayEndpoint,
+    currentEndpoint: relayEndpoint, revision: 'acknowledged-a',
+  };
+  const frames = [], cleanupStarted = deferred();
+  let timerCount = 0;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') ports[0].postMessage({ ...rotation });
+      else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        rotation = {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        };
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation',
+    'pushReplacementEndpoint', 'boundedPushCleanup', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => {
+      timerCount++;
+      if (timerCount >= 3) cleanupStarted.resolve();
+      return timerCount;
+    },
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  const first = c.S.pushRegistration;
+  current = waiting;
+  rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint: waitingEndpoint, revision: 'ready-b',
+  };
+  const restore = c.restorePushSubscription(ws);
+  await cleanupStarted.promise;
+
+  current = currentSubscription;
+  rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint, revision: 'ready-c',
+  };
+  first.finish(ws, 'accepted');
+  await restore;
+
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].sub.endpoint === currentEndpoint, true, 'reconnect uses the subscription current after cleanup');
+  assert.equal(frames[1].previousEndpoint === relayEndpoint, true, 'reconnect retains the original relay lineage');
+});
+
+test('a persisted service-worker rotation replaces the old endpoint after the app reconnects', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/old-token';
+  const renewalSource = 'https://fcm.googleapis.com/intermediate-token';
+  const old = { endpoint: oldEndpoint, toJSON() { return { endpoint: this.endpoint }; } };
+  const subscription = { endpoint: 'https://fcm.googleapis.com/final-token', toJSON() { return { endpoint: this.endpoint }; } };
+  let current = old;
+  const sentToWorker = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      sentToWorker.push(message);
+      if (message.type === 'formless-push-rotation-request') {
+        current = subscription;
+        ports[0].postMessage({
+          state: 'ready',
+          relayEndpoint: oldEndpoint,
+          sourceEndpoint: renewalSource,
+          currentEndpoint: subscription.endpoint,
+          revision: 'rotation-1',
+        });
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  await c.restorePushSubscription(ws);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, subscription.endpoint);
+
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.ok(sentToWorker.some(message => message.type === 'formless-push-rotation-ack' && message.endpoint === subscription.endpoint));
+});
+
+test('a rotation completing after the page request timeout notifies the app and registers once', async () => {
+  const relayEndpoint = 'https://fcm.googleapis.com/relay-endpoint';
+  const subscription = { endpoint: 'https://fcm.googleapis.com/current-endpoint', toJSON() { return { endpoint: this.endpoint }; } };
+  let current = { endpoint: relayEndpoint, toJSON() { return { endpoint: this.endpoint }; } };
+  let requestCount = 0, firstRequestResolve;
+  const firstRequest = new Promise(resolve => { firstRequestResolve = resolve; });
+  const timers = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const record = {
+    state: 'ready', relayEndpoint, sourceEndpoint: 'https://fcm.googleapis.com/intermediate-endpoint',
+    currentEndpoint: subscription.endpoint, revision: 'rotation-ready',
+  };
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type !== 'formless-push-rotation-request') return;
+      requestCount++;
+      if (requestCount === 1) firstRequestResolve();
+      else {
+        current = subscription;
+        ports[0].postMessage(record);
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const c = setup(['handleServiceWorkerMessage', 'restorePushSubscription', 'pendingPushRotation', 'requestPushRotation', 'registerRelayPush'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: callback => { timers.push(callback); return timers.length; },
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  const timedOutRestore = c.restorePushSubscription(ws);
+  await firstRequest;
+  timers[0]();
+  await timedOutRestore;
+  assert.equal(frames.length, 0, 'an unknown pending state must not register the previous endpoint');
+
+  await c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed' } });
+  assert.equal(requestCount, 2);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, relayEndpoint);
+  assert.equal(frames[0].sub.endpoint, subscription.endpoint);
+});
+
+test('turn off cancels service-worker recovery before removing every known relay endpoint', async () => {
+  const relayEndpoint = 'https://fcm.googleapis.com/relay-endpoint';
+  const sourceEndpoint = 'https://fcm.googleapis.com/source-endpoint';
+  const currentEndpoint = 'https://fcm.googleapis.com/current-endpoint';
+  const order = [], frames = [];
+  let current;
+  const subscription = {
+    endpoint: currentEndpoint,
+    async unsubscribe() { order.push('local-unsubscribe'); current = null; return true; },
+  };
+  current = subscription;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-cancel') {
+        order.push('cancel-rotation');
+        ports[0].postMessage({ state: 'disabled', relayEndpoint, sourceEndpoint, currentEndpoint, revision: 'disabled-1' });
+      } else if (message.type === 'formless-push-rotation-cancel-complete') {
+        order.push('clear-endpoints');
+        ports[0].postMessage({ state: 'disabled', relayEndpoint: null, sourceEndpoint: null, currentEndpoint: null, revision: 'disabled-2' });
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frameSignals = [];
+  const waitForFrames = count => frames.length >= count ? Promise.resolve() : new Promise(resolve => { frameSignals[count - 1] = resolve; });
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      frames.push(JSON.parse(frame));
+      frameSignals[frames.length - 1]?.();
+    },
+  };
+  const timers = [];
+  const c = setup([
+    'removePushSubscription', 'cancelPendingPushTest', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
+    'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: callback => { timers.push(callback); return timers.length; },
+    clearTimeout() {},
+    crypto: webcrypto,
+  });
+  Object.assign(c.S, {
+    ws, room: 'room', relayReady: true,
+    pushTestResult: { room: 'room', endpoint: currentEndpoint, message: 'The relay connection closed before the test result arrived.' },
+  });
+  const removal = c.removePushSubscription(subscription);
+  await waitForFrames(1);
+  assert.deepEqual(order.slice(0, 1), ['cancel-rotation']);
+  assert.equal(frames.length, 1);
+  for (let index = 0; index < 3; index++) {
+    const request = frames[index];
+    assert.equal(request.relay, 'push_unsubscribe');
+    c.S.pushRemovalAck(ws, request.id, true);
+    if (index < 2) await waitForFrames(index + 2);
+  }
+  const warning = await removal;
+  assert.equal(warning, '');
+  assert.equal(c.S.pushTestResult, null);
+  assert.deepEqual(frames.map(frame => frame.endpoint), [currentEndpoint, relayEndpoint, sourceEndpoint]);
+  assert.ok(order.indexOf('local-unsubscribe') > order.indexOf('cancel-rotation'));
+  assert.ok(order.indexOf('clear-endpoints') > order.indexOf('local-unsubscribe'));
+});
+
+test('opt-out and explicit re-enable are broadcast across open app clients', async () => {
+  const subscription = { endpoint: 'https://fcm.googleapis.com/current-endpoint', toJSON() { return { endpoint: this.endpoint }; } };
+  const frames = [];
+  let requestCount = 0;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type !== 'formless-push-rotation-request') return;
+      requestCount++;
+      ports[0].postMessage({ state: 'ready', relayEndpoint: null, currentEndpoint: subscription.endpoint, revision: 'ready-1' });
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'handleServiceWorkerMessage', 'restorePushSubscription', 'pendingPushRotation', 'requestPushRotation', 'registerRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-disabled' } });
+  assert.equal(c.S.pushOptOut, true);
+  await c.restorePushSubscription(ws);
+  assert.equal(requestCount, 0);
+  assert.equal(frames.length, 0);
+
+  await c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-enabled' } });
+  assert.equal(c.S.pushOptOut, false);
+  assert.equal(requestCount, 1);
+  assert.equal(frames.length, 1);
+});
+
+test('failed relay cleanup keeps disabled endpoint lineage for a later retry', async () => {
+  const endpoint = 'https://fcm.googleapis.com/current-endpoint';
+  const messages = [];
+  let current = { endpoint, async unsubscribe() { current = null; return true; } };
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      messages.push(message.type);
+      if (message.type === 'formless-push-rotation-cancel') {
+        ports[0].postMessage({ state: 'disabled', relayEndpoint: 'https://fcm.googleapis.com/original-endpoint', sourceEndpoint: endpoint, currentEndpoint: endpoint });
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const ws = { readyState: 0, addEventListener() {}, removeEventListener() {} };
+  const c = setup([
+    'removePushSubscription', 'cancelPendingPushTest', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
+    'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    crypto: webcrypto,
+  });
+  Object.assign(c.S, { ws, relayReady: true });
+  const warning = await c.removePushSubscription(current);
+  assert.match(warning, /did not confirm removal/);
+  assert.deepEqual(messages, ['formless-push-rotation-cancel']);
+});
+
+test('Forget uses the same notification removal path', async () => {
+  let removalCount = 0, reloaded = false;
+  const c = setup(['forget'], {
+    cancelReconnect() {},
+    sessionStorage: { removeItem() {} },
+    removePushSubscription: async () => { removalCount++; return ''; },
+    history: { replaceState() {} },
+    location: { pathname: '/', reload() { reloaded = true; } },
+    toast() {},
+  });
+  Object.assign(c.S, { local: false, ws: { close() {} } });
+  await c.forget();
+  assert.equal(removalCount, 1);
+  assert.equal(c.S.forgetting, true);
+  assert.equal(reloaded, true);
+});
+
+test('explicit notification opt-in clears a disabled rotation record before registering', async () => {
+  const messages = [], frames = [];
+  const subscription = { endpoint: 'https://fcm.googleapis.com/new-opt-in', toJSON() { return { endpoint: this.endpoint }; } };
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      messages.push(message.type);
+      if (message.type === 'formless-push-rotation-enable') ports[0].postMessage({ enabled: true, record: null });
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  const c = setup(['pushOn', 'enablePushRotation', 'requestPushRotation', 'registerRelayPush'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    renderView() {},
+  });
+  Object.assign(c.S, { ws, room: 'room' });
+  await c.pushOn(subscription);
+  assert.deepEqual(messages, ['formless-push-rotation-enable']);
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [subscription.endpoint]);
+});
+
 test('relay reconnect skips a refused endpoint and a successful manual retry clears the refusal', async () => {
   const endpoint = 'https://push.example/private';
   const subscription = { endpoint, toJSON: () => ({ endpoint }) };
@@ -3072,7 +4490,7 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
     readyState: 1, addEventListener() {}, removeEventListener() {},
     send: frame => frames.push(JSON.parse(frame)),
   });
-  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pushRefused'], {
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pushRefused', 'acknowledgePushRotation'], {
     navigator: { serviceWorker: { getRegistration: async () => ({
       pushManager: { getSubscription: async () => subscription },
     }) } },
@@ -3094,8 +4512,470 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
   assert.equal(frames.length, 2);
   c.S.pushRegistration.finish(reconnect, 'accepted');
   assert.equal(c.S.pushRefusal, null);
+  assert.equal(c.S.pushAcknowledged.room, 'room');
+  assert.equal(c.S.pushAcknowledged.endpoint, endpoint);
   await c.restorePushSubscription(reconnect);
   assert.equal(frames.length, 3);
+});
+
+test('same subscription re-registration preserves its completed test result', () => {
+  const endpoint = 'https://fcm.googleapis.com/current-device';
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send() {} };
+  const c = setup(['registerRelayPush']);
+  const result = { room: 'room', endpoint, message: 'The relay connection closed before the test result arrived.' };
+  Object.assign(c.S, { ws, room: 'room', pushTestResult: result });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.equal(c.S.pushTestResult, result);
+});
+
+test('accepted initial registration persists same-device lineage through the service worker', async () => {
+  const endpoint = 'https://fcm.googleapis.com/fixture/acknowledged-device';
+  const posted = [], frames = [];
+  const registration = { active: { postMessage: message => posted.push(message) } };
+  const c = setup(['registerRelayPush', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room' });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.deepEqual(frames, [{ relay: 'push_subscribe', sub: { endpoint }, errorAck: 'push_error' }]);
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'formless-push-rotation-ack');
+  assert.equal(posted[0].endpoint, endpoint);
+});
+
+test('reconnect replaces with the last acknowledged endpoint when old subscription is absent', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/fixture/acknowledged-old';
+  const endpoint = 'https://fcm.googleapis.com/fixture/rotated-current';
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const frames = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({
+          state: 'acknowledged', relayEndpoint: oldEndpoint, sourceEndpoint: oldEndpoint,
+          currentEndpoint: oldEndpoint, revision: 'acknowledged-1',
+        });
+      }
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, endpoint);
+});
+
+test('reconnect replaces the original relay endpoint and acknowledges the browser current subscription', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/fixture/ready-relay';
+  const intermediateEndpoint = 'https://fcm.googleapis.com/fixture/ready-intermediate';
+  const endpoint = 'https://fcm.googleapis.com/fixture/ready-current';
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const frames = [], posted = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({
+          state: 'ready', relayEndpoint: oldEndpoint, sourceEndpoint: intermediateEndpoint,
+          currentEndpoint: intermediateEndpoint, revision: 'ready-rotation',
+        });
+      } else posted.push(message);
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, endpoint);
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'formless-push-rotation-ack');
+  assert.equal(posted[0].endpoint, endpoint);
+});
+
+test('Retry replaces the original relay endpoint so Turn off preserves unrelated subscriptions', async () => {
+  const relayEndpoint = 'https://push.invalid/fixture/acknowledged-a';
+  const intermediateEndpoint = 'https://push.invalid/fixture/intermediate-b';
+  const currentEndpoint = 'https://push.invalid/fixture/current-c';
+  const subscription = {
+    endpoint: currentEndpoint,
+    toJSON: () => ({ endpoint: currentEndpoint }),
+    async unsubscribe() { current = null; return true; },
+  };
+  const rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint: intermediateEndpoint, revision: 'ready-rotation',
+  };
+  const unrelatedEndpoints = Array.from({ length: 8 }, (_, index) => `https://push.invalid/fixture/unrelated-${index}`);
+  const relaySubscriptions = new Map([[relayEndpoint, { endpoint: relayEndpoint }]]);
+  for (const endpoint of unrelatedEndpoints) relaySubscriptions.set(endpoint, { endpoint });
+  const frames = [];
+  let current = subscription, c;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-enable') {
+        ports[0].postMessage({ enabled: true, record: rotation });
+      } else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        Object.assign(rotation, {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        });
+      } else if (message.type === 'formless-push-rotation-cancel') {
+        Object.assign(rotation, {
+          state: 'disabled',
+          relayEndpoint: rotation.relayEndpoint || message.endpoint || null,
+          sourceEndpoint: rotation.sourceEndpoint || message.endpoint || null,
+          currentEndpoint: rotation.currentEndpoint || message.endpoint || null,
+        });
+        ports[0].postMessage(rotation);
+      } else if (message.type === 'formless-push-rotation-cancel-complete') {
+        Object.assign(rotation, { relayEndpoint: null, sourceEndpoint: null, currentEndpoint: null });
+        ports[0].postMessage(rotation);
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      const request = JSON.parse(frame);
+      frames.push(request);
+      if (request.relay === 'push_subscribe') {
+        if (request.previousEndpoint) relaySubscriptions.delete(request.previousEndpoint);
+        relaySubscriptions.set(request.sub.endpoint, request.sub);
+        c.S.pushRegistration.finish(ws, 'accepted');
+      } else if (request.relay === 'push_unsubscribe') {
+        relaySubscriptions.delete(request.endpoint);
+        c.S.pushRemovalAck?.(ws, request.id, true);
+      }
+    },
+  };
+  c = setup([
+    'pushOn', 'pushOff', 'registerRelayPush', 'enablePushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+    'cancelPendingPushTest', 'removePushSubscription', 'cancelPendingPushRotation', 'completePushRotationCancellation',
+    'browserPushSubscription', 'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    crypto: webcrypto,
+    renderView() {}, note() {}, toast() {},
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true, view: 'settings' });
+
+  await c.pushOn(subscription);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(rotation.relayEndpoint, currentEndpoint, 'the accepted Retry acknowledges the browser current subscription');
+  await c.pushOff(subscription);
+
+  assert.equal(relaySubscriptions.has(relayEndpoint), false, 'Turn off removes the original relay endpoint');
+  assert.equal(relaySubscriptions.has(currentEndpoint), false, 'Turn off removes the current relay endpoint');
+  assert.equal(relaySubscriptions.size, unrelatedEndpoints.length, 'only unrelated subscriptions remain');
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated subscriptions stay registered');
+  assert.equal(frames[0].previousEndpoint, relayEndpoint, 'Retry replaces only this device’s last acknowledged endpoint');
+});
+
+test('a stale Retry uses the current PushManager subscription after another tab rotates at capacity', async () => {
+  const capturedEndpoint = 'https://push.invalid/fixture/retry-captured-a';
+  const currentEndpoint = 'https://push.invalid/fixture/retry-current-b';
+  const capturedSubscription = { endpoint: capturedEndpoint, toJSON: () => ({ endpoint: capturedEndpoint }) };
+  const currentSubscription = { endpoint: currentEndpoint, toJSON: () => ({ endpoint: currentEndpoint }) };
+  const unrelatedEndpoints = Array.from({ length: 9 }, (_, index) => `https://push.invalid/fixture/retry-unrelated-${index}`);
+  const relaySubscriptions = new Map([[capturedEndpoint, capturedSubscription]]);
+  for (const endpoint of unrelatedEndpoints) relaySubscriptions.set(endpoint, { endpoint });
+  let current = capturedSubscription, c, enablePort, enableCount = 0;
+  let rotation = {
+    state: 'acknowledged', relayEndpoint: capturedEndpoint,
+    sourceEndpoint: capturedEndpoint, currentEndpoint: capturedEndpoint,
+  };
+  const enableRequested = deferred();
+  const rendered = deferred();
+  const h = (tag, attrs, ...children) => {
+    const node = { tag, attrs, children };
+    if (attrs === undefined && children.length === 0) {
+      node.replaceChildren = (...next) => { node.children = next; rendered.resolve(); };
+    }
+    return node;
+  };
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-enable') {
+        enableCount++;
+        if (enableCount === 1) {
+          enablePort = ports[0];
+          enableRequested.resolve();
+        } else ports[0].postMessage({ enabled: true, record: { ...rotation } });
+      } else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        rotation = {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        };
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      const request = JSON.parse(frame);
+      frames.push(request);
+      if (request.relay !== 'push_subscribe') return;
+      const existing = relaySubscriptions.has(request.sub.endpoint);
+      const replacesStored = request.previousEndpoint && request.previousEndpoint !== request.sub.endpoint && relaySubscriptions.has(request.previousEndpoint);
+      if (relaySubscriptions.size >= 10 && !existing && !replacesStored) {
+        c.S.pushRegistration.finish(ws, 'capacity');
+        return;
+      }
+      if (replacesStored) relaySubscriptions.delete(request.previousEndpoint);
+      relaySubscriptions.set(request.sub.endpoint, request.sub);
+      c.S.pushRegistration.finish(ws, 'accepted');
+    },
+  };
+  c = setup([
+    'pushControl', 'pushOn', 'pushReplacementEndpoint', 'enablePushRotation', 'requestPushRotation',
+    'registerRelayPush', 'acknowledgePushRotation',
+  ], {
+    h,
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    window: { PushManager: function PushManager() {}, Notification: function Notification() {} },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    renderView() {}, note() {}, toast() {},
+  });
+  Object.assign(c.S, {
+    ws, room: 'room', view: 'settings',
+    pushRefusal: { room: 'room', endpoint: capturedEndpoint, message: 'Retry fixture' },
+  });
+
+  const box = c.pushControl();
+  await rendered.promise;
+  const retry = box.children[0].children.find(child => child?.children?.[0] === 'Retry');
+  assert.ok(retry);
+  const retrying = retry.attrs.onclick();
+  await enableRequested.promise;
+
+  current = currentSubscription;
+  rotation = {
+    state: 'acknowledged', relayEndpoint: currentEndpoint,
+    sourceEndpoint: currentEndpoint, currentEndpoint,
+  };
+  relaySubscriptions.delete(capturedEndpoint);
+  relaySubscriptions.set(currentEndpoint, currentSubscription);
+  enablePort.postMessage({ enabled: true, record: { ...rotation } });
+  await retrying;
+  await Promise.resolve();
+
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].sub.endpoint === currentEndpoint, true, 'Retry registers the current browser subscription');
+  assert.equal(frames[0].previousEndpoint === undefined, true, 'Retry does not replace the current endpoint with a stale one');
+  assert.equal(relaySubscriptions.has(currentEndpoint), true, 'the current endpoint remains stored at the device cap');
+  assert.equal(relaySubscriptions.has(capturedEndpoint), false, 'the captured stale endpoint is not restored');
+  assert.equal(relaySubscriptions.size, 10);
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated devices remain subscribed');
+
+  current = null;
+  await retry.attrs.onclick();
+  assert.equal(frames.length, 1, 'Retry does nothing when PushManager no longer has a subscription');
+  assert.equal(relaySubscriptions.has(currentEndpoint), true);
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true);
+});
+
+test('new subscription refusal clears a stale test disconnect result', () => {
+  const endpoint = 'https://fcm.googleapis.com/new-device';
+  const oldEndpoint = 'https://fcm.googleapis.com/old-device';
+  const frames = [];
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  const c = setup(['registerRelayPush', 'pushRefused'], { toast() {}, renderView() {} });
+  Object.assign(c.S, {
+    ws, room: 'room', view: 'settings',
+    pushTestResult: { room: 'room', endpoint: oldEndpoint, message: 'The relay connection closed before the test result arrived.' },
+  });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.equal(c.S.pushTestResult, null);
+  c.pushRefused(ws, { operation: 'subscribe', reason: 'capacity' });
+  assert.equal(c.S.pushTestResult, null);
+  assert.match(c.S.pushRefusal.message, /10-device notification limit/);
+  assert.match(c.S.pushRefusal.message, /no other device was removed/);
+  assert.match(c.S.pushRefusal.message, /previous subscription could not be identified for safe replacement/);
+  assert.doesNotMatch(c.S.pushRefusal.message, /https?:\/\//);
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [endpoint]);
+});
+
+test('Settings waits for relay acknowledgement and shows each test push result', async () => {
+  const endpoint = 'https://fcm.googleapis.com/private-token';
+  const subscription = { endpoint };
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children,
+    replaceChildren(...next) { this.children = next; },
+  });
+  const c = setup(['pushControl', 'pushTestResultText'], {
+    navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => subscription } }) } },
+    window: { PushManager: function PushManager() {}, Notification: function Notification() {} },
+    Notification: function Notification() {},
+    h,
+  });
+  Object.assign(c.S, {
+    room: 'room',
+    ws: { readyState: 1 },
+    pushTestResult: { room: 'room', endpoint, response: { state: 'ok', subscriptions: [
+      { device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 },
+      { device: 2, service: 'updates.push.services.mozilla.com', outcome: 'rejected', status: 401 },
+    ] } },
+  });
+  const plain = node => typeof node === 'string' ? node : (node?.children || []).map(plain).join(' ');
+  const render = async () => {
+    const box = c.pushControl();
+    await new Promise(resolve => setImmediate(resolve));
+    return plain(box);
+  };
+
+  const waiting = await render();
+  assert.match(waiting, /not confirmed/);
+  assert.doesNotMatch(waiting, /Send test notification/);
+  c.S.pushAcknowledged = { room: 'room', endpoint };
+  const enabled = await render();
+  assert.match(enabled, /on/);
+  assert.match(enabled, /Send test notification/);
+  assert.match(enabled, /device 1: accepted \(HTTP 201\)/);
+  assert.match(enabled, /device 2: rejected \(HTTP 401\)/);
+});
+
+test('Settings test push requests require an acknowledged subscription and retain relay results', () => {
+  const frames = [], listeners = {};
+  const ws = {
+    readyState: 1,
+    addEventListener: (type, handler) => { listeners[type] = handler; },
+    removeEventListener: type => { delete listeners[type]; },
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  const toasts = [];
+  const c = setup(['pushTest', 'finishPushTest'], {
+    crypto: webcrypto,
+    PUSH_TEST_TIMEOUT_MS: 45000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    toast: message => toasts.push(message),
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true });
+  c.pushTest({ endpoint: 'https://fcm.googleapis.com/private-token' });
+  assert.equal(frames.length, 0);
+  assert.match(toasts[0], /Wait for the relay to confirm/);
+
+  c.S.pushAcknowledged = { room: 'room', endpoint: 'https://fcm.googleapis.com/private-token' };
+  c.pushTest({ endpoint: 'https://fcm.googleapis.com/private-token' });
+  assert.deepEqual(frames.map(frame => frame.relay), ['push_test']);
+  const id = frames[0].id;
+  c.finishPushTest(ws, id, { state: 'ok', subscriptions: [{ device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 }] });
+  assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult.endpoint, 'https://fcm.googleapis.com/private-token');
+  assert.equal(c.S.pushTestResult.response.subscriptions[0].status, 201);
+  assert.equal(listeners.close, undefined);
+});
+
+test('opt-out cancels a pending test so late response, timeout or close cannot restore its result', async () => {
+  const endpoint = 'https://fcm.googleapis.com/test-device';
+  const frames = [], cleared = [];
+  const listeners = new Map();
+  let timeout;
+  const ws = {
+    readyState: 1,
+    addEventListener: (type, handler) => listeners.set(type, handler),
+    removeEventListener: (type, handler) => { if (listeners.get(type) === handler) listeners.delete(type); },
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  const c = setup([
+    'pushTest', 'finishPushTest', 'cancelPendingPushTest', 'removePushSubscription', 'browserPushSubscription',
+  ], {
+    crypto: { randomUUID: () => 'test-id' },
+    PUSH_TEST_TIMEOUT_MS: 45000,
+    setTimeout: callback => { timeout = callback; return 9; },
+    clearTimeout: id => cleared.push(id),
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true, pushAcknowledged: { room: 'room', endpoint } });
+  c.pushTest({ endpoint });
+  const pending = c.S.pushTest;
+  const removal = c.removePushSubscription();
+  assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult, null);
+  assert.deepEqual(cleared, [9]);
+  assert.equal(listeners.has('close'), false);
+  await removal;
+
+  timeout();
+  pending.closed();
+  c.finishPushTest(ws, frames[0].id, { state: 'ok' });
+  assert.equal(c.S.pushTestResult, null);
+});
+
+test('service worker subscription rotation registers through the current relay session', () => {
+  const registered = [], ws = { readyState: 1 };
+  const c = setup(['handleServiceWorkerMessage'], {
+    restorePushSubscription: (...args) => registered.push(args),
+  });
+  c.S.ws = ws;
+  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed', previousEndpoint: 'https://push.example/old' } });
+  assert.deepEqual(registered, [[ws]]);
 });
 
 test('Session selection pruning retains filter-hidden IDs and removes missing IDs', () => {
@@ -3142,4 +5022,155 @@ test('Pulumi credentials get an approval warning only under the Pulumi directory
   for (const path of ['/work/credentials.json', '/work/.pulumi/stacks/dev.json']) {
     assert.deepEqual(Array.from(c.pathNote('fs:read:' + path, '/work')), [false, 'inside the working folder']);
   }
+});
+
+test('sent history shows typed, sized attachment rows, players and expiration', () => {
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children: children.filter(child => child != null && child !== false),
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['attachmentTags', 'humanBytes'], { h });
+  const tree = c.attachmentTags({ session_id: 'A', meta: JSON.stringify({ attachments: [
+    { id: 'a1', name: 'voice.mp3', mime: 'audio/mpeg', bytes: 1500 },
+    { id: 'v1', name: 'clip.mp4', mime: 'video/mp4', bytes: 2048 },
+    { id: 'd1', name: 'report.pdf', mime: 'application/pdf', bytes: 4096 },
+    { id: 'old', name: 'old.png', mime: 'image/png', bytes: 5, expired: true },
+  ] }) });
+  const nodes = [];
+  const visit = value => {
+    if (!value || typeof value !== 'object') return;
+    nodes.push(value);
+    for (const child of value.children || []) visit(child);
+  };
+  visit(tree[0]);
+  const text = nodes.flatMap(node => node.children || []).filter(child => typeof child === 'string').join(' ');
+  assert.match(text, /voice\.mp3/);
+  assert.match(text, /audio\/mpeg/);
+  assert.match(text, new RegExp(c.humanBytes(1500)));
+  assert.match(text, /video\/mp4/);
+  assert.match(text, /name and size only/);
+  assert.match(text, /application\/pdf/);
+  assert.match(text, /expired/);
+  const buttons = nodes.filter(node => node.tag === 'button').map(node => node.children.join(''));
+  assert.deepEqual(buttons, ['Download', 'Play audio', 'Download', 'Play video', 'Download']);
+});
+
+test('attachment history downloads bytes in daemon-checked ranges', async () => {
+  const calls = [];
+  const c = setup(['attachmentBlob'], {
+    atob: globalThis.atob,
+    Blob: globalThis.Blob,
+    request: async request => {
+      calls.push(request);
+      return { id: 'a1', offset: request.offset, total_bytes: 6,
+        data_b64: request.offset === 0 ? 'YWJj' : 'ZGVm' };
+    },
+  });
+  const constantsStart = source.indexOf('  const ATTACHMENT_CHUNK_BYTES');
+  const functionStart = source.indexOf('\n  async function attachmentBlob', constantsStart);
+  assert.ok(constantsStart >= 0 && functionStart > constantsStart, 'attachment transfer constants');
+  vm.runInContext(source.slice(constantsStart, functionStart), c);
+  const blob = await c.attachmentBlob('A', { id: 'a1', mime: 'application/octet-stream' });
+  assert.equal(blob.type, 'application/octet-stream');
+  assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), 'abcdef');
+  assert.deepEqual(calls.map(call => call.offset), [0, 3]);
+  assert.ok(calls.every(call => call.type === 'get_attachment' && call.session_id === 'A'));
+});
+
+test('history keeps playback URLs while retained and revokes them on rebuild or removal', () => {
+  const revoked = [];
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children,
+    querySelectorAll() { return []; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['messageBody', 'releaseAttachmentObjectUrls', 'reconcileChildren'], {
+    h,
+    refreshDiagrams() {},
+    URL: { revokeObjectURL: url => revoked.push(url) },
+  });
+  vm.runInContext('const rendered = new Map();', c);
+  const media = {
+    url: 'blob:playing',
+    getAttribute(name) { return name === 'data-attachment-object-url' ? this.url : null; },
+    removeAttribute() { this.url = null; },
+  };
+  const row = {
+    matches: () => false,
+    querySelectorAll: () => [media],
+    remove() { parent.firstChild = null; },
+    get nextSibling() { return null; },
+  };
+  const parent = {
+    firstChild: row,
+    insertBefore() { throw new Error('retained history row should not move'); },
+  };
+  c.reconcileChildren(parent, [row]);
+  assert.deepEqual(revoked, [], 'retained playback remains active');
+  c.reconcileChildren(parent, []);
+  assert.deepEqual(revoked, ['blob:playing'], 'removed playback is revoked');
+
+  media.url = 'blob:rebuilt';
+  const body = c.messageBody({ id: 'message', role: 'system-note', content: 'before' }, () => {});
+  const querySelectorAll = body.querySelectorAll.bind(body);
+  body.querySelectorAll = selector => selector === '[data-attachment-object-url]' ? [media] : querySelectorAll(selector);
+  c.messageBody({ id: 'message', role: 'system-note', content: 'after' }, () => {});
+  assert.deepEqual(revoked, ['blob:playing', 'blob:rebuilt'], 'rebuilt message media is revoked');
+});
+
+test('removed attachment rows do not allocate late playback object URLs', async () => {
+  const loading = deferred();
+  const created = [];
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs: attrs || {}, children: children.filter(child => child != null && child !== false),
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['attachmentTags', 'humanBytes'], {
+    h,
+    attachmentBlob: () => loading.promise,
+    URL: { createObjectURL: blob => { created.push(blob); return 'blob:late'; } },
+  });
+  const [list] = c.attachmentTags({ session_id: 'A', meta: JSON.stringify({ attachments: [
+    { id: 'a1', name: 'voice.mp3', mime: 'audio/mpeg', bytes: 3 },
+  ] }) });
+  const row = list.children[0];
+  row.isConnected = true;
+  const play = row.children.find(child => child.tag === 'button' && child.children[0] === 'Play audio');
+  const playback = play.attrs.onclick({ currentTarget: play });
+  row.isConnected = false;
+  loading.resolve({});
+  await playback;
+  assert.deepEqual(created, []);
+  assert.equal(row.children.some(child => child.tag === 'audio'), false);
+});
+
+test('Approvals forgets only the selected denial after confirmation and reloads the security report', async () => {
+  const requests = [], rows = [];
+  let confirmed = false, denied = true;
+  const c = setup(['refreshDenialOverview'], {
+    denialOverviewSeq: 0, S: { view: 'approvals', storageScope: 'local', ws: {} },
+    request: async req => {
+      requests.push({...req});
+      if (req.type === 'list_denials') return denied ? [{capability:'fs:read:/fixture',tool_name:'Reader'}] : [];
+      if (req.type === 'security_status') return {report: denied ? 'Always denied: 1' : 'Always denied: 0'};
+      assert.equal(req.type, 'forget_denial');
+      denied = false;
+      return {forgotten:1};
+    },
+    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    ask: async () => confirmed,
+  });
+  c.$('denial-overview').open = true;
+  c.$('remembered-denials').append = node => rows.push(node);
+  await c.refreshDenialOverview();
+  const forget = rows[0].children.find(node => node.tag === 'button').attrs.onclick;
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 1');
+  await forget();
+  assert.equal(requests.length, 2);
+  confirmed = true;
+  await forget();
+  assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
+  assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
 });

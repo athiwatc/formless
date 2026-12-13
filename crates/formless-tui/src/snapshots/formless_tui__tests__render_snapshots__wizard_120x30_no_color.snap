@@ -1,0 +1,48 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 120, height: 30 },
+    content: [
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                  ╭ ◇ Formless setup · profile: default ─────────────────────────────────────────────╮                  ",
+        "                  │● ○ ○ ○ ○   step 1 of 5 · Provider                                                │                  ",
+        "                  │                                                                                  │                  ",
+        "                  │Welcome to Formless. Choose your model provider.                                  │                  ",
+        "                  │                                                                                  │                  ",
+        "                  │› 1. OpenAI                                                                       │                  ",
+        "                  │  2. Anthropic (native Messages API)                                              │                  ",
+        "                  │  3. OpenRouter                                                                   │                  ",
+        "                  │  4. Google Gemini (OpenAI-compatible)                                            │                  ",
+        "                  │  5. Groq                                                                         │                  ",
+        "                  │  6. Ollama (local)                                                               │                  ",
+        "                  │  7. LM Studio (local)                                                            │                  ",
+        "                  │  8. Custom URL…                                                                  │                  ",
+        "                  │                                                                                  │                  ",
+        "                  │Enter continue · Esc back · Ctrl+C quit                                           │                  ",
+        "                  ╰──────────────────────────────────────────────────────────────────────────────────╯                  ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+        "                                                                                                                        ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 28, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 53, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 19, y: 9, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 30, y: 9, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 19, y: 18, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 58, y: 18, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}

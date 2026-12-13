@@ -62,10 +62,7 @@ pub const SPEC: AgentSpec = AgentSpec {
     vendor_request,
 };
 
-#[cfg(not(test))]
 const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn compatible_version(version: &str) -> bool {
     acp::parse_version(version).is_some_and(|v| v.0 == 2 && v >= (2, 3, 2))

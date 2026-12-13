@@ -3,7 +3,10 @@
 //!
 //! https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_link_information
 //! https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile
-//! https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info
+//!
+//! Native boundaries build rooted open/link requests, wait for completion,
+//! transfer or close returned handles, and unlink an opened name. Tests also
+//! set reparse data and enumerate directory records through pinned handles.
 use std::{
     ffi::OsStr,
     fs::File,
@@ -34,13 +37,13 @@ use windows_sys::{
             STATUS_SUCCESS, UNICODE_STRING, WAIT_OBJECT_0,
         },
         Storage::FileSystem::{
-            FileDispositionInfoEx, FileIdInfo, FileRenameInfo, GetFileInformationByHandleEx,
+            FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
             SetFileInformationByHandle, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
             FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             FILE_DISPOSITION_INFO_EX, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
             FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
-            FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
             FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE,
         },
         System::{
@@ -83,6 +86,7 @@ fn status_error(status: i32, operation: &str) -> io::Error {
     if status < 0 {
         // Negative NTSTATUS is a completed error. Keep OS error classes such
         // as name collision/absence for the rooted caller's reconciliation.
+        // SAFETY: Status conversion takes a scalar NTSTATUS and requires no borrowed memory.
         let error = unsafe { RtlNtStatusToDosError(status) };
         if error != 0 && error != 317 {
             return io::Error::from_raw_os_error(error as i32);
@@ -124,6 +128,8 @@ fn volume(file: &File) -> io::Result<u64> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: The successful FileIdInfo query wrote the complete native structure before this
+    // read.
     Ok(unsafe { info.assume_init() }.VolumeSerialNumber)
 }
 
@@ -218,6 +224,8 @@ pub(super) unsafe fn link_existing(
         // Synchronous sources normally complete before returning. Retain the
         // request even on this unexpected path; never timeout/drop kernel-owned
         // IOSB/input memory while the operation can still be pending.
+        // SAFETY: The request owns a SYNCHRONIZE-capable source until completion; the caller
+        // guarantees no competing I/O on that object.
         let waited = unsafe { WaitForSingleObject(request.source.as_raw_handle(), INFINITE) };
         if waited != WAIT_OBJECT_0 {
             NATIVE_GATE.poison();
@@ -226,6 +234,8 @@ pub(super) unsafe fn link_existing(
                 "native link completion unknown; pending request storage and handles retained",
             ));
         }
+        // SAFETY: The signaled, exclusively used synchronous object completed this request and
+        // the kernel populated the Status union arm.
         status = unsafe { request.status.Anonymous.Status };
         if status == STATUS_PENDING {
             NATIVE_GATE.poison();
@@ -241,62 +251,13 @@ pub(super) unsafe fn link_existing(
     Ok(())
 }
 
-/// Move the exact opened link into a pinned directory without replacement.
-///
-/// # Safety
-/// Same synchronous, exclusive file-object contract as `link_existing` applies.
-/// Additionally the source must have DELETE access. Its opened-link identity
-/// must be the authorized locator: a different hardlink of the same file is not
-/// interchangeable. File::try_clone preserves this file object and link name.
-pub(super) unsafe fn rename_existing(
-    source: &File,
-    directory: &File,
-    leaf: &OsStr,
-) -> io::Result<()> {
-    let _gate = NATIVE_GATE.enter()?;
-    let name = component(leaf)?;
-    check(source, directory)?;
-    let source = source.try_clone()?;
-    let directory = directory.try_clone()?;
-    let mut buffer = buffer_bytes(
-        size_of::<FILE_RENAME_INFO>(),
-        offset_of!(FILE_RENAME_INFO, FileName),
-        &name,
-    );
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    unsafe {
-        (*info).Anonymous.ReplaceIfExists = 0;
-        (*info).RootDirectory = directory.as_raw_handle();
-        (*info).FileNameLength = (name.len() * 2) as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
-            name.len(),
-        );
-    }
-    // SAFETY: documented public Win32 synchronous API, no OVERLAPPED argument;
-    // complete aligned storage and both owned HANDLEs outlive its return.
-    if unsafe {
-        SetFileInformationByHandle(
-            source.as_raw_handle(),
-            FileRenameInfo,
-            info.cast(),
-            (buffer.len() * 8) as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Unlink only the exact opened name, preserving all other links and handles.
 /// Uses DELETE | POSIX_SEMANTICS only: no read-only override, replacement or
 /// bypass access flags. Unsupported filesystems fail closed.
 ///
 /// # Safety
 /// Caller proves the same synchronous exclusive file-object contract as
-/// `rename_existing`, DELETE access, and the checked exact opened-link name.
+/// `link_existing`, DELETE access, and the checked exact opened-link name.
 /// A source opened by `open_exclusive` prevents competing DELETE-only renames.
 /// Successful return marks POSIX deletion; caller must drop EVERY clone of this
 /// source file object before proving visible-name absence or committing Undo.
@@ -345,6 +306,8 @@ struct OpenRequest {
 impl Drop for OpenRequest {
     fn drop(&mut self) {
         if !self.output.is_null() && self.output != INVALID_HANDLE_VALUE {
+            // SAFETY: The request owns the returned native handle until it is transferred to
+            // File and the output slot cleared.
             unsafe {
                 CloseHandle(self.output);
             }
@@ -420,6 +383,8 @@ fn open_relative(
     if let Some(security) = &request.security {
         // OwnerOnly owns the descriptor throughout pending completion. No
         // caller-borrowed SECURITY_ATTRIBUTES or descriptor enters the kernel.
+        // SAFETY: OwnerOnly lends its aligned SECURITY_ATTRIBUTES and owns its descriptor for
+        // the full lifetime of the boxed request.
         request.attributes.SecurityDescriptor = unsafe {
             (*(security
                 .as_raw()
@@ -453,6 +418,8 @@ fn open_relative(
         let waited = if request.output.is_null() || request.output == INVALID_HANDLE_VALUE {
             None
         } else {
+            // SAFETY: The request retains this validated output handle, opened with
+            // SYNCHRONIZE, until the kernel completes.
             Some(unsafe { WaitForSingleObject(request.output, INFINITE) })
         };
         if waited != Some(WAIT_OBJECT_0) {
@@ -462,6 +429,8 @@ fn open_relative(
                 "native open completion unknown; one request retained and namespace gate poisoned",
             ));
         }
+        // SAFETY: The signaled synchronous handle belongs to this open; its status block
+        // remains allocated and the Status arm holds the completion code.
         status = unsafe { request.status.Anonymous.Status };
         if status == STATUS_PENDING {
             NATIVE_GATE.poison();
@@ -479,6 +448,8 @@ fn open_relative(
     }
     let output = request.output;
     request.output = std::ptr::null_mut();
+    // SAFETY: The successful open produced this valid handle; clearing the request slot
+    // transferred its sole ownership to File.
     let file = unsafe { File::from_raw_handle(output) };
     let metadata = file.metadata()?;
     if (if is_directory {
@@ -514,8 +485,7 @@ pub(super) fn create_private(directory: &File, leaf: &OsStr) -> io::Result<File>
     )
 }
 
-/// Create a private staging file with the exclusive access required to rename
-/// the exact opened link after its contents have been flushed.
+/// Create a private staging file for exact-link publication and cleanup.
 pub(super) fn create_private_exclusive(directory: &File, leaf: &OsStr) -> io::Result<File> {
     open_relative(
         directory,
@@ -706,6 +676,8 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         let mut storage = vec![0u64; 8192];
         assert_ne!(
+            // SAFETY: The pinned directory lends its handle and the initialized u64 array
+            // supplies aligned storage of the passed byte length.
             unsafe {
                 GetFileInformationByHandleEx(
                     parent.as_raw_handle(),
@@ -720,6 +692,8 @@ mod tests {
         let mut names = Vec::new();
         loop {
             assert!(offset + size_of::<FILE_ID_BOTH_DIR_INFO>() <= storage.len() * 8);
+            // SAFETY: The first offset is zero and subsequent offsets are eight-byte aligned.
+            // The full header fits in initialized u64 storage.
             let record = unsafe {
                 &*(storage
                     .as_ptr()
@@ -731,6 +705,8 @@ mod tests {
             let length = record.FileNameLength as usize;
             assert_eq!(length % 2, 0);
             assert!(name_offset + length <= storage.len() * 8);
+            // SAFETY: The native filename offset is UTF-16 aligned and the even byte length
+            // fits in the live storage.
             let name = unsafe {
                 std::slice::from_raw_parts(
                     storage.as_ptr().cast::<u8>().add(name_offset).cast::<u16>(),
@@ -771,9 +747,10 @@ mod tests {
         let from = fixture.0.join("source");
         std::fs::write(&from, b"original source").unwrap();
         let file = source(&from);
+        // SAFETY: source() opened this synchronously with SYNCHRONIZE; the test issues no
+        // competing I/O and holds both files through the call.
         unsafe {
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
-            rename_existing(&file, &parent, OsStr::new("moved")).unwrap();
         }
         let mut intent = create_private(&parent, OsStr::new("intent")).unwrap();
         intent.write_all(b"private intent").unwrap();
@@ -787,7 +764,7 @@ mod tests {
             .unwrap()
             .is_dir());
         let names = pinned_names(&parent);
-        for name in ["retained", "moved", "intent", "child"] {
+        for name in ["retained", "intent", "child"] {
             assert!(names.contains(&name.into()));
         }
         assert_eq!(
@@ -817,24 +794,15 @@ mod tests {
             assert!(component(OsStr::new(name)).is_err(), "{name:?}");
         }
         let name = component(OsStr::new("retained-雪")).unwrap();
-        for (header, offset) in [
-            (
-                size_of::<FILE_LINK_INFORMATION>(),
-                offset_of!(FILE_LINK_INFORMATION, FileName),
-            ),
-            (
-                size_of::<FILE_RENAME_INFO>(),
-                offset_of!(FILE_RENAME_INFO, FileName),
-            ),
-        ] {
-            let storage = buffer_bytes(header, offset, &name);
-            assert_eq!(
-                storage.as_ptr() as usize % std::mem::align_of::<FILE_LINK_INFORMATION>(),
-                0
-            );
-            assert!(storage.len() * 8 >= header.max(offset + (name.len() + 1) * 2));
-            assert!(storage.iter().all(|value| *value == 0));
-        }
+        let header = size_of::<FILE_LINK_INFORMATION>();
+        let offset = offset_of!(FILE_LINK_INFORMATION, FileName);
+        let storage = buffer_bytes(header, offset, &name);
+        assert_eq!(
+            storage.as_ptr() as usize % std::mem::align_of::<FILE_LINK_INFORMATION>(),
+            0
+        );
+        assert!(storage.len() * 8 >= header.max(offset + (name.len() + 1) * 2));
+        assert!(storage.iter().all(|value| *value == 0));
     }
     #[test]
     fn impossible_completion_poison_is_sticky_without_retries() {
@@ -920,12 +888,16 @@ mod tests {
             FILE_READ_DATA | FILE_WRITE_DATA | DELETE,
         )
         .unwrap();
+        // SAFETY: The private synchronous source and pinned directory handles are live; no
+        // other code issues I/O on this source.
         unsafe {
             link_existing(&source, &parent, OsStr::new("secret")).unwrap();
         }
         let witness = open_existing(&parent, OsStr::new("public"), FILE_READ_ATTRIBUTES).unwrap();
         let secret_pin =
             open_existing(&parent, OsStr::new("secret"), FILE_READ_ATTRIBUTES).unwrap();
+        // SAFETY: The exclusively operated synchronous source was opened with DELETE; the test
+        // drops it before checking name removal.
         unsafe {
             unlink_existing(&source).unwrap();
         }
@@ -939,7 +911,7 @@ mod tests {
         assert_eq!(secret_pin.metadata().unwrap().len(), 17);
     }
     #[test]
-    fn native_link_and_rename_are_same_object_and_never_replace() {
+    fn native_link_is_same_object_and_never_replaces() {
         let fixture = fixture();
         let from = fixture.0.join("source");
         let destination = fixture.0.join("destination");
@@ -953,15 +925,12 @@ mod tests {
         unsafe {
             assert!(link_existing(&file, &parent, OsStr::new("occupied")).is_err());
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
-            assert!(rename_existing(&file, &parent, OsStr::new("occupied")).is_err());
-            rename_existing(&file, &parent, OsStr::new("moved")).unwrap();
         }
-        assert!(!from.exists());
         assert_eq!(
             std::fs::read(destination.join("occupied")).unwrap(),
             b"sentinel"
         );
-        std::fs::write(destination.join("moved"), b"same object").unwrap();
+        std::fs::write(&from, b"same object").unwrap();
         assert_eq!(
             std::fs::read(destination.join("retained")).unwrap(),
             b"same object"
@@ -979,6 +948,8 @@ mod tests {
         let file = source(&from);
         std::fs::rename(&old, &moved).unwrap();
         std::fs::create_dir(&old).unwrap();
+        // SAFETY: source() supplies a synchronous SYNCHRONIZE handle used only here, and parent
+        // still pins the original directory.
         unsafe {
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
         }

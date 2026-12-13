@@ -546,6 +546,10 @@ fn composer_auth_mentions_use_the_credential_classifier() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mentions_never_take_credentials_or_leave_the_folder() {
     let (paths, sid) = setup("mention");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let allowed_sid = store.create_session(None).unwrap().id;
+    let citation_sid = store.create_session(None).unwrap().id;
+    drop(store);
     let root = paths.data_dir.parent().unwrap().join("project");
     std::fs::create_dir_all(root.join(".ssh")).unwrap();
     std::fs::create_dir_all(root.join("keys")).unwrap();
@@ -587,12 +591,16 @@ async fn mentions_never_take_credentials_or_leave_the_folder() {
     let outside = paths.data_dir.parent().unwrap().join("outside.txt");
     std::fs::write(&outside, "elsewhere").unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
-    let attach = |path: &str| {
-        let (d, sid, root) = (daemon.clone(), sid.clone(), root.display().to_string());
+    let attach = |session_id: &str, path: &str| {
+        let (d, session_id, root) = (
+            daemon.clone(),
+            session_id.to_string(),
+            root.display().to_string(),
+        );
         let path = path.to_string();
         async move {
             d.handle(Request::AttachPath {
-                session_id: sid,
+                session_id,
                 path,
                 root: Some(root),
             })
@@ -600,19 +608,22 @@ async fn mentions_never_take_credentials_or_leave_the_folder() {
         }
     };
     for bad in denied.iter().copied().chain([".env:4"]) {
-        let e = attach(bad).await.unwrap_err().to_string();
+        let e = attach(&sid, bad).await.unwrap_err().to_string();
         assert!(e.contains("credential"), "{bad}: {e}");
     }
-    let outside = attach("../outside.txt").await.unwrap_err().to_string();
+    let outside = attach(&sid, "../outside.txt")
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(outside.contains("outside"), "{outside}");
     std::fs::create_dir(root.join("keys/id_rsa_directory.pub")).unwrap();
-    let directory_error = attach("keys/id_rsa_directory.pub")
+    let directory_error = attach(&sid, "keys/id_rsa_directory.pub")
         .await
         .unwrap_err()
         .to_string();
     assert!(directory_error.contains("credential"), "{directory_error}");
     for name in allowed {
-        let attachment = attach(name)
+        let attachment = attach(&allowed_sid, name)
             .await
             .unwrap_or_else(|e| panic!("{name} should attach: {e}"));
         assert_eq!(
@@ -631,13 +642,13 @@ async fn mentions_never_take_credentials_or_leave_the_folder() {
             "{name}"
         );
     }
-    assert!(attach("notes.txt").await.is_ok());
+    assert!(attach(&citation_sid, "notes.txt").await.is_ok());
     for citation in ["notes.txt:42", "notes.txt:42:8"] {
-        let attached = attach(citation).await.unwrap();
+        let attached = attach(&citation_sid, citation).await.unwrap();
         assert_eq!(attached["name"], "notes.txt");
         assert_eq!(attached["reference"], false);
     }
-    assert!(attach("missing.txt:12")
+    assert!(attach(&citation_sid, "missing.txt:12")
         .await
         .unwrap_err()
         .to_string()
@@ -645,14 +656,14 @@ async fn mentions_never_take_credentials_or_leave_the_folder() {
     #[cfg(unix)]
     for name in ["notes.txt:42", "notes:final"] {
         std::fs::write(root.join(name), "literal filename").unwrap();
-        assert_eq!(attach(name).await.unwrap()["name"], name);
+        assert_eq!(attach(&allowed_sid, name).await.unwrap()["name"], name);
     }
     let home_leaf = format!("fl-mention-{}.txt", uuid::Uuid::new_v4().simple());
     let native_home = directories::BaseDirs::new().unwrap();
     let home_file = native_home.home_dir().join(&home_leaf);
     std::fs::write(&home_file, "home fixture").unwrap();
     let mention = format!("~{}{home_leaf}", std::path::MAIN_SEPARATOR);
-    let home_result = attach(&mention).await;
+    let home_result = attach(&citation_sid, &mention).await;
     std::fs::remove_file(home_file).unwrap();
     let home_attachment = home_result.unwrap();
     assert_eq!(home_attachment["name"], home_leaf);

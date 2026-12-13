@@ -91,13 +91,27 @@ fn inventory(
 /// Apply retention only after the entire inventory is verified. Unknown I/O
 /// is not proof of absence and never commits row/attachment expiry changes.
 pub fn gc(store: &Store, cfg: &ArtifactsCfg) -> Result<Collected> {
-    gc_with_open(store, cfg, crate::artifact_delete::Root::open)
+    gc_with_expired_sessions(store, cfg).map(|(collected, _)| collected)
 }
+pub(crate) fn gc_with_expired_sessions(
+    store: &Store,
+    cfg: &ArtifactsCfg,
+) -> Result<(Collected, Vec<String>)> {
+    gc_with_open_and_expired_sessions(store, cfg, crate::artifact_delete::Root::open)
+}
+#[cfg(test)]
 fn gc_with_open(
     store: &Store,
     cfg: &ArtifactsCfg,
     open: impl FnOnce(&std::path::Path) -> std::io::Result<crate::artifact_delete::Root>,
 ) -> Result<Collected> {
+    gc_with_open_and_expired_sessions(store, cfg, open).map(|(collected, _)| collected)
+}
+fn gc_with_open_and_expired_sessions(
+    store: &Store,
+    cfg: &ArtifactsCfg,
+    open: impl FnOnce(&std::path::Path) -> std::io::Result<crate::artifact_delete::Root>,
+) -> Result<(Collected, Vec<String>)> {
     let Inventory {
         root,
         owned,
@@ -121,11 +135,12 @@ fn gc_with_open(
         }
         doomed.push(id);
     }
-    store.transaction(|st| {
+    let expired_sessions = store.transaction(|st| {
         st.delete_artifact_rows(&doomed)?;
-        st.mark_attachments_expired(&doomed)
+        let (_, sessions) = st.mark_attachments_expired_with_sessions(&doomed)?;
+        Ok(sessions)
     })?;
-    Ok(out)
+    Ok((out, expired_sessions))
 }
 /// An uncertain inventory returns an error, never a zero-byte estimate.
 pub fn gc_preview(store: &Store, cfg: &ArtifactsCfg) -> Result<(usize, u64)> {
@@ -184,14 +199,14 @@ pub(crate) struct LiveEmitFile {
 }
 
 impl LiveEmitFile {
-    pub(crate) fn new(dir: &std::path::Path) -> std::result::Result<Self, String> {
+    pub(crate) fn new(dir: &std::path::Path) -> Result<Self> {
         let emitting = emitting_dir(dir);
         let path = emitting.join(format!("emit-{}.txt", uuid::Uuid::new_v4()));
-        let active_path = std::path::absolute(&path).map_err(|e| e.to_string())?;
+        let active_path = std::path::absolute(&path).context("resolve emitted artifact path")?;
         let mut live = live_emits()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::fs::create_dir_all(&emitting).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&emitting).context("create emitted artifact directory")?;
         live.insert(active_path.clone());
         Ok(Self {
             path,
@@ -222,9 +237,9 @@ impl LiveEmitFile {
         Ok(())
     }
 
-    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> std::result::Result<(), String> {
+    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> Result<()> {
         use std::io::Write;
-        Self::check_limit(self.bytes, chunk, cap)?;
+        Self::check_limit(self.bytes, chunk, cap).map_err(anyhow::Error::msg)?;
         let _live = live_emits()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -232,9 +247,9 @@ impl LiveEmitFile {
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|e| e.to_string())?;
+            .context("open emitted artifact")?;
         file.write_all(chunk.as_bytes())
-            .map_err(|e| e.to_string())?;
+            .context("write emitted artifact")?;
         self.bytes += chunk.len() as i64;
         Ok(())
     }
@@ -417,6 +432,13 @@ pub fn reconcile(
 
 /// Delete a Session's artifact files and rows (call before the Session).
 pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
+    remove_for_session_with_expired_sessions(store, session_id).map(|_| ())
+}
+
+pub(crate) fn remove_for_session_with_expired_sessions(
+    store: &Store,
+    session_id: &str,
+) -> Result<Vec<String>> {
     let family = store.topic_session_family(session_id)?;
     let survivors = store
         .list_topics()?
@@ -464,7 +486,12 @@ pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
             remove_verified(&root, path)?;
         }
     }
-    store.delete_artifact_rows(&doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>())
+    let doomed_ids = doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    store.transaction(|st| {
+        let (_, expired_sessions) = st.mark_attachments_expired_with_sessions(&doomed_ids)?;
+        st.delete_artifact_rows(&doomed_ids)?;
+        Ok(expired_sessions)
+    })
 }
 
 pub(crate) fn remove_retained_for_topic_purge(store: &Store, family: &[String]) -> Result<()> {
@@ -520,12 +547,7 @@ pub(crate) fn remove_record(store: &Store, id: &str) -> Result<()> {
 
 /// (count, bytes) of stored artifacts.
 pub fn usage(store: &Store) -> Result<(usize, u64)> {
-    let all = store.list_artifacts()?;
-    Ok((
-        all.len(),
-        all.iter()
-            .fold(0u64, |sum, a| sum.saturating_add(a.2.max(0) as u64)),
-    ))
+    store.artifact_usage()
 }
 
 #[cfg(test)]
@@ -537,6 +559,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fl-recon-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open_in_memory().unwrap();
+        assert_eq!(usage(&store).unwrap(), (0, 0));
         let kept = dir.join("kept.txt");
         std::fs::write(&kept, "keep").unwrap();
         store
@@ -552,8 +575,13 @@ mod tests {
         let r = reconcile(&store, &dir, std::time::Duration::ZERO).unwrap();
         assert_eq!((r.orphan_files, r.orphan_bytes, r.missing_rows), (1, 5, 1));
         assert!(kept.exists() && !dir.join("orphan.txt").exists());
+        let other = dir.join("other.txt");
+        std::fs::write(&other, "abc").unwrap();
+        store
+            .save_artifact(None, &other.display().to_string(), "", 3)
+            .unwrap();
         let (n, bytes) = usage(&store).unwrap();
-        assert_eq!((n, bytes), (1, 4), "usage matches the disk");
+        assert_eq!((n, bytes), (2, 7), "usage matches the disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

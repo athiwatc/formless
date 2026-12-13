@@ -20,13 +20,19 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[path = "support/stream_ordering.rs"]
 mod stream_ordering;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn attachment_staging_real_file_refresh_and_detach() {
+#[test]
+fn attachment_staging_real_file_refresh_and_detach() {
     let _env = credential_env::EnvGuard::isolated();
     let root = std::env::temp_dir().join(format!(
         "desktop-att-{}",
         &uuid::Uuid::new_v4().to_string()[..8]
     ));
+    let runtime = private_daemon_runtime();
+    runtime.block_on(exercise_attachment_staging(&root));
+    finish_private_profile(runtime, &root);
+}
+
+async fn exercise_attachment_staging(root: &std::path::Path) {
     let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
     let mut config = Config::default();
     config.naming.enabled = false;
@@ -122,7 +128,6 @@ async fn attachment_staging_real_file_refresh_and_detach() {
         .unwrap()
         .unwrap();
     drop(daemon);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -403,10 +408,50 @@ async fn until(client: &Client, stage: &'static str, mut predicate: impl FnMut(U
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
+#[test]
+fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     let env = credential_env::EnvGuard::isolated();
     env.set("FORMLESS_API_KEY", "private-desktop-fixture-key");
+    let root = std::env::temp_dir().join(format!(
+        "fl-desk-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let runtime = private_daemon_runtime();
+    runtime.block_on(exercise_daemon_reconnect(&root));
+    finish_private_profile(runtime, &root);
+}
+
+fn private_daemon_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn finish_private_profile(runtime: tokio::runtime::Runtime, root: &std::path::Path) {
+    // A zero Arc count can precede the daemon's field destructors. Join the
+    // fixture's runtime before deleting files that Windows still has open.
+    drop(runtime);
+    // Keep private fixture evidence on panic; remove only this test's tree.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => break,
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Windows fixture handles did not close before cleanup: {}: {error}",
+                    root.display()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("cannot remove fixture {}: {error}", root.display()),
+        }
+    }
+}
+
+async fn exercise_daemon_reconnect(root: &std::path::Path) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -453,10 +498,6 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
         }));
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let root = std::env::temp_dir().join(format!(
-        "fl-desk-{}",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
     let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
     let mut config = Config::default();
     config.provider.base_url = base_url;
@@ -1455,6 +1496,7 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
         .unwrap()
         .unwrap();
     provider.abort();
+    let _ = provider.await;
     let retired = Arc::downgrade(&daemon2);
     drop(daemon2);
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1464,8 +1506,6 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     })
     .await
     .expect("fixture tasks retained the Profile lease during cleanup");
-    // Keep private fixture evidence on panic; remove only this test's tree.
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]

@@ -766,3 +766,108 @@ async fn relay_control_escape_diagnostic_is_refused_before_initial_typed_error_f
     drop((rx, memory, healthy_rx, healthy_memory));
     assert_eq!(f.daemon.relay_memory.usage(), (0, 0, 0));
 }
+
+#[test]
+fn tool_data_metadata_input_codes_are_typed_and_do_not_echo_selectors() -> Result<()> {
+    let st = Store::open_in_memory()?;
+    let (tool, _) = st.create_tool_version(
+        "fixture",
+        "",
+        "{}",
+        "{}",
+        "",
+        &Capabilities::default(),
+        64,
+        "user",
+    )?;
+    for (id, shared, cursor, expected) in [
+        ("sample-input", None, None, codes::NOT_FOUND),
+        (tool.id.as_str(), Some("sample-input"), None, codes::INVALID),
+        (tool.id.as_str(), None, Some("sample-input"), codes::INVALID),
+    ] {
+        let err = st.tool_data_page(id, shared, cursor).unwrap_err();
+        let reply = error_reply(1, &tool_data_error(err));
+        assert_eq!(reply.error_code(), Some(expected));
+        assert!(!serde_json::to_string(&reply)?.contains("sample-input"));
+    }
+    let operational = tool_data_error(anyhow!("audit unavailable"));
+    assert_eq!(error_reply(1, &operational).error_code(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_data_metadata_uses_owner_ipc_and_audits_only_the_returned_page() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let id = f
+        .daemon
+        .with_store(|st| {
+            let (tool, _) = st.create_tool_version(
+                "example",
+                "fixture",
+                "{}",
+                "{}",
+                "",
+                &formless_runtime::Capabilities::default(),
+                64,
+                "user",
+            )?;
+            st.kv_set(
+                &format!("tool:{}", tool.id),
+                "cursor",
+                &json!("example payload"),
+            )?;
+            Ok(tool.id)
+        })
+        .unwrap();
+    let list = || Request::ListToolData {
+        id: id.clone(),
+        shared: None,
+        cursor: None,
+    };
+    assert!(f.daemon.handle(list()).await.is_err());
+    let (mut peer, mut rx, memory, remote_task) =
+        f.connection(crate::relay_buffers::OUTBOUND_MESSAGES);
+    request(&mut peer, 1, list()).await;
+    assert!(
+        matches!(response(&mut rx, 1).await, ServerMessage::Response { ok:false, error:Some(message), .. } if message.contains("local owner connection"))
+    );
+
+    let (local_peer, server) = tokio::io::duplex(64 * 1024);
+    let local_task = tokio::spawn(f.daemon.clone().handle_conn(server));
+    let mut local = BufReader::new(local_peer);
+    request(local.get_mut(), 2, list()).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = read_frame(&mut local, MAX_FRAME).await.unwrap().unwrap();
+            if let ServerMessage::Response {
+                id: 2,
+                ok,
+                result,
+                error,
+            } = serde_json::from_str(&line).unwrap()
+            {
+                assert!(ok, "{error:?}");
+                break result.unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["tool_id"], id);
+    assert_eq!(result["entries"][0]["key"], "cursor");
+    assert!(!result.to_string().contains("example payload"));
+    let entries = f
+        .daemon
+        .with_store(|st| st.list_audit(Some("tool.data.list"), None, 5))
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    memory.cancel.cancel();
+    drop((peer, local));
+    for task in [remote_task, local_task] {
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

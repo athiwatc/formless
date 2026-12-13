@@ -39,6 +39,10 @@ fn bounded(value: &Value) -> bool {
     serde_json::to_writer(&mut Count(0), value).is_ok()
 }
 impl Report {
+    pub fn attachment_limits(&self) -> Option<formless_protocol::AttachmentLimits> {
+        serde_json::from_value(self.raw.get("attachment_limits")?.clone()).ok()
+    }
+
     pub fn decode(session_id: &str, value: Value) -> Result<Self, String> {
         let fail = || {
             "Pending-file inventory is unsupported or exceeds native bounds; use Formless TUI."

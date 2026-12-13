@@ -84,6 +84,7 @@ pub struct Prompt {
     session: String,
     tool: String,
     version: i64,
+    environment_guidance: Vec<String>,
     raw: Arc<Value>,
 }
 impl Prompt {
@@ -164,11 +165,26 @@ impl Prompt {
         let ctx = raw["context"]
             .as_object()
             .ok_or("Missing approval context")?;
-        if ctx
-            .keys()
-            .any(|k| !["run_id", "call", "sources", "scope_warnings"].contains(&k.as_str()))
-        {
+        if ctx.keys().any(|k| {
+            !["run_id", "call", "environment", "sources", "scope_warnings"].contains(&k.as_str())
+        }) {
             return Err("Approval context has unsupported fields; use Formless TUI.");
+        }
+        if let Some(environment) = ctx.get("environment").and_then(Value::as_object) {
+            if environment.keys().any(|k| {
+                ![
+                    "declared_keys",
+                    "invocation_keys",
+                    "invocation_keys_incomplete",
+                    "runtime_unknown",
+                    "missing_grants",
+                ]
+                .contains(&k.as_str())
+            }) {
+                return Err(
+                    "Approval environment evidence has unsupported fields; use Formless TUI.",
+                );
+            }
         }
         let call = raw["context"]["call"]
             .as_object()
@@ -179,11 +195,17 @@ impl Prompt {
         {
             return Err("Approval call has unsupported fields; use Formless TUI.");
         }
+        let environment_guidance = context
+            .environment
+            .as_deref()
+            .map(formless_protocol::approval_environment_lines)
+            .unwrap_or_default();
         Ok(Self {
             id: approval_id,
             session: session_id,
             tool: tool_name,
             version,
+            environment_guidance,
             raw: Arc::new(raw.clone()),
         })
     }
@@ -202,6 +224,9 @@ impl Prompt {
     pub fn display(&self) -> String {
         let json = serde_json::to_string_pretty(self.raw.as_ref()).expect("JSON value");
         json.chars().map(|c|if matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'){format!("\\u{:04x}",c as u32)}else{c.to_string()}).collect()
+    }
+    pub fn environment_guidance(&self) -> &[String] {
+        &self.environment_guidance
     }
     // Prompt construction is sealed: all decision evidence was validated by
     // from_raw and remains immutable behind Arc; callers cannot alter fields.
@@ -410,8 +435,8 @@ pub fn decode(result: Result<Value, String>, ok: bool) -> Outcome {
 #[doc(hidden)]
 pub fn fixture_inventory() -> Value {
     serde_json::json!([{
-     "type":"approval_requested","approval_id":"approval-fixture","session_id":"approval-session","tool_name":"fixture_tool","tool_id":"tool-fixture","version":1,"capabilities":["fs:read:/private-fixture/only"],"already_allowed":[],"memory_mb":8,"detail":null,"code_preview":"export function main(){ return 1; }","batch":null,"path_options":[],
-     "context":{"run_id":"run-fixture","call":{"arguments":{"message":"ไทย 漢字 😀"},"urls":[],"paths":["/private-fixture/only"],"truncated":false,"note":"Redacted evidence"},"sources":[],"scope_warnings":[]}
+     "type":"approval_requested","approval_id":"approval-fixture","session_id":"approval-session","tool_name":"fixture_tool","tool_id":"tool-fixture","version":1,"capabilities":["fs:read:/private-fixture/only","env:PATH"],"already_allowed":[],"memory_mb":8,"detail":null,"code_preview":"export function main(){ return 1; }","batch":null,"path_options":[],
+     "context":{"run_id":"run-fixture","call":{"arguments":{"message":"ไทย 漢字 😀"},"urls":[],"paths":["/private-fixture/only"],"truncated":false,"note":"Redacted evidence"},"environment":{"declared_keys":["PATH"],"invocation_keys":["FOO"],"invocation_keys_incomplete":true,"runtime_unknown":true,"missing_grants":[]},"sources":[],"scope_warnings":[]}
     }])
 }
 #[cfg(any(test, feature = "test-support", feature = "daemon-tests"))]
@@ -447,10 +472,16 @@ mod tests {
         let inventory = Inventory::from_list(&value).unwrap();
         assert_eq!(inventory.prompts().len(), 2);
         assert_eq!(inventory.prompts()[1].session(), "approval-session-2");
-        assert_eq!(
-            serde_json::from_str::<Value>(&inventory.prompts()[1].display()).unwrap(),
-            value[1]
-        );
+        let shown = inventory.prompts()[1].display();
+        assert!(shown.contains("PATH") && shown.contains("FOO"));
+        assert!(!shown.contains("private-value"));
+        let guidance = inventory.prompts()[1].environment_guidance().join("\n");
+        assert!(guidance.contains("Invocation environment-name preview is incomplete"));
+        assert!(guidance.contains(
+            "When passed to a child process, steering keys need matching env:<KEY> grants"
+        ));
+        assert!(guidance.contains("not known before execution"));
+        assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), value[1]);
         assert!(inventory.find("unknown").is_none());
         assert_eq!(
             inventory.find("approval-fixture-2"),

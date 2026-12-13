@@ -93,7 +93,9 @@ headless with `formless run "…"`.
     `formless config set tui.language th`; see [interface language](../SPEC.md#108-language).
 14. **Compare models.** `/compare-models gpt-5 claude-sonnet "explain this regex"`
     runs the same prompt on both and shows the answers side by side with
-    time and cost.
+    time and cost. Each comparison starts one full Run per model, and those
+    Runs use the same working directory; tool side effects can happen once
+    per model. Comparisons are refused while the source Session is running.
     To compare existing branches without a model call, use `/compare SESSION_A
     SESSION_B` with full Session IDs or unambiguous prefixes. In the TUI Sessions
     view, `T` toggles the lineage tree; the web Sessions list has a Tree button.

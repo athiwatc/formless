@@ -55,16 +55,45 @@ impl Search {
 
 #[derive(Clone, Default)]
 pub(super) struct View {
+    /// Result IDs belong only to the particular completed comparison on screen.
+    pub(super) comparison_forks: Vec<(String, String)>,
     gutter: usize,
     moves: Vec<Move>,
-    // Pager contents belong to this instance and stay fixed; bounds are
-    // recomputed from this width and the actual viewport on each draw.
+    // Reuse the width across draws until the content changes.
     content_width: Option<usize>,
     search: Search,
     follow_hit: Option<Hit>,
 }
 
+impl Pager {
+    pub(super) fn append_lines(&mut self, lines: Vec<String>) {
+        self.lines.extend(lines);
+        self.viewport.content_width = None;
+        if !self.viewport.search.query.is_empty() {
+            self.viewport.search.hits = find_lines(self, &self.viewport.search.query);
+        }
+    }
+}
+
 impl View {
+    pub(super) fn comparison(
+        results: &[formless_protocol::ComparisonResult],
+        origin: &str,
+    ) -> Self {
+        let mut view = Self::default();
+        if results.len() > 1
+            && results.iter().all(|r| {
+                !r.session_id.is_empty() && r.session_id != origin && r.status != "unavailable"
+            })
+        {
+            view.comparison_forks = results
+                .iter()
+                .map(|r| (r.session_id.clone(), r.model.clone()))
+                .collect();
+        }
+        view
+    }
+
     pub(super) fn with_gutter(width: usize) -> Self {
         Self {
             gutter: width,
@@ -312,6 +341,27 @@ fn pager_width_ignores_raw_line_terminators() {
         viewport: View::default(),
     };
     assert_eq!(widest_line(&pager), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn appended_denials_expand_scroll_bounds_after_the_first_draw() {
+    let mut pager = Pager {
+        title: "Approvals".into(),
+        lines: vec!["No grants".into()],
+        top: 0,
+        left: 0,
+        styled: Vec::new(),
+        viewport: View::default(),
+    };
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(24, 8)).unwrap();
+    terminal.draw(|f| draw(f, &mut pager, false)).unwrap();
+    pager.viewport.search.query = "file".into();
+    pager.append_lines(vec!["fs:read:/some/very/long/directory/file".into()]);
+    pager.viewport.key(KeyCode::Right);
+    terminal.draw(|f| draw(f, &mut pager, false)).unwrap();
+    assert_eq!(pager.left, 8);
+    assert_eq!(pager.viewport.search.hits.len(), 1);
 }
 
 pub(super) fn draw(f: &mut Frame, pager: &mut Pager, color: bool) {

@@ -168,8 +168,7 @@ def reviewed_notices(package, root, upstream, entry):
     return result
 
 
-def collect_notices(packages, built, destination, upstream=None, lockfile=None):
-    reviewed = {}
+def load_reviewed_notice_manifest(upstream, lockfile):
     if upstream is not None and upstream.is_symlink():
         raise ValueError("symlinked reviewed notice root")
     if upstream is not None and (upstream / "UPSTREAM.json").exists():
@@ -179,13 +178,20 @@ def collect_notices(packages, built, destination, upstream=None, lockfile=None):
         document = json.loads(manifest.read_text(encoding="utf-8"))
         if document.get("schema") != 1 or lockfile is None or digest(lockfile) != document.get("cargo_lock_sha256"):
             raise ValueError("reviewed notices do not match Cargo.lock; refresh notice review")
-        for entry in document.get("packages", []):
-            if not entry.get("name") or not entry.get("version") or not isinstance(entry.get("files"), list) or not entry["files"]:
-                raise ValueError("invalid reviewed notice package")
-            key = (entry["name"], entry["version"])
-            if key in reviewed:
-                raise ValueError("duplicate reviewed notice package")
-            reviewed[key] = entry
+        return document
+    return {}
+
+
+def collect_notices(packages, built, destination, upstream=None, lockfile=None):
+    reviewed = {}
+    document = load_reviewed_notice_manifest(upstream, lockfile)
+    for entry in document.get("packages", []):
+        if not entry.get("name") or not entry.get("version") or not isinstance(entry.get("files"), list) or not entry["files"]:
+            raise ValueError("invalid reviewed notice package")
+        key = (entry["name"], entry["version"])
+        if key in reviewed:
+            raise ValueError("duplicate reviewed notice package")
+        reviewed[key] = entry
     inventory = []
     for package in sorted(packages, key=lambda item: (item["name"], item["version"])):
         if package["id"] not in built:
@@ -316,13 +322,17 @@ def package(args, cli_binary=None):
     platform = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
     if platform is None:
         raise ValueError("unsupported packaging host: " + sys.platform)
-    rustc = run(["rustc", "-vV"], repository)
+    # Reject stale provenance before resolving or compiling the desktop graph.
+    load_reviewed_notice_manifest(desktop / "notices", desktop / "Cargo.lock")
+    # rustup selects the nearest toolchain file from the working directory,
+    # not Cargo's --manifest-path. The desktop and CLI pins are independent.
+    rustc = run(["rustc", "-vV"], desktop)
     host = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
-    common = ["--manifest-path", "crates/formless-desktop/Cargo.toml", "--locked",
+    common = ["--manifest-path", "Cargo.toml", "--locked",
               "--no-default-features", "--features", ",".join(SHIPPING_FEATURES)]
     if args.offline:
         common.append("--offline")
-    metadata = json.loads(run(["cargo", "metadata", *common, "--format-version", "1", "--filter-platform", host], repository))
+    metadata = json.loads(run(["cargo", "metadata", *common, "--format-version", "1", "--filter-platform", host], desktop))
     graph = shipping_graph(metadata)  # Refuse server/validation inputs before a build.
     command = ["cargo", "build", *common, "--bin", "formless-desktop", "--message-format=json-render-diagnostics"]
     if args.profile == "release":
@@ -330,7 +340,7 @@ def package(args, cli_binary=None):
     built = set()
     binary = None
     root_features = None
-    with subprocess.Popen(command, cwd=repository, stdout=subprocess.PIPE, encoding="utf-8") as process:
+    with subprocess.Popen(command, cwd=desktop, stdout=subprocess.PIPE, encoding="utf-8") as process:
         for line in process.stdout:
             event = json.loads(line)
             if event.get("reason") == "compiler-artifact":
@@ -350,7 +360,9 @@ def package(args, cli_binary=None):
     verify_shipping_artifacts(metadata, built, root_features)
     cli_command = None
     if platform == "macos" and cli_binary is None:
-        cli_command = ["cargo", "build", "--locked", "-p", "formless-bin", "--bin", "formless", "--message-format=json-render-diagnostics"]
+        # Only the companion CLI ships the model runtime, never the GUI.
+        cli_command = ["cargo", "build", "--locked", "-p", "formless-bin",
+                       "--features", "embedded-llm", "--bin", "formless", "--message-format=json-render-diagnostics"]
         if args.profile == "release":
             cli_command.append("--release")
         if args.offline:
@@ -369,7 +381,7 @@ def package(args, cli_binary=None):
     if not valid:
         raise ValueError("binary format does not match the native packaging host")
     relative = binary.resolve().relative_to(Path(metadata["target_directory"]).resolve())
-    targets = run(["rustc", "--print", "target-list"], repository).splitlines()
+    targets = run(["rustc", "--print", "target-list"], desktop).splitlines()
     if relative.parts[0] in targets and relative.parts[0] != host:
         raise ValueError("the Cargo configuration selected a cross target; use a native build configuration")
     own = next(item for item in metadata["packages"] if item["name"] == "formless-desktop")
@@ -412,6 +424,7 @@ def package(args, cli_binary=None):
         provenance = {"commit": commit, "dirty": dirty, "profile": args.profile, "target": host,
                       "version": version, "binary_sha256": digest(executable),
                       "lockfile_sha256": digest(desktop / "Cargo.lock"), "build_command": command,
+                      "build_working_directory": desktop.relative_to(repository).as_posix(),
                       "distribution": "development only; no distribution signing performed",
                       "native_acceptance": False,
                       "shipping_graph": graph,

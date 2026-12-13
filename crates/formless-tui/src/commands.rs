@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("templates", "", "list Session templates", Session),
     cmd(
+        "canvas",
+        "[NAME]",
+        "read a Session Canvas, then press a to draft an annotation",
+        App,
+    ),
+    cmd(
         "relay",
         "",
         "pair a phone or browser: the relay link as a QR code",
@@ -158,6 +164,7 @@ pub const COMMANDS: &[Command] = &[
         "attach an image from the clipboard (also Ctrl+V)",
         Session,
     ),
+    cmd("speak", "", "read the last completed answer aloud (terminal only)", Session),
     cmd("open", "[ID]", "show a stored output full-screen", Session),
     cmd(
         "open link",
@@ -250,13 +257,13 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "compare-models",
         "A B [prompt]",
-        "the same prompt on two models, side by side with time and cost",
+        "the same prompt on two models; each can run tools in the shared working directory",
         Run,
     ),
     cmd(
         "step",
         "",
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
+        "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
         Run,
     ),
     cmd(
@@ -343,7 +350,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("modules", "", "list shared modules", Tools),
     cmd(
         "module",
-        "NAME [edit|rollback N|delete]",
+        "NAME [version N|edit|rollback N|delete]",
         "open a shared module: code, versions, Tools using it",
         Tools,
     ),
@@ -376,7 +383,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd(
         "approvals",
-        "[FAMILY]",
+        "[FAMILY | forget CAPABILITY]",
         "every approval: Tool, Capability, scope, when, by whom, last used",
         Tools,
     ),
@@ -436,7 +443,7 @@ pub const COMMANDS: &[Command] = &[
         "why routing picked each model lately",
         Settings,
     ),
-    cmd("pull", "MODEL", "Ollama: download a model", Settings),
+    cmd("pull", "MODEL [--provider NAME] | cancel [PULL_ID]", "Ollama: download, attach to, or cancel a model pull", Settings),
     cmd(
         "mcp log",
         "NAME",
@@ -476,14 +483,14 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "mcp:",
         "SERVER:PROMPT [ARGS]",
-        "send an MCP prompt as your message",
+        "review an MCP prompt; Enter or queue, then F4 to confirm",
         Integrations,
     ),
     cmd("prompts", "", "list MCP prompts", Integrations),
     cmd(
         "prompt",
-        "SERVER:NAME [KEY=VALUE …]",
-        "insert an MCP prompt",
+        "SERVER:NAME [ARGS]",
+        "review an MCP prompt; Enter or queue, then F4 to confirm",
         Integrations,
     ),
     cmd(
@@ -707,6 +714,7 @@ pub fn help_lines() -> Vec<String> {
 
 const KEYS: &[(&str, &str)] = &[
     ("Enter", "send, or steer the running Run"),
+    ("Hold F8", "dictate a draft with configured voice helpers; Esc cancels voice"),
     ("Ctrl+J / Ctrl+Enter / Alt+Enter", "queue for after the Run"),
     (
         "Esc",

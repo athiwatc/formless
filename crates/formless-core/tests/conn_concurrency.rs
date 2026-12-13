@@ -1,6 +1,7 @@
 //! A slow request never holds up control requests on the same connection
 //! (SPEC §9.3).
-#![cfg(unix)]
+#[path = "support/daemon_transport.rs"]
+mod daemon_transport;
 
 use formless_core::{Config, Paths};
 use formless_protocol::{Request, RequestEnvelope, ServerMessage, PROTOCOL_VERSION};
@@ -10,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 #[tokio::test(flavor = "multi_thread")]
 async fn ping_answers_while_an_import_smoke_tests() {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-cc-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-cc-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -26,15 +27,7 @@ async fn ping_answers_while_an_import_smoke_tests() {
         let d = daemon.clone();
         async move { d.serve().await }
     });
-    for _ in 0..50 {
-        if formless_core::daemon::daemon_reachable(&paths) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let stream = tokio::net::UnixStream::connect(paths.socket_path())
-        .await
-        .unwrap();
+    let stream = daemon_transport::connect(&paths).await;
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(r).lines();
     let send = |id: u64, request: Request| {
@@ -85,7 +78,7 @@ async fn ping_answers_while_an_import_smoke_tests() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_requests_get_a_correlated_unsupported_error() {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-cu-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-cu-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -99,15 +92,7 @@ async fn unknown_requests_get_a_correlated_unsupported_error() {
         let d = daemon.clone();
         async move { d.serve().await }
     });
-    for _ in 0..50 {
-        if formless_core::daemon::daemon_reachable(&paths) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let stream = tokio::net::UnixStream::connect(paths.socket_path())
-        .await
-        .unwrap();
+    let stream = daemon_transport::connect(&paths).await;
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(r).lines();
     w.write_all(b"{\"id\":7,\"protocol\":1,\"request\":{\"type\":\"teleport\"}}\n{\"id\":8,\"protocol\":1,\"request\":{\"type\":\"ping\"}}\n")
@@ -149,7 +134,7 @@ async fn unknown_requests_get_a_correlated_unsupported_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn control_ordering_and_idempotent_sends() {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-co-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-co-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -165,12 +150,6 @@ async fn control_ordering_and_idempotent_sends() {
         let d = daemon.clone();
         async move { d.serve().await }
     });
-    for _ in 0..50 {
-        if formless_core::daemon::daemon_reachable(&paths) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
     let sid = daemon
         .handle(Request::CreateSession { name: None })
         .await
@@ -178,9 +157,7 @@ async fn control_ordering_and_idempotent_sends() {
         .as_str()
         .unwrap()
         .to_string();
-    let stream = tokio::net::UnixStream::connect(paths.socket_path())
-        .await
-        .unwrap();
+    let stream = daemon_transport::connect(&paths).await;
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(r).lines();
     let send = |id: u64, protocol: u32, request: Request| {
