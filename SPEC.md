@@ -3970,7 +3970,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   rejected, they use the daemon's reported range to retry at the highest
   common version. Additive changes (an optional field, a new
   request or event type) keep the version: peers ignore unknown fields,
-  clients skip events they can't parse, and the daemon answers a request
+  and clients can skip well-formed events with an unknown type. Desktop
+  continues reading subsequent replies, but still rejects malformed frames
+  and known events with invalid payloads. The daemon answers a request
   type it doesn't know with an `unsupported:` error carrying the request
   id and a `{"code": "unsupported", "type": …}` result. A request that
   fails to parse keeps its id when the id is readable. Removing or
