@@ -702,6 +702,9 @@ impl Config {
                 bail!("hooks[{index}] (run_end): tool and capability filters apply only to pre_tool and post_tool");
             }
         }
+        if self.mcp.request_timeout_secs == 0 {
+            bail!("mcp.request_timeout_secs must be at least 1");
+        }
         for (name, server) in &mut self.mcp.servers {
             if server.transport.is_empty() {
                 server.transport = "stdio".into();
@@ -831,7 +834,7 @@ pub struct HookCfg {
     /// Command (no shell) run with the event as JSON on stdin.
     pub command: Vec<String>,
     /// Run `command` without asking: you wrote it. Unset, it is approved
-    /// once per daemon lifetime by the user.
+    /// for the scope selected by the user (at most this daemon lifetime).
     pub trusted: bool,
     pub timeout_secs: Option<u64>,
 }
@@ -1338,6 +1341,7 @@ pub const SETTABLE: &[&str] = &[
     "daemon.keep_alive_for_jobs",
     "daemon.backup_restore_drill",
     "daemon.delete_undo_secs",
+    "mcp.request_timeout_secs",
     "tui.",
     "tools.",
     "scripts.",
@@ -1420,12 +1424,15 @@ pub struct McpCfg {
     /// Stop a server's process after this long without calls (it restarts
     /// on the next one).
     pub idle_secs: u64,
+    /// Maximum time to wait for one MCP request, including initialization.
+    pub request_timeout_secs: u64,
     pub servers: BTreeMap<String, McpServerCfg>,
 }
 impl Default for McpCfg {
     fn default() -> Self {
         Self {
             idle_secs: 300,
+            request_timeout_secs: 60,
             servers: BTreeMap::new(),
         }
     }
@@ -2322,6 +2329,8 @@ impl Default for MetricsCfg {
     }
 }
 
+pub(crate) const DEFAULT_MAX_STORE_PROFILE_BYTES: u64 = 50 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolsCfg {
@@ -2329,6 +2338,8 @@ pub struct ToolsCfg {
     pub default_memory_mb: u32,
     pub max_memory_mb: u32,
     pub artifact_preview_chars: usize,
+    /// Combined payload budget for persistent Tool and draft-test namespaces.
+    pub max_store_profile_bytes: u64,
     /// Registry size up to which every Tool is listed to the model; past
     /// it, Sessions see loaded + most-used Tools and use find_tools.
     pub inline_limit: usize,
@@ -2451,6 +2462,7 @@ impl Default for ToolsCfg {
             default_memory_mb: 256,
             max_memory_mb: 4096,
             artifact_preview_chars: 2000,
+            max_store_profile_bytes: DEFAULT_MAX_STORE_PROFILE_BYTES,
             inline_limit: 40,
             search: default_tool_search(),
             session_max_loaded: default_session_max_loaded(),
@@ -3748,6 +3760,7 @@ pub fn write_atomic(file: &Path, bytes: &[u8]) -> Result<()> {
 /// keychain-only named entries can't be listed.
 pub fn delete_secrets(paths: &Paths) -> Vec<String> {
     let mut warnings = Vec::new();
+    let mut failed_mcp_logouts = Vec::new();
     let cfg = match Config::load_file_only(paths) {
         Ok(c) => Some(c),
         Err(e) if paths.config_file().exists() => {
@@ -3763,7 +3776,12 @@ pub fn delete_secrets(paths: &Paths) -> Vec<String> {
             delete_provider_key(paths, name);
         }
         for server in cfg.mcp.servers.keys() {
-            crate::mcp_auth::logout(paths, server);
+            if let Err(error) = crate::mcp_auth::logout(paths, server) {
+                warnings.push(format!(
+                    "could not safely delete MCP OAuth credentials for '{server}' ({error:#}); local copies were retained"
+                ));
+                failed_mcp_logouts.push(format!("mcp-oauth-{server}"));
+            }
         }
     }
     // Every named secret with a file, whatever the config says now.
@@ -3774,7 +3792,10 @@ pub fn delete_secrets(paths: &Paths) -> Vec<String> {
     {
         let file = entry.file_name().to_string_lossy().to_string();
         if let Some(name) = file.strip_suffix(".json") {
-            if name.starts_with("provider-key-") || name.starts_with("mcp-oauth-") {
+            if name.starts_with("provider-key-")
+                || (name.starts_with("mcp-oauth-")
+                    && !failed_mcp_logouts.iter().any(|failed| failed == name))
+            {
                 crate::auth::delete_named_secret(paths, name);
             }
         }

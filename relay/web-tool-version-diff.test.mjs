@@ -104,3 +104,14 @@ test('a detached toggle does not request a diff; an incomplete result is safe', 
   await waiting;
   assert.equal(current.children[1].textContent, 'No version diff returned.');
 });
+
+test('diff still works when only current code and a code-free history were loaded', async () => {
+  const f = fixture();
+  f.S.toolDetail.version_summaries = [{version:1},{version:2}];
+  f.S.toolDetail.versions = [{version:2,code:'current()'}];
+  const node = f.create(), pending = open(node);
+  assert.equal(f.requests.length,1);
+  f.requests[0].resolve({diff:'summary-backed diff'});
+  await pending;
+  assert.equal(node.children[1].children[0],'summary-backed diff');
+});

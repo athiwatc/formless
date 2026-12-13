@@ -1,5 +1,8 @@
 //! Original-object retention never sets an existing object's security descriptor.
 //! All object/receipt opens and namespace changes are relative to a pinned HANDLE.
+//!
+//! Native boundaries query file identity and links, set basic metadata, and
+//! link or unlink retained objects through the synchronous namespace helpers.
 use super::*;
 use crate::{
     review_file_io::object_security_digest, review_journal, review_windows_namespace as namespace,
@@ -213,6 +216,7 @@ fn identity(file: &File) -> Result<WindowsIdentity> {
     {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: The successful FileIdInfo query initialized the complete identity record.
     let info = unsafe { info.assume_init() };
     Ok(WindowsIdentity {
         volume: info.VolumeSerialNumber,
@@ -225,6 +229,7 @@ fn links(file: &File) -> Result<u32> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: GetFileInformationByHandle succeeded and initialized the native link count.
     Ok(unsafe { info.assume_init() }.nNumberOfLinks)
 }
 
@@ -441,6 +446,8 @@ impl RetainedStore {
         })();
         // Remove only our staging name. On an ambiguous native link the gate
         // rejects unlink, leaving both names for fail-closed reconciliation.
+        // SAFETY: file is the same synchronous DELETE-capable staging object. All writes
+        // finished and the sole staging handle is dropped below.
         let unstage = unsafe { namespace::unlink_existing(&file) };
         drop(file);
         commit?;
@@ -1420,6 +1427,8 @@ mod tests {
         assert_eq!(store.expire(u64::MAX).unwrap(), 0);
         std::fs::write(&path, b"occupant").unwrap();
         // No replacement even if the caller has retained-object authority.
+        // SAFETY: The test operates the verified synchronous retained handle exclusively, with
+        // a live pinned parent and one destination component.
         assert!(unsafe {
             namespace::link_existing(object.file(), &f.parent(), OsStr::new("created.txt"))
         }
@@ -1747,6 +1756,8 @@ mod tests {
             .write_all(object_a.before().bytes.as_ref().unwrap())
             .unwrap();
         write_a.sync_all().unwrap();
+        // SAFETY: open_for_mutation returned the verified synchronous source; its writes
+        // completed and no clone is doing I/O.
         unsafe { namespace::link_existing(&write_a, &f.parent(), OsStr::new("rename-a.txt")) }
             .unwrap();
         drop(write_a);
@@ -1761,6 +1772,8 @@ mod tests {
             .write_all(object_b.before().bytes.as_ref().unwrap())
             .unwrap();
         write_b.sync_all().unwrap();
+        // SAFETY: The verified synchronous source has finished its writes; this test
+        // exclusively operates its handle and pins the destination parent.
         unsafe { namespace::link_existing(&write_b, &f.parent(), OsStr::new("rename-b.txt")) }
             .unwrap();
         drop(write_b);
