@@ -1403,6 +1403,69 @@ pub struct ErrorExplained {
     pub details: String,
 }
 
+/// Version projection for registry detail requests. New clients always send
+/// a selector. A missing wire field identifies a pre-selector client.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryVersions {
+    /// Current source and its metrics only.
+    #[default]
+    Current,
+    /// Current source plus lightweight history for an interactive view.
+    History,
+    /// History without any code bodies.
+    Summaries,
+    /// Exactly this version, never a fallback to the current version.
+    Version(i64),
+    /// Explicit full export, also used for old clients.
+    All,
+}
+
+impl RegistryVersions {
+    fn legacy() -> Self {
+        Self::All
+    }
+}
+
+/// Code-free history. The optional Tool counts are aggregated in one query;
+/// full percentiles and other metrics are only returned for selected bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegistryVersionSummary {
+    pub version: i64,
+    pub author: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+}
+
+// An older daemon ignores the selector and returns the full history. Keep
+// that response usable without copying any source, even on the TUI path.
+fn version_history<'a>(
+    summaries: &'a [RegistryVersionSummary],
+    bodies: impl Iterator<Item = (i64, &'a str, &'a str, usize)>,
+) -> std::borrow::Cow<'a, [RegistryVersionSummary]> {
+    if !summaries.is_empty() {
+        return std::borrow::Cow::Borrowed(summaries);
+    }
+    std::borrow::Cow::Owned(
+        bodies
+            .map(
+                |(version, author, created_at, size)| RegistryVersionSummary {
+                    version,
+                    author: author.to_owned(),
+                    created_at: created_at.to_owned(),
+                    size_bytes: size as u64,
+                    calls: None,
+                    success_rate: None,
+                },
+            )
+            .collect(),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolVersionInfo {
     pub version: i64,
@@ -1902,8 +1965,27 @@ pub struct ModuleDetail {
     pub module: ModuleInfo,
     /// Oldest first.
     pub versions: Vec<ModuleVersionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_summaries: Vec<RegistryVersionSummary>,
     /// Active Tools whose current code loads it, sorted.
     pub used_by: Vec<String>,
+}
+
+impl ModuleDetail {
+    /// Use the server projection when present and adapt legacy full responses.
+    pub fn history(&self) -> std::borrow::Cow<'_, [RegistryVersionSummary]> {
+        version_history(
+            &self.version_summaries,
+            self.versions.iter().map(|v| {
+                (
+                    v.version,
+                    v.author.as_str(),
+                    v.created_at.as_str(),
+                    v.code.len(),
+                )
+            }),
+        )
+    }
 }
 
 /// One audit-log entry (SPEC §14).
@@ -2647,6 +2729,8 @@ pub struct ToolDetail {
     pub description_reviews: Vec<DescriptionReview>,
     pub tool: ToolInfo,
     pub versions: Vec<ToolVersionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_summaries: Vec<RegistryVersionSummary>,
     pub metrics: ToolMetricsInfo,
     #[serde(default)]
     pub optimiser_attempts: Vec<OptimiserAttemptInfo>,
@@ -2679,6 +2763,23 @@ pub struct ToolDetail {
     /// Active Tools whose current code calls this one, sorted.
     #[serde(default)]
     pub used_by: Vec<String>,
+}
+
+impl ToolDetail {
+    /// Use the server projection when present and adapt legacy full responses.
+    pub fn history(&self) -> std::borrow::Cow<'_, [RegistryVersionSummary]> {
+        version_history(
+            &self.version_summaries,
+            self.versions.iter().map(|v| {
+                (
+                    v.version,
+                    v.author.as_str(),
+                    v.created_at.as_str(),
+                    v.code.len(),
+                )
+            }),
+        )
+    }
 }
 
 /// One concrete call of a Tool: its (redacted) input and output, as
@@ -3932,6 +4033,8 @@ pub enum Request {
     /// A module by id or name, with versions and the Tools using it.
     GetModule {
         id: String,
+        #[serde(default = "RegistryVersions::legacy")]
+        versions: RegistryVersions,
     },
     /// Save new module code as a new version (author `user`), through the
     /// same syntax and load check as `create_module`.
@@ -3950,6 +4053,8 @@ pub enum Request {
     },
     GetTool {
         id: String,
+        #[serde(default = "RegistryVersions::legacy")]
+        versions: RegistryVersions,
     },
     /// Run a Tool by hand with `input` (SPEC §10.4), through the usual
     /// approval path, as part of `session_id` (approvals and the
@@ -4142,6 +4247,22 @@ pub enum ApprovalScope {
     /// Stored for the Tool until its Capabilities widen.
     #[default]
     Always,
+}
+
+impl Request {
+    pub fn get_tool(id: String) -> Self {
+        Self::GetTool {
+            id,
+            versions: RegistryVersions::default(),
+        }
+    }
+
+    pub fn get_module(id: String) -> Self {
+        Self::GetModule {
+            id,
+            versions: RegistryVersions::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4837,6 +4958,42 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registry_versions_use_a_bounded_default_but_keep_old_wire_clients_working() {
+        use super::{RegistryVersions, Request};
+        use serde_json::{from_value, json, to_value};
+        for (kind, request) in [
+            ("get_tool", Request::get_tool("x".into())),
+            ("get_module", Request::get_module("x".into())),
+        ] {
+            assert_eq!(
+                to_value(request).unwrap(),
+                json!({"type":kind,"id":"x","versions":"current"})
+            );
+            for (selector, expected) in [
+                (None, RegistryVersions::All),
+                (Some(json!("all")), RegistryVersions::All),
+                (Some(json!("history")), RegistryVersions::History),
+                (Some(json!("summaries")), RegistryVersions::Summaries),
+                (Some(json!({"version":7})), RegistryVersions::Version(7)),
+            ] {
+                let mut wire = json!({"type":kind,"id":"x"});
+                if let Some(s) = selector {
+                    wire["versions"] = s;
+                }
+                match from_value::<Request>(wire).unwrap() {
+                    Request::GetTool { versions, .. } | Request::GetModule { versions, .. } => {
+                        assert_eq!(versions, expected)
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+            assert!(
+                from_value::<Request>(json!({"type":kind,"id":"x","versions":"bogus"})).is_err()
+            );
+        }
+    }
+
     #[test]
     fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
         let legacy = serde_json::json!({

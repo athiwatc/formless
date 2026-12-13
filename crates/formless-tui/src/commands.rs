@@ -350,7 +350,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("modules", "", "list shared modules", Tools),
     cmd(
         "module",
-        "NAME [edit|rollback N|delete]",
+        "NAME [version N|edit|rollback N|delete]",
         "open a shared module: code, versions, Tools using it",
         Tools,
     ),
