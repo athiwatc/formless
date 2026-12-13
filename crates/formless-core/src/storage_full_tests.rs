@@ -224,21 +224,36 @@ fn sqlite_wal_quota_is_typed_before_rollback() {
 fn migration_backup_preflight_refuses_insufficient_space_without_creating_a_backup() {
     let directory = TestDirectory::new();
     let file = directory.0.join("formless.db");
-    std::fs::write(&file, vec![0; 8_192]).unwrap();
-    let mut wal_name = file.as_os_str().to_os_string();
-    wal_name.push("-wal");
-    let wal = PathBuf::from(wal_name);
-    std::fs::write(&wal, vec![0; 512]).unwrap();
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA user_version=83;
+         CREATE TABLE fixture (sentinel TEXT);
+         INSERT INTO fixture VALUES ('before migration');",
+    )
+    .unwrap();
+    let wal = directory.0.join("formless.db-wal");
+    let original_db = std::fs::read(&file).unwrap();
+    let original_wal = std::fs::read(&wal).unwrap();
+    let required = migration_backup_bytes(&conn).unwrap();
+    let short = required - 1;
 
-    let error = preflight_migration_backup_space(&file, 8_703).unwrap_err();
-    assert!(error.to_string().contains("migration refused"));
-    assert!(error.to_string().contains("8703 bytes are free"));
-    assert_eq!(
-        std::fs::read_dir(&directory.0).unwrap().count(),
-        2,
-        "preflight must not create or skip the required backup"
-    );
-    assert!(preflight_migration_backup_space(&file, 8_704).is_ok());
+    let error = backup_before_migration_with_probe(&conn, &file, 83, |_| Ok(short)).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("insufficient space for a pre-migration backup"));
+    assert!(error
+        .to_string()
+        .contains(&format!("{short} bytes available")));
+    assert_eq!(std::fs::read(&file).unwrap(), original_db);
+    assert_eq!(std::fs::read(&wal).unwrap(), original_wal);
+    assert!(std::fs::read_dir(&directory.0).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|ext| ext != "bak")
+    }));
 }
 
 #[test]
@@ -248,8 +263,9 @@ fn cleanup_and_storage_diagnostics_remain_available_after_backup_refusal() {
     let database = paths.db_file();
     let store = Store::open(&database).unwrap();
 
-    let refusal = preflight_migration_backup_space(&database, 0).unwrap_err();
-    assert!(refusal.to_string().contains("migration refused"));
+    let refusal =
+        backup_before_migration_with_probe(&store.conn, &database, 83, |_| Ok(0)).unwrap_err();
+    assert!(refusal.to_string().contains("insufficient space"));
     assert!(!crate::housekeeping::largest_consumers(&paths).is_empty());
     let cleanup =
         crate::housekeeping::gc(&paths, &store, &crate::config::Config::default(), true).unwrap();

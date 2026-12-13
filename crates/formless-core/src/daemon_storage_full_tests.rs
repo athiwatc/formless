@@ -617,3 +617,39 @@ fn run_registration_cannot_cross_storage_outage_publication() {
     let error = daemon.start_run_forecast(waiting, None).unwrap_err();
     assert!(crate::storage::is_storage_full_error(&error));
 }
+
+#[tokio::test]
+async fn storage_full_comparison_refuses_batch_without_forks() {
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (session, active, run_id) = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let active = store.create_session(None)?;
+            let run_id = store.create_run(&active.id)?;
+            Ok((session.id, active.id, run_id))
+        })
+        .unwrap();
+    let (control, _steer_rx) = RunCtl::reserve(run_id);
+    daemon.runs.locked().insert(active, control);
+    daemon.remember_storage_full(&daemon.storage_full_error(), None);
+    let before = daemon.with_reader(|store| store.list_sessions()).unwrap();
+
+    let error = daemon
+        .compare_models(
+            &session,
+            vec!["alpha".into(), "beta".into()],
+            Some("compare".into()),
+            false,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(crate::storage::is_storage_full_error(&error), "{error:#}");
+    assert_eq!(
+        daemon.with_reader(|store| store.list_sessions()).unwrap(),
+        before
+    );
+    assert_eq!(daemon.runs.locked().len(), 1);
+}

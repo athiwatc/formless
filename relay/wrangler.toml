@@ -1,10 +1,7 @@
 name = "formless-relay"
 main = "worker.js"
 compatibility_date = "2025-01-01"
-
-[[routes]]
-pattern = "formless.athiwat.xyz"
-custom_domain = true
+workers_dev = true
 
 [[durable_objects.bindings]]
 name = "ROOMS"
