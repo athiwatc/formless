@@ -174,6 +174,25 @@ pub(crate) fn validate_delivery(target: &Value) -> Result<()> {
     Ok(())
 }
 
+// A URL-shaped file label or OS error would make the legacy receipt reader
+// hide every destination's status. Format the receipt, not the destination.
+fn file_receipt(path: &str, result: Result<()>) -> String {
+    let ambiguous = path.contains("://");
+    let label = if ambiguous { "[file]" } else { path };
+    match result {
+        Ok(()) => format!("appended to {label}"),
+        Err(error) => {
+            let cause = error.to_string();
+            let reason = if ambiguous || cause.contains("://") {
+                "details omitted"
+            } else {
+                &cause
+            };
+            format!("writing {label} failed: {reason}")
+        }
+    }
+}
+
 fn append(path: &str, entry: &str) -> Result<()> {
     let path = Path::new(path);
     if let Some(dir) = path.parent() {
@@ -294,10 +313,7 @@ pub(crate) async fn deliver_for_session(
         );
         let destination = path.to_owned();
         let result = blocking(move || append(&destination, &entry)).await;
-        out.push(match result {
-            Ok(()) => format!("appended to {path}"),
-            Err(e) => format!("writing {path} failed: {e}"),
-        });
+        out.push(file_receipt(path, result));
     }
     if let Some(url) = plan.webhook {
         let host = url.host_str().unwrap_or_default();
@@ -426,6 +442,43 @@ mod tests {
         ] {
             assert_eq!(receipt_detail(note.into(), false), note);
         }
+    }
+
+    #[test]
+    fn new_file_receipts_preserve_each_outcome_without_repeating_url_like_labels() {
+        let path = "/reports/phase://weekly.md";
+        let saved = file_receipt(path, Ok(()));
+        let failed = file_receipt(path, Err(anyhow!("cannot write {path}")));
+        assert_eq!(saved, "appended to [file]");
+        assert_eq!(failed, "writing [file] failed: details omitted");
+        for file in [saved, failed] {
+            assert_eq!(receipt_detail(file.clone(), false), file);
+            let row = format!("notified; {file}; posted to reports.example.invalid");
+            assert_eq!(receipt_detail(row.clone(), false), row);
+            let audit = format!("job1: {row}");
+            assert_eq!(receipt_detail(audit.clone(), true), audit);
+        }
+
+        let plain = "/reports/weekly.md";
+        assert_eq!(
+            file_receipt(plain, Ok(())),
+            "appended to /reports/weekly.md"
+        );
+        assert_eq!(
+            file_receipt(plain, Err(anyhow!("offline"))),
+            "writing /reports/weekly.md failed: offline"
+        );
+        assert_eq!(
+            file_receipt(plain, Err(anyhow!("cannot write {path}"))),
+            "writing /reports/weekly.md failed: details omitted"
+        );
+        assert_eq!(
+            receipt_detail(
+                format!("appended to {path}; posted to reports.example.invalid"),
+                false
+            ),
+            "[redacted delivery detail]"
+        );
     }
 
     #[test]
