@@ -3239,9 +3239,9 @@ pub(crate) fn sync_registry_filter(
 pub(crate) fn retire_registry_tools_for_server(store: &Store, server: &str) -> Result<usize> {
     let capability = format!("mcp:{server}");
     let mut retired = 0;
-    for tool in store.registry_tool_summaries(false)? {
-        if tool.author == "mcp" && tool.capabilities.iter().any(|cap| cap == &capability) {
-            store.set_tool_retired(&tool.id, true)?;
+    for (id, capabilities) in store.active_mcp_tool_capabilities()? {
+        if capabilities.iter().any(|cap| cap == &capability) {
+            store.set_tool_retired(&id, true)?;
             retired += 1;
         }
     }
