@@ -393,6 +393,9 @@ pub fn temp_paths(tag: &str) -> Paths {
         keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
     });
     let short = &uuid::Uuid::new_v4().to_string()[..8];
+    #[cfg(windows)]
+    let base = std::env::temp_dir().join(format!("fl-{tag}-{short}"));
+    #[cfg(not(windows))]
     let base = std::path::PathBuf::from(format!("/tmp/fl-{tag}-{short}"));
     // A unique profile: keychain entries derive from it, so tests never
     // touch the developer's real "default" ones.

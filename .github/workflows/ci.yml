@@ -99,6 +99,23 @@ jobs:
           cargo test --locked -p formless-core --lib storage::run_state_storage::tests::genuine_schema66_upgrade_preserves_unknown_plan_and_recovery_and_replay_evidence -- --exact
           cargo test --locked -p formless-core --test storage_perf session_summary_is_maintained_by_triggers -- --exact
           cargo test --locked -p formless-core --test ask_user --test error_codes --test question_queue --test conn_concurrency --test harness --test webui -- --test-threads=1
+      - name: Windows MCP stdio lifecycle
+        if: steps.changes.outputs.run_smoke == 'true'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          tests=(
+            idle_reap_closes_mcp_stdin_gracefully
+            stop_all_closes_mcp_stdin_and_kills_descendants
+            stop_all_closes_mcp_wrapper_stdin_and_kills_its_tree
+            stop_all_does_not_wait_for_a_blocked_stdin_writer
+            cancelling_stop_all_still_terminates_a_blocked_stdin_writer
+          )
+          log="$RUNNER_TEMP/mcp-stdio.txt"
+          cargo test --locked -p formless-core --test mcp -- --exact --test-threads=1 --color never "${tests[@]}" | tee "$log"
+          for name in "${tests[@]}"; do
+            grep -Fq "test $name ... ok" "$log"
+          done
       - name: Windows login service command parsing
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
