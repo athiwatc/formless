@@ -21189,12 +21189,16 @@ impl Daemon {
                 last_error_requires_auth: last_error
                     .as_ref()
                     .is_some_and(|error| error.auth_required),
-                logged_in: http && crate::mcp_auth::has_login(&self.paths, name),
+                logged_in: false,
                 state: String::new(),
                 disabled_tools: s.disabled_tools.clone(),
                 missing_disabled_tools: self.mcp.missing_disabled_tools(name, s),
             });
             let info = out.last_mut().unwrap();
+            if http {
+                let login = crate::mcp_auth::login_binding(&self.paths, name, &s.url);
+                apply_mcp_login(info, s, login);
+            }
             info.state = mcp_state(info).to_string();
         }
         Ok(out)
@@ -22602,6 +22606,34 @@ struct ScriptScope {
     preapproved: std::collections::HashSet<String>,
 }
 
+/// Keep transport diagnostics when also reporting a stale local login.
+/// A configured Authorization header takes precedence over stored OAuth.
+fn apply_mcp_login(
+    info: &mut McpServerInfo,
+    cfg: &crate::config::McpServerCfg,
+    login: Option<bool>,
+) {
+    info.logged_in = login == Some(true);
+    if login != Some(false)
+        || cfg
+            .headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("authorization"))
+    {
+        return;
+    }
+    info.last_error_requires_auth = true;
+    let mut message = format!(
+        "Stored OAuth login belongs to another endpoint or resource; run `formless mcp login {}`.",
+        info.name
+    );
+    if let Some(previous) = &info.last_error {
+        message.push(' ');
+        message.push_str(previous);
+    }
+    info.last_error = Some(message);
+}
+
 /// A server's state for the MCP view (SPEC §7.9).
 fn mcp_state(s: &McpServerInfo) -> &'static str {
     if s.disabled {
@@ -22619,7 +22651,10 @@ fn mcp_state(s: &McpServerInfo) -> &'static str {
 
 #[cfg(test)]
 mod mcp_state_tests {
-    use super::{mcp_state, Config, Daemon, Event, EventFilter, Paths, ServerMessage, Subscriber};
+    use super::{
+        apply_mcp_login, mcp_state, Config, Daemon, Event, EventFilter, Paths, ServerMessage,
+        Subscriber,
+    };
     use crate::config::McpServerCfg;
     use anyhow::anyhow;
     use formless_protocol::McpServerInfo;
@@ -22641,6 +22676,35 @@ mod mcp_state_tests {
             disabled_tools: Vec::new(),
             missing_disabled_tools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mcp_login_status_keeps_transport_facts_and_static_header_precedence() {
+        let mut cfg = McpServerCfg::default();
+        let mut current = server("http");
+        apply_mcp_login(&mut current, &cfg, Some(true));
+        assert!(current.logged_in);
+        assert_eq!(mcp_state(&current), "idle");
+        let mut stale = server("http");
+        stale.last_error = Some("not available".into());
+        stale.last_error_http_status = Some(503);
+        stale.last_error_at = Some(42);
+        apply_mcp_login(&mut stale, &cfg, Some(false));
+        assert!(!stale.logged_in && stale.last_error_requires_auth);
+        assert_eq!(mcp_state(&stale), "auth needed");
+        assert_eq!(stale.last_error_at, Some(42));
+        assert_eq!(stale.last_error_http_status, Some(503));
+        let message = stale.last_error.as_deref().unwrap();
+        assert!(message.contains("formless mcp login server") && message.contains("not available"));
+        stale.disabled = true;
+        assert_eq!(mcp_state(&stale), "disabled");
+
+        cfg.headers.insert("Authorization".into(), String::new());
+        let mut fixed = server("http");
+        fixed.running = true;
+        apply_mcp_login(&mut fixed, &cfg, Some(false));
+        assert!(!fixed.logged_in && !fixed.last_error_requires_auth);
+        assert_eq!(mcp_state(&fixed), "ready");
     }
 
     #[test]

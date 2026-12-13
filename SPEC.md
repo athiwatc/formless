@@ -2966,7 +2966,10 @@ None ship by default (principle 1).
   protected-resource metadata (from the 401's `WWW-Authenticate`, else the
   well-known URL) → authorization-server metadata → dynamic client
   registration when offered (else `oauth_client_id`) → authorization code
-  with PKCE on a loopback callback and the `resource` indicator. Tokens are
+  with PKCE on a loopback callback and the `resource` indicator. Discovery
+  requires an explicit HTTP(S) resource matching the configured URL, including
+  path and query. Each recorded URL and resource must match that endpoint;
+  legacy records need at least one of these bindings. Tokens are
   stored per server like the provider's (keychain + `0600` file), sent as
   `Bearer`, refreshed when expired or on a 401 (rotation kept, serialized
   across processes like the provider's), and never shown to the model or
@@ -2997,7 +3000,9 @@ None ship by default (principle 1).
   bound to a different URL, a missing refresh token, or structured
   `invalid_grant`). A missing stored login alone does not make a server
   `auth needed`. The separate `logged_in` flag reports whether OAuth
-  credentials are stored; it does not determine server state.
+  credentials match this HTTP endpoint. A stale stored login calls for a new
+  login unless a configured Authorization header supersedes OAuth. Disabled
+  servers retain their disabled state.
   `last_error_at` is the Unix timestamp in seconds;
   `last_error_http_status` records an HTTP response status when present and
   `last_error_requires_auth` records the structured auth-required
