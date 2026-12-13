@@ -1993,8 +1993,8 @@ pasting paths.
 
 ### 5.10 Comparing models
 
-- `/compare MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
-  models, prompt?}`, 2–4 models) forks the Session once per model, sets
+- `/compare-models MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
+  models, prompt?, ack_notice?}`, 2–4 models) forks the Session once per model, sets
   each fork's model, and asks the prompt there, or, without one, the
   last standalone user turn again (forked just before it); steer messages
   are not prompts. Comparisons are refused while the original Session has
@@ -2002,13 +2002,59 @@ pasting paths.
   excluding an unfinished turn and everything after it.
   Each fork starts a full Run with tools against the original Session's
   shared working directory, so tool side effects can happen once per model.
-  The original Session is left as it was.
+  Compare checks the selected models against their providers’ listings before
+  launching any Run. A missing model or unavailable listing leaves no forks.
+  Before launching the Runs, the daemon reports their count, the configured
+  dollar thresholds across all forks, and the per-fork step limit. Unpriced
+  usage is excluded from dollar limits. Each fork inherits the originating
+  Session’s current `/limit` override for its comparison Run. The originating
+  Session keeps its override for its own next Run.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the
-  fork's id to continue there. The TUI opens a pager with the figures and
+  fork's id to continue there. Each result captures its admitted Run at finish,
+  even if the user continues chatting in that fork before the other models
+  finish. All fallible Run preparation and launch checks run inside one
+  transaction. If any fails, the caller receives the error, the batch rolls back
+  and no fork, Run, or partial comparison is published.
+  The TUI opens a pager with the figures and
   the answers in columns (stacked when narrow); the web a dialog with one
-  column per model and "Continue in this Session".
+  column per model and "Continue in this Session". Both clients let the user
+  keep one fork and confirm soft deletion of the others.
+  `formless sessions comparison COMPARISON_ID` retrieves the group in model
+  order. Forks whose receipts were removed appear as unavailable while at least
+  one member survives. The group ID in the admission response is opaque.
+  Each accepted fork's comparison prompt records the origin and sibling Run IDs.
+  `formless sessions comparison-result RUN_ID` reads its current Run status and
+  the result saved at completion. A surviving fork remains readable after
+  origin deletion or daemon restart. If the origin is deleted, the first
+  surviving fork receives its notice. A restart recovers interrupted Runs
+  without starting them again; their results say interrupted, not completed.
+  Removing the answer from the transcript removes its text from the report.
+  Each comparison has one durable notice identified by its comparison ID.
+  A failed result write is retried before delivery, never reported as a
+  completed, empty answer. The TUI and web request `ack_notice: true`.
+  After `Subscribe` advertises `comparison_ack_v1`, a client watching one
+  Session sends `WatchComparisonNotices {session_id}`. Only one such client
+  receives the offer at a time. It installs the pager or dialog, posts a
+  retrieval note if a pager is already open, or shows the `error` if the group
+  cannot fit. It then replies to `ack_required: true`
+  with `AckComparisonNotice {comparison_id}`. Only that connection's ACK
+  can retire the notice, in one transaction across the original receipts.
+  A disconnect, subscription change or daemon restart before commit permits
+  redelivery of that same ID, not another model request.
+  Transport is at-least-once, not exactly-once display: the TUI and web
+  remember the last 128 presented IDs in memory and re-ACK a replay without
+  reopening the report. A different device, client restart or eviction can
+  show it again. ACK means the client presented the notice, not that the user
+  read it. Legacy requests without `ack_notice` retain first successful queue
+  handoff semantics and may miss a popup after disconnect. Stored reports
+  remain independently retrievable in both modes.
+- Comparison forks record the originating Session and a shared
+  `comparison:<id>` tag. The Sessions list marks these forks, and normal
+  searches omit them. Use `in:comparisons QUERY` to search just these forks.
+  Their Runs retain ordinary usage accounting and are excluded from routing
+  observations and task statistics.
 
 ## 6. Invocations: async by design
 

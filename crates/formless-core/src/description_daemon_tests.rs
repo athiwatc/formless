@@ -1032,6 +1032,7 @@ async fn raw_legacy_skill_prefix_refuses_all_run_admission_writes_and_explicit_f
             session_id: session.id.clone(),
         },
         Request::CompareModels {
+            ack_notice: false,
             session_id: session.id.clone(),
             models: vec!["private-a".into(), "private-b".into()],
             prompt: Some("compare".into()),

@@ -618,6 +618,7 @@ pub const FEATURES: &[&str] = &[
     "unsupported_error",
     "dropped_event_kinds",
     "future_transcript_attempts_v1",
+    "comparison_ack_v1",
     "pending_attachment_inventory_v1",
     "attachment_budget_v1",
     DURABLE_OUTBOX_FEATURE,
@@ -1236,6 +1237,42 @@ mod generated_message_wire_tests {
 #[cfg(test)]
 mod comparison_model_wire_tests {
     use super::*;
+
+    #[test]
+    fn comparison_delivery_is_opt_in_and_old_payloads_round_trip() {
+        let request = serde_json::json!({
+            "type":"compare_models", "session_id":"s", "models":["a","b"],"prompt":null
+        });
+        let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::CompareModels {
+                ack_notice: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        let event = serde_json::json!({
+            "type":"comparison_ready", "session_id":"s", "comparison_id":"id","results":[]
+        });
+        let decoded: Event = serde_json::from_value(event.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::ComparisonReady {
+                ack_required: false,
+                error: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+        for request in [
+            serde_json::json!({"type":"watch_comparison_notices","session_id":"s"}),
+            serde_json::json!({"type":"ack_comparison_notice","comparison_id":"id"}),
+        ] {
+            let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+    }
 
     #[test]
     fn comparison_result_adds_served_model_without_breaking_old_events() {
@@ -2284,7 +2321,7 @@ pub struct ComparisonResult {
     pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
-    /// completed, paused or interrupted.
+    /// The admitted Run’s terminal status, or unavailable if the fork was removed.
     pub status: String,
     pub answer: String,
     pub duration_ms: i64,
@@ -3429,13 +3466,35 @@ pub enum Request {
         model: String,
     },
     /// Run the same prompt on two or more models, each in a fork of the
-    /// Session (`/compare A B [prompt]`, SPEC §5.10): `prompt`, or the
+    /// Session (`/compare-models A B [prompt]`, SPEC §5.10): `prompt`, or the
     /// Session's last message re-asked. `ComparisonReady` reports back.
     CompareModels {
         session_id: String,
         models: Vec<String>,
         #[serde(default)]
         prompt: Option<String>,
+        /// Retain the notice until an opted-in client acknowledges presentation.
+        /// Omitted by legacy callers, which retain queue-handoff semantics.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_notice: bool,
+    },
+    /// Opt in after Subscribe advertises comparison_ack_v1. Valid only for
+    /// this connection's single active Session. A new Subscribe resets it.
+    WatchComparisonNotices {
+        session_id: String,
+    },
+    /// Acknowledge a ComparisonReady that this connection presented.
+    AckComparisonNotice {
+        comparison_id: String,
+    },
+    /// Retrieve an accepted model comparison by its opaque group ID.
+    GetComparison {
+        comparison_id: String,
+    },
+    /// Read a comparison member by its original Run, including sibling Run IDs,
+    /// current Run status and the frozen result when completion was recorded.
+    GetComparisonFork {
+        run_id: String,
     },
     /// Step mode (`/step`): pause before each Tool call from the main Run;
     /// calls made within a Tool are not separately paused (SPEC §5.9).
@@ -4436,6 +4495,12 @@ pub enum Event {
         session_id: String,
         comparison_id: String,
         results: Vec<ComparisonResult>,
+        /// Present once per comparison_id, then acknowledge even on replay.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_required: bool,
+        /// A group too large to display is still an acknowledgeable notice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Step mode: the Run is about to call `tool_name` with `arguments`
     /// (call `index` of `count` in this step) and waits for StepDecision.

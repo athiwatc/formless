@@ -55,6 +55,8 @@ impl Search {
 
 #[derive(Clone, Default)]
 pub(super) struct View {
+    /// Result IDs belong only to the particular completed comparison on screen.
+    pub(super) comparison_forks: Vec<(String, String)>,
     gutter: usize,
     moves: Vec<Move>,
     // Reuse the width across draws until the content changes.
@@ -74,6 +76,24 @@ impl Pager {
 }
 
 impl View {
+    pub(super) fn comparison(
+        results: &[formless_protocol::ComparisonResult],
+        origin: &str,
+    ) -> Self {
+        let mut view = Self::default();
+        if results.len() > 1
+            && results.iter().all(|r| {
+                !r.session_id.is_empty() && r.session_id != origin && r.status != "unavailable"
+            })
+        {
+            view.comparison_forks = results
+                .iter()
+                .map(|r| (r.session_id.clone(), r.model.clone()))
+                .collect();
+        }
+        view
+    }
+
     pub(super) fn with_gutter(width: usize) -> Self {
         Self {
             gutter: width,
