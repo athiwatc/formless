@@ -2004,6 +2004,9 @@ pasting paths.
   shared working directory, so tool side effects can happen once per model.
   Compare checks the selected models against their providers’ listings before
   launching any Run. A missing model or unavailable listing leaves no forks.
+  If two entries resolve to the same provider and model, including through
+  aliases, roles or automatic routing, the whole comparison is rejected
+  before any Run starts. The same model ID on different providers is allowed.
   Before launching the Runs, the daemon reports their count, the configured
   dollar thresholds across all forks, and the per-fork step limit. Unpriced
   usage is excluded from dollar limits. Each fork inherits the originating
@@ -2933,8 +2936,9 @@ None ship by default (principle 1).
   metrics kept), `RestartMcpServer`, and the `McpServersChanged` event.
   CLI: `formless mcp add NAME -- CMD [ARGS]` / `add NAME --url URL
   [--header K=V]`, `remove`, `list` (state, tool count, last error),
-  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
-  Settings view lists servers with Restart/Remove.
+  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); plain mode
+  lists MCP commands in `/help` and rejects `/mcp*` instead of forwarding them
+  to the model; the web Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
   (running without a recorded error), `idle` (starts on first use),
   `failed` (the latest start, sync, or call failed) or `auth needed` (an
@@ -2962,7 +2966,7 @@ None ship by default (principle 1).
   log with its path and byte size for stdio servers. Returned lines are
   redacted before display. A remote HTTP server reports that it has no
   stderr log. Removing or replacing a server clears its old log.
-  Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
+  Clients expose this via `formless mcp log NAME [--json]`, TUI `/mcp log NAME`
   in the pager, and the web Log button for stdio. The web shows Login
   (the `formless mcp login` command) only for HTTP servers in `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
@@ -2977,7 +2981,7 @@ None ship by default (principle 1).
   sums definitions in a fresh Session prefix;
   `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
   from that prefix. Membership and costs reflect the registry even if a
-  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME [--json]`, TUI
   `/mcp tools NAME`, and the web Tools dialog show these distinctions.
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
@@ -2991,6 +2995,7 @@ None ship by default (principle 1).
   reflect the availability change until sync succeeds. A successful
   `ListMcpTools` retries pending filter changes without republishing unrelated
   Tools. CLI, TUI, and web report this timing and the affected Session costs.
+  CLI `formless mcp tool NAME TOOL --on|--off [--json]` updates the preference.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
@@ -3025,7 +3030,8 @@ None ship by default (principle 1).
   placeholders (e.g. `path`) and adds it like `AddMcpServer`, reporting the
   environment variables it needs and whether it needs `formless mcp
   login`. CLI `formless mcp catalog` and `formless mcp add ID [--param
-  k=v]` (no command or URL means a catalog id); TUI `/mcp catalog`, `/mcp
+  k=v]` (no command or URL means a catalog id); `mcp catalog --json` returns
+  the daemon's catalog value unchanged; TUI `/mcp catalog`, `/mcp
   add ID [k=v]`; web Catalog dialog. Nothing is added without the user
   choosing it.
   Secret parameters use a masked terminal/form input or CLI `--param-env
@@ -3041,22 +3047,31 @@ None ship by default (principle 1).
   Candidates expose fields containing unresolved placeholders in
   `unresolved`; `missing_env` remains a legacy alias. The default response
   remains the legacy candidate array; clients opt into
-  `{safe_import: true, candidates: [...], errors: [{source, message}]}`
-  with `include_errors: true`. New clients can still list a legacy array,
-  but only import when `safe_import` is true; older daemons return the array
-  and require an update before import. The default array remains compatible
-  with old clients, whose import requests default to refusing unresolved
-  placeholders and replacement. Absent expected config files are ignored,
-  while other read failures and parse failures are reported per source.
-  Sanitized-name collisions receive unique numeric suffixes.
-  Candidate JSON never contains env/header values. Adding uses a ten-minute
-  opaque daemon-side candidate reference, re-reading its source file and
-  original name and rejecting changes since review. Importing unresolved
-  placeholders or replacing an existing server is refused by default;
-  `allow_unresolved: true` or `replace: true` must be explicit.
+  `{safe_import: true, candidates: [...], errors: [...], searched: [...]}`
+  with `include_errors: true`. That response includes per-source errors and
+  searched source/file pairs even when there are no candidates. New clients
+  can still list a legacy array, but only import when `safe_import` is true;
+  older daemons return the array and require an update before import. The
+  default array remains compatible with old clients, whose import requests
+  default to refusing unresolved placeholders and replacement. Absent
+  expected config files are ignored, while other read failures and parse
+  failures are reported per source. Sanitized-name collisions receive unique
+  numeric suffixes that also avoid configured server names. A replacement
+  must still match the destination reviewed by the user when it is saved.
+  Candidate JSON never contains env/header values. Adding
+  uses a ten-minute opaque daemon-side candidate reference, re-reading its
+  source file and original name and rejecting changes since review. Importing
+  unresolved placeholders or replacing an existing server is refused by
+  default; `allow_unresolved: true` or `replace: true` must be explicit.
   Replacing or removing a server clears its stored resource approval, and
-  disabled servers retire their registered tools.
-  Clients disclose each env/header key with a value and explain plaintext
+  disabled servers retire their registered tools. The web Import dialog
+  passes the current Session's working directory and displays searched source
+  paths when there are no candidates. CLI `formless mcp import --json`
+  requests and returns the daemon's safe candidate result unchanged as a
+  list-only dry run; `--yes` does not import candidates in JSON mode. CLI
+  `mcp catalog`, `mcp log`, `mcp tools` and `mcp tool` also accept `--json`
+  and preserve their daemon values. Clients disclose each env/header key
+  with a value and explain plaintext
   `config.toml` storage; skipping values is the default and leaves env names
   available for manual setup. CLI
   `formless mcp import [--yes] [--copy-secrets] [--allow-unresolved] [--replace]`
@@ -4116,7 +4131,29 @@ such as `read_file`, `read_text_file` and `file_read`.
    and `audit(created_at)`.
 
 Schema upgrades snapshot the database before any step, then commit each step
-and its version bump together. A failure leaves the last completed version
+and its version bump together. Before a fresh snapshot, the daemon estimates
+the space required from live SQLite pages, including changes in the WAL, and
+compares it with free space on the backup destination volume. A shortfall
+reports the required and available bytes; an unavailable space check reports
+the probe error instead. Both stop the upgrade before taking a new snapshot
+or applying migration steps. A verified snapshot from an interrupted attempt
+can still be reused. The log records the estimate and copy duration.
+Startup logs and the Status field `startup_phases_ms` report completed phases,
+including database open (which includes migration backup and steps), orphan recovery,
+expired-session cleanup, initial MCP sync and time to first accepted client.
+Restart notices and expired-session cleanup yield to the first connection,
+or start after a short grace period on unattended daemons. Transcript snapshots,
+edits, Session deletion and work that uses existing Session history (including
+scheduled delivery) await interrupted-handle recovery. This includes CWD
+changes, review comments, Canvas saves and Topic MCP conversation access.
+Metadata-only actions (restore, rename, tags, archive, pin, model and instructions)
+remain available. A failed notice write can be retried without gating diagnostics
+or shutdown. Maintenance retains its separate idle checks and can still report
+busy while handles are pending.
+Each Session's notices and matching handle updates commit together. A restored
+or newly re-deleted Session keeps its undo window.
+
+A failed migration leaves the last completed version
 and preserves existing rows. A small atomic receipt binds the failed database's
 SHA-256 fingerprint to its original pre-upgrade snapshot and that snapshot's
 SHA-256. An unchanged retry reuses this verified recovery point; a changed
@@ -5072,6 +5109,29 @@ daemon security report.
   current grant. Clients mark those Capabilities "already allowed" and the
   rest "new". It also carries `code_preview`, the first 15 lines of the
   Tool's code, so the user sees what they are trusting.
+- **Environment evidence.** For a Tool with a `process` Capability,
+  `ApprovalRequested.context.environment` carries display-only names, never
+  values:
+  - `declared_keys` lists the Tool's declared `env:` Capability keys.
+  - `invocation_keys` lists names visible in the invocation's `env` object,
+    when present.
+  - `invocation_keys_incomplete` is true when bounded scanning cannot
+    establish every visible invocation key name, including when the input is
+    unavailable. Clients warn that additional names may be omitted and that
+    omitted steering keys need matching grants only if passed to a child
+    process.
+  - `missing_grants` lists previewed invocation keys that can change which
+    program runs or loads (§7.4) but lack their matching `env:<KEY>` Capability.
+    The preview does not establish that Tool code passes a key to a child
+    process; clients say that such a process call is denied only if the key is
+    passed without its matching grant.
+  - `runtime_unknown` is true because Tool code may compute additional child
+    environment names at run time. Clients explain that those names are not
+    known before execution and that steering keys need their matching grant
+    only when passed to a child process.
+  The call preview shows only names under `env` and `headers`, including in
+  secondary URL, body and path evidence. Non-object values are hidden in
+  full; an `env` value that is not an object makes the key preview incomplete.
 - **Grants and revoking:** a Tool's detail (`GetTool`) includes its
   accumulated grant (`approval`: Capabilities and memory).
   `RevokeApproval {tool_id, capability?}` removes one Capability spec or
@@ -5098,7 +5158,10 @@ daemon security report.
   `/rename auto` (web: "Suggest name") re-runs the namer on the last few
   user messages and offers its name for editing before it's applied;
   `/rename NAME` sets it directly.
-- **Automatic names.** After each Run an "Untitled" Session is named from
+- **Automatic names.** Release binaries include the embedded naming model runtime.
+  Local Cargo builds use heuristic titles by default. Enable the binary crate's
+  `embedded-llm` feature to use a configured naming model. After each Run an
+  "Untitled" Session is named from
   its first substantive user message (a trivial opener such as "hi" is
   skipped once something follows it; a long message contributes its head
   and its tail). Names record their source (schema v56

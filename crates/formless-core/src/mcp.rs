@@ -1070,9 +1070,14 @@ impl Connection {
             if resp.status().is_redirection() {
                 return Err(anyhow!("MCP POST redirect refused ({status})"));
             }
-            if status == 401 && !fixed_auth && bearer.is_some() && !refreshed {
+            if let Some(rejected) = bearer
+                .as_deref()
+                .filter(|_| status == 401 && !fixed_auth && !refreshed)
+            {
                 refreshed = true;
-                bearer = Some(match crate::mcp_auth::refresh(paths, server).await {
+                let rotation =
+                    crate::mcp_auth::refresh_observed(paths, server, url, rejected).await;
+                bearer = Some(match rotation {
                     Ok(token) => token,
                     Err(error) => return Err(refresh_request_failure(server, status, error)),
                 });

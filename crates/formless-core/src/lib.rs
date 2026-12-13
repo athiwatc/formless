@@ -18,6 +18,7 @@
 //!   check file identity and metadata, preserve attributes, and publish reviewed files.
 //! - `forecast_snapshot` and `forecast_snapshot_macos` read SQLite files through
 //!   the native VFS and check platform locking behavior.
+//! - `housekeeping` queries the space available on a snapshot's volume.
 //!
 //! Test-only sites:
 //!
