@@ -696,6 +696,9 @@ impl Connection {
             cmd.current_dir(dir);
         }
         #[cfg(target_os = "linux")]
+        // SAFETY: The pre_exec closure captures only a PID copied before fork.
+        // In the child it uses only prctl, getppid and numeric OS errors,
+        // without formatting, allocating or taking locks.
         unsafe {
             use std::os::unix::process::CommandExt;
             let parent_pid = std::process::id() as libc::pid_t;
