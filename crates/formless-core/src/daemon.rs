@@ -1,3 +1,6 @@
+//! This module uses OS calls to create an owner-only Windows pipe, detach the
+//! Unix daemon before exec, and compare Unix peer credentials with its owner.
+
 use anyhow::{anyhow, bail, Context, Result};
 use formless_protocol::*;
 use formless_runtime::LockExt as _;
@@ -912,6 +915,8 @@ struct EventFilter {
     sessions: Option<std::collections::HashSet<String>>,
     deltas: bool,
     transcript_attempts: bool,
+    /// Explicit opt-in, never inferred from a client label or global feed.
+    comparison_notices: bool,
     main_chat_backend: bool,
     /// What the client calls itself, shown to the others on its Sessions.
     label: Option<String>,
@@ -923,6 +928,7 @@ impl Default for EventFilter {
             sessions: None,
             deltas: true,
             transcript_attempts: false,
+            comparison_notices: false,
             main_chat_backend: false,
             label: None,
         }
@@ -1286,6 +1292,18 @@ fn current_client() -> Option<(u64, String)> {
 }
 
 impl EventFilter {
+    fn watch_comparison_notices(&mut self, session_id: &str) -> bool {
+        let eligible = !self.transcript_attempts
+            && self
+                .sessions
+                .as_ref()
+                .is_some_and(|ids| ids.len() == 1 && ids.contains(session_id));
+        if eligible {
+            self.comparison_notices = true;
+        }
+        eligible
+    }
+
     fn wants(&self, ev: &Event) -> bool {
         match ev {
             Event::MainChatBackendChanged { .. } => self.main_chat_backend,
@@ -1354,6 +1372,13 @@ pub(crate) struct PendingEntry {
 /// Never waits: a full queue drops live deltas, and disconnects the client
 /// for anything else (SPEC §9.3).
 fn send_all(subs: &Subs, ev: Event) {
+    try_send_all(subs, ev);
+}
+
+/// Only successful queue handoffs count, not matching filters or an open
+/// connection observed before dispatch. No I/O while holding the lock.
+fn try_send_all(subs: &Subs, ev: Event) -> bool {
+    let mut enqueued = false;
     subs.lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain_mut(|sub| {
@@ -1367,7 +1392,10 @@ fn send_all(subs: &Subs, ev: Event) {
             }
             flush_gaps(sub);
             match sub.tx.try_send(ServerMessage::Event(ev.clone())) {
-                Ok(()) => true,
+                Ok(()) => {
+                    enqueued = true;
+                    true
+                },
                 Err(mpsc::error::TrySendError::Full(_)) if droppable_scope(&ev).is_some() => {
                     let (scope, kind) = droppable_scope(&ev).expect("classified droppable update");
                     if sub.gaps.len() == CLIENT_QUEUE && !sub.gaps.contains_key(&scope) {
@@ -1389,6 +1417,7 @@ fn send_all(subs: &Subs, ev: Event) {
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
+    enqueued
 }
 
 /// The line a JS error points at (`eval_script:3:13`, `<eval>:3`, `line
@@ -1465,6 +1494,23 @@ pub(crate) struct RunCtl {
     steering: Arc<steering_daemon::RunSteering>,
     /// User-requested re-send of the in-flight provider request.
     retry: Arc<provider_retry_daemon::ProviderRetry>,
+}
+
+impl RunCtl {
+    fn reserve(run_id: String) -> (Self, mpsc::UnboundedReceiver<i64>) {
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                run_id,
+                cancel: CancellationToken::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                steer_tx,
+                steering: Arc::new(Default::default()),
+                retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+            },
+            steer_rx,
+        )
+    }
 }
 
 /// A client's reply to an `ask_user` call: free text, structured answers.
@@ -1599,6 +1645,146 @@ impl MessageSearchMaintenance {
     }
 }
 
+const RESOURCE_CACHE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct ResourceCacheState {
+    resources: Option<Value>,
+    sampled_at: Option<std::time::Instant>,
+    sampling: bool,
+}
+
+struct ComparedRun {
+    run_id: String,
+    session_id: String,
+    model: String,
+    prompt_seq: i64,
+    settled: bool,
+    retry: Option<ComparisonReceipt>,
+}
+
+/// On a failed write keep only the frozen metadata and the answer's ID.
+/// Neither a follow-up turn nor a configuration change can replace them.
+#[derive(Clone)]
+struct ComparisonReceipt {
+    run_id: String,
+    result: ComparisonResult,
+    answer_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct ComparisonNotice {
+    origin: String,
+    retries: Vec<ComparisonReceipt>,
+    ack_required: bool,
+    /// Volatile lease only. Crash/restart must not consume a notice.
+    in_flight: Option<u64>,
+}
+
+type ComparisonNotices = StdMutex<BTreeMap<String, ComparisonNotice>>;
+
+impl ComparisonNotice {
+    fn recovered(origin: String, ack_required: bool) -> Self {
+        Self {
+            origin,
+            retries: Vec::new(),
+            ack_required,
+            in_flight: None,
+        }
+    }
+
+    fn ready(pending: &ComparisonNotices, subs: &Subs) -> BTreeMap<String, Self> {
+        let mut notices = pending.locked();
+        if notices.is_empty() {
+            return BTreeMap::new();
+        }
+        // A dead writer can lose its queue before the reader observes EOF.
+        // A reconnect must not wait for that half-open connection to exit.
+        let live: HashSet<_> = subs
+            .locked()
+            .iter()
+            .filter(|sub| !sub.tx.is_closed() && !sub.kick.is_cancelled())
+            .map(|sub| sub.conn)
+            .collect();
+        notices
+            .iter_mut()
+            .filter_map(|(id, notice)| {
+                if notice.in_flight.is_some_and(|conn| live.contains(&conn)) {
+                    return None;
+                }
+                notice.in_flight = None;
+                Some((id.clone(), notice.clone()))
+            })
+            .collect()
+    }
+
+    // Serialize competing offers, but never hold a subscriber lock for SQL.
+    // A stale snapshot cannot resurrect a notice after a successful ACK.
+    fn offer(pending: &ComparisonNotices, subs: &Subs, id: &str, event: Event) {
+        let mut notices = pending.locked();
+        let Some(notice) = notices.get_mut(id) else {
+            return;
+        };
+        if !notice.ack_required || notice.in_flight.is_some() {
+            return;
+        }
+        subs.locked().retain_mut(|sub| {
+            if notice.in_flight.is_some() || sub.kick.is_cancelled() {
+                return true;
+            }
+            let filter = sub.filter.locked();
+            if !filter.comparison_notices || !filter.wants(&event) {
+                return true;
+            }
+            drop(filter);
+            flush_gaps(sub);
+            match sub.tx.try_send(ServerMessage::Event(event.clone())) {
+                Ok(()) => {
+                    notice.in_flight = Some(sub.conn);
+                    true
+                }
+                Err(_) => {
+                    sub.kick.cancel();
+                    false
+                }
+            }
+        });
+    }
+
+    fn release(pending: &ComparisonNotices, conn: u64) -> bool {
+        let mut released = false;
+        for notice in pending.locked().values_mut() {
+            if notice.in_flight == Some(conn) {
+                notice.in_flight = None;
+                released = true;
+            }
+        }
+        released
+    }
+
+    fn acknowledge(
+        pending: &ComparisonNotices,
+        store: &Store,
+        id: &str,
+        conn: u64,
+    ) -> Result<bool> {
+        let mut notices = pending.locked();
+        if notices.get(id).and_then(|notice| notice.in_flight) != Some(conn) {
+            // A late ACK from a former owner must not consume a new offer.
+            return Ok(false);
+        }
+        store.dispatch_comparison_notice(id, || true)?;
+        notices.remove(id);
+        Ok(true)
+    }
+}
+
+struct PendingComparison {
+    origin: String,
+    forks: Vec<ComparedRun>,
+    ack_required: bool,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1606,6 +1792,8 @@ pub struct Daemon {
     /// Read-only connections for client queries (lists, search, exports),
     /// so a slow read never holds up writes behind the main store lock.
     readers: Vec<StdMutex<Store>>,
+    resource_cache: Arc<tokio::sync::Mutex<ResourceCacheState>>,
+    resource_cache_changed: tokio::sync::watch::Sender<()>,
     pub(crate) runs: Arc<StdMutex<HashMap<String, RunCtl>>>,
     /// Runs whose terminal snapshot/event publication has not finished yet.
     run_publications: StdMutex<HashMap<(String, String), usize>>,
@@ -1644,6 +1832,8 @@ pub struct Daemon {
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
+    /// Each outstanding registry post-hook call holds one additional reference.
+    registry_post_hooks: Arc<()>,
     pipeline_keys: StdMutex<HashMap<SendKey, pipeline_daemon::CachedPipeline>>,
     input_taint: crate::approval_preview::TaintIndex,
     #[cfg(test)]
@@ -1663,8 +1853,10 @@ pub struct Daemon {
     routing_recorder: Arc<crate::routing_recorder::Recorder>,
     /// Persistent evidence for configured model listings (SPEC §4.2).
     model_listing_health: StdMutex<model_listing_health::State>,
-    /// Comparisons in flight: id → (origin Session, [(fork, model)]).
-    comparisons: StdMutex<HashMap<String, (String, Vec<(String, String, i64)>)>>,
+    /// Only the exact Runs admitted by a comparison can complete its slots.
+    comparisons: StdMutex<HashMap<String, PendingComparison>>,
+    /// Pending notices and any uncommitted receipts, never answer text.
+    comparison_notices: ComparisonNotices,
     branch_summary_state: Arc<StdMutex<branch_summary::BranchSummaryState>>,
     hunk_reviews: StdMutex<review_daemon::ReviewState>,
     run_file_post_images: StdMutex<HashMap<(String, String), String>>,
@@ -1738,7 +1930,7 @@ pub struct Daemon {
     /// A prompt proposal is being generated (one at a time).
     pub(crate) proposing: Arc<AtomicBool>,
     /// Hook commands the user approved this daemon lifetime (SPEC §9.8).
-    hook_approvals: StdMutex<std::collections::HashSet<String>>,
+    hook_approvals: StdMutex<crate::hook_grants::HookGrants>,
     /// The opt-in localhost web UI, while running (SPEC §12).
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
@@ -1757,6 +1949,7 @@ pub struct Daemon {
     modules: StdMutex<Option<(String, ModuleCode)>>,
     /// Running MCP servers ((SPEC §7.9)).
     pub(crate) mcp: crate::mcp::Manager,
+    mcp_registry_sync: StdMutex<()>,
     /// Parsed config.toml, re-read only when the file changes.
     config: StdMutex<Option<(ConfigStamp, Config)>>,
     /// Central configuration serialization, including edits/cache publication and immutable Run admission.
@@ -1883,6 +2076,14 @@ impl Daemon {
             }
         }
         store.mark_orphan_runs_interrupted()?;
+        let comparison_notices = if offline {
+            BTreeMap::new()
+        } else {
+            store.recover_comparison_notices().unwrap_or_else(|error| {
+                startup_warnings.push(format!("Comparison recovery unavailable: {error}"));
+                BTreeMap::new()
+            })
+        };
         store.recover_topic_workflows()?;
         // Pending handles do not survive a restart; tell each Session's
         // agent instead of leaving a handle that later reads "unknown".
@@ -1918,6 +2119,8 @@ impl Daemon {
             paths,
             store: Arc::new(StdMutex::new(store)),
             readers,
+            resource_cache: Arc::new(tokio::sync::Mutex::new(ResourceCacheState::default())),
+            resource_cache_changed: tokio::sync::watch::channel(()).0,
             runs: Arc::new(StdMutex::new(HashMap::new())),
             run_publications: StdMutex::new(Default::default()),
             approvals: Arc::new(StdMutex::new(HashMap::new())),
@@ -1945,6 +2148,7 @@ impl Daemon {
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
+            registry_post_hooks: Arc::new(()),
             pipeline_keys: StdMutex::new(Default::default()),
             input_taint: Arc::new(StdMutex::new(Default::default())),
             #[cfg(test)]
@@ -1956,6 +2160,14 @@ impl Daemon {
             step_limits: StdMutex::new(Default::default()),
             next_run_model: StdMutex::new(Default::default()),
             comparisons: StdMutex::new(Default::default()),
+            comparison_notices: StdMutex::new(
+                comparison_notices
+                    .into_iter()
+                    .map(|(id, (origin, ack_required))| {
+                        (id, ComparisonNotice::recovered(origin, ack_required))
+                    })
+                    .collect(),
+            ),
             branch_summary_state: Arc::new(StdMutex::new(Default::default())),
             hunk_reviews: StdMutex::new(Default::default()),
             run_file_post_images: StdMutex::new(Default::default()),
@@ -2013,6 +2225,7 @@ impl Daemon {
             sent_keys: StdMutex::new(HashMap::new()),
             reference_detaches: Default::default(),
             mcp: Default::default(),
+            mcp_registry_sync: StdMutex::new(()),
             modules: StdMutex::new(None),
             // `provider.proxy` applies from start-up (restart to change it).
             http,
@@ -2835,6 +3048,143 @@ impl Daemon {
         Ok(topic)
     }
 
+    async fn status_response(self: &Arc<Self>) -> Result<serde_json::Value> {
+        let auth = self.config().map(|cfg| {
+            let status = crate::auth::auth_status(&self.paths, &cfg.provider);
+            json!({
+                "mode": status.mode,
+                "credential_present": status.credential_present,
+                "has_refresh_token": status.has_refresh_token,
+                "expires_at": status.expires_at,
+            })
+        });
+        let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
+        running.sort();
+        let on_disk = build_id();
+        let stale = !on_disk.is_empty() && on_disk != self.build;
+        let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
+        let (missing, model_checked_at, model_checks_skipped) =
+            self.model_listing_health.locked().report();
+        let mut status = json!({
+            "rate_limits": crate::provider::rate_limits(),
+            "attachment_limits": self.attachment_limits,
+            "missing_models": missing,
+            "model_listing_checked_at": model_checked_at,
+            "model_listing_checks_skipped": model_checks_skipped,
+            "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
+            "protocol": PROTOCOL_VERSION,
+            "min_protocol": MIN_PROTOCOL_VERSION,
+            "max_protocol": PROTOCOL_VERSION,
+            "features": formless_protocol::FEATURES,
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": self.build,
+            // The binary on disk was replaced since start-up (§9.3).
+            "stale": stale,
+            // The approval mode this daemon enforces now (§10.3).
+            "secure": secure,
+            "approval_help_seen": crate::onboarding::load(&self.paths)
+                .map(|seen| seen.approval_help).unwrap_or_default(),
+            "running_sessions": running,
+            "pid": std::process::id(),
+            "auth": auth.ok(),
+        });
+        let mut resources = self.cached_resources().await;
+        status["sessions"] = resources
+            .get("session_count")
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        if let Some(object) = resources.as_object_mut() {
+            object.remove("session_count");
+        }
+        status["resources"] = resources;
+        Ok(status)
+    }
+
+    async fn cached_resources(self: &Arc<Self>) -> Value {
+        let daemon = Arc::clone(self);
+        self.cached_resources_with(move || daemon.measure_resources())
+            .await
+    }
+
+    async fn cached_resources_with<F>(self: &Arc<Self>, sample: F) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        self.cached_resources_with_interval(RESOURCE_CACHE_INTERVAL, sample)
+            .await
+    }
+
+    async fn cached_resources_with_interval<F>(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+        sample: F,
+    ) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        loop {
+            let mut changed = self.resource_cache_changed.subscribe();
+            let mut cache = self.resource_cache.lock().await;
+            if cache.sampled_at.is_some_and(|at| at.elapsed() < interval) {
+                if let Some(resources) = &cache.resources {
+                    return resources.clone();
+                }
+            }
+            if cache.sampling {
+                drop(cache);
+                let _ = changed.changed().await;
+                continue;
+            }
+
+            cache.sampling = true;
+            let state = Arc::clone(&self.resource_cache);
+            let sender = self.resource_cache_changed.clone();
+            drop(cache);
+
+            let refresh = tokio::spawn(async move {
+                let resources = tokio::task::spawn_blocking(sample)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let mut cache = state.lock().await;
+                cache.resources = Some(resources.clone());
+                cache.sampled_at = Some(std::time::Instant::now());
+                cache.sampling = false;
+                drop(cache);
+                sender.send_replace(());
+                resources
+            });
+            return refresh.await.unwrap_or_else(|_| json!({}));
+        }
+    }
+
+    fn measure_resources(&self) -> Value {
+        let mut resources = crate::housekeeping::process_usage(std::process::id());
+        resources["session_count"] = json!(self
+            .with_reader(|store| store.count_sessions())
+            .unwrap_or(0));
+        resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
+        resources["artifacts_bytes"] = json!(self
+            .with_reader(crate::artifacts::usage)
+            .map(|(_, bytes)| bytes)
+            .unwrap_or(0));
+        resources["running_invocations"] = json!(self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.result.locked().is_none())
+            .count());
+        resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
+        resources["client_queues"] = json!(self
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()}))
+            .collect::<Vec<_>>());
+        resources
+    }
+
     /// Handle one request as a connected client's would be (in-process
     /// callers and tests; `Subscribe` needs a connection).
     /// Keep the large protocol dispatch state on the heap. Callers (including
@@ -2857,75 +3207,7 @@ impl Daemon {
                 "max_protocol": PROTOCOL_VERSION,
                 "features": formless_protocol::FEATURES,
             })),
-            Request::Status => {
-                let sessions = self.with_reader(|s| Ok(s.list_sessions()?.len()))?;
-                let auth = self.config().map(|cfg| {
-                    let status = crate::auth::auth_status(&self.paths, &cfg.provider);
-                    json!({
-                        "mode": status.mode,
-                        "credential_present": status.credential_present,
-                        "has_refresh_token": status.has_refresh_token,
-                        "expires_at": status.expires_at,
-                    })
-                });
-                let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
-                running.sort();
-                let on_disk = build_id();
-                let stale = !on_disk.is_empty() && on_disk != self.build;
-                let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
-                // Why the machine might be busy (SPEC §9.3).
-                let mut resources = crate::housekeeping::process_usage(std::process::id());
-                resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
-                resources["artifacts_bytes"] = json!(self
-                    .with_reader(|st| crate::artifacts::usage(st))
-                    .map(|(_, b)| b)
-                    .unwrap_or(0));
-                resources["running_invocations"] = json!(self
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|e| e.result.locked().is_none())
-                    .count());
-                resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
-                // How full each client's queue is (SPEC §9.3).
-                resources["client_queues"] = json!(self
-                    .subs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(
-                        |s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()})
-                    )
-                    .collect::<Vec<_>>());
-                let (missing, model_checked_at, model_checks_skipped) =
-                    self.model_listing_health.locked().report();
-                Ok(json!({
-                    "rate_limits": crate::provider::rate_limits(),
-                    "attachment_limits": self.attachment_limits,
-                    "missing_models": missing,
-                    "model_listing_checked_at": model_checked_at,
-                    "model_listing_checks_skipped": model_checks_skipped,
-                    "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
-                    "resources": resources,
-                    "protocol": PROTOCOL_VERSION,
-                    "min_protocol": MIN_PROTOCOL_VERSION,
-                    "max_protocol": PROTOCOL_VERSION,
-                    "features": formless_protocol::FEATURES,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "build": self.build,
-                    // The binary on disk was replaced since start-up (§9.3).
-                    "stale": stale,
-                    // The approval mode this daemon enforces now (§10.3).
-                    "secure": secure,
-                    "approval_help_seen": crate::onboarding::load(&self.paths)
-                        .map(|seen| seen.approval_help).unwrap_or_default(),
-                    "sessions": sessions,
-                    "running_sessions": running,
-                    "pid": std::process::id(),
-                    "auth": auth.ok(),
-                }))
-            }
+            Request::Status => self.status_response().await,
             Request::GetSettings => {
                 let mut v = self.config()?.settings_summary(&self.paths);
                 v["jobs_warning"] = json!(self.jobs_keep_alive_warning());
@@ -4020,21 +4302,21 @@ impl Daemon {
             }
             // Only meaningful per connection (see `handle_conn`).
             Request::Subscribe { .. }
+            | Request::WatchComparisonNotices { .. }
             | Request::SubscribeTranscriptAttempts { .. }
             | Request::SubscribeMainChatBackend => {
                 Err(anyhow!("subscribe applies to a client connection"))
             }
             Request::DiffToolVersions { id, from, to } => {
-                let d = self
-                    .with_reader(|st| st.tool_detail(&id))?
-                    .context(RequestFailure::not_found("tool not found"))?;
-                let find = |v: i64| d.versions.iter().find(|x| x.version == v);
-                let (a, b) = (
-                    find(from)
-                        .with_context(|| RequestFailure::not_found(format!("no version {from}")))?,
-                    find(to)
-                        .with_context(|| RequestFailure::not_found(format!("no version {to}")))?,
-                );
+                let (a, b) = self.with_reader(|st| {
+                    st.tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let selected = |v| {
+                        st.selected_tool_version(&id, v)?
+                            .with_context(|| RequestFailure::not_found(format!("no version {v}")))
+                    };
+                    Ok((selected(from)?, selected(to)?))
+                })?;
                 let compatibility = self.with_reader(|st| {
                     st.schema_change_report_from_version(
                         &id,
@@ -4044,7 +4326,7 @@ impl Daemon {
                     )
                 })?;
                 Ok(
-                    json!({"diff": crate::diff::version_diff(a, b), "schema_compatibility": compatibility}),
+                    json!({"diff": crate::diff::version_diff(&a, &b), "schema_compatibility": compatibility}),
                 )
             }
             Request::ListMcpServers => Ok(serde_json::to_value(self.mcp_servers().await?)?),
@@ -4485,7 +4767,14 @@ impl Daemon {
                 tool_id,
                 capability,
             } => {
-                if !self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))? {
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals
+                        .locked()
+                        .revoke(&tool_id, capability.as_deref(), None)
+                } else {
+                    self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                };
+                if !revoked {
                     return Err(anyhow!("nothing to revoke"));
                 }
                 let what = format!("{tool_id} {}", capability.as_deref().unwrap_or("(all)"));
@@ -4534,7 +4823,7 @@ impl Daemon {
                     .map(|h| json!({"event": h.event, "command": h.command.join(" ")}))
                     .collect();
                 let web = self.web.lock().await.as_ref().map(|w| w.port);
-                Ok(json!({
+                let mut status = json!({
                     "grants_total": grants.len(),
                     "grants": families,
                     "broad_grants": broad,
@@ -4546,7 +4835,9 @@ impl Daemon {
                     "trusted_hooks": hooks,
                     "relay": {"enabled": cfg.relay.enabled, "url": cfg.relay.url},
                     "web_ui": {"port": web},
-                }))
+                });
+                status["report"] = json!(formless_protocol::security_report(&status));
+                Ok(status)
             }
             Request::RunMemories { run_id, session_id } => {
                 let run = match (run_id, session_id) {
@@ -4580,24 +4871,31 @@ impl Daemon {
                 scope,
                 session_id,
             } => {
-                let revoked = match scope {
-                    ApprovalScope::Session => {
-                        let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
-                        revoke_in(
-                            &mut self.session_grants.locked(),
-                            &key,
-                            capability.as_deref(),
-                            |g| &mut g.0,
-                        )
-                    }
-                    ApprovalScope::Hour => revoke_in(
-                        &mut self.timed_grants.locked(),
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals.locked().revoke(
                         &tool_id,
                         capability.as_deref(),
-                        |g| &mut g.0,
-                    ),
-                    _ => {
-                        self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                        Some((scope, session_id.as_deref())),
+                    )
+                } else {
+                    match scope {
+                        ApprovalScope::Session => {
+                            let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
+                            revoke_in(
+                                &mut self.session_grants.locked(),
+                                &key,
+                                capability.as_deref(),
+                                |g| &mut g.0,
+                            )
+                        }
+                        ApprovalScope::Hour => revoke_in(
+                            &mut self.timed_grants.locked(),
+                            &tool_id,
+                            capability.as_deref(),
+                            |g| &mut g.0,
+                        ),
+                        _ => self
+                            .with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?,
                     }
                 };
                 if !revoked {
@@ -5562,7 +5860,7 @@ impl Daemon {
                     if s.disabled {
                         continue;
                     }
-                    let Ok(conn) = self.mcp.connection(&self.paths, &cfg.mcp, name).await else {
+                    let Ok(conn) = self.mcp_connection(&cfg, name).await else {
                         continue;
                     };
                     // Servers without prompts answer with an error: skip them.
@@ -5588,7 +5886,7 @@ impl Daemon {
                 positional,
             } => {
                 let cfg = self.config()?;
-                let conn = self.mcp.connection(&self.paths, &cfg.mcp, &server).await?;
+                let conn = self.mcp_connection(&cfg, &server).await?;
                 if !positional.is_empty() {
                     let prompts = conn.list_all("prompts/list", "prompts").await?;
                     let prompt = prompts
@@ -5631,10 +5929,10 @@ impl Daemon {
             Request::RemoveMcpServer { name } => self.remove_mcp_server(&name, "user").await,
             Request::RestartMcpServer { name } => {
                 let cfg = self.config()?;
-                self.mcp.stop(&name).await;
+                if !self.stop_mcp_if_current(&cfg, &name).await? {
+                    bail!("MCP server '{name}' changed during restart; retry");
+                }
                 let tools = self.sync_mcp_server(&cfg, &name).await;
-                self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
                 Ok(
                     json!({"restarted": name, "tools": tools.ok(), "error": self.mcp.last_error(&name)}),
@@ -5642,24 +5940,24 @@ impl Daemon {
             }
             Request::McpServerLog { name, lines } => {
                 let cfg = self.config()?;
-                if !cfg.mcp.servers.contains_key(&name) {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no MCP server '{name}'"
-                    ))));
+                let server = cfg.mcp.servers.get(&name).with_context(|| {
+                    RequestFailure::not_found(format!("no MCP server '{name}'"))
+                })?;
+                if server.transport == "http" {
+                    return Ok(json!({"name":name, "file":null, "bytes":0, "lines":[],
+                        "message":"No stderr log (remote server)."}));
                 }
-                let file = crate::mcp_log::path(&self.paths, &name);
+                let file = crate::mcp_log::path(&self.paths, &name)?;
                 let log = file.clone();
+                let server = server.clone();
                 let lines = lines.unwrap_or(50).clamp(1, 1000);
-                let recent =
-                    tokio::task::spawn_blocking(move || crate::mcp_log::read_lines(&log, lines))
-                        .await?
-                        .unwrap_or_default();
-                let server = &cfg.mcp.servers[&name];
-                let tail = recent
-                    .iter()
-                    .map(|line| crate::mcp_catalog::redact_server_text(server, line))
-                    .collect::<Vec<_>>();
-                Ok(json!({"name": name, "file": file.display().to_string(), "lines": tail}))
+                let (bytes, tail) = tokio::task::spawn_blocking(move || {
+                    crate::mcp_log::read_lines(&log, lines, &server)
+                })
+                .await??;
+                Ok(
+                    json!({"name": name, "file": file.display().to_string(), "bytes":bytes, "lines": tail}),
+                )
             }
             Request::ListMcpTools { name } => {
                 let cfg = self.config()?;
@@ -5669,51 +5967,50 @@ impl Daemon {
                 if server.disabled {
                     return Err(anyhow!("MCP server '{name}' is disabled"));
                 }
-                let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
-                let tools = conn.list_tools().await?;
-                let (listed_names, findable_names, registry_tools) = self.with_reader(|st| {
-                    let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
-                        .into_iter()
-                        .filter_map(|definition| {
-                            definition["function"]["name"].as_str().map(str::to_owned)
-                        })
-                        .collect::<std::collections::HashSet<_>>();
-                    let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
-                        .into_iter()
-                        .map(|tool| tool.name)
-                        .collect::<std::collections::HashSet<_>>();
-                    let server_capability = format!("mcp:{name}");
-                    let mut registry_tools = std::collections::HashMap::new();
-                    for (info, version) in st.current_tools()? {
-                        if version.author == "mcp"
-                            && version
-                                .capabilities
-                                .iter()
-                                .any(|capability| capability == &server_capability)
-                        {
-                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                let (tools, disabled_tools) = self.sync_mcp_server_tools(&cfg, &name, true).await?;
+                let (listed_names, findable_names, registry_tools, names) =
+                    self.with_reader(|st| {
+                        let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                            .into_iter()
+                            .filter_map(|definition| {
+                                definition["function"]["name"].as_str().map(str::to_owned)
+                            })
+                            .collect::<std::collections::HashSet<_>>();
+                        let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                            .into_iter()
+                            .map(|tool| tool.name)
+                            .collect::<std::collections::HashSet<_>>();
+                        let server_capability = format!("mcp:{name}");
+                        let mut registry_tools = std::collections::HashMap::new();
+                        for (info, version) in st.current_tools()? {
+                            if version.author == "mcp"
+                                && version
+                                    .capabilities
+                                    .iter()
+                                    .any(|capability| capability == &server_capability)
+                            {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
                         }
-                    }
-                    for tool in &tools {
-                        let registry_name = crate::mcp::registry_name(&name, &tool.name);
-                        if let Some((info, version)) = st.get_tool_by_name(&registry_name)? {
-                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                        let names = crate::mcp::registry_names(st, &name, &tools, Some(&cfg.mcp))?;
+                        for registry_name in &names {
+                            if let Some((info, version)) = st.get_tool_by_name(registry_name)? {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
                         }
-                    }
-                    Ok((listed, findable, registry_tools))
-                })?;
-                let live_registry_names: std::collections::HashSet<String> = tools
-                    .iter()
-                    .map(|tool| crate::mcp::registry_name(&name, &tool.name).to_ascii_lowercase())
-                    .collect();
+                        Ok((listed, findable, registry_tools, names))
+                    })?;
+                let live_registry_names: std::collections::HashSet<String> =
+                    names.iter().map(|n| n.to_ascii_lowercase()).collect();
                 let mut list = Vec::with_capacity(tools.len() + registry_tools.len());
-                for tool in &tools {
-                    let registry_name = crate::mcp::registry_name(&name, &tool.name);
+                for (tool, registry_name) in tools.iter().zip(names) {
                     let stored = registry_tools.get(&registry_name.to_ascii_lowercase());
                     let canonical_name = stored
                         .map(|(info, _)| info.name.as_str())
                         .unwrap_or(&registry_name);
-                    let enabled = !server.disabled_tools.contains(&tool.name);
+                    let enabled = !disabled_tools.contains(&tool.name);
                     let description = crate::descriptions::screen(&tool.description);
                     let live_definition = toolreg::registry_definition_with_input_schema(
                         &registry_name,
@@ -5743,7 +6040,7 @@ impl Daemon {
                     let server_tool_name = crate::mcp::server_tool_name(&version.code)
                         .unwrap_or(&info.name)
                         .to_owned();
-                    let enabled = !server.disabled_tools.contains(&server_tool_name);
+                    let enabled = !disabled_tools.contains(&server_tool_name);
                     let description = crate::descriptions::screen(&info.description);
                     let definition = toolreg::registry_definition(info, version);
                     list.push(json!({
@@ -5805,14 +6102,11 @@ impl Daemon {
                     .is_none_or(|server| server.disabled);
                 let sync_result = self.sync_mcp_server(&cfg, &name).await;
                 let sync_pending = server_disabled || sync_result.is_err();
-                self.mcp
-                    .set_error(&name, sync_result.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
                 let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
                 if !enabled {
-                    let registry_name = crate::mcp::registry_name(&name, &tool);
                     let affected_sessions = self.with_reader(|st| {
-                        let Some((info, _)) = st.get_tool_by_name(&registry_name)? else {
+                        let Some(info) = crate::mcp::bound_registry_tool(st, &name, &tool)? else {
                             return Ok(Vec::<Value>::new());
                         };
                         let mut sessions = Vec::new();
@@ -6131,38 +6425,24 @@ impl Daemon {
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),
-            Request::GetModule { id } => {
-                let detail = self.with_reader(|st| {
-                    let Some(module) = st.find_module(&id)? else {
-                        return Ok(None);
-                    };
-                    let versions = st
-                        .module_versions(&module.id)?
-                        .into_iter()
-                        .map(|(version, code, author, created_at)| ModuleVersionInfo {
-                            version,
-                            author,
-                            created_at,
-                            code,
-                        })
-                        .collect();
-                    let mut used_by = st.module_dependents(&module.name)?;
-                    used_by.sort();
-                    Ok(Some(ModuleDetail {
-                        description_review: crate::descriptions::screen(&module.description),
-                        description_reviews: st.description_reviews(
-                            Some("module"),
-                            Some(&module.name),
-                            20,
-                        )?,
-                        module,
-                        versions,
-                        used_by,
-                    }))
-                })?;
-                Ok(serde_json::to_value(
-                    detail.context(RequestFailure::not_found("module not found"))?,
-                )?)
+            Request::GetModule {
+                id,
+                versions: selection,
+            } => {
+                if matches!(selection, RegistryVersions::Version(v) if v <= 0) {
+                    bail!(RequestFailure::invalid("version must be positive"));
+                }
+                let detail = self
+                    .with_reader(|st| st.module_detail_for(&id, selection))?
+                    .context(RequestFailure::not_found("module not found"))?;
+                if let RegistryVersions::Version(v) = selection {
+                    if detail.versions.is_empty() {
+                        bail!(RequestFailure::not_found(format!(
+                            "module has no stored version {v}"
+                        )));
+                    }
+                }
+                Ok(serde_json::to_value(detail)?)
             }
             Request::UpdateModuleCode { id, code } => {
                 let m = self
@@ -6181,10 +6461,8 @@ impl Daemon {
                         .find_module(&id)?
                         .context(RequestFailure::not_found("module not found"))?;
                     let code = st
-                        .module_versions(&m.id)?
-                        .into_iter()
-                        .find(|v| v.0 == version)
-                        .map(|v| v.1)
+                        .selected_module_version(&m.id, version)?
+                        .map(|v| v.code)
                         .with_context(|| {
                             RequestFailure::not_found(format!(
                                 "{} has no version {version}",
@@ -6215,9 +6493,8 @@ impl Daemon {
                 session_id,
             } => {
                 let tool = self
-                    .with_reader(|st| st.tool_detail(&id))?
-                    .context(RequestFailure::not_found("tool not found"))?
-                    .tool;
+                    .with_reader(|st| st.tool_info(&id))?
+                    .context(RequestFailure::not_found("tool not found"))?;
                 if tool.retired {
                     return Err(anyhow!("'{}' is retired", tool.name));
                 }
@@ -6338,10 +6615,25 @@ impl Daemon {
                 }
                 Ok(out)
             }
-            Request::GetTool { id } => {
+            Request::GetTool {
+                id,
+                versions: selection,
+            } => {
+                if matches!(selection, RegistryVersions::Version(v) if v <= 0) {
+                    bail!(RequestFailure::invalid("version must be positive"));
+                }
                 let mut d = self
-                    .with_reader(|st| st.tool_detail(&id))?
+                    .with_reader(|st| st.tool_detail_for(&id, selection))?
                     .context(RequestFailure::not_found("tool not found"))?;
+                if let RegistryVersions::Version(v) = selection {
+                    if d.versions.is_empty() {
+                        bail!(RequestFailure::not_found(format!("no version {v}")));
+                    }
+                    return Ok(serde_json::to_value(d)?);
+                }
+                if selection == RegistryVersions::Summaries {
+                    return Ok(serde_json::to_value(d)?);
+                }
                 // What listing it costs per request (the price of pinning).
                 if let Some(v) = d
                     .versions
@@ -6566,7 +6858,31 @@ impl Daemon {
                 session_id,
                 models,
                 prompt,
-            } => self.compare_models(&session_id, models, prompt),
+                ack_notice,
+            } => {
+                self.compare_models(&session_id, models, prompt, ack_notice)
+                    .await
+            }
+            Request::AckComparisonNotice { comparison_id } => {
+                let (conn, _) = current_client().context("comparison ACK requires a connection")?;
+                self.with_store(|st| {
+                    let acknowledged = ComparisonNotice::acknowledge(
+                        &self.comparison_notices,
+                        st,
+                        &comparison_id,
+                        conn,
+                    )?;
+                    Ok(json!({"acknowledged": acknowledged}))
+                })
+            }
+            Request::GetComparison { comparison_id } => self.with_reader(|st| {
+                st.comparison_group(&comparison_id)?
+                    .context(RequestFailure::not_found("comparison not found"))
+            }),
+            Request::GetComparisonFork { run_id } => self.with_reader(|st| {
+                st.comparison_fork(&run_id)?
+                    .context(RequestFailure::not_found("comparison fork not found"))
+            }),
             Request::SetStepMode { session_id, on } => {
                 let mut set = self.step_sessions.locked();
                 if on {
@@ -7133,6 +7449,7 @@ impl Daemon {
     }
 
     async fn stop_one_session_work(&self, session_id: &str) -> Result<()> {
+        self.hook_approvals.locked().end_session(session_id);
         // Session-only approvals end with the Session (SPEC §10.3).
         self.session_grants
             .lock()
@@ -7987,9 +8304,7 @@ impl Daemon {
         admission: Arc<RunAdmission>,
     ) -> Result<()> {
         self.with_store(|st| st.resume_topic_orchestrator(&session_id))?;
-        let cancel = CancellationToken::new();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel::<i64>();
+        let (control, steer_rx) = RunCtl::reserve(run_id.clone());
         {
             let mut runs = self.runs.locked();
             if let Some(ctl) = runs.get(&session_id) {
@@ -8004,18 +8319,27 @@ impl Daemon {
                     "already running: run {winner}"
                 ))));
             }
-            runs.insert(
-                session_id.clone(),
-                RunCtl {
-                    run_id: run_id.clone(),
-                    cancel: cancel.clone(),
-                    cancel_flag: cancel_flag.clone(),
-                    steer_tx,
-                    steering: Arc::new(Default::default()),
-                    retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
-                },
-            );
+            runs.insert(session_id.clone(), control.clone());
         }
+        self.spawn_reserved_run(session_id, admission, control, steer_rx);
+        Ok(())
+    }
+
+    /// Registration and every fallible start operation precede publication.
+    /// Comparisons can therefore reserve the entire batch before any fork runs.
+    fn spawn_reserved_run(
+        self: &Arc<Self>,
+        session_id: String,
+        admission: Arc<RunAdmission>,
+        control: RunCtl,
+        steer_rx: mpsc::UnboundedReceiver<i64>,
+    ) {
+        let RunCtl {
+            run_id,
+            cancel,
+            cancel_flag,
+            ..
+        } = control;
         self.topic_wait_seen.locked().remove(&session_id);
         self.run_admissions
             .locked()
@@ -8046,7 +8370,6 @@ impl Daemon {
                     .await;
             }
         });
-        Ok(())
     }
 
     /// A Run that panicked (SPEC §9.5): the Session is freed and the Run
@@ -8218,7 +8541,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8231,18 +8554,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8287,13 +8623,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8333,6 +8669,11 @@ impl Daemon {
                 None
             }
         };
+        // Capture the comparison's answer before releasing this Session to
+        // another Run. The comparison can still have slower siblings.
+        self.finish_tail_step(&session_id, "comparison completion", || {
+            self.comparison_run_ended(&run_id, final_status);
+        });
         // Locks a panicking Run may have poisoned are still taken. Only this
         // Run's own entry goes: a newer Run of the Session keeps its
         // controls (#726).
@@ -8354,11 +8695,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
-        // Resolve these independently before optional effects, so a naming or
-        // hook panic cannot leave comparisons/jobs waiting on a finished Run.
-        self.finish_tail_step(&session_id, "comparison completion", || {
-            self.comparison_run_ended(&session_id);
-        });
+        // Resolve jobs before optional effects such as naming and hooks.
         self.finish_tail_step(&session_id, "job completion", || {
             self.job_run_ended(&session_id, &run_id, final_status);
         });
@@ -8393,26 +8730,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -8971,7 +9329,7 @@ impl Daemon {
             if let Some(policy) = &pipeline {
                 policy.options.project_context(&mut ctx)?;
             }
-            ctx
+            Arc::new(ctx)
         } else {
             self.session_context_with_policy(
                 session_id,
@@ -8997,6 +9355,7 @@ impl Daemon {
             &route_defs,
             &cfg,
         )?;
+        drop(route_context);
         let model = self.resolve_model_named(&requested_model, &cfg, provider.name(), complex)?;
         let routing_pick = target
             .routing_pick
@@ -9084,7 +9443,7 @@ impl Daemon {
                     policy.options.project_context(&mut ctx)?;
                 }
                 (
-                    ctx,
+                    Arc::new(ctx),
                     defs,
                     Some(sources),
                     first_message_seq,
@@ -9332,12 +9691,16 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(
-                    provider.settings(),
-                    &result.model_used,
-                    true,
-                    started,
-                ),
+                Ok(result) => {
+                    let model = provider.settings().resolve_alias(&result.model_used);
+                    self.with_store(|st| {
+                        st.record_successful_step(
+                            run_id,
+                            &model,
+                            started.elapsed().as_millis() as i64,
+                        )
+                    })?;
+                }
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
                         self.record_model_outcome(
@@ -9355,7 +9718,6 @@ impl Daemon {
 
             let mut result = match outcome {
                 Ok(r) => {
-                    let _ = self.with_store(|st| st.bump_run_steps(run_id));
                     if let Ok(mut usage) = self.usage_info(None, Some(run_id), &cfg) {
                         usage.context_used = r.usage.as_ref().map_or(0, |u| u.prompt_tokens as i64);
                         usage.context_tokens = i64::from(context_tokens);
@@ -9886,13 +10248,43 @@ impl Daemon {
         send("ended".into(), None, None, true, None);
     }
 
+    fn comparison_selections(
+        st: &Store,
+        cfg: &Config,
+        models: &[String],
+    ) -> Result<Vec<crate::forecast::ModelSelection>> {
+        let resolve = |id: &str| crate::forecast::model_selection(st, cfg, None, Some(id));
+        models.iter().map(|model| {
+            resolve(model).map_err(|error| {
+                let mut alternatives = models.iter().cloned()
+                    .chain(std::iter::once(cfg.provider.model.clone()))
+                    .chain(cfg.provider.routing_candidates())
+                    .chain(cfg.provider.aliases.keys().cloned())
+                    .chain(cfg.roles.keys().map(|name| format!("role:{name}")))
+                    .filter(|id| !id.is_empty() && resolve(id).is_ok())
+                    .collect::<Vec<_>>();
+                alternatives.sort();
+                alternatives.dedup();
+                let available = if alternatives.is_empty() {
+                    "none configured".to_owned()
+                } else {
+                    alternatives.join(", ")
+                };
+                anyhow::Error::new(RequestFailure::invalid(format!(
+                    "cannot resolve comparison model '{model}': {error}. Locally resolvable models: {available}"
+                )))
+            })
+        }).collect()
+    }
+
     /// `CompareModels` (SPEC §5.10): one fork per model, each asked the
     /// same thing on its own model.
-    fn compare_models(
+    async fn compare_models(
         self: &Arc<Self>,
         session_id: &str,
         models: Vec<String>,
         prompt: Option<String>,
+        ack_required: bool,
     ) -> Result<Value> {
         let models: Vec<String> = models
             .into_iter()
@@ -9901,11 +10293,9 @@ impl Daemon {
             .collect();
         if models.len() < 2 || models.len() > 4 {
             return Err(anyhow!(
-                "compare 2 to 4 models: /compare MODEL_A MODEL_B [prompt]"
+                "compare 2 to 4 models: /compare-models MODEL_A MODEL_B [prompt]"
             ));
         }
-        let _admission = self.forecast_admission.locked();
-        let _settings = self.config_guard();
         if self.runs.locked().contains_key(session_id) {
             return Err(RequestFailure::busy(
                 "cannot compare while the Session has an active Run; wait for it to finish",
@@ -9913,29 +10303,36 @@ impl Daemon {
             .into());
         }
         let cfg = self.config()?;
-        let comparison_id = uuid::Uuid::new_v4().to_string();
-        let prepared = self.with_store(|st| {
+        let refusal = |f: &RunForecast| {
+            anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
+        };
+        let context = |st: &Store| {
             Self::ensure_session_description_trust(st, session_id)?;
             let session = st
                 .get_session(session_id)?
                 .context(RequestFailure::not_found("session not found"))?;
-            let (snapshot_up_to, last_standalone_user) =
-                st.model_comparison_context(session_id)?;
-            let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+            let (snapshot_up_to, last_standalone_user) = st.model_comparison_context(session_id)?;
+            let (up_to, text) = match prompt
+                .as_ref()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
             {
                 Some(prompt) => (Some(snapshot_up_to), prompt),
                 None => {
-                    let (seq, text) = last_standalone_user.context(
-                        "nothing to compare: give a prompt, or send a message first",
-                    )?;
+                    let (seq, text) = last_standalone_user
+                        .context("nothing to compare: give a prompt, or send a message first")?;
                     (Some(seq.saturating_sub(1).min(snapshot_up_to)), text)
                 }
             };
-            let refusal = |f: &RunForecast| {
-                anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
-            };
-            // Build prospective forks solely in memory BEFORE any source write.
-            // Keep the source mutex/config guard until the real atomic admission.
+            Ok::<_, anyhow::Error>((session, up_to, text))
+        };
+        let selections = self.with_reader(|st| {
+            let (_, up_to, text) = context(st)?;
+            // Resolve roles and provider aliases before even the local forecast:
+            // invalid roles should identify the requested ID and alternatives
+            // without contacting providers or fabricating a live catalog.
+            let selections = Self::comparison_selections(st, &cfg, &models)?;
+            // Forecast refusal must precede any provider contact.
             if cfg.limits.forecast_confirm_usd.is_some() {
                 let copy = st.preview_copy()?;
                 for model in &models {
@@ -9949,15 +10346,71 @@ impl Daemon {
                         ..Default::default()
                     };
                     let selected = self.action_model(&copy, &cfg, &input)?;
-                    let f = self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
+                    let f =
+                        self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
                     if f.confirmation_required {
                         return Err(refusal(&f));
                     }
                 }
             }
-            st.transaction(|st| {
+            Ok(selections)
+        })?;
+        // A listing is shared by every fork using the same provider. Do not hold
+        // an admission lock or a database connection across network I/O.
+        let mut catalogs = HashMap::new();
+        for selection in &selections {
+            if !catalogs.contains_key(&selection.provider) {
+                let listed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    self.provider_named(&cfg, Some(&selection.provider))
+                        .await?
+                        .list_models()
+                        .await
+                })
+                .await
+                .context("comparison model listing timed out")?
+                .with_context(|| {
+                    format!(
+                        "cannot list comparison models on provider '{}'",
+                        selection.provider
+                    )
+                })?;
+                catalogs.insert(selection.provider.clone(), listed);
+            }
+        }
+        let validate = |requested: &str, provider: &str, selected: &str| -> Result<()> {
+            let available = &catalogs[provider];
+            if !available.iter().any(|id| id == selected) {
+                return Err(RequestFailure::invalid(format!(
+                    "comparison model '{requested}' resolves to '{selected}', which is unavailable on provider '{provider}'. Available models: {}",
+                    available.join(", ")
+                )).into());
+            }
+            Ok(())
+        };
+        for (requested, selection) in models.iter().zip(&selections) {
+            if !ProviderCfg::is_auto_model(&selection.model) {
+                validate(requested, &selection.provider, &selection.model)?;
+            }
+        }
+        let _admission = self.forecast_admission.locked();
+        let _settings = self.config_guard();
+        if self.runs.locked().contains_key(session_id) {
+            return Err(RequestFailure::busy(
+                "cannot compare while the Session has an active Run; wait for it to finish",
+            )
+            .into());
+        }
+        if serde_json::to_value(&cfg)? != serde_json::to_value(self.config()?)? {
+            return Err(RequestFailure::busy(
+                "settings changed during comparison model discovery; retry the comparison",
+            )
+            .into());
+        }
+        let (comparison_id, prepared) = self.with_store(|st| {
+            let (session, up_to, text) = context(st)?;
+            let (comparison_id, prepared, mut active) = st.transaction(|st| {
                 let mut prepared = Vec::new();
-                for model in &models {
+                for (model, selection) in models.iter().zip(&selections) {
                     let fork = st
                         .fork_session(
                             session_id,
@@ -9974,28 +10427,107 @@ impl Daemon {
                         ..Default::default()
                     };
                     let selected = self.action_model(st, &cfg, &input)?;
+                    validate(model, &selection.provider, &selected)?;
                     let forecast =
                         self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
                     if forecast.confirmation_required {
                         return Err(refusal(&forecast));
                     }
-                    let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
+                    let admission =
+                        self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
                     let run = st.create_run(&fork.id)?;
                     st.record_forecast(&run, &forecast)?;
                     prepared.push((fork, message, run, admission, model.clone()));
                 }
-                Ok(prepared)
-            })
+                let runs = prepared
+                    .iter()
+                    .map(|(_, _, run, _, _)| run.as_str())
+                    .collect::<Vec<_>>();
+                let comparison_id = format!("cmp1:{}", runs.join("."));
+                let members: Vec<_> = prepared.iter().map(|(fork, _, run, _, model)| {
+                    json!({"session_id":fork.id,"run_id":run,"model":model})
+                }).collect();
+                for (fork, message, run, _, _) in &mut prepared {
+                    // A fork's provenance and the retrievable report share one
+                    // ID, which is only known after every Run has been admitted.
+                    *fork = st.mark_comparison_fork(&fork.id, &comparison_id)?;
+                    let receipt = json!({"comparison_id":comparison_id,"origin":session_id,
+                        "run_id":run,"forks":members,"result":null,"notice_pending":true,
+                        "notice_ack":ack_required});
+                    st.record_comparison_prompt(message, &receipt)?;
+                    st.resume_topic_orchestrator(&fork.id).with_context(|| {
+                        format!(
+                            "could not start comparison model {}",
+                            fork.model.as_deref().unwrap_or("unknown")
+                        )
+                    })?;
+                }
+                // Keep the control lock across COMMIT and install no controls
+                // until it succeeds. A rejected batch publishes nothing.
+                let active = self.runs.locked();
+                for (fork, _, _, _, model) in &prepared {
+                    if active.contains_key(&fork.id) {
+                        return Err(RequestFailure::busy(format!(
+                            "could not start comparison model {model}: fork already running"
+                        ))
+                        .into());
+                    }
+                }
+                Ok((comparison_id, prepared, active))
+            })?;
+            let reserved = prepared
+                .into_iter()
+                .map(|(fork, message, run, admission, model)| {
+                    let (control, steer_rx) = RunCtl::reserve(run);
+                    active.insert(fork.id.clone(), control.clone());
+                    (fork, message, control, admission, model, steer_rx)
+                })
+                .collect::<Vec<_>>();
+            Ok((comparison_id, reserved))
         })?;
-        let forks: Vec<_> = prepared
+        let forks = prepared
             .iter()
-            .map(|(fork, message, _, _, model)| (fork.id.clone(), model.clone(), message.seq))
+            .map(|(fork, message, control, _, model, _)| ComparedRun {
+                session_id: fork.id.clone(),
+                model: model.clone(),
+                run_id: control.run_id.clone(),
+                prompt_seq: message.seq,
+                settled: false,
+                retry: None,
+            })
             .collect();
         self.comparisons.locked().insert(
             comparison_id.clone(),
-            (session_id.to_string(), forks.clone()),
+            PendingComparison {
+                origin: session_id.to_owned(),
+                forks,
+                ack_required,
+            },
         );
-        for (fork, message, run, admission, _) in prepared {
+        let step_cap = {
+            let mut limits = self.step_limits.locked();
+            if let Some(limit) = limits.get(session_id).copied() {
+                for (fork, ..) in &prepared {
+                    limits.insert(fork.id.clone(), limit);
+                }
+                Some(u64::from(limit))
+            } else {
+                cfg.limits.run_steps
+            }
+        };
+        let count = prepared.len();
+        let spend = cfg.limits.run_usd.map_or_else(|| "no per-Run dollar limit".to_owned(), |limit|
+            format!("${limit} per Run (${} across {count} Runs at the configured thresholds; unpriced usage is excluded)", limit * count as f64));
+        let steps = step_cap.map_or_else(
+            || "no step limit".to_owned(),
+            |n| format!("{n} steps per Run"),
+        );
+        self.broadcast(Event::Note {
+            session_id: Some(session_id.to_owned()),
+            text: format!("Starting comparison: {count} Runs, {spend}, {steps}."),
+        });
+        let mut response_forks = Vec::with_capacity(count);
+        for (fork, message, control, admission, model, steer_rx) in prepared {
             self.broadcast(Event::SessionUpdated {
                 session: fork.clone(),
             });
@@ -10003,13 +10535,11 @@ impl Daemon {
                 session_id: fork.id.clone(),
                 message,
             });
-            if let Err(e) = self.launch_prepared_run(fork.id.clone(), run, admission) {
-                tracing::warn!("compare: could not start a Run in {}: {e:#}", fork.id);
-            }
+            let response = json!({"session_id":fork.id,"model": model,"run_id":control.run_id});
+            self.spawn_reserved_run(fork.id, admission, control, steer_rx);
+            response_forks.push(response);
         }
-        Ok(
-            json!({"comparison_id":comparison_id,"forks":forks.iter().map(|(s,m,_)|json!({"session_id":s,"model":m})).collect::<Vec<_>>()}),
-        )
+        Ok(json!({"comparison_id":comparison_id,"forks":response_forks}))
     }
 
     /// A compared fork finished: once every fork has, report the answers
@@ -10017,7 +10547,11 @@ impl Daemon {
     fn comparison_answer(
         messages: &[formless_protocol::MessageInfo],
         prompt_seq: i64,
-    ) -> (String, Option<formless_protocol::ServedModelInfo>) {
+    ) -> (
+        String,
+        Option<formless_protocol::ServedModelInfo>,
+        Option<String>,
+    ) {
         let answer = messages.iter().rev().find(|message| {
             message.seq > prompt_seq && message.role == "assistant" && !message.content.is_empty()
         });
@@ -10028,73 +10562,257 @@ impl Daemon {
         (
             answer.map_or_else(String::new, |message| message.content.clone()),
             served_model,
+            answer.map(|message| message.id.clone()),
         )
     }
 
-    fn comparison_run_ended(&self, session_id: &str) {
-        let done = {
-            let mut all = self.comparisons.locked();
-            let Some(id) = all
-                .iter()
-                .find(|(_, (_, forks))| forks.iter().any(|(f, _, _)| f == session_id))
-                .map(|(id, _)| id.clone())
-            else {
-                return;
-            };
-            let busy = {
-                let runs = self.runs.locked();
-                all[&id]
-                    .1
+    fn comparison_run_ended(&self, run_id: &str, status: &str) {
+        let slot = self
+            .comparisons
+            .locked()
+            .iter()
+            .find_map(|(id, comparison)| {
+                let (index, fork) = comparison
+                    .forks
                     .iter()
-                    .any(|(f, _, _)| f != session_id && runs.contains_key(f))
-            };
-            if busy {
-                return;
-            }
-            all.remove(&id).map(|c| (id, c))
-        };
-        let Some((comparison_id, (origin, forks))) = done else {
+                    .enumerate()
+                    .find(|(_, fork)| fork.run_id == run_id && !fork.settled)?;
+                Some((
+                    id.clone(),
+                    index,
+                    fork.session_id.clone(),
+                    fork.model.clone(),
+                    fork.prompt_seq,
+                ))
+            });
+        let Some((comparison_id, index, session_id, model, prompt_seq)) = slot else {
             return;
         };
-        let cfg = self.config().unwrap_or_default();
-        let results = forks
-            .into_iter()
-            .map(|(fork, model, prompt_seq)| {
-                let messages = self
-                    .with_reader(|st| st.list_messages(&fork))
-                    .unwrap_or_default();
-                let (answer, served_model) = Self::comparison_answer(&messages, prompt_seq);
-                let run = self
-                    .with_reader(|st| st.run_metrics_for(Some(&fork), 1, None))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .next();
-                let cost = self
-                    .usage_info(Some(&fork), run.as_ref().map(|r| r.run_id.as_str()), &cfg)
-                    .ok()
-                    .and_then(|u| u.cost);
-                ComparisonResult {
-                    model,
-                    served_model,
-                    session_id: fork,
-                    status: run
-                        .as_ref()
-                        .map_or("completed".into(), |r| r.status.clone()),
-                    answer,
-                    duration_ms: run.as_ref().map_or(0, |r| r.duration_ms),
-                    tokens: run
-                        .as_ref()
-                        .map_or(0, |r| r.prompt_tokens + r.completion_tokens),
-                    cost,
-                    steps: run.as_ref().map_or(0, |r| r.steps),
-                }
-            })
-            .collect();
-        self.broadcast(Event::ComparisonReady {
-            session_id: origin,
+        // Capture the answer and metrics at this fork's finish. While slower
+        // siblings are running, the user may already be chatting in this fork.
+        let (answer, served_model, answer_id) = if status == "not_started" {
+            (String::new(), None, None)
+        } else {
+            let messages = self
+                .with_reader(|st| st.list_messages_after(&session_id, prompt_seq))
+                .unwrap_or_default();
+            Self::comparison_answer(&messages, prompt_seq)
+        };
+        let metrics = self.with_reader(|st| st.run_metric(run_id)).ok().flatten();
+        let cost = self
+            .config()
+            .ok()
+            .and_then(|cfg| self.usage_info(Some(&session_id), Some(run_id), &cfg).ok())
+            .and_then(|u| u.cost);
+        let result = ComparisonResult {
+            model,
+            served_model,
+            session_id,
+            status: status.to_owned(),
+            answer,
+            duration_ms: metrics.as_ref().map_or(0, |r| r.duration_ms),
+            tokens: metrics
+                .as_ref()
+                .map_or(0, |r| r.prompt_tokens + r.completion_tokens),
+            cost,
+            steps: metrics.as_ref().map_or(0, |r| r.steps),
+        };
+        let retry = match self
+            .with_store(|st| st.record_comparison_result(run_id, &result, answer_id.as_deref()))
+        {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%run_id, "could not persist comparison result, will retry before delivery: {error:#}");
+                Some(ComparisonReceipt {
+                    run_id: run_id.to_owned(),
+                    result: ComparisonResult {
+                        answer: String::new(),
+                        ..result
+                    },
+                    answer_id,
+                })
+            }
+        };
+        let completed = {
+            let mut all = self.comparisons.locked();
+            let Some(comparison) = all.get_mut(&comparison_id) else {
+                return;
+            };
+            let fork = &mut comparison.forks[index];
+            if fork.settled {
+                return;
+            }
+            fork.retry = retry;
+            fork.settled = true;
+            if comparison.forks.iter().any(|fork| !fork.settled) {
+                return;
+            }
+            all.remove(&comparison_id).expect("comparison is locked")
+        };
+        self.comparison_notices.locked().insert(
             comparison_id,
+            ComparisonNotice {
+                origin: completed.origin,
+                ack_required: completed.ack_required,
+                in_flight: None,
+                retries: completed
+                    .forks
+                    .into_iter()
+                    .filter_map(|fork| fork.retry)
+                    .collect(),
+            },
+        );
+        self.deliver_comparison_notices();
+    }
+
+    /// A single active subscriber owns each acknowledged notice until it
+    /// presents the report, changes subscription or disconnects. A restart
+    /// recovers all unacknowledged IDs, never the old connection leases.
+    fn deliver_comparison_notices(&self) {
+        for (id, notice) in ComparisonNotice::ready(&self.comparison_notices, &self.subs) {
+            let ComparisonNotice {
+                origin,
+                retries,
+                ack_required,
+                ..
+            } = notice;
+            if !retries.is_empty() {
+                if let Err(error) = self.with_store(|st| {
+                    for receipt in &retries {
+                        st.record_comparison_result(
+                            &receipt.run_id,
+                            &receipt.result,
+                            receipt.answer_id.as_deref(),
+                        )?;
+                    }
+                    Ok(())
+                }) {
+                    tracing::warn!(%id, "comparison results not yet durable: {error:#}");
+                    continue;
+                }
+                if let Some(notice) = self.comparison_notices.locked().get_mut(&id) {
+                    notice.retries.clear();
+                }
+            }
+            let target = match self.with_reader(|st| st.comparison_notice_target(&origin, &id)) {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    self.comparison_notices.locked().remove(&id);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!("could not resolve comparison destination: {error:#}");
+                    continue;
+                }
+            };
+            if !self.subs.locked().iter().any(|sub| {
+                let filter = sub.filter.locked();
+                !sub.tx.is_closed()
+                    && !sub.kick.is_cancelled()
+                    && (!ack_required || filter.comparison_notices)
+                    && filter
+                        .sessions
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&target))
+            }) {
+                continue;
+            }
+            let event = match self.with_reader(|st| st.comparison_group(&id)) {
+                Ok(Some(group)) => {
+                    match Self::comparison_event(&target, &id, group, ack_required) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            tracing::warn!(%id, "comparison results not ready: {error:#}");
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.comparison_notices.locked().remove(&id);
+                    continue;
+                }
+                Err(error) if error.is::<rusqlite::Error>() => {
+                    tracing::warn!(%id, "could not read comparison results: {error:#}");
+                    continue;
+                }
+                Err(error) => {
+                    let text = format!("Comparison {id} could not be displayed: {error}.");
+                    if ack_required {
+                        Event::ComparisonReady {
+                            session_id: target,
+                            comparison_id: id.clone(),
+                            ack_required,
+                            results: Vec::new(),
+                            error: Some(text),
+                        }
+                    } else {
+                        Event::Note {
+                            session_id: Some(target),
+                            text: format!("{text} Reopen with formless sessions comparison {id}."),
+                        }
+                    }
+                }
+            };
+            if ack_required {
+                ComparisonNotice::offer(&self.comparison_notices, &self.subs, &id, event);
+                continue;
+            }
+            match self.with_store(|st| {
+                st.dispatch_comparison_notice(&id, || try_send_all(&self.subs, event))
+            }) {
+                Ok(true) => {
+                    self.comparison_notices.locked().remove(&id);
+                }
+                Ok(false) => {} // No queue accepted it; leave pending for reconnect.
+                Err(error) => {
+                    tracing::warn!("could not dispatch comparison notification: {error:#}")
+                }
+            }
+        }
+    }
+
+    fn comparison_event(
+        target: &str,
+        id: &str,
+        mut group: Value,
+        ack_required: bool,
+    ) -> Result<Event> {
+        let mut results = Vec::new();
+        for member in group["forks"]
+            .as_array_mut()
+            .context("missing comparison members")?
+        {
+            if member["result"].is_null() {
+                anyhow::ensure!(
+                    member["run_status"] == "unavailable",
+                    "missing comparison receipt"
+                );
+                results.push(ComparisonResult {
+                    model: member["model"].as_str().unwrap_or_default().to_owned(),
+                    session_id: member["session_id"].as_str().unwrap_or_default().to_owned(),
+                    status: "unavailable".to_owned(),
+                    served_model: None,
+                    answer: String::new(),
+                    duration_ms: 0,
+                    tokens: 0,
+                    cost: None,
+                    steps: 0,
+                });
+            } else {
+                let mut result = member["result"].take();
+                if result["answer"].is_null() {
+                    result["answer"] = json!("");
+                }
+                results.push(serde_json::from_value(result)?);
+            }
+        }
+        Ok(Event::ComparisonReady {
+            session_id: target.to_owned(),
+            comparison_id: id.to_owned(),
             results,
-        });
+            ack_required,
+            error: None,
+        })
     }
 
     /// Step mode (SPEC §5.9): before a step's calls run, ask about each
@@ -10385,6 +11103,7 @@ impl Daemon {
                 });
             }
         }
+        let hooks = self.hook_approvals.locked().list();
         // Config trust still approves these, whatever the grant says.
         if let Ok(cfg) = self.config() {
             for g in &mut out {
@@ -10394,6 +11113,7 @@ impl Daemon {
         for grant in &mut out {
             grant.scope_warning = formless_protocol::net_scope::scope_warning(&grant.capability);
         }
+        out.extend(hooks);
         Ok(out)
     }
 
@@ -10740,6 +11460,18 @@ impl Daemon {
                 depth: 0,
             });
         }
+        let has_post_hook = cfg.hooks.iter().any(|hook| {
+            hook.event == "post_tool" && crate::hooks::matches(hook, &tc.name, &hook_caps)
+        });
+        // Acquire both leases before the worker can publish completion and
+        // release its own pipeline policy, including at the soft deadline.
+        let hook_lifetime = (!bootstrap && has_post_hook).then(|| {
+            (
+                self.pipeline_policies.locked().lookup(run_id),
+                self.registry_post_hooks.clone(),
+            )
+        });
+        let mut pending = None;
         let text = match tc.name.as_str() {
             crate::main_topic_suggestions::READ_TOPIC_CONTEXT
             | crate::main_topic_suggestions::PROPOSE_TOPIC => {
@@ -11125,17 +11857,20 @@ impl Daemon {
                 if denied.contains_key(&tc.id) {
                     return call_failed(format!("error: {}", self.denied_text(name)));
                 }
-                self.dispatch_pending(
-                    session_id,
-                    run_id,
-                    name,
-                    args.clone(),
-                    cfg,
-                    cancel_flag,
-                    cancel,
-                    agent_depth,
-                )
-                .await
+                let (text, entry) = self
+                    .dispatch_pending(
+                        session_id,
+                        run_id,
+                        name,
+                        args.clone(),
+                        cfg,
+                        cancel_flag,
+                        cancel,
+                        agent_depth,
+                    )
+                    .await;
+                pending = entry;
+                text
             }
         };
         if bootstrap {
@@ -11159,20 +11894,50 @@ impl Daemon {
                 elapsed_ms,
             });
         }
-        if !cancel.is_cancelled() && cfg.hooks.iter().any(|h| h.event == "post_tool") {
-            let result: String = text.chars().take(4000).collect();
-            self.run_tool_hooks(
-                "post_tool",
-                session_id,
-                run_id,
-                &tc.name,
-                &args,
-                &hook_caps,
-                Some(&result),
-                cfg,
-                cancel,
-            )
-            .await;
+        if !cancel.is_cancelled() && has_post_hook {
+            if let Some(entry) = pending {
+                let daemon = self.clone();
+                let cfg = cfg.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(crate::routing_task_observation::scope(
+                    entry.routing_task.clone(),
+                    async move {
+                        let _lifetime = hook_lifetime;
+                        if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await
+                        {
+                            daemon
+                                .run_tool_hooks(
+                                    "post_tool",
+                                    &entry.session_id,
+                                    &entry.run_id,
+                                    &entry.tool_name,
+                                    &args,
+                                    &hook_caps,
+                                    Some((ok, &result)),
+                                    &cfg,
+                                    &cancel,
+                                )
+                                .await;
+                        }
+                    },
+                ));
+            } else {
+                // The call owns its outcome. A successful Tool can return the
+                // same text as an error, including the "error:" prefix (§4).
+                let ok = !CALL_FAILED.with(std::cell::Cell::get);
+                self.run_tool_hooks(
+                    "post_tool",
+                    session_id,
+                    run_id,
+                    &tc.name,
+                    &args,
+                    &hook_caps,
+                    Some((ok, &text)),
+                    cfg,
+                    cancel,
+                )
+                .await;
+            }
         }
         text
     }
@@ -11214,24 +11979,27 @@ impl Daemon {
         tool: &str,
         args: &Value,
         caps: &[String],
-        result: Option<&str>,
+        result: Option<(bool, &str)>,
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
             "event": event, "tool": tool, "arguments": args,
             "capabilities": caps, "session_id": session_id, "run_id": run_id,
         });
-        if let Some(r) = result {
-            payload["result"] = json!(r);
-            payload["ok"] = json!(!r.starts_with("error:"));
+        if let Some((ok, text)) = result {
+            payload["result"] = json!(text.chars().take(4000).collect::<String>());
+            payload["ok"] = json!(ok);
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11241,6 +12009,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
@@ -11301,41 +12072,64 @@ impl Daemon {
             };
         }
         let Some((cmd, args)) = h.command.split_first() else {
-            return (true, String::new());
+            return (false, format!("{} hook has no configured action", h.event));
         };
-        let key = h.command.join(" ");
+        let key = serde_json::to_string(&h.command).expect("serializable hook argv");
+        let mut program = std::path::PathBuf::from(cmd);
         // With approvals off a hook command runs unasked like any Tool
-        // (logged); with them on, an untrusted one is asked about once.
+        // (logged); with them on, an untrusted one needs matching consent.
         if !h.trusted && !cfg.security.secure {
             let _ = self.with_store(|st| st.audit("approvals-off", "hook.run_unasked",
                 &format!("allow decision (approvals off): {key} (session {session_id}, run {run_id}, event {})", payload["event"].as_str().unwrap_or("hook"))));
-        } else if !h.trusted && !self.hook_approvals.locked().contains(&key) {
-            let (ok, _) = self
-                .ask_user_approval(
-                    session_id,
-                    run_id,
-                    "hook command",
-                    vec![format!("process:{cmd}")],
-                    format!(
-                        "Run hook command for {}: {key}",
-                        payload["event"].as_str().unwrap_or("hook")
-                    ),
-                    cancel,
-                )
-                .await;
-            if !ok {
-                if cancel.is_cancelled() {
-                    return (false, "interrupted".into());
+        } else if !h.trusted {
+            let (id, path) = match crate::hook_grants::identify(h).await {
+                Ok(identity) => identity,
+                Err(e) => return (false, format!("cannot identify hook executable {cmd}: {e}")),
+            };
+            program = path;
+            if !self.hook_approvals.locked().allows(&id, session_id) {
+                let (ok, scope) = self
+                    .ask_user_approval(
+                        session_id,
+                        run_id,
+                        "hook command",
+                        vec![format!("process:{cmd}")],
+                        format!(
+                            "Run hook command for {}: {key} (resolved to {program:?}). Always lasts until this daemon exits.",
+                            payload["event"].as_str().unwrap_or("hook")
+                        ),
+                        cancel,
+                    )
+                    .await;
+                if !ok {
+                    if cancel.is_cancelled() {
+                        return (false, "interrupted".into());
+                    }
+                    // Fail closed: an unapproved policy hook blocks its call.
+                    return (false, format!("hook command not approved: {key}"));
                 }
-                // Fail closed: an unapproved policy hook blocks its call.
-                return (false, format!("hook command not approved: {key}"));
+                if !cancel.is_cancelled() {
+                    // Consent can stay open while PATH or the executable changes.
+                    match crate::hook_grants::identify(h).await {
+                        Ok((current, _)) if current == id => {}
+                        _ => return (false, "hook executable changed during approval".into()),
+                    }
+                    self.hook_approvals.locked().remember(
+                        id,
+                        // Grant listings do not need the command's argument values.
+                        format!(
+                            "hook:{} {}",
+                            h.event,
+                            serde_json::to_string(cmd).expect("serializable program name")
+                        ),
+                        scope,
+                        session_id,
+                    );
+                }
             }
-            self.hook_approvals.locked().insert(key.clone());
         }
-        if cancel.is_cancelled() {
-            return (false, "interrupted".into());
-        }
-        crate::hooks::run_command(cmd, args, payload, timeout).await
+        crate::hooks::run_command_until_cancelled(cmd, &program, args, payload, timeout, cancel)
+            .await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
@@ -11665,10 +12459,11 @@ impl Daemon {
     ) -> Option<(bool, String)> {
         let wait = async {
             loop {
+                let notified = entry.notify.notified();
                 if let Some(r) = entry.result.locked().clone() {
                     return r;
                 }
-                entry.notify.notified().await;
+                notified.await;
             }
         };
         tokio::select! {
@@ -11695,15 +12490,18 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         agent_depth: usize,
-    ) -> String {
+    ) -> (String, Option<Arc<PendingEntry>>) {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
-                return call_correction(
-                    format!("error: no tool named '{name}'"),
-                    CorrectionClass::UnknownTool,
+                return (
+                    call_correction(
+                        format!("error: no tool named '{name}'"),
+                        CorrectionClass::UnknownTool,
+                    ),
+                    None,
                 )
             }
-            Err(error) => return call_failed(format!("error: {error}")),
+            Err(error) => return (call_failed(format!("error: {error}")), None),
             Ok(Some(_)) => {}
         }
         let handle = uuid::Uuid::new_v4().to_string();
@@ -11794,11 +12592,7 @@ impl Daemon {
             Some((ok, text)) => {
                 entry.delivered.store(true, Ordering::SeqCst);
                 self.forget_pending(&handle);
-                if ok {
-                    text
-                } else {
-                    call_failed(text)
-                }
+                (if ok { text } else { call_failed(text) }, None)
             }
             None => {
                 let _ = self.with_store(|st| st.add_pending_handle(&handle, session_id, name));
@@ -11809,13 +12603,13 @@ impl Daemon {
                     handle: handle.clone(),
                     tool_name: name.to_string(),
                 });
-                json!({
+                (json!({
                     "status": "pending",
                     "invocation_id": handle,
                     "tool": name,
                     "note": format!("still running after {}s; not terminated. Use await_invocation to wait, check_invocation to poll, abandon_invocation to drop it, or continue other work - the result will also be delivered when it completes.", cfg.tools.pending_threshold_secs)
                 })
-                .to_string()
+                .to_string(), Some(entry))
             }
         }
     }
@@ -12283,6 +13077,7 @@ impl Daemon {
                     v.disabled = true;
                     v.trusted = false;
                     server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
+                    crate::mcp_log::remove(&self.paths, &k)?;
                     cfg.mcp.servers.insert(k, v);
                     count(&mut added, "mcp_servers");
                 } else {
@@ -13464,10 +14259,14 @@ impl Daemon {
         // A raw MCP tool that Tools already wrap is listed after them (they
         // carry measurement and optimisation); still listed, so the agent
         // can build on it. Searching for it by name or server keeps its rank.
-        let wrappers = self.with_reader(|st| st.mcp_wrappers())?;
+        let (wrappers, bindings) = self.with_reader(|st| {
+            let wrappers = st.mcp_wrappers()?;
+            let bindings = st.mcp_server_bindings(wrappers.keys())?;
+            Ok((wrappers, bindings))
+        })?;
         let q = query.to_lowercase();
         let wrapped_by = |name: &str| -> Option<&Vec<String>> {
-            let (server, _) = crate::mcp::split_name(name)?;
+            let server = bindings.get(name)?.strip_prefix("mcp:")?;
             let named = q.contains(&name.to_lowercase())
                 || q.contains(&format!("{}{}", crate::mcp::PREFIX, server.to_lowercase()));
             wrappers.get(name).filter(|_| !named)
@@ -14341,8 +15140,7 @@ impl Daemon {
         self.expire_uploads_locked(uploads, excluded_upload_id);
         let pending = self.with_store(|st| st.pending_attachment_inventory(session_id))?;
         let pending_bytes = pending.iter().try_fold(0u64, |total, attachment| {
-            let bytes = attachment["bytes"]
-                .as_u64()
+            let bytes = attachment_source_bytes(attachment)
                 .context("cannot determine pending attachment size")?;
             total
                 .checked_add(bytes)
@@ -14625,11 +15423,38 @@ impl Daemon {
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
-        match (part, bytes) {
-            (Some(p), _) => std::fs::rename(p, &path)?,
-            (None, Some(b)) => std::fs::write(&path, b)?,
-            (None, None) => bail!("nothing to store"),
-        }
+        // Direct, clipboard, inline @path and completed chunked uploads all
+        // pass through here before an artifact is registered or held.
+        let cleaned = if crate::photo_metadata::supported(&mime)
+            && self.config()?.daemon.strip_photo_metadata
+        {
+            let upload;
+            let source = if let Some(p) = part {
+                upload = crate::attachment_access::read_rooted_file(&dir, p, len)?;
+                anyhow::ensure!(upload.len() == len, "uploaded image size changed");
+                &upload[..]
+            } else {
+                bytes.context("nothing to store")?
+            };
+            crate::photo_metadata::strip(&mime, source)?
+        } else {
+            None
+        };
+        let source_len = len;
+        let len = if let Some(clean) = &cleaned {
+            std::fs::write(&path, clean)?;
+            if let Some(p) = part {
+                self.discard_artifact_path(p);
+            }
+            clean.len()
+        } else {
+            match (part, bytes) {
+                (Some(p), _) => std::fs::rename(p, &path)?,
+                (None, Some(b)) => std::fs::write(&path, b)?,
+                (None, None) => bail!("nothing to store"),
+            }
+            len
+        };
         let path_s = path.to_string_lossy().into_owned();
         let id = self.with_store(|st| {
             st.save_artifact(
@@ -14640,9 +15465,14 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        if cleaned.is_some() {
+            att["metadata_notice"] = json!(crate::photo_metadata::NOTICE);
+            att["source_bytes"] = json!(source_len);
+        }
         let warning =
             attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
-        let inline_warning = attachment_inline_warning(&mime, len as u64, &self.attachment_limits);
+        let inline_warning =
+            attachment_inline_warning(&mime, source_len as u64, &self.attachment_limits);
         if let Some(warning) = warning {
             att["warning"] = json!(warning);
         }
@@ -14654,6 +15484,10 @@ impl Daemon {
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
         let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if cleaned.is_some() {
+            result["metadata_notice"] = att["metadata_notice"].clone();
+            result["source_bytes"] = att["source_bytes"].clone();
+        }
         if let Some(warning) = warning {
             result["warning"] = json!(warning);
         }
@@ -15826,7 +16660,7 @@ impl Daemon {
             {
                 continue;
             }
-            let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
+            let conn = self.mcp_connection(&cfg, name).await?;
             for r in conn
                 .list_all("resources/list", "resources")
                 .await
@@ -15858,7 +16692,7 @@ impl Daemon {
         {
             return Ok("error: the user did not approve using this MCP server".into());
         }
-        let conn = self.mcp.connection(&self.paths, &cfg.mcp, server).await?;
+        let conn = self.mcp_connection(cfg, server).await?;
         let r = conn.request("resources/read", json!({"uri": uri})).await?;
         let wrapped = crate::mcp::untrusted(server, json!(crate::mcp::resource_text(&r)));
         // Large contents become an artifact with a preview (§9.6).
@@ -16034,32 +16868,29 @@ impl Daemon {
 
     fn read_tool_impl(&self, session_id: &str, args: &Value) -> Result<String> {
         let name = args["name"].as_str().context("name required")?;
-        let (info, _) = self
-            .with_store(|st| st.get_tool_by_name(name))?
+        let info = self
+            .with_reader(|st| st.tool_info_by_name(name))?
             .with_context(|| RequestFailure::not_found(format!("no tool named '{name}'")))?;
         let upgraded = self.refresh_pins(session_id, std::slice::from_ref(&info.id))?;
-        let detail = self
-            .with_store(|st| st.tool_detail(&info.id))?
-            .context("tool vanished")?;
         let want = args["version"].as_i64().unwrap_or(info.current_version);
-        let ver = detail
-            .versions
-            .iter()
-            .find(|v| v.version == want)
-            .with_context(|| {
+        let (ver, diff, versions) = self.with_reader(|st| {
+            let ver = st.selected_tool_version(&info.id, want)?.with_context(|| {
                 RequestFailure::not_found(format!("'{name}' has no version {want}"))
             })?;
-        if let Some(from) = args["diff_from"].as_i64() {
-            if !detail
-                .versions
-                .iter()
-                .any(|version| version.version == from)
-            {
-                bail!(RequestFailure::not_found(format!(
-                    "diff_from: '{name}' has no version {from}"
-                )));
-            }
-        }
+            let diff = match args["diff_from"].as_i64() {
+                None => None,
+                Some(from) if from == want => Some(crate::diff::version_diff(&ver, &ver)),
+                Some(from) => {
+                    let old = st.selected_tool_version(&info.id, from)?.with_context(|| {
+                        RequestFailure::not_found(format!(
+                            "diff_from: '{name}' has no version {from}"
+                        ))
+                    })?;
+                    Some(crate::diff::version_diff(&old, &ver))
+                }
+            };
+            Ok((ver, diff, st.tool_version_labels(&info.id)?))
+        })?;
         let failures = self.with_store(|st| st.recent_failures(&info.id, 5))?;
         let example = self.with_reader(|st| st.tool_example(&info.id))?;
         let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(json!(s));
@@ -16081,14 +16912,8 @@ impl Daemon {
             "version": ver.version,
             "current_version": info.current_version,
             "upgraded": upgraded,
-            "diff": args["diff_from"].as_i64().and_then(|from| {
-                detail
-                    .versions
-                    .iter()
-                    .find(|v| v.version == from)
-                    .map(|old| crate::diff::version_diff(old, ver))
-            }),
-            "versions": detail.versions.iter().map(|v| json!({"version": v.version, "author": v.author, "created_at": v.created_at})).collect::<Vec<_>>(),
+            "diff": diff,
+            "versions": versions.iter().map(|(v, author, at)| json!({"version": v, "author": author, "created_at": at})).collect::<Vec<_>>(),
             "input_schema": parse(&ver.input_schema),
             "output_schema": parse(&ver.output_schema),
             "capabilities": ver.capabilities,
@@ -16630,6 +17455,10 @@ impl Daemon {
                     &format!("{}: {}", info.name, denied.join(", ")),
                 )
             });
+            self.broadcast(Event::Note {
+                session_id: Some(session_id.to_string()),
+                text: format!("A remembered denial blocked {}. Review it in Approvals on the web or with /approvals in the TUI.", info.name),
+            });
             self.denial_notes.locked().insert(
                 info.name.clone(),
                 format!(
@@ -17141,11 +17970,14 @@ impl Daemon {
         }
         let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(opt.mcp_chain_days)))
             .to_rfc3339();
-        let (pairs, wrappers, dismissed) = self.with_reader(|st| {
+        let (pairs, wrappers, dismissed, bindings) = self.with_reader(|st| {
+            let pairs = st.mcp_call_pairs(&since)?;
+            let bindings = st.mcp_server_bindings(pairs.iter().flat_map(|((a, b), _)| [a, b]))?;
             Ok((
-                st.mcp_call_pairs(&since)?,
+                pairs,
                 st.mcp_wrappers()?,
                 st.dismissed_mcp_chains()?,
+                bindings,
             ))
         })?;
         Ok(pairs
@@ -17156,20 +17988,18 @@ impl Daemon {
                 let (wa, wb) = (wrappers.get(a), wrappers.get(b));
                 !wa.zip(wb).is_some_and(|(wa, wb)| wa.iter().any(|w| wb.contains(w)))
             })
-            .map(|((a, b), runs)| {
-                let servers: std::collections::BTreeSet<&str> = [&a, &b]
-                    .iter()
-                    .filter_map(|n| crate::mcp::split_name(n).map(|(s, _)| s))
-                    .collect();
-                let caps: Vec<String> = servers.iter().map(|s| format!("mcp:{s}")).collect();
-                json!({
+            .filter_map(|((a, b), runs)| {
+                let mut caps = vec![bindings.get(&a)?.as_str(), bindings.get(&b)?.as_str()];
+                caps.sort_unstable();
+                caps.dedup();
+                Some(json!({
                     "calls": [a, b],
                     "runs": runs,
                     "suggestion": format!(
                         "these MCP calls succeeded back to back in {runs} Runs: create a Tool that makes them together with tools.call and declares {}, or read_metrics {{kind: \"mcp_chains\", dismiss: [the two calls]}} to stop this suggestion",
                         caps.join(", ")
                     ),
-                })
+                }))
             })
             .collect())
     }
@@ -17703,21 +18533,33 @@ impl Daemon {
                 let tool = crate::mcp::server_tool_name(&ver.code)
                     .unwrap_or_default()
                     .to_string();
-                let call = self
-                    .mcp
-                    .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
-                // Error classes (SPEC §7.9): the server could not be reached
-                // or died (`mcp-transport`) vs the tool reported an error
+                let previous_error = self.mcp.last_error_details(&server);
+                let previous_running = self.mcp.is_running_cached(&server);
+                let load = || self.config();
+                let call = self.mcp.call_with_config(
+                    &self.paths,
+                    &cfg.mcp,
+                    &server,
+                    &tool,
+                    input.clone(),
+                    Some(&load),
+                );
+                // Error classes (SPEC §7.9): request deadlines (`mcp-timeout`),
+                // server failures (`mcp-transport`), and reported tool errors
                 // (`mcp-tool-error`).
                 let outcome: std::result::Result<Value, (&str, String)> = tokio::select! {
                     _ = cancel.cancelled() => Err(("user-cancelled", "interrupted".to_string())),
                     r = call => match r {
+                        Err(e) if e.is::<crate::mcp::RequestTimeout>() => {
+                            Err(("mcp-timeout", format!("{e:#}")))
+                        }
                         Err(e) => Err(("mcp-transport", format!("{e:#}"))),
                         Ok(v) => crate::mcp::call_result(&v)
                             .map(|v| crate::mcp::untrusted(&server, v))
                             .map_err(|e| ("mcp-tool-error", e)),
                     },
                 };
+                self.notify_mcp_state_change(&server, previous_error, previous_running);
                 let elapsed = dur(&started);
                 let ok = outcome.is_ok();
                 let (status, tag, out, err) = match &outcome {
@@ -17901,7 +18743,7 @@ impl Daemon {
         model: &str,
         context_tokens: u32,
         trigger_fraction: f64,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy(
             session_id,
             provider,
@@ -17920,7 +18762,7 @@ impl Daemon {
         context_tokens: u32,
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy_tracked(
             session_id,
             provider,
@@ -17941,7 +18783,7 @@ impl Daemon {
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<(
-        crate::storage::BuiltContext,
+        crate::storage::SharedContext,
         i64,
         Vec<crate::storage::SteerCandidate>,
     )> {
@@ -17956,26 +18798,37 @@ impl Daemon {
             .remove(session_id)
             .map(|(_, cache)| cache)
             .unwrap_or_default();
-        let built = self.with_store(|st| {
-            let mut built =
-                cache.build(st, session_id, &prompt, context_tokens, trigger_fraction)?;
-            if let Some(policy) = policy {
-                policy.project_context(&mut built.0)?;
-            }
-            let included_steer_candidates = cache.included_steer_candidates().to_vec();
-            let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
-            let key = crate::tokens::provider_key(provider.name(), provider.settings());
-            let estimated = crate::tokens::calibrated(
-                provider.prompt_tokens(&built.0, &defs, model),
-                st.token_ratio(&key, model)?,
-            );
-            let included_seq = cache.last_included_seq();
-            Ok((
-                cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
-                included_seq,
-                included_steer_candidates,
-            ))
-        });
+        let built = self
+            .with_store(|st| {
+                let built = cache.build_shared(
+                    st,
+                    session_id,
+                    &prompt,
+                    context_tokens,
+                    trigger_fraction,
+                    policy,
+                )?;
+                let included_steer_candidates = cache.included_steer_candidates().to_vec();
+                let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
+                let key = crate::tokens::provider_key(provider.name(), provider.settings());
+                Ok((
+                    built,
+                    defs,
+                    st.token_ratio(&key, model)?,
+                    included_steer_candidates,
+                ))
+            })
+            .map(|(built, defs, ratio, steer)| {
+                let estimated = crate::tokens::calibrated(
+                    provider.prompt_tokens(&built.0, &defs, model),
+                    ratio,
+                );
+                (
+                    cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
+                    cache.last_included_seq(),
+                    steer,
+                )
+            });
         if built.is_ok() {
             let mut contexts = self.contexts.lock().unwrap();
             contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
@@ -17996,7 +18849,7 @@ impl Daemon {
         window_source: &str,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<()> {
-        let (_ctx, needs, compact_up_to) = self.session_context_with_policy(
+        let (_, needs, compact_up_to) = self.session_context_with_policy(
             session_id,
             &provider,
             &model,
@@ -18070,14 +18923,10 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
-        let text = self.with_store(|st| {
-            let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
-            let msgs = st.list_messages(session_id)?;
-            Ok(compaction_text(
-                msgs.iter()
-                    .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
-            ))
-        })?;
+        let (previous, messages) =
+            self.with_reader(|st| st.compaction_slice(session_id, compact_up_to))?;
+        let text = compaction_text(messages.iter());
+        drop(messages);
         let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
         let configured_utility_model = provider_cfg
             .utility_model
@@ -18108,12 +18957,6 @@ impl Daemon {
         );
         let compact_provider = task_provider.resolved_dispatch(&cmodel);
         let main_provider = task_provider.resolved_dispatch(&main_model);
-        let previous = self.with_store(|st| {
-            Ok(st
-                .latest_checkpoint(session_id)?
-                .map(|(s, _)| s)
-                .unwrap_or_default())
-        })?;
         // Append, don't rewrite (§11): the earlier summary stays
         // byte-identical at the front of the system message, so the cached
         // prefix survives the compaction. Only when the accumulated summary
@@ -18485,6 +19328,12 @@ impl Daemon {
                     } else if matches!(env.request, Request::SubscribeMainChatBackend) {
                         filter.locked().main_chat_backend = true;
                         ServerMessage::ok(env.id, json!({"subscribed": true}))
+                    } else if let Request::WatchComparisonNotices { ref session_id } = env.request {
+                        let eligible = filter.locked().watch_comparison_notices(session_id);
+                        if eligible {
+                            self.deliver_comparison_notices();
+                        }
+                        ServerMessage::ok(env.id, json!({"watching": eligible}))
                     } else if let Request::SubscribeTranscriptAttempts { ref session_id } =
                         env.request
                     {
@@ -18505,8 +19354,12 @@ impl Daemon {
                                     Some(std::collections::HashSet::from([session_id.clone()]));
                                 f.deltas = false;
                                 f.transcript_attempts = true;
+                                f.comparison_notices = false;
                                 before
                             };
+                            if ComparisonNotice::release(&self.comparison_notices, conn) {
+                                self.deliver_comparison_notices();
+                            }
                             let now = filter.locked().sessions.clone().unwrap_or_default();
                             self.broadcast_clients(before.union(&now));
                             ServerMessage::ok(
@@ -18538,6 +19391,7 @@ impl Daemon {
                                 sessions: sessions.map(|s| s.into_iter().collect()),
                                 deltas,
                                 transcript_attempts: false,
+                                comparison_notices: false,
                                 main_chat_backend: f.main_chat_backend,
                                 label: label.or(f.label.take()),
                             };
@@ -18546,7 +19400,12 @@ impl Daemon {
                         // Both the Sessions it left and the ones it joined.
                         let now = filter.locked().sessions.clone().unwrap_or_default();
                         self.broadcast_clients(before.union(&now));
-                        ServerMessage::ok(env.id, json!({"subscribed": true, "conn": conn}))
+                        ComparisonNotice::release(&self.comparison_notices, conn);
+                        self.deliver_comparison_notices();
+                        ServerMessage::ok(
+                            env.id,
+                            json!({"subscribed": true, "conn": conn, "comparison_ack_v1": true}),
+                        )
                     } else if is_control(&env.request) {
                         if let Request::InterruptRun { session_id } = &env.request {
                             if !crate::relay_buffers::remember_interrupt(
@@ -18641,6 +19500,9 @@ impl Daemon {
         drop(work_tx);
         // Gone from its Sessions: tell the clients still there.
         self.subs.locked().retain(|sub| sub.conn != conn);
+        if ComparisonNotice::release(&self.comparison_notices, conn) {
+            self.deliver_comparison_notices();
+        }
         let left = filter.locked().sessions.take().unwrap_or_default();
         self.broadcast_clients(&left);
         // A kicked client gets nothing more: stop its work now. Otherwise
@@ -18663,30 +19525,100 @@ impl Daemon {
         }
     }
 
-    /// A detached daemon writes its stdout/stderr to `daemon.log`; keep
-    /// that file within `daemon.log_max_bytes` (SPEC §9.4).
+    /// Only current settings may reconcile global MCP state. An older
+    /// invocation snapshot is an expectation, never a configuration edit.
+    async fn current_mcp_config(&self) -> Result<(Config, bool)> {
+        self.mcp.reconcile_current(|| self.config()).await
+    }
+
+    async fn mcp_connection(
+        &self,
+        cfg: &Config,
+        name: &str,
+    ) -> Result<Arc<crate::mcp::Connection>> {
+        self.mcp
+            .connection_with_generation(&self.paths, &cfg.mcp, name, Some(&|| self.config()))
+            .await
+            .map(|(connection, _)| connection)
+    }
+
+    fn mcp_config_matches(&self, expected: &Config, name: &str) -> Result<bool> {
+        let current = self.config()?;
+        Ok(
+            match (
+                expected.mcp.servers.get(name),
+                current.mcp.servers.get(name),
+            ) {
+                (Some(wanted), Some(actual)) => crate::mcp::same_connection_config(wanted, actual),
+                (None, None) => true,
+                _ => false,
+            },
+        )
+    }
+
+    async fn stop_mcp_if_current(&self, expected: &Config, name: &str) -> Result<bool> {
+        self.mcp
+            .stop_if_current(name, || self.mcp_config_matches(expected, name))
+            .await
+    }
+
+    /// The old process may have taken time to stop. A new server under
+    /// this name owns its own registry entries and refresh state.
+    fn retire_mcp_if_current(&self, expected: &Config, name: &str) -> Result<usize> {
+        let _edit = self.config_guard();
+        if !self.mcp_config_matches(expected, name)? {
+            return Ok(0);
+        }
+        let _registry_sync = self.mcp_registry_sync.locked();
+        let retired =
+            self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
+        self.mcp.clear_config_sync_state(name);
+        Ok(retired)
+    }
+
     /// List every enabled MCP server's tools into the registry, then keep
     /// it current (`tools/list_changed`) and stop idle servers.
     async fn mcp_loop(self: Arc<Self>) {
-        if let Ok(cfg) = self.config() {
-            for name in cfg.mcp.servers.keys() {
-                if let Err(e) = self.sync_mcp_server(&cfg, name).await {
-                    tracing::warn!("MCP server '{name}': {e}");
-                }
+        if let Ok((cfg, changed_config)) = self.current_mcp_config().await {
+            let reconfigured = self.sync_reconfigured_mcp_servers().await;
+            self.sync_mcp_peers(&cfg, cfg.mcp.servers.keys().cloned().collect())
+                .await;
+            if changed_config || reconfigured || self.mcp.take_config_changed() {
+                self.broadcast(Event::McpServersChanged);
             }
         }
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let Ok(cfg) = self.config() else { continue };
+            let Ok((cfg, changed_config)) = self.current_mcp_config().await else {
+                continue;
+            };
+            let reconfigured = self.sync_reconfigured_mcp_servers().await;
+            let changed_config = self.mcp.take_config_changed() || changed_config || reconfigured;
             // Only running servers can announce changes; idle ones are
             // never started just to check.
-            for name in self.mcp.changed_servers().await {
-                if let Err(e) = self.sync_mcp_server(&cfg, &name).await {
-                    tracing::warn!("MCP server '{name}': {e}");
-                }
+            let changed_servers = self.mcp.changed_servers().await;
+            let refreshed = !changed_servers.is_empty();
+            self.sync_mcp_peers(&cfg, changed_servers).await;
+            let Ok(latest) = self.config() else { continue };
+            let reaped = self.mcp.reap_idle_changed(latest.mcp.idle_secs).await;
+            if refreshed || reaped || changed_config {
+                self.broadcast(Event::McpServersChanged);
             }
-            self.mcp.reap_idle(cfg.mcp.idle_secs).await;
         }
+    }
+
+    /// Poll handshakes independently; publish each result as it arrives, not
+    /// just after the slowest peer's deadline. No task outlives the MCP loop.
+    async fn sync_mcp_peers(&self, cfg: &Config, names: Vec<String>) {
+        futures_util::future::join_all(names.into_iter().map(|name| async move {
+            let previous_error = self.mcp.last_error_details(&name);
+            let previous_running = self.mcp.is_running_cached(&name);
+            if let Err(error) = self.sync_mcp_server(cfg, &name).await {
+                tracing::warn!("MCP server '{name}': {error:#}");
+            }
+            self.notify_mcp_state_change(&name, previous_error, previous_running);
+        }))
+        .await;
     }
 
     /// Add (or replace) an MCP server and list its tools in at once.
@@ -18722,35 +19654,70 @@ impl Daemon {
                 bail!("server already configured");
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // A newly added name may have a stale log from an older daemon.
+            crate::mcp_log::remove(&self.paths, name)?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
         let _ = self.with_store(|st| st.audit(actor, "mcp.add", name));
-        self.mcp.stop(name).await;
+        if !self.stop_mcp_if_current(&cfg, name).await? {
+            bail!("MCP server '{name}' changed while adding; retry");
+        }
         let tools = self.sync_mcp_server(&cfg, name).await;
-        self.mcp
-            .set_error(name, tools.as_ref().err().map(|e| format!("{e:#}")));
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"added": name, "tools": tools.ok(), "error": self.mcp.last_error(name)}))
     }
 
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
-        self.with_config_edit(|cfg| {
-            if !cfg.mcp.servers.contains_key(name) {
-                return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                    "no MCP server '{name}'"
-                ))));
+        let expected = Config::load_file_only(&self.paths)?
+            .mcp
+            .servers
+            .remove(name)
+            .ok_or_else(|| {
+                anyhow::Error::new(RequestFailure::not_found(format!("no MCP server '{name}'")))
+            })?;
+        // Wait for any token rotation without holding the config edit lock.
+        // Invalid legacy names cannot own managed log or credential paths.
+        let logout_lock = if crate::mcp_auth::server_name_is_safe(name) {
+            Some(
+                crate::mcp_auth::lock_for_login_change(&self.paths, name)
+                    .await
+                    .context("MCP server not removed: could not lock the local login")?,
+            )
+        } else {
+            None
+        };
+        let mut local_login_cleared = false;
+        let cfg = self.with_config_edit(|cfg| {
+            if cfg.mcp.servers.get(name) != Some(&expected) {
+                bail!("MCP server '{name}' changed during removal; retry");
+            }
+            // A server added later under the same name must not inherit the
+            // old login (#866). Fail before changing config or retiring tools.
+            if let Some(lock) = &logout_lock {
+                crate::mcp_auth::clear_login_locked(&self.paths, name, lock)
+                    .context("MCP server not removed: could not clear the local login")?;
+                local_login_cleared = true;
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            if logout_lock.is_some() {
+                crate::mcp_log::remove(&self.paths, name)?;
+            }
             cfg.mcp.servers.remove(name);
             Ok(true)
+        })
+        .map_err(|error| {
+            if local_login_cleared {
+                error.context("MCP local login cleared, but removal did not complete; check the server list and retry if still configured")
+            } else {
+                error
+            }
         })?;
-        self.mcp.stop(name).await;
-        // Its login goes with it: a server added later under the same name
-        // must not inherit it (#866).
-        let _ = crate::mcp_auth::logout(&self.paths, name);
-        let retired = self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
+        drop(logout_lock);
+        self.stop_mcp_if_current(&cfg, name).await?;
+        self.current_mcp_config().await?;
+        let retired = self.retire_mcp_if_current(&cfg, name)?;
         let _ = self.with_store(|st| st.audit(actor, "mcp.remove", name));
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"removed": name, "retired_tools": retired}))
@@ -18914,26 +19881,45 @@ impl Daemon {
 
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
-        let cfg = self.config()?;
-        let tools = self.with_reader(|st| st.list_tools(false))?;
+        let (_, changed_config) = self.current_mcp_config().await?;
+        let cfg = {
+            let _edit = self.config_guard();
+            let cfg = self.config()?;
+            let _registry_sync = self.mcp_registry_sync.locked();
+            let _ = self.mcp.with_pending_registry_refresh(&cfg.mcp, |pending| {
+                self.retire_reconfigured_mcp_schemas(pending)
+            });
+            cfg
+        };
+        let config_changed = self.mcp.take_config_changed();
+        if changed_config || config_changed {
+            self.broadcast(Event::McpServersChanged);
+        }
+        let tools = self.with_reader(|st| st.registry_tool_summaries(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
-            let prefix = crate::mcp::registry_name(name, "").to_lowercase();
+            let capability = format!("mcp:{name}");
             let http = s.transport == "http";
+            let last_error = self.mcp.last_error_details(name);
             out.push(McpServerInfo {
                 name: name.clone(),
                 transport: if http { "http" } else { "stdio" }.into(),
                 target: crate::mcp_catalog::safe_target(s),
                 disabled: s.disabled,
-                running: self.mcp.is_running(name).await,
+                running: self.mcp.is_running_cached(name),
                 tool_count: tools
                     .iter()
-                    .filter(|t| t.name.to_lowercase().starts_with(&prefix))
+                    .filter(|t| t.author == "mcp" && t.capabilities.contains(&capability))
                     .count(),
-                last_error: self
-                    .mcp
-                    .last_error(name)
+                last_error: last_error
+                    .as_ref()
+                    .map(|error| error.message.clone())
                     .map(|e| crate::mcp_catalog::redact_server_text(s, &e)),
+                last_error_at: last_error.as_ref().map(|error| error.timestamp),
+                last_error_http_status: last_error.as_ref().and_then(|error| error.http_status),
+                last_error_requires_auth: last_error
+                    .as_ref()
+                    .is_some_and(|error| error.auth_required),
                 logged_in: http && crate::mcp_auth::has_login(&self.paths, name),
                 state: String::new(),
                 disabled_tools: s.disabled_tools.clone(),
@@ -18944,32 +19930,209 @@ impl Daemon {
         Ok(out)
     }
 
+    fn notify_mcp_state_change(
+        &self,
+        server: &str,
+        previous_error: Option<crate::mcp::McpServerError>,
+        previous_running: bool,
+    ) {
+        if previous_error != self.mcp.last_error_details(server)
+            || previous_running != self.mcp.is_running_cached(server)
+        {
+            self.broadcast(Event::McpServersChanged);
+        }
+    }
+
+    async fn sync_reconfigured_mcp_servers(&self) -> bool {
+        let (cfg, changed, pending_refresh, retired) = {
+            let _edit = self.config_guard();
+            let Ok(cfg) = self.config() else { return false };
+            let _registry_sync = self.mcp_registry_sync.locked();
+            let changed = self.mcp.take_config_changed_servers();
+            let (pending, retired) = self.mcp.with_pending_registry_refresh(&cfg.mcp, |pending| {
+                self.retire_reconfigured_mcp_schemas(pending)
+            });
+            (cfg, changed, pending, retired)
+        };
+        let any_changed = !changed.is_empty();
+        let mut to_sync = Vec::new();
+        for (name, was_running) in changed {
+            if pending_refresh.contains(&name) && !retired.contains(&name) {
+                continue;
+            }
+            let should_sync = was_running || self.mcp.is_running(&name).await;
+            if should_sync
+                && cfg
+                    .mcp
+                    .servers
+                    .get(&name)
+                    .is_some_and(|server| !server.disabled)
+            {
+                to_sync.push(name);
+            }
+        }
+        self.sync_mcp_peers(&cfg, to_sync).await;
+        any_changed
+    }
+
+    fn retire_reconfigured_mcp_schemas(
+        &self,
+        changed: &std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        let mut retired = std::collections::HashSet::new();
+        for name in changed {
+            match self.with_store(|store| crate::mcp::retire_registry_tools_for_server(store, name))
+            {
+                Ok(_) => {
+                    retired.insert(name.to_string());
+                }
+                Err(error) => tracing::warn!("MCP server '{name}' registry cleanup: {error:#}"),
+            }
+        }
+        retired
+    }
+
     /// Fetch one server's tool list and mirror it into the registry
     /// (without the tools the user turned off).
     pub(crate) async fn sync_mcp_server(&self, cfg: &Config, name: &str) -> Result<usize> {
         if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
-            self.mcp.stop(name).await;
-            self.mcp.set_error(name, None);
-            self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
-            return Ok(0);
-        }
-        let result: Result<usize> = async {
-            let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
-            let mut tools = conn.list_tools().await?;
-            // Tools the user turned off are left out (and so retired).
-            if let Some(s) = cfg.mcp.servers.get(name) {
-                tools.retain(|t| !s.disabled_tools.contains(&t.name));
+            if !self.stop_mcp_if_current(cfg, name).await? {
+                bail!("MCP server '{name}' changed while syncing; retry");
             }
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
-            Ok(tools.len())
+            self.retire_mcp_if_current(cfg, name)?;
+            return Ok(0);
+        };
+        let (tools, disabled_tools) = self.sync_mcp_server_tools(cfg, name, false).await?;
+        Ok(tools
+            .iter()
+            .filter(|tool| !disabled_tools.contains(&tool.name))
+            .count())
+    }
+
+    async fn sync_mcp_server_tools(
+        &self,
+        cfg: &Config,
+        name: &str,
+        listing_only: bool,
+    ) -> Result<(Vec<crate::mcp::McpTool>, Vec<String>)> {
+        let expected_server = cfg
+            .mcp
+            .servers
+            .get(name)
+            .filter(|server| !server.disabled)
+            .with_context(|| format!("no enabled MCP server '{name}'"))?
+            .clone();
+        self.current_mcp_config().await?;
+        let startup_generation = self.mcp.connection_start_generation(name);
+        let mut active_connection = None;
+        let result: Result<Option<(Vec<crate::mcp::McpTool>, Vec<String>)>> = async {
+            let (conn, generation) = self
+                .mcp
+                .connection_with_generation(&self.paths, &cfg.mcp, name, Some(&|| self.config()))
+                .await?;
+            active_connection = Some((conn.clone(), generation));
+            let tools = conn.list_tools().await?;
+            self.current_mcp_config().await?;
+            let Some(published) = self.mcp.with_current_connection(
+                name,
+                generation,
+                &conn,
+                || -> Result<Option<Vec<String>>> {
+                    let published = self.publish_mcp_server_tools(
+                        name,
+                        &expected_server,
+                        &tools,
+                        listing_only,
+                    )?;
+                    if published.is_some() {
+                        self.mcp.set_error(name, None);
+                    }
+                    Ok(published)
+                },
+            ) else {
+                return Ok(None);
+            };
+            Ok(published?.map(|disabled_tools| (tools, disabled_tools)))
         }
         .await;
-        result.map_err(|e| {
-            anyhow!(crate::mcp_catalog::redact_server_text(
-                &cfg.mcp.servers[name],
-                &format!("{e:#}")
-            ))
-        })
+        match result {
+            Ok(Some((tools, disabled_tools))) => Ok((tools, disabled_tools)),
+            Ok(None) => {
+                self.current_mcp_config().await?;
+                Err(anyhow!(
+                    "MCP server '{name}' changed while listing tools; retry"
+                ))
+            }
+            Err(error) => {
+                let (latest, _) = self.current_mcp_config().await?;
+                if !latest
+                    .mcp
+                    .servers
+                    .get(name)
+                    .filter(|server| !server.disabled)
+                    .is_some_and(|server| {
+                        crate::mcp::same_connection_config(&expected_server, server)
+                    })
+                {
+                    return Err(anyhow!(
+                        "MCP server '{name}' changed while listing tools; retry"
+                    ));
+                }
+                let message = crate::mcp_catalog::redact_server_text(
+                    &cfg.mcp.servers[name],
+                    &format!("{error:#}"),
+                );
+                let record_failure = || {
+                    self.mcp
+                        .set_failure_with_message(name, Some(&error), Some(message.clone()))
+                };
+                if let Some((conn, generation)) = active_connection.as_ref() {
+                    self.mcp
+                        .with_current_connection(name, *generation, conn, record_failure);
+                } else {
+                    self.mcp.with_current_start_generation(
+                        name,
+                        startup_generation,
+                        record_failure,
+                    );
+                }
+                Err(anyhow!(message))
+            }
+        }
+    }
+
+    fn publish_mcp_server_tools(
+        &self,
+        name: &str,
+        expected: &crate::config::McpServerCfg,
+        tools: &[crate::mcp::McpTool],
+        listing_only: bool,
+    ) -> Result<Option<Vec<String>>> {
+        let _config_edit = self.config_guard();
+        let cfg = self.config()?;
+        let Some(server) = cfg.mcp.servers.get(name).filter(|server| !server.disabled) else {
+            return Ok(None);
+        };
+        if !crate::mcp::same_connection_config(expected, server) {
+            return Ok(None);
+        }
+
+        let _registry_sync = self.mcp_registry_sync.locked();
+        self.mcp
+            .with_config_synced(name, server, |previous_filter| {
+                match (listing_only, previous_filter) {
+                    (true, Some(previous)) if previous == server.disabled_tools => {}
+                    (true, Some(previous)) => self.with_store(|store| {
+                        crate::mcp::sync_registry_filter(store, name, tools, previous, &cfg.mcp)
+                    })?,
+                    _ => {
+                        self.with_store(|store| {
+                            crate::mcp::sync_configured_registry(store, name, tools, Some(&cfg.mcp))
+                        })?;
+                    }
+                }
+                Ok(server.disabled_tools.clone())
+            })
     }
 
     fn notify_attachment_metadata_expired(&self, session_id: String) {
@@ -19274,16 +20437,18 @@ impl Daemon {
         }
     }
 
+    fn pending_work_in_flight(&self) -> bool {
+        self.pending
+            .locked()
+            .values()
+            .any(|entry| entry.result.locked().is_none())
+            || Arc::strong_count(&self.registry_post_hooks) > 1
+    }
+
     /// Would shutting down now interrupt anything? A Run, a held Tool
     /// call, or an attached client (which would see the connection drop).
     fn nothing_in_flight(&self) -> bool {
-        let held = self
-            .pending
-            .lock()
-            .unwrap()
-            .values()
-            .any(|e| e.result.locked().is_none());
-        !held
+        !self.pending_work_in_flight()
             && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
@@ -19349,12 +20514,6 @@ impl Daemon {
             if grace == u64::MAX {
                 continue; // idle-close disabled (used by explicit foreground serve in tests)
             }
-            let pending_running = self
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .any(|e| e.result.locked().is_none());
             let jobs_waiting = self.config().is_ok_and(|c| c.daemon.keep_alive_for_jobs)
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
@@ -19363,7 +20522,7 @@ impl Daemon {
                 self.forecast_admission.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             );
-            let busy = pending_running
+            let busy = self.pending_work_in_flight()
                 || stay
                 || jobs_waiting
                 || maintenance_in_flight
@@ -20000,12 +21159,14 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
         .stdout(log)
         .stderr(log_err);
     #[cfg(unix)]
+    // SAFETY: the child closure captures nothing and calls only setsid and,
+    // on failure, reads errno. It does not allocate or acquire a lock after fork.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
             // Detach into its own session so client exit (or our process
             // group teardown) never takes the daemon with it.
-            if libc_setsid() < 0 {
+            if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -20024,14 +21185,6 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
     let child = cmd.spawn().context("spawn daemon")?;
     // Only the child that owns the profile may publish its PID.
     Ok(child)
-}
-
-#[cfg(unix)]
-fn libc_setsid() -> i32 {
-    extern "C" {
-        fn setsid() -> i32;
-    }
-    unsafe { setsid() }
 }
 
 /// The last `n` lines of the daemon log, for start-up errors.
@@ -20116,23 +21269,1013 @@ struct ScriptScope {
 
 /// A server's state for the MCP view (SPEC §7.9).
 fn mcp_state(s: &McpServerInfo) -> &'static str {
-    let auth = |e: &str| {
-        let e = e.to_lowercase();
-        e.contains("401")
-            || e.contains("unauthorized")
-            || e.contains("login")
-            || e.contains("oauth")
-    };
     if s.disabled {
         "disabled"
-    } else if s.running {
-        "ready"
-    } else if s.last_error.as_deref().is_some_and(auth) {
+    } else if s.transport == "http" && s.last_error_requires_auth {
         "auth needed"
     } else if s.last_error.is_some() {
         "failed"
+    } else if s.running {
+        "ready"
     } else {
         "idle"
+    }
+}
+
+#[cfg(test)]
+mod mcp_state_tests {
+    use super::{mcp_state, Config, Daemon, Event, EventFilter, Paths, ServerMessage, Subscriber};
+    use crate::config::McpServerCfg;
+    use anyhow::anyhow;
+    use formless_protocol::McpServerInfo;
+
+    fn server(transport: &str) -> McpServerInfo {
+        McpServerInfo {
+            name: "server".into(),
+            transport: transport.into(),
+            target: String::new(),
+            disabled: false,
+            running: false,
+            tool_count: 0,
+            last_error: None,
+            last_error_at: None,
+            last_error_http_status: None,
+            last_error_requires_auth: false,
+            logged_in: false,
+            state: String::new(),
+            disabled_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn authentication_state_uses_http_facts_not_error_text() {
+        let mut remote = server("http");
+        remote.running = true;
+        remote.logged_in = true;
+        remote.last_error = Some("request failed".into());
+        remote.last_error_http_status = Some(403);
+        remote.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&remote), "auth needed");
+
+        let mut token_endpoint_error = server("http");
+        token_endpoint_error.logged_in = true;
+        token_endpoint_error.last_error = Some("OAuth client rejected".into());
+        token_endpoint_error.last_error_http_status = Some(401);
+        assert_eq!(mcp_state(&token_endpoint_error), "failed");
+
+        let mut invalid_token = server("http");
+        invalid_token.logged_in = true;
+        invalid_token.last_error = Some("authorization rejected".into());
+        invalid_token.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&invalid_token), "auth needed");
+
+        let mut stdio = server("stdio");
+        stdio.last_error = Some("oauth-helper failed: login required".into());
+        stdio.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&stdio), "failed");
+
+        let mut disabled_auth = server("http");
+        disabled_auth.disabled = true;
+        disabled_auth.last_error = Some("authorization rejected".into());
+        disabled_auth.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&disabled_auth), "disabled");
+
+        let mut remote_failure = server("http");
+        remote_failure.last_error = Some("server unavailable".into());
+        assert_eq!(mcp_state(&remote_failure), "failed");
+    }
+
+    #[test]
+    fn public_http_without_oauth_is_idle_when_fresh_and_after_reap() {
+        let mut public = server("http");
+        assert!(!public.logged_in);
+        assert_eq!(mcp_state(&public), "idle");
+
+        public.running = true;
+        assert_eq!(mcp_state(&public), "ready");
+        public.running = false;
+        assert_eq!(mcp_state(&public), "idle");
+
+        let mut with_login = server("http");
+        with_login.logged_in = true;
+        assert_eq!(mcp_state(&with_login), "idle");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_startup_does_not_delay_healthy_peer_listing_or_status() {
+        use axum::{response::IntoResponse, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        use std::sync::Arc;
+        use tokio::time::{timeout, Duration};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new()
+            .route(
+                "/stalled",
+                post({
+                    let entered = entered.clone();
+                    move || {
+                        let entered = entered.clone();
+                        async move {
+                            entered.notify_one();
+                            std::future::pending::<axum::http::StatusCode>().await
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/healthy",
+                post(|Json(msg): Json<Value>| async move {
+                    if msg.get("id").is_none() {
+                        return axum::http::StatusCode::ACCEPTED.into_response();
+                    }
+                    let result = match msg["method"].as_str() {
+                        Some("initialize") => {
+                            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+                        }
+                        Some("tools/list") => {
+                            json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]})
+                        }
+                        _ => json!({}),
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = std::env::temp_dir().join(format!("fl-mcp-startup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.mcp.request_timeout_secs = 60;
+        // BTreeMap iteration deliberately puts the never-answering peer first.
+        for (name, endpoint) in [("a-stalled", "stalled"), ("b-healthy", "healthy")] {
+            cfg.mcp.servers.insert(
+                name.into(),
+                McpServerCfg {
+                    transport: "http".into(),
+                    url: format!("http://{address}/{endpoint}"),
+                    ..Default::default()
+                },
+            );
+        }
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let syncing = tokio::spawn(daemon.clone().mcp_loop());
+        timeout(Duration::from_secs(5), async {
+            entered.notified().await;
+            loop {
+                let servers = daemon.mcp_servers().await.unwrap();
+                if servers
+                    .iter()
+                    .any(|s| s.name == "b-healthy" && s.state == "ready" && s.tool_count == 1)
+                {
+                    assert!(servers
+                        .iter()
+                        .any(|s| s.name == "a-stalled" && !s.running && s.last_error.is_none()));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a healthy server must publish before the stalled handshake times out");
+        syncing.abort();
+        let _ = syncing.await;
+        daemon.mcp.stop_all().await;
+        serving.abort();
+        let _ = serving.await;
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn tool_call_notifications_only_track_error_changes() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-events-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::channel(2);
+        daemon.subs.lock().unwrap().push(Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: std::sync::Arc::new(std::sync::Mutex::new(EventFilter::default())),
+            kick: tokio_util::sync::CancellationToken::new(),
+            gaps: Default::default(),
+        });
+
+        daemon.notify_mcp_state_change("server", None, false);
+        assert!(events.try_recv().is_err());
+
+        let error = anyhow!("server unavailable");
+        daemon.mcp.set_failure("server", Some(&error));
+        daemon.notify_mcp_state_change("server", None, false);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ServerMessage::Event(Event::McpServersChanged)
+        ));
+
+        let unchanged = daemon.mcp.last_error_details("server");
+        daemon.notify_mcp_state_change("server", unchanged, false);
+        assert!(events.try_recv().is_err());
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn stale_remove_or_disabled_sync_does_not_retire_a_replacement() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-replaced-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let removed = Config::default();
+        let current = daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.insert(
+                    "server".into(),
+                    McpServerCfg {
+                        transport: "http".into(),
+                        url: "https://new.example/mcp".into(),
+                        ..Default::default()
+                    },
+                );
+                Ok(true)
+            })
+            .unwrap();
+        daemon.current_mcp_config().await.unwrap();
+        daemon
+            .mcp
+            .mark_config_synced("server", &current.mcp.servers["server"]);
+        daemon
+            .mcp
+            .set_error("server", Some("replacement status".into()));
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "echo".into(),
+                        description: "echo".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+
+        assert!(!daemon
+            .stop_mcp_if_current(&removed, "server")
+            .await
+            .unwrap());
+        assert_eq!(daemon.retire_mcp_if_current(&removed, "server").unwrap(), 0);
+        let mut disabled = current.clone();
+        disabled.mcp.servers.get_mut("server").unwrap().disabled = true;
+        assert!(daemon.sync_mcp_server(&disabled, "server").await.is_err());
+        assert_eq!(
+            daemon.mcp.last_error("server").as_deref(),
+            Some("replacement status")
+        );
+        assert!(daemon
+            .with_reader(|st| st.list_tools(false))
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "mcp__server__echo"));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn idle_endpoint_change_retires_stale_registry_without_starting_server() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-config-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "https://old.example/mcp".into(),
+                ..Default::default()
+            },
+        );
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon.mcp.take_config_changed_servers();
+        daemon.mcp.take_config_changed();
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "search".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+
+        cfg.mcp.servers.get_mut("server").unwrap().url = "https://new.example/mcp".into();
+        cfg.save(&daemon.paths).unwrap();
+        daemon.current_mcp_config().await.unwrap();
+        assert!(daemon.sync_reconfigured_mcp_servers().await);
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+
+        assert!(!daemon.mcp.is_running("server").await);
+        assert!(!tools.iter().any(|tool| tool.name == "mcp__server__search"));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_list_restores_idle_reconfigured_registry_without_status_network_sync() {
+        fn reply(msg: serde_json::Value) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+        use formless_protocol::Request;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let new_endpoint_requests = Arc::new(AtomicUsize::new(0));
+        let new_endpoint_counter = new_endpoint_requests.clone();
+        let app = Router::new()
+            .route(
+                "/old",
+                post(|Json(msg): Json<serde_json::Value>| async move { reply(msg) }),
+            )
+            .route(
+                "/new",
+                post(move |Json(msg): Json<serde_json::Value>| {
+                    new_endpoint_counter.fetch_add(1, Ordering::SeqCst);
+                    async move { reply(msg) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-reconnect-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        daemon.subs.lock().unwrap().push(Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: std::sync::Arc::new(std::sync::Mutex::new(EventFilter::default())),
+            kick: tokio_util::sync::CancellationToken::new(),
+            gaps: Default::default(),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        daemon
+            .handle(Request::AddMcpServer {
+                name: "legacy-crm".into(),
+                server: serde_json::json!({
+                    "transport": "http",
+                    "url": format!("http://{address}/old")
+                }),
+            })
+            .await
+            .unwrap();
+        daemon.mcp.stop("legacy-crm").await;
+
+        let new_url = format!("http://{address}/new");
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.get_mut("legacy-crm").unwrap().url = new_url;
+                Ok(true)
+            })
+            .unwrap();
+
+        let status = daemon.handle(Request::ListMcpServers).await.unwrap();
+        assert_eq!(status[0]["tool_count"], 0);
+        assert_eq!(status[0]["running"], false);
+        assert_eq!(new_endpoint_requests.load(Ordering::SeqCst), 0);
+
+        let tools = daemon
+            .handle(Request::ListMcpTools {
+                name: "legacy-crm".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tools["tools"][0]["name"], "search");
+        let status = daemon.handle(Request::ListMcpServers).await.unwrap();
+        assert_eq!(status[0]["tool_count"], 1);
+        assert_eq!(status[0]["running"], true);
+        assert!(new_endpoint_requests.load(Ordering::SeqCst) > 0);
+
+        while events.try_recv().is_ok() {}
+        let tool_id = daemon
+            .with_reader(|store| {
+                store
+                    .list_tools(true)?
+                    .into_iter()
+                    .find(|tool| tool.name == "mcp__legacy-crm__search")
+                    .map(|tool| tool.id)
+                    .ok_or_else(|| anyhow!("MCP tool missing from registry"))
+            })
+            .unwrap();
+        daemon
+            .with_store(|store| store.set_tool_retired(&tool_id, true))
+            .unwrap();
+        daemon
+            .handle(Request::ListMcpTools {
+                name: "legacy-crm".into(),
+            })
+            .await
+            .unwrap();
+        let tool = daemon
+            .with_reader(|store| {
+                store
+                    .list_tools(true)?
+                    .into_iter()
+                    .find(|tool| tool.id == tool_id)
+                    .ok_or_else(|| anyhow!("MCP tool missing from registry"))
+            })
+            .unwrap();
+        assert!(tool.retired);
+
+        let unchanged_error = daemon.mcp.last_error_details("legacy-crm");
+        daemon.notify_mcp_state_change("legacy-crm", unchanged_error.clone(), false);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ServerMessage::Event(Event::McpServersChanged)
+        ));
+        daemon.notify_mcp_state_change("legacy-crm", unchanged_error, true);
+        assert!(events.try_recv().is_err());
+
+        daemon.mcp.stop("legacy-crm").await;
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_cached_connection_reconnect_publishes_tools() {
+        fn reply(msg: serde_json::Value) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(msg): Json<serde_json::Value>| async move { reply(msg) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-dead-cache-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = std::sync::Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: format!("http://{address}/mcp"),
+                ..Default::default()
+            },
+        );
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let dead = daemon
+            .mcp
+            .connection(&paths, &cfg.mcp, "server")
+            .await
+            .unwrap();
+        dead.stop().await;
+
+        assert_eq!(daemon.sync_mcp_server(&cfg, "server").await.unwrap(), 1);
+        assert!(daemon.mcp.is_running_cached("server"));
+        assert!(daemon
+            .with_reader(|store| store.list_tools(false))
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        daemon.mcp.stop("server").await;
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_list_validates_config_after_fetch() {
+        fn reply(msg: serde_json::Value, tool_name: &'static str) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": tool_name,
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+        use formless_protocol::Request;
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let old_entered = Arc::new(Semaphore::new(0));
+        let old_release = Arc::new(Semaphore::new(0));
+        let new_entered = Arc::new(Semaphore::new(0));
+        let new_release = Arc::new(Semaphore::new(0));
+        let old_app_entered = old_entered.clone();
+        let old_app_release = old_release.clone();
+        let new_app_entered = new_entered.clone();
+        let new_app_release = new_release.clone();
+        let app = Router::new()
+            .route(
+                "/old",
+                post(move |Json(msg): Json<serde_json::Value>| {
+                    let entered = old_app_entered.clone();
+                    let release = old_app_release.clone();
+                    async move {
+                        if msg["method"] == "tools/list" {
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                        }
+                        reply(msg, "old_search")
+                    }
+                }),
+            )
+            .route(
+                "/new",
+                post(move |Json(msg): Json<serde_json::Value>| {
+                    let entered = new_app_entered.clone();
+                    let release = new_app_release.clone();
+                    async move {
+                        if msg["method"] == "tools/list" {
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                        }
+                        reply(msg, "new_search")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-fetch-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = std::sync::Arc::new(Daemon::new(paths).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.insert(
+                    "server".into(),
+                    McpServerCfg {
+                        transport: "http".into(),
+                        url: format!("http://{address}/old"),
+                        ..Default::default()
+                    },
+                );
+                Ok(true)
+            })
+            .unwrap();
+
+        let old_list = {
+            let daemon = daemon.clone();
+            tokio::spawn(async move {
+                daemon
+                    .handle(Request::ListMcpTools {
+                        name: "server".into(),
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), old_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.get_mut("server").unwrap().url = format!("http://{address}/new");
+                Ok(true)
+            })
+            .unwrap();
+        old_release.add_permits(1);
+        assert!(old_list.await.unwrap().is_err());
+        let registered = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(!registered
+            .iter()
+            .any(|tool| tool.name == "mcp__server__old_search"));
+
+        let new_list = {
+            let daemon = daemon.clone();
+            tokio::spawn(async move {
+                daemon
+                    .handle(Request::ListMcpTools {
+                        name: "server".into(),
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), new_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp
+                    .servers
+                    .get_mut("server")
+                    .unwrap()
+                    .disabled_tools
+                    .push("new_search".into());
+                Ok(true)
+            })
+            .unwrap();
+        new_release.add_permits(1);
+        let listed = new_list.await.unwrap().unwrap();
+        assert_eq!(listed["tools"][0]["name"], "new_search");
+        assert_eq!(listed["tools"][0]["enabled"], false);
+        let registered = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(!registered
+            .iter()
+            .any(|tool| tool.name == "mcp__server__new_search"));
+
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_retirement_cannot_overwrite_registry_publication() {
+        use std::sync::{Arc, Barrier};
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-race-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let old_server = McpServerCfg {
+            transport: "http".into(),
+            url: "http://old.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), old_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "old definition".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &old_server);
+
+        let mut new_server = old_server.clone();
+        new_server.url = "http://new.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), new_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let snapshot_taken = Arc::new(Barrier::new(2));
+        let release_retirement = Arc::new(Barrier::new(2));
+        let status_daemon = daemon.clone();
+        let status_config = cfg.mcp.clone();
+        let status_snapshot = snapshot_taken.clone();
+        let status_release = release_retirement.clone();
+        let status = std::thread::spawn(move || {
+            let _registry_sync = status_daemon.mcp_registry_sync.lock().unwrap();
+            let (_, retired) =
+                status_daemon
+                    .mcp
+                    .with_pending_registry_refresh(&status_config, |pending| {
+                        status_snapshot.wait();
+                        status_release.wait();
+                        status_daemon.retire_reconfigured_mcp_schemas(pending)
+                    });
+            retired
+        });
+        snapshot_taken.wait();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let publish_daemon = daemon.clone();
+        let publisher = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            publish_daemon.publish_mcp_server_tools(
+                "server",
+                &new_server,
+                &[crate::mcp::McpTool {
+                    name: "search".into(),
+                    description: "new definition".into(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                    annotations: serde_json::Value::Null,
+                }],
+                false,
+            )
+        });
+        started_rx.recv().unwrap();
+        release_retirement.wait();
+        assert!(status.join().unwrap().contains("server"));
+        assert!(publisher.join().unwrap().unwrap().is_some());
+
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_pending_retirement_snapshot_cannot_retire_published_tools() {
+        use std::sync::{Arc, Barrier};
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-stale-race-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let old_server = McpServerCfg {
+            transport: "http".into(),
+            url: "http://old.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), old_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "old definition".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &old_server);
+
+        let mut new_server = old_server;
+        new_server.url = "http://new.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), new_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        let stale_pending = daemon.mcp.pending_registry_refresh_servers_for(&cfg.mcp);
+        assert!(stale_pending.contains("server"));
+
+        let status_daemon = daemon.clone();
+        let status_config = cfg.mcp.clone();
+        let status_resume = Arc::new(Barrier::new(2));
+        let status_resume_thread = status_resume.clone();
+        let status = std::thread::spawn(move || {
+            assert!(stale_pending.contains("server"));
+            status_resume_thread.wait();
+            let _registry_sync = status_daemon.mcp_registry_sync.lock().unwrap();
+            status_daemon
+                .mcp
+                .with_pending_registry_refresh(&status_config, |pending| {
+                    status_daemon.retire_reconfigured_mcp_schemas(pending)
+                })
+        });
+
+        assert!(daemon
+            .publish_mcp_server_tools(
+                "server",
+                &new_server,
+                &[crate::mcp::McpTool {
+                    name: "search".into(),
+                    description: "new definition".into(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                    annotations: serde_json::Value::Null,
+                }],
+                false,
+            )
+            .unwrap()
+            .is_some());
+        status_resume.wait();
+        let (pending, retired) = status.join().unwrap();
+        assert!(pending.is_empty());
+        assert!(retired.is_empty());
+
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn reverted_idle_endpoint_keeps_valid_registry_tools() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-revert-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let server_a = McpServerCfg {
+            transport: "http".into(),
+            url: "http://a.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), server_a.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "search".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &server_a);
+
+        let mut server_b = server_a.clone();
+        server_b.url = "http://b.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), server_b);
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        cfg.mcp.servers.insert("server".into(), server_a.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let status = daemon.mcp_servers().await.unwrap();
+        assert_eq!(status[0].tool_count, 1);
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn fixed_then_idle_server_has_no_stale_failure() {
+        let manager = crate::mcp::Manager::default();
+        let error = anyhow!("old configuration failed");
+        manager.set_failure("server", Some(&error));
+        assert!(manager.last_error_details("server").unwrap().timestamp > 0);
+        let mut failing = server("http");
+        failing.logged_in = true;
+        failing.last_error = manager.last_error("server");
+        assert_eq!(mcp_state(&failing), "failed");
+
+        assert!(manager.reap_idle_changed(0).await);
+        let mut server = server("http");
+        server.logged_in = true;
+        server.running = manager.is_running("server").await;
+        server.last_error = manager.last_error("server");
+        assert_eq!(mcp_state(&server), "idle");
+
+        manager.set_failure("server", Some(&error));
+        manager.stop("server").await;
+        assert!(manager.last_error("server").is_none());
     }
 }
 
@@ -20404,17 +22547,30 @@ impl HostOps for NestedOps {
         value: Option<&Value>,
     ) -> std::result::Result<Value, String> {
         let ns = self.store_namespace(namespace);
-        self.daemon
-            .with_store(|st| match op {
-                "get" => Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null)),
-                "set" => st
-                    .kv_set(&ns, key, value.unwrap_or(&Value::Null))
-                    .map(|_| Value::Null),
-                "delete" => Ok(json!(st.kv_delete(&ns, key)?)),
-                "list" => Ok(json!(st.kv_list(&ns, key)?)),
-                other => Err(anyhow!("unknown store op {other}")),
-            })
-            .map_err(|e| e.to_string())
+        match op {
+            "set" => self.daemon.config().and_then(|cfg| {
+                self.daemon.with_store(|st| {
+                    st.kv_set_with_profile_limit(
+                        &ns,
+                        key,
+                        value.unwrap_or(&Value::Null),
+                        cfg.tools.max_store_profile_bytes,
+                    )?;
+                    Ok(Value::Null)
+                })
+            }),
+            "get" => self
+                .daemon
+                .with_store(|st| Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null))),
+            "delete" => self
+                .daemon
+                .with_store(|st| Ok(json!(st.kv_delete(&ns, key)?))),
+            "list" => self
+                .daemon
+                .with_store(|st| Ok(json!(st.kv_list(&ns, key)?))),
+            other => Err(anyhow!("unknown store op {other}")),
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn kv_contains(&self, namespace: &str, key: &str) -> std::result::Result<bool, String> {
@@ -20874,6 +23030,16 @@ pub fn attachment_limits() -> formless_protocol::AttachmentLimits {
         max_total_bytes: MAX_TOTAL_ATTACHMENT_BYTES,
         max_file_bytes: MAX_ATTACHMENT_BYTES as u64,
         inline_image_bytes: MAX_INLINE_IMAGE_BYTES as u64,
+    }
+}
+
+/// Stripping metadata may shrink a stored file. Charge the submitted size
+/// against the message budget even after a restart or a client switch.
+pub fn attachment_source_bytes(attachment: &Value) -> Option<u64> {
+    let stored = attachment["bytes"].as_u64()?;
+    match attachment.get("source_bytes") {
+        Some(source) => Some(stored.max(source.as_u64()?)),
+        None => Some(stored),
     }
 }
 
@@ -25599,6 +27765,10 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+#[path = "status_resource_tests.rs"]
+mod status_resource_tests;
 
 #[cfg(test)]
 mod invalid_config_session_retention_tests {

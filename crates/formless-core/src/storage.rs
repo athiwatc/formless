@@ -1,15 +1,16 @@
 use anyhow::{anyhow, Context, Result};
 use formless_protocol::{
-    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
-    TopicFeatureInfo, TopicInfo,
+    MessageInfo, ModuleInfo, PromptProposalInfo, RegistryVersions, SearchHit, SessionInfo,
+    SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
+    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -27,6 +28,9 @@ mod pin_batch_tests;
 #[cfg(test)]
 #[path = "run_id_lookup_tests.rs"]
 mod run_id_lookup_tests;
+
+#[path = "storage_registry_versions.rs"]
+mod registry_versions;
 
 #[path = "short_ids.rs"]
 mod short_ids;
@@ -463,7 +467,7 @@ fn run_id_prefix_end(prefix: &str) -> Option<String> {
 const SEARCH_RECENT_MESSAGES: usize = 10_000;
 const RECENT_SEARCH_SQL: &str =
     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at
-     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+     FROM messages m JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
      ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1";
 
 const SEARCH_READ_BYTES: usize = 16 * 1024;
@@ -1067,6 +1071,38 @@ CREATE TABLE IF NOT EXISTS tool_kv (
   updated_at TEXT NOT NULL, PRIMARY KEY (namespace, key));
 ";
 
+// Count existing data once and keep the profile admission check independent
+// of the number of keys. A rollback reverts both the payload and its charge.
+const SCHEMA_V85_TOOL_STORE_USAGE: &str = "
+CREATE TABLE IF NOT EXISTS tool_store_profile_usage (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  bytes INTEGER NOT NULL CHECK(bytes>=0));
+INSERT OR IGNORE INTO tool_store_profile_usage
+  SELECT 1, COALESCE(SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)),0)
+  FROM tool_kv WHERE namespace NOT GLOB 'harness:*';
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_insert AFTER INSERT ON tool_kv
+WHEN new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes+formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_delete AFTER DELETE ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes-formless_utf8_bytes(old.namespace)-formless_utf8_bytes(old.key)-formless_utf8_bytes(old.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_update AFTER UPDATE OF namespace, key, value ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*' OR new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage SET bytes=bytes
+    - CASE WHEN old.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(old.namespace)+formless_utf8_bytes(old.key)+formless_utf8_bytes(old.value) ELSE 0 END
+    + CASE WHEN new.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value) ELSE 0 END;
+END;
+";
+
 /// Full-text index over message content (SPEC §5.1 search), kept in step
 /// with `messages` by triggers and backfilled once.
 /// Orchestration scripts (SPEC §7.12). Nested Invocations link to theirs
@@ -1320,8 +1356,40 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap();
+    let run = store.create_run(&session.id).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject_event BEFORE INSERT ON model_events
+         BEGIN SELECT RAISE(ABORT, 'injected accounting failure'); END;",
+        )
+        .unwrap();
+    assert!(store.record_successful_step(&run, "fixture", 7).is_err());
+    assert_eq!(store.run_steps(&run).unwrap(), 0);
+    assert!(store.list_model_stats().unwrap().is_empty());
+    store
+        .conn
+        .execute_batch("DROP TRIGGER reject_event;")
+        .unwrap();
+    store.record_successful_step(&run, "fixture", 7).unwrap();
+    assert_eq!(store.run_steps(&run).unwrap(), 1);
+    assert_eq!(store.list_model_stats().unwrap()[0].successes, 1);
+
+    store
+        .conn
+        .execute("UPDATE runs SET steps='unreadable' WHERE id=?1", [&run])
+        .unwrap();
+    assert!(store.run_steps(&run).is_err());
+    assert!(store.run_steps("missing-run").is_err());
+}
+
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1629,7 +1697,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2002,6 +2070,7 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| Ok(c.execute_batch(SCHEMA_V85_TOOL_STORE_USAGE)?)),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2011,6 +2080,7 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
         return Err(anyhow!("unsupported backup schema v{version}"));
     }
     let conn = Connection::open_in_memory()?;
+    register_utf8_bytes(&conn)?;
     for (target, step) in MIGRATIONS {
         if target <= version {
             step(&conn)?;
@@ -2019,11 +2089,34 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
     Ok(conn)
 }
 
+fn register_utf8_bytes(conn: &Connection) -> Result<()> {
+    // SQLite's octet_length counts bytes in the database encoding. Rusqlite
+    // exposes TEXT as UTF-8, so this uses the same units as Rust's str::len
+    // even for restored UTF-16 profiles, including embedded NULs.
+    conn.create_scalar_function(
+        "formless_utf8_bytes",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Null => Ok(None),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Some(bytes.len() as i64)),
+            value => Err(rusqlite::Error::InvalidFunctionParameterType(
+                0,
+                value.data_type(),
+            )),
+        },
+    )?;
+    Ok(())
+}
+
 /// Bring the schema to [`SCHEMA_VERSION`] (SPEC §9.4). An existing
 /// database is backed up first; each step runs in its own transaction
 /// together with its version bump, so a failure leaves the database at
 /// the last completed version.
 fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
+    register_utf8_bytes(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
         return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
@@ -2467,6 +2560,7 @@ impl Store {
     pub fn open_reader(file: &Path) -> Result<Self> {
         let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
+        register_utf8_bytes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
             conn,
@@ -2599,6 +2693,15 @@ impl Store {
         Ok(rows)
     }
 
+    pub(crate) fn count_sessions(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<SessionInfo>> {
         let mut stmt = self.ps("SELECT * FROM sessions WHERE id=?1")?;
         let mut rows = stmt.query_map(params![id], Self::row_session)?;
@@ -2665,13 +2768,43 @@ impl Store {
         Ok(ids)
     }
 
+    pub(crate) fn mark_comparison_fork(&self, id: &str, group: &str) -> Result<SessionInfo> {
+        let changed = self.ex(
+            "UPDATE sessions SET tags=json_insert(tags,'$[#]',?2) WHERE id=?1 AND forked_from IS NOT NULL",
+            params![id, format!("comparison:{group}")],
+        )?;
+        anyhow::ensure!(changed == 1, "fork disappeared");
+        self.get_session(id)?.context("fork disappeared")
+    }
+
+    pub(crate) fn is_comparison_fork(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.forked_from IS NOT NULL
+             AND EXISTS(SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:cmp1:*'))",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Normalised tags: trimmed, lowercase, without `#`, unique, sorted.
     pub fn set_session_tags(&self, id: &str, tags: &[String]) -> Result<Option<SessionInfo>> {
         let mut clean: Vec<String> = tags
             .iter()
             .map(|t| t.trim().trim_start_matches('#').to_lowercase())
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.starts_with("comparison:cmp1:"))
             .collect();
+        // Only admission creates comparison provenance. Ordinary tag edits
+        // must neither remove the marker nor turn other forks into comparisons.
+        if let Some(session) = self.get_session(id)? {
+            if session.forked_from.is_some() {
+                clean.extend(
+                    session
+                        .tags
+                        .into_iter()
+                        .filter(|tag| tag.starts_with("comparison:cmp1:")),
+                );
+            }
+        }
         clean.sort();
         clean.dedup();
         self.ex(
@@ -3558,6 +3691,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// Read the last checkpoint and the messages covered by the next one from
+    /// one snapshot. Callers format the transcript after releasing the reader.
+    pub(crate) fn compaction_slice(
+        &self,
+        session_id: &str,
+        through: i64,
+    ) -> Result<(String, Vec<MessageInfo>)> {
+        self.read_transaction(|st| {
+            let (summary, after) = st.latest_checkpoint(session_id)?.unwrap_or_default();
+            let mut stmt = st.conn.prepare(
+                "SELECT * FROM messages WHERE session_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq",
+            )?;
+            let messages = stmt
+                .query_map(params![session_id, after, through], Self::row_msg)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((summary, messages))
+        })
+    }
+
     /// Messages with `seq > after`, in order (incremental context builds).
     pub fn list_messages_after(&self, session_id: &str, after: i64) -> Result<Vec<MessageInfo>> {
         let mut stmt = self
@@ -3811,6 +3963,8 @@ impl Store {
         limit: usize,
     ) -> Result<formless_protocol::SearchResults> {
         let query = query.trim();
+        let comparisons = query.strip_prefix("in:comparisons ");
+        let query = comparisons.unwrap_or(query).trim();
         if query.is_empty() {
             return Ok(formless_protocol::SearchResults {
                 hits: Vec::new(),
@@ -3831,7 +3985,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY CASE WHEN m.rowid IN \
                            (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?3) \
@@ -3845,7 +3999,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                             .to_owned(),
@@ -3906,7 +4060,7 @@ impl Store {
                 }
                 let sql = format!(
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
-                     FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     FROM messages m JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE {}",
                     conditions.join(" AND ")
                 );
@@ -3926,7 +4080,7 @@ impl Store {
                 (
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                      FROM messages_fts f JOIN messages m ON m.rowid=f.rowid \
-                     JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE messages_fts MATCH ?1 \
                      ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                         .to_owned(),
@@ -3938,6 +4092,14 @@ impl Store {
                 (RECENT_SEARCH_SQL.to_owned(), None)
             }
         };
+        // Apply the scope before ranking or limiting FTS and fallback results.
+        let sql = format!(
+            "WITH search_sessions AS (SELECT id,name,deleted_at FROM sessions s
+             WHERE (s.forked_from IS NOT NULL AND EXISTS
+                 (SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:cmp1:*')) = {})
+             {sql}",
+            i32::from(comparisons.is_some())
+        );
         let mut stmt = self.ps(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         let needle = search_words(query).next().unwrap_or(query).to_lowercase();
@@ -4114,6 +4276,302 @@ impl Store {
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
+    /// Only inspect the original Runs on tagged forks, not copied prompts.
+    /// A crash can leave a terminal Run without its comparison snapshot. Rebuild
+    /// that snapshot using the Run's own message boundaries and no model calls.
+    pub(crate) fn recover_comparison_notices(&self) -> Result<BTreeMap<String, (String, bool)>> {
+        let mut stmt = self.ps(
+            "SELECT json_extract(m.meta,'$.comparison.comparison_id'), s.forked_from, r.id,
+                    json_extract(m.meta,'$.comparison.result') IS NULL,
+                    COALESCE(json_extract(m.meta,'$.comparison.notice_ack'),0)
+             FROM sessions s CROSS JOIN runs r ON r.session_id=s.id
+             CROSS JOIN messages m ON m.id=r.start_message_id AND m.session_id=s.id
+             WHERE s.forked_from IS NOT NULL AND s.deleted_at IS NULL
+               AND instr(s.tags,'comparison:cmp1:')>0 AND json_valid(m.meta)
+               AND json_extract(m.meta,'$.comparison.run_id')=r.id
+               AND json_extract(m.meta,'$.comparison.notice_pending')=1",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut pending = BTreeMap::new();
+        for (group, origin, run, missing, ack_required) in rows {
+            if missing {
+                let Some(receipt) = self.comparison_fork(&run)? else {
+                    continue;
+                };
+                let Some(metric) = self.run_metric(&run)? else {
+                    continue;
+                };
+                let Some(model) = receipt["forks"]
+                    .as_array()
+                    .and_then(|forks| forks.iter().find(|f| f["run_id"] == run))
+                    .and_then(|f| f["model"].as_str())
+                else {
+                    continue;
+                };
+                // Only a finalized boundary can attribute an answer. An
+                // interrupted Run must never borrow a later turn's response.
+                let answer = self.ps(
+                    "SELECT a.id, a.meta FROM runs r JOIN messages a ON a.session_id=r.session_id
+                     WHERE r.id=?1 AND a.seq>r.start_message_seq AND a.seq<=r.end_message_seq
+                       AND a.role='assistant' AND a.content<>''
+                     ORDER BY a.seq DESC LIMIT 1"
+                )?.query_row([&run], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?))).optional()?;
+                let served_model = answer
+                    .as_ref()
+                    .and_then(|(_, meta)| serde_json::from_str::<Value>(meta.as_deref()?).ok())
+                    .and_then(|meta| serde_json::from_value(meta["model"].clone()).ok());
+                self.record_comparison_result(
+                    &run,
+                    &formless_protocol::ComparisonResult {
+                        model: model.to_owned(),
+                        session_id: metric.session_id,
+                        status: metric.status,
+                        served_model,
+                        answer: String::new(),
+                        duration_ms: metric.duration_ms,
+                        tokens: metric.prompt_tokens + metric.completion_tokens,
+                        steps: metric.steps,
+                        // Do not re-price historical usage with today's configuration.
+                        cost: None,
+                    },
+                    answer.as_ref().map(|(id, _)| id.as_str()),
+                )?;
+            }
+            if !pending.contains_key(&group) {
+                if let Some(target) = self.comparison_notice_target(&origin, &group)? {
+                    pending.insert(group, (target, ack_required));
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    /// An origin can disappear while its comparisons are still running. Elect
+    /// the first visible surviving member in the original model order instead.
+    pub(crate) fn comparison_notice_target(
+        &self,
+        origin: &str,
+        group: &str,
+    ) -> Result<Option<String>> {
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at IS NULL)",
+            [origin],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(Some(origin.to_owned()));
+        }
+        for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+            let target = self
+                .ps(
+                    "SELECT s.id FROM runs r JOIN sessions s ON r.session_id=s.id
+                 JOIN messages m ON m.id=r.start_message_id AND m.session_id=s.id
+                 WHERE r.id=?1 AND s.deleted_at IS NULL AND json_valid(m.meta)
+                   AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?
+                .query_row(params![run, group], |r| r.get::<_, String>(0))
+                .optional()?;
+            if target.is_some() {
+                return Ok(target);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Clear every original receipt atomically. For acknowledged delivery,
+    /// call only after the owning client reports presentation. Legacy callers
+    /// roll back the provisional claim if no queue accepts the notice.
+    /// True means this or an earlier dispatch consumed the group notice.
+    pub(crate) fn dispatch_comparison_notice(
+        &self,
+        group: &str,
+        enqueue: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut claimed = false;
+        for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+            claimed |= self.ex(
+                "UPDATE messages SET meta=json_remove(meta,'$.comparison.notice_pending')
+                     WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+                       AND json_extract(meta,'$.comparison.run_id')=?1
+                       AND json_extract(meta,'$.comparison.comparison_id')=?2
+                       AND json_extract(meta,'$.comparison.notice_pending')=1",
+                params![run, group],
+            )? > 0;
+        }
+        if claimed && !enqueue() {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The opaque group ID contains the original ordered Run keys. It remains
+    /// usable after any subset of forks is removed without an orphaned index.
+    pub(crate) fn comparison_group(&self, id: &str) -> Result<Option<Value>> {
+        let Some(keys) = id.strip_prefix("cmp1:") else {
+            return Ok(None);
+        };
+        if keys.len() > 4 * 36 + 3 {
+            return Ok(None);
+        }
+        let runs: Vec<_> = keys.split('.').collect();
+        if !(2..=4).contains(&runs.len())
+            || runs
+                .iter()
+                .any(|key| key.len() != 36 || uuid::Uuid::parse_str(key).is_err())
+        {
+            return Ok(None);
+        }
+        self.read_transaction(|st| {
+            // Reserve room for the JSON envelope and tolerate worst-case string
+            // escaping before loading a group's answer bodies into memory.
+            let mut remaining = (formless_protocol::MAX_FRAME_BYTES - 4096) / 6;
+            let mut receipts = Vec::with_capacity(runs.len());
+            for run in &runs {
+                let raw: Option<i64> = st.ps(
+                    "SELECT COALESCE(length(CAST(m.meta AS BLOB)),0)+COALESCE(length(CAST(a.content AS BLOB)),0)
+                     FROM runs r JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+                     JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+                     LEFT JOIN messages a ON a.id=json_extract(m.meta,'$.comparison.answer_message_id')
+                        AND a.session_id=r.session_id AND a.role='assistant'
+                     WHERE r.id=?1 AND json_valid(m.meta) AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?.query_row(params![run,id], |row|row.get(0)).optional()?;
+                let Some(raw) = raw else {
+                    receipts.push(None);
+                    continue;
+                };
+                remaining = remaining.checked_sub(usize::try_from(raw)?)
+                    .context("comparison exceeds the group reply size limit; use sessions comparison-result for individual Runs")?;
+                receipts.push(st.comparison_fork(run)?);
+            }
+            let Some(survivor) = receipts.iter().flatten().next() else {
+                return Ok(None);
+            };
+            let origin = survivor["origin"].clone();
+            let mut members = survivor["forks"]
+                .as_array()
+                .context("missing comparison members")?
+                .clone();
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .map(|f| f["run_id"].as_str())
+                    .eq(runs.iter().map(|r| Some(*r))),
+                "inconsistent comparison membership"
+            );
+            for (member, receipt) in members.iter_mut().zip(receipts) {
+                if let Some(mut receipt) = receipt {
+                    member["run_status"] = receipt["run_status"].take();
+                    member["result"] = receipt["result"].take();
+                } else {
+                    member["run_status"] = json!("unavailable");
+                    member["result"] = Value::Null;
+                }
+            }
+            Ok(Some(
+                json!({"comparison_id":id,"origin":origin,"forks":members}),
+            ))
+        })
+    }
+
+    /// A fork owns its receipt through the exact prompt its Run started from.
+    /// Copies of the prompt in subsequent forks cannot become the Run's receipt.
+    pub(crate) fn comparison_fork(&self, run_id: &str) -> Result<Option<Value>> {
+        let row = self
+            .ps("SELECT r.status, json_extract(m.meta, '$.comparison')
+             FROM runs r JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+             JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+             WHERE r.id=?1 AND json_valid(m.meta)")?
+            .query_row([run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?;
+        let Some((status, Some(receipt))) = row else {
+            return Ok(None);
+        };
+        let mut receipt: Value = serde_json::from_str(&receipt)?;
+        if receipt["run_id"].as_str() != Some(run_id) {
+            return Ok(None);
+        }
+        if receipt["result"].is_object() {
+            // The report owns metrics, while the transcript owns answer text. Editing
+            // or deleting the answer must not leave an extra copy in the prompt.
+            let answer = match receipt["answer_message_id"].as_str() {
+                Some(id) => self
+                    .ps(
+                        "SELECT m.content FROM messages m JOIN runs r ON r.session_id=m.session_id
+                                     WHERE r.id=?1 AND m.id=?2 AND m.role='assistant'",
+                    )?
+                    .query_row(params![run_id, id], |r| r.get::<_, String>(0))
+                    .optional()?,
+                None => Some(String::new()),
+            };
+            receipt["result"]["answer"] = json!(answer);
+        }
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("notice_pending");
+            fields.remove("notice_ack");
+        }
+        receipt["run_status"] = json!(status);
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn record_comparison_prompt(
+        &self,
+        message: &mut MessageInfo,
+        receipt: &Value,
+    ) -> Result<()> {
+        let metadata: String = self
+            .ps(
+                "UPDATE messages SET meta=json_set(COALESCE(meta,'{}'),'$.comparison',json(?2))
+             WHERE id=?1 RETURNING meta",
+            )?
+            .query_row(params![message.id, receipt.to_string()], |r| r.get(0))?;
+        message.meta = Some(metadata);
+        Ok(())
+    }
+
+    pub(crate) fn record_comparison_result(
+        &self,
+        run_id: &str,
+        result: &formless_protocol::ComparisonResult,
+        answer_id: Option<&str>,
+    ) -> Result<()> {
+        let mut summary = serde_json::to_value(result)?;
+        summary
+            .as_object_mut()
+            .context("comparison result is not an object")?
+            .remove("answer");
+        let changed = self.ex(
+            "UPDATE messages SET meta=json_set(meta,'$.comparison.result',json(?2),'$.comparison.answer_message_id',?3)
+             WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+             AND json_extract(meta,'$.comparison.run_id')=?1
+             AND json_extract(meta,'$.comparison.result') IS NULL",
+            params![run_id, summary.to_string(), answer_id],
+        )?;
+        // An already saved result or a removed fork is an idempotent retry.
+        if changed == 0 {
+            if let Some(receipt) = self.comparison_fork(run_id)? {
+                anyhow::ensure!(
+                    !receipt["result"].is_null(),
+                    "comparison result not persisted"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn run_status(&self, run_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -4915,17 +5373,18 @@ impl Store {
 
     /// One model call made in a Run (a step).
     pub fn run_steps(&self, run_id: &str) -> Result<i64> {
-        Ok(self
-            .conn
+        self.conn
             .query_row("SELECT steps FROM runs WHERE id=?1", params![run_id], |r| {
                 r.get(0)
             })
-            .unwrap_or(0))
+            .context("cannot read the Run's step count")
     }
 
     pub fn bump_run_steps(&self, run_id: &str) -> Result<()> {
-        self.conn
+        let changed = self
+            .conn
             .execute("UPDATE runs SET steps=steps+1 WHERE id=?1", params![run_id])?;
+        anyhow::ensure!(changed == 1, "missing Run while recording a provider step");
         Ok(())
     }
 
@@ -5064,9 +5523,9 @@ impl Store {
                 .unwrap_or(0))
         };
         Ok(serde_json::json!({
-            "messages": sum("SELECT SUM(length(content) + COALESCE(length(meta),0)) FROM messages")?,
-            "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
-            "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
+            "messages": sum("SELECT SUM(formless_utf8_bytes(content) + COALESCE(formless_utf8_bytes(meta),0)) FROM messages")?,
+            "invocations": sum("SELECT SUM(formless_utf8_bytes(input) + formless_utf8_bytes(output) + formless_utf8_bytes(error) + formless_utf8_bytes(served_models)) FROM invocations")?,
+            "tool_versions": sum("SELECT SUM(formless_utf8_bytes(code) + formless_utf8_bytes(input_schema) + formless_utf8_bytes(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
             "routing": self.routing_receipt_usage()?,
         }))
@@ -5380,10 +5839,8 @@ impl Store {
             params![run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(
-            forecast_report_storage::covered_requests(expected, rows, known)
-                && main >= self.run_steps(run_id)?,
-        )
+        let steps = self.run_steps(run_id)?;
+        Ok(forecast_report_storage::covered_requests(expected, rows, known) && main >= steps)
     }
 
     /// Check coverage for a branch's allocated Runs in one statement.
@@ -5411,8 +5868,7 @@ impl Store {
             };
             let (expected, main) = read_counts(0)?;
             let (recorded, covered) = read_counts(1)?;
-            // Match run_steps' zero fallback for a missing or invalid value.
-            let steps: i64 = row.get(2).unwrap_or_default();
+            let steps: i64 = row.get(2).context("cannot read the Run's step count")?;
             complete &=
                 expected > 0 && expected == recorded && expected == covered && main >= steps;
         }
@@ -6097,6 +6553,10 @@ impl Store {
     // --- Tools (SPEC §7, §8) ---
 
     pub(crate) fn tool_info(&self, id: &str) -> Result<Option<ToolInfo>> {
+        Ok(self.tool_info_with_metrics(id)?.map(|(info, _)| info))
+    }
+
+    fn tool_info_with_metrics(&self, id: &str) -> Result<Option<(ToolInfo, ToolMetricsInfo)>> {
         let mut stmt = self.ps("SELECT * FROM tools WHERE id=?1")?;
         let mut rows = stmt.query_map(params![id], |r| {
             Ok((
@@ -6167,27 +6627,30 @@ impl Store {
             rows
         };
         recent.reverse();
-        Ok(Some(ToolInfo {
-            id,
-            name,
-            title,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
-            pinned: pinned != 0,
-            disabled: disabled != 0,
-            description: crate::descriptions::screen(&description).text,
-            retired: retired != 0,
-            current_version,
-            capabilities,
-            memory_mb,
-            invocations: metrics.total,
-            success_rate: metrics.success_rate,
-            needs_attention: needs_attention != 0,
-            created_at,
-            updated_at,
-            last_used_at,
-            recent: recent.into_iter().collect(),
-            author,
-        }))
+        Ok(Some((
+            ToolInfo {
+                id,
+                name,
+                title,
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                pinned: pinned != 0,
+                disabled: disabled != 0,
+                description: crate::descriptions::screen(&description).text,
+                retired: retired != 0,
+                current_version,
+                capabilities,
+                memory_mb,
+                invocations: metrics.total,
+                success_rate: metrics.success_rate,
+                needs_attention: needs_attention != 0,
+                created_at,
+                updated_at,
+                last_used_at,
+                recent: recent.into_iter().collect(),
+                author,
+            },
+            metrics,
+        )))
     }
 
     /// Compare the reviewed generation while holding the very write boundary
@@ -6422,22 +6885,7 @@ impl Store {
         let Some(info) = self.tool_info(id)? else {
             return Ok(None);
         };
-        let v = self.conn.query_row(
-            "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 AND version=?2",
-            params![id, info.current_version],
-            |r| {
-                Ok(ToolVersionInfo {
-                    version: r.get(0)?,
-                    author: r.get(1)?,
-                    created_at: r.get(2)?,
-                    capabilities: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                    memory_mb: r.get::<_, i64>(4)? as u32,
-                    input_schema: r.get(5)?,
-                    output_schema: r.get(6)?,
-                    code: r.get(7)?,
-                })
-            },
-        ).optional()?;
+        let v = self.selected_tool_version(id, info.current_version)?;
         let Some(v) = v else {
             return Ok(None);
         };
@@ -6707,7 +7155,13 @@ impl Store {
         if let Some(m) = self.module_info(id_or_name)? {
             return Ok(Some(m));
         }
-        Ok(self.get_module_by_name(id_or_name)?.map(|(m, _)| m))
+        // Metadata lookup must not materialize the current source when the
+        // caller asks for summaries or another version by name.
+        Ok(self.conn.query_row(
+            "SELECT id,name,description,current_version,retired,created_at,updated_at FROM modules WHERE name_lower=?1",
+            [id_or_name.to_lowercase()],
+            Self::module_row,
+        ).optional()?)
     }
 
     /// Delete a module with all its versions.
@@ -6998,7 +7452,24 @@ impl Store {
         Ok(out)
     }
 
+    pub(crate) fn record_successful_step(
+        &self,
+        run_id: &str,
+        model: &str,
+        elapsed_ms: i64,
+    ) -> Result<()> {
+        self.transaction(|st| {
+            st.bump_run_steps(run_id)?;
+            st.record_model_outcome_locked(model, true, elapsed_ms)
+        })
+        .context("could not commit provider step accounting")
+    }
+
     pub fn record_model_outcome(&self, model: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
+        self.transaction(|st| st.record_model_outcome_locked(model, ok, elapsed_ms))
+    }
+
+    fn record_model_outcome_locked(&self, model: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
         if model.trim().is_empty() || model.eq_ignore_ascii_case("auto") {
             return Ok(());
         }
@@ -7075,36 +7546,58 @@ impl Store {
     }
 
     pub fn tool_detail(&self, id: &str) -> Result<Option<formless_protocol::ToolDetail>> {
-        let Some(tool) = self.tool_info(id)? else {
+        self.tool_detail_for(id, RegistryVersions::All)
+    }
+
+    /// Select Tool source bodies at read time. An absent Tool returns
+    /// None; an absent exact version leaves versions empty, never current.
+    pub fn tool_detail_for(
+        &self,
+        id: &str,
+        selection: RegistryVersions,
+    ) -> Result<Option<formless_protocol::ToolDetail>> {
+        let Some((tool, metrics)) = self.tool_info_with_metrics(id)? else {
             return Ok(None);
         };
-        let versions = {
-            let mut stmt = self.ps(
-                "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 ORDER BY version",
-            )?;
-            let rows = stmt
-                .query_map(params![id], |r| {
-                    Ok(ToolVersionInfo {
-                        version: r.get(0)?,
-                        author: r.get(1)?,
-                        created_at: r.get(2)?,
-                        capabilities: serde_json::from_str(&r.get::<_, String>(3)?)
-                            .unwrap_or_default(),
-                        memory_mb: r.get::<_, i64>(4)? as u32,
-                        input_schema: r.get(5)?,
-                        output_schema: r.get(6)?,
-                        code: r.get(7)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+        let versions = self.project_tool_versions(&tool, selection)?;
+        let version_summaries = if matches!(
+            selection,
+            RegistryVersions::History | RegistryVersions::Summaries
+        ) {
+            self.tool_version_summaries(id)?
+        } else {
+            Vec::new()
         };
-        let metrics = self.tool_metrics(id, None)?;
-        let optimiser_attempts = self.list_attempts(id, 20)?;
         let version_metrics = versions
             .iter()
             .map(|v| Ok((v.version, self.tool_metrics(id, Some(v.version))?)))
             .collect::<Result<Vec<_>>>()?;
+        // A source inspector (including approval review) doesn't need to
+        // read or transfer unrelated invocation input/output or reviews.
+        if matches!(
+            selection,
+            RegistryVersions::Version(_) | RegistryVersions::Summaries
+        ) {
+            return Ok(Some(formless_protocol::ToolDetail {
+                tool,
+                versions,
+                version_summaries,
+                metrics,
+                version_metrics,
+                description_review: Default::default(),
+                description_reviews: Vec::new(),
+                optimiser_attempts: Vec::new(),
+                approval: None,
+                recent_calls: Vec::new(),
+                attention: Vec::new(),
+                example: None,
+                listing_tokens: 0,
+                uses: Vec::new(),
+                modules: Vec::new(),
+                used_by: Vec::new(),
+            }));
+        }
+        let optimiser_attempts = self.list_attempts(id, 20)?;
         let approval =
             self.get_approval(id)?
                 .map(|(caps, memory_mb)| formless_protocol::ApprovalGrant {
@@ -7154,6 +7647,7 @@ impl Store {
             description_reviews: self.description_reviews(Some("tool"), Some(&tool.name), 20)?,
             tool,
             versions,
+            version_summaries,
             metrics,
             optimiser_attempts,
             version_metrics,
@@ -7585,30 +8079,101 @@ impl Store {
 
     /// Store a JSON value, within the size caps.
     pub fn kv_set(&self, namespace: &str, key: &str, value: &Value) -> Result<()> {
+        self.kv_set_with_profile_limit(
+            namespace,
+            key,
+            value,
+            crate::config::DEFAULT_MAX_STORE_PROFILE_BYTES,
+        )
+    }
+
+    pub(crate) fn kv_set_with_profile_limit(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        limit_bytes: u64,
+    ) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
-            anyhow::bail!("store keys must be 1-256 characters");
+            anyhow::bail!("store keys must be 1-256 UTF-8 bytes");
         }
         let text = value.to_string();
         if text.len() > KV_MAX_VALUE {
-            anyhow::bail!("store value is larger than {} KB", KV_MAX_VALUE / 1024);
+            anyhow::bail!("store value is larger than {} KiB", KV_MAX_VALUE / 1024);
         }
-        let used: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(length(value)+length(key)),0) FROM tool_kv WHERE namespace=?1 AND key!=?2",
-            params![namespace, key],
-            |r| r.get(0),
-        )?;
-        if used + (text.len() + key.len()) as i64 > KV_MAX_NAMESPACE {
-            anyhow::bail!(
-                "store namespace is full ({} MB); delete keys first",
-                KV_MAX_NAMESPACE / 1024 / 1024
-            );
-        }
-        self.ex(
-            "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            params![namespace, key, text, now()],
-        )?;
-        Ok(())
+        let new_bytes = (text.len() + key.len()) as i64;
+        // Keep admission and the write under the same SQLite writer lock.
+        self.transaction(|st| {
+            let used: i64 = st.ps(
+                "SELECT COALESCE(SUM(formless_utf8_bytes(value)+formless_utf8_bytes(key)),0)
+                 FROM tool_kv WHERE namespace=?1 AND key!=?2",
+            )?.query_row(params![namespace, key], |r| r.get(0))?;
+            if used + new_bytes > KV_MAX_NAMESPACE {
+                anyhow::bail!(
+                    "store namespace is full ({} MiB); delete keys first",
+                    KV_MAX_NAMESPACE / 1024 / 1024
+                );
+            }
+            // Tool data has its own budget so filling it cannot block harness
+            // bookkeeping such as saving a registry Undo receipt.
+            if !namespace.starts_with("harness:") {
+                let used: i64 = st.ps(
+                    "SELECT bytes - COALESCE((
+                       SELECT formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)
+                       FROM tool_kv WHERE namespace=?1 AND key=?2
+                     ),0) FROM tool_store_profile_usage WHERE singleton=1",
+                )?.query_row(params![namespace, key], |r| r.get(0))?;
+                let projected = u64::try_from(used)? + new_bytes as u64 + namespace.len() as u64;
+                if projected > limit_bytes {
+                    anyhow::bail!("profile Tool store is full ({limit_bytes} bytes, tools.max_store_profile_bytes); delete keys first");
+                }
+            }
+            st.ex(
+                "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                params![namespace, key, text, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Logical Tool payload bytes, orphaned shared namespace count and bytes.
+    pub(crate) fn tool_store_usage(&self) -> Result<(i64, usize, i64)> {
+        self.read_transaction(|st| {
+            let mut specs = st.ps(
+                "SELECT DISTINCT cap.value FROM tool_versions v,
+                 json_each(CASE WHEN json_valid(v.capabilities) THEN v.capabilities ELSE '[]' END) cap
+                 WHERE cap.type='text'",
+            )?;
+            let declared: std::collections::HashSet<String> = specs
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| match row {
+                    Ok(spec) => spec.trim().strip_prefix("store:").map(|ns| Ok(ns.to_owned())),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut usage = st.ps(
+                "SELECT namespace, SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value))
+                 FROM tool_kv WHERE namespace NOT GLOB 'harness:*'
+                 GROUP BY namespace",
+            )?;
+            let mut rows = usage.query([])?;
+            let (mut total_bytes, mut orphaned_count, mut orphaned_bytes) = (0, 0, 0);
+            while let Some(row) = rows.next()? {
+                let namespace: String = row.get(0)?;
+                let bytes: i64 = row.get(1)?;
+                total_bytes += bytes;
+                if namespace
+                    .strip_prefix("shared:")
+                    .is_some_and(|shared| !declared.contains(shared))
+                {
+                    orphaned_count += 1;
+                    orphaned_bytes += bytes;
+                }
+            }
+            Ok((total_bytes, orphaned_count, orphaned_bytes))
+        })
     }
 
     pub fn kv_delete(&self, namespace: &str, key: &str) -> Result<bool> {
@@ -8553,6 +9118,17 @@ impl Store {
         Ok(())
     }
 
+    /// Keep the historical identity and its grants separate when an old lossy
+    /// MCP name now belongs to another remote tool.
+    pub(crate) fn archive_mcp_registry_alias(&self, id: &str) -> Result<()> {
+        let archived = format!("mcp__retired.{id}");
+        self.ex(
+            "UPDATE tools SET retired=1, name=?2, name_lower=?2, updated_at=?3 WHERE id=?1",
+            params![id, archived, now()],
+        )?;
+        Ok(())
+    }
+
     /// Whether the user has approved using this MCP server at all.
     pub fn mcp_server_approved(&self, server: &str) -> Result<bool> {
         Ok(self.conn.query_row(
@@ -8610,6 +9186,31 @@ impl Store {
             "DELETE FROM denials WHERE ?1 IS NULL OR capability = ?1",
             params![capability],
         )?)
+    }
+
+    /// Actual server bindings for search and chain hints. Registry labels can
+    /// be sanitized or truncated and cannot be decoded into capabilities.
+    pub(crate) fn mcp_server_bindings<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        use rusqlite::OptionalExtension;
+        let mut stmt = self.ps("SELECT cap.value FROM tools t
+             JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
+             JOIN json_each(v.capabilities) cap
+             WHERE t.name_lower=?1 AND t.retired=0 AND cap.value GLOB 'mcp:*' LIMIT 1")?;
+        let mut bindings = std::collections::HashMap::new();
+        for name in names {
+            if !bindings.contains_key(name) {
+                if let Some(cap) = stmt
+                    .query_row([name.to_ascii_lowercase()], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    bindings.insert(name.clone(), cap);
+                }
+            }
+        }
+        Ok(bindings)
     }
 
     /// Pairs of raw MCP tools the agent called back to back (top-level
@@ -9021,6 +9622,15 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn artifact_usage(&self) -> Result<(usize, u64)> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN bytes > 0 THEN bytes ELSE 0 END), 0) FROM artifacts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((count as usize, bytes as u64))
     }
 
     /// (session id, path, bytes) of one artifact.
@@ -9956,7 +10566,8 @@ pub fn estimate_tokens(text: &str) -> usize {
     crate::tokens::text(text)
 }
 
-pub type BuiltContext = (Vec<Value>, bool, i64);
+pub type BuiltContext<T = Vec<Value>> = (T, bool, i64);
+pub(crate) type SharedContext = BuiltContext<Arc<Vec<Value>>>;
 
 #[cfg(test)]
 #[path = "module_snapshot_tests.rs"]
@@ -10025,9 +10636,11 @@ pub struct ContextCache {
     /// (store rewrite count, checkpoint generation, up_to, system prompt).
     /// The generation invalidates local caching but never enters the wire.
     key: Option<(u64, String, i64, String)>,
-    ctx: Vec<Value>,
-    /// Token estimate per `ctx` element.
-    tokens: Vec<usize>,
+    ctx: Arc<Vec<Value>>,
+    base_system: Value,
+    total_tokens: usize,
+    system_tokens: usize,
+    last_tokens: usize,
     /// Seqs of the post-checkpoint messages, in order.
     live_seqs: Vec<i64>,
     /// User-message IDs represented as individual messages in the cached context.
@@ -10090,13 +10703,13 @@ impl ContextCache {
 
     /// Re-evaluate the decision with the complete calibrated prompt, including
     /// frozen schemas/images. A ratio below one can undo a raw heuristic trigger.
-    pub fn with_prompt_tokens(
+    pub fn with_prompt_tokens<T>(
         &self,
-        built: BuiltContext,
+        built: BuiltContext<T>,
         estimated: usize,
         window: u32,
         fraction: f64,
-    ) -> BuiltContext {
+    ) -> BuiltContext<T> {
         let (ctx, _, up_to) = built;
         match self.turn_cut() {
             Some(cut) if estimated as f64 > window as f64 * fraction => (ctx, true, cut),
@@ -10112,6 +10725,26 @@ impl ContextCache {
         context_tokens: u32,
         trigger_fraction: f64,
     ) -> Result<BuiltContext> {
+        let (context, needs, up_to) = self.build_shared(
+            store,
+            session_id,
+            system_prompt,
+            context_tokens,
+            trigger_fraction,
+            None,
+        )?;
+        Ok(((*context).clone(), needs, up_to))
+    }
+
+    pub(crate) fn build_shared(
+        &mut self,
+        store: &Store,
+        session_id: &str,
+        system_prompt: &str,
+        context_tokens: u32,
+        trigger_fraction: f64,
+        policy: Option<&crate::pipeline::CompiledRunOptions>,
+    ) -> Result<SharedContext> {
         let system_prompt =
             crate::main_topic_suggestions::system_prompt(store, session_id, system_prompt)?;
         let (checkpoint, summary, up_to) = store
@@ -10182,14 +10815,16 @@ impl ContextCache {
             }
             // A harness note right after a user message joins it, so strictly
             // alternating templates never see two user turns in a row.
-            if m.role == "system-note" {
-                if let Some(last) = self.ctx.last_mut().filter(|l| l["role"] == "user") {
+            if m.role == "system-note" && self.ctx.last().is_some_and(|last| last["role"] == "user")
+            {
+                if let Some(last) = Arc::make_mut(&mut self.ctx).last_mut() {
                     if let (Some(prev), Some(note)) =
                         (last["content"].as_str(), msg["content"].as_str())
                     {
                         last["content"] = json!(format!("{prev}\n\n{note}"));
                         let n = crate::tokens::value(last);
-                        *self.tokens.last_mut().expect("tokens track ctx") = n;
+                        self.total_tokens = self.total_tokens - self.last_tokens + n;
+                        self.last_tokens = n;
                         continue;
                     }
                 }
@@ -10217,20 +10852,27 @@ impl ContextCache {
         }
         // Plan state is read on every projection, outside the cached base and
         // persisted prompt. Forecasts, compaction and dispatch share this path.
-        let mut context = self.ctx.clone();
-        let mut tokens: usize = self.tokens.iter().sum();
-        if plan_context::append(store, session_id, &mut context)? {
-            let projected = crate::provenance::project(&context[..1]);
+        let mut header = self.base_system.clone();
+        let header_slice = std::slice::from_mut(&mut header);
+        let mut tokens = self.total_tokens;
+        if plan_context::append(store, session_id, header_slice)? {
+            let projected = crate::provenance::project(header_slice);
             tokens = tokens
-                .saturating_sub(self.tokens.first().copied().unwrap_or(0))
+                .saturating_sub(self.system_tokens)
                 .saturating_add(crate::tokens::value(&projected[0]));
+        }
+        if let Some(policy) = policy {
+            policy.project_context(header_slice)?;
+        }
+        if self.ctx[0] != header {
+            Arc::make_mut(&mut self.ctx)[0] = header;
         }
         let over = (tokens as f64) > (context_tokens as f64 * trigger_fraction);
         let (needs, compact_up_to) = match self.turn_cut() {
             Some(cut) if over => (true, cut),
             _ => (false, up_to),
         };
-        Ok((context, needs, compact_up_to))
+        Ok((Arc::clone(&self.ctx), needs, compact_up_to))
     }
 
     /// Where to compact: the end of a whole turn (just before a user
@@ -10253,10 +10895,16 @@ impl ContextCache {
     }
 
     fn push(&mut self, msg: Value) {
-        self.tokens.push(crate::tokens::value(
-            &crate::provenance::project(&[msg.clone()]).last().unwrap(),
-        ));
-        self.ctx.push(msg);
+        let projected = crate::provenance::project(std::slice::from_ref(&msg));
+        let tokens =
+            crate::tokens::value(projected.last().expect("projection includes the message"));
+        if self.ctx.is_empty() {
+            self.system_tokens = tokens;
+            self.base_system = msg.clone();
+        }
+        self.last_tokens = tokens;
+        self.total_tokens += tokens;
+        Arc::make_mut(&mut self.ctx).push(msg);
     }
 }
 
@@ -11560,6 +12208,73 @@ mod context_watermark_tests {
             ),
             vec![old_steer.id]
         );
+    }
+
+    #[test]
+    fn shared_context_keeps_settled_content_between_steps() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store
+            .append_message_meta(&session, "user", "settled message", None)
+            .unwrap();
+        let mut cache = ContextCache::default();
+        let (first, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        let (same, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let settled = first[1]["content"].as_str().unwrap().as_ptr();
+        drop(first);
+        drop(same);
+
+        store
+            .append_message_meta(&session, "assistant", "new answer", None)
+            .unwrap();
+        let (appended, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended[1]["content"].as_str().unwrap().as_ptr(), settled);
+        assert_eq!(appended.len(), 3);
+
+        // A live provider snapshot must stay immutable during a concurrent build.
+        store
+            .append_message_meta(&session, "user", "concurrent request", None)
+            .unwrap();
+        let (concurrent, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended.len(), 3);
+        assert_eq!(concurrent.len(), 4);
+    }
+
+    #[test]
+    fn compaction_slice_reads_only_the_uncheckpointed_range() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store.conn.execute(
+            "WITH RECURSIVE seqs(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM seqs WHERE seq<20000)
+             INSERT INTO messages(id,session_id,seq,role,content,created_at)
+             SELECT printf('m%d',seq),?1,seq,'user',printf('message %d',seq),'fixture' FROM seqs",
+            [&session],
+        ).unwrap();
+        for end in [5000, 10000, 19994] {
+            store
+                .save_checkpoint(&session, &format!("through {end}"), end)
+                .unwrap();
+        }
+        let (summary, rows) = store.compaction_slice(&session, 19997).unwrap();
+        assert_eq!(summary, "through 19994");
+        assert_eq!(
+            rows.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [19995, 19996, 19997]
+        );
+        assert!(store
+            .compaction_slice(&session, 19990)
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     #[test]

@@ -15,6 +15,41 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
+def assert_window(page):
+    # The visible DOM alone does not establish that detached nodes were evicted.
+    mounted = page.locator("#transcript .msg").evaluate_all("els => els.map(e => e.dataset.messageId)")
+    assert 1 < len(mounted) <= 16, mounted
+    assert sorted(page.evaluate("fixtureCachedIds()")) == sorted(mounted), mounted
+
+
+def check_lazy_diagram(page, vendor):
+    page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+    row = page.locator('[data-message-id="fixture-486"]')
+    assert row.get_by_role("button", name="Show message", exact=True).count() == 1
+    assert row.locator(".md, .diagram").count() == 0
+    assert not vendor, vendor
+    row.evaluate("el => el.scrollIntoView()")
+    return row
+
+
+def check_visible_disclosure(page):
+    page.evaluate("fixtureFollow(); fixtureUpdateTool('First sample')")
+    chip = page.locator('[data-message-id="fixture-499"] details.result')
+    assert chip.locator("pre").count() == 0
+    chip.locator("summary").tap()
+    assert chip.locator("pre").text_content() == "First sample"
+    # A new message moves the window, but the open result remains mounted.
+    page.evaluate("fixtureAppend()")
+    assert_window(page)
+    assert chip.evaluate("node => node.open")
+    assert chip.locator("pre").text_content() == "First sample"
+    # A changed visible message needs a new body without losing disclosure.
+    page.evaluate("fixtureUpdateTool('Revised sample')")
+    assert chip.evaluate("node => node.open")
+    assert chip.locator("pre").text_content() == "Revised sample"
+    assert_window(page)
+
+
 def keyboard_paging(page):
     for direction in ("earlier", "earlier", "later"):
         page.get_by_role("button", name=f"Show {direction} messages").press("Enter")
@@ -24,7 +59,7 @@ def keyboard_paging(page):
           const rect = row.getBoundingClientRect();
           return row.matches(".msg") && rect.bottom > viewport.top && rect.top < viewport.bottom;
         }"""), f"Keyboard paging {direction} left the focus outside the visible transcript"
-        assert 1 < page.locator(".msg").count() <= 16
+        assert_window(page)
 
 
 root = Path(__file__).resolve().parent / "web"
@@ -40,8 +75,8 @@ try:
         script = (root / "app.js").read_text()
         end = script.rindex("\n})();")
         hook = r"""
-        window.prepareFixture = () => {
-          Object.defineProperty(navigator, "connection", {configurable:true, value:{saveData:true}});
+        window.prepareFixture = (saveData = true) => {
+          Object.defineProperty(navigator, "connection", {configurable:true, value:{saveData,effectiveType:"4g"}});
           S.daemonOnline = true;
           S.view = "chat";
           $("app").classList.remove("hidden");
@@ -52,6 +87,15 @@ try:
             created_at:"2026-01-01T00:00:00Z"
           }));
           renderHistory();
+          window.fixtureCachedIds = () => Array.from(rendered.keys());
+          window.fixtureUpdateTool = content => {
+            S.messages[499] = {...S.messages[499], role:"tool", content, meta:'{"name":"example"}'};
+            renderHistory();
+          };
+          window.fixtureAppend = () => {
+            S.messages.push({...S.messages[498], id:"fixture-500", seq:500});
+            renderHistory({newContent:true});
+          };
           window.openPrintHistory = () => {
             S.current = "print";
             S.messages = Array.from({length:80}, (_, index) => ({
@@ -83,18 +127,18 @@ try:
         page.wait_for_timeout(500)
         tasks = page.evaluate("fixtureTasks")
         assert max(tasks, default=0) <= 200, tasks
-        assert 1 < page.locator(".msg").count() <= 16
+        assert_window(page)
         assert page.locator(".msg .bubble").count() <= 64
         for _ in range(2):
             page.locator("#transcript").hover()
             page.mouse.wheel(0, -3000)
             page.wait_for_timeout(300)
         assert page.locator('[data-message-id="fixture-499"]').count() == 0
-        assert page.locator(".msg .bubble").count() <= 64
+        assert_window(page)
         page.evaluate("fixtureFollow()")
         page.wait_for_selector('[data-message-id="fixture-499"]', state="attached")
         # A data-saving user can still explicitly request the local renderer.
-        page.locator('[data-message-id="fixture-486"]').evaluate("el=>el.scrollIntoView()")
+        check_lazy_diagram(page, vendor)
         button = page.get_by_role("button", name="Render diagram", exact=True).first
         button.wait_for(state="attached")
         assert not vendor, vendor
@@ -131,16 +175,25 @@ try:
         page.evaluate("fixtureFollow()")
         page.wait_for_selector('[data-message-id="print-79"] .md', state="attached")
         keyboard_paging(page)
+        # On an unrestricted connection the same mounted, distant diagram
+        # should not even build its Markdown until it approaches the viewport.
+        page.reload()
+        vendor.clear()
+        page.evaluate("prepareFixture(false); openFixtureHistory()")
+        row = check_lazy_diagram(page, vendor)
+        row.locator(".diagram-img").wait_for(state="attached")
+        assert len(vendor) == 1, vendor
+        check_visible_disclosure(page)
         # An embedded browser without IntersectionObserver still bounds the
         # transcript. The mounted window builds eagerly and remains navigable.
         page.add_init_script("window.IntersectionObserver = undefined")
         page.reload()
         page.evaluate("prepareFixture(); openFixtureHistory()")
         page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
-        assert 1 < page.locator(".msg").count() <= 16
+        assert_window(page)
         keyboard_paging(page)
         assert page.locator('[data-message-id="fixture-499"]').count() == 0
-        assert 1 < page.locator(".msg").count() <= 16
+        assert_window(page)
         browser.close()
 finally:
     server.shutdown()

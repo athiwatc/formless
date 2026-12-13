@@ -74,6 +74,11 @@ test("relay stamps the page and worker from a content-derived frontend build id"
   const manifestResponse = await worker.fetch(request(`/manifest.webmanifest?v=${buildId}`), env);
   const manifest = JSON.parse(await manifestResponse.text());
   assert.equal(manifest.icons[0].src, `icon-192.png?v=${buildId}`);
+  for (const shortcut of manifest.shortcuts) {
+    for (const icon of shortcut.icons) {
+      assert.equal(icon.src, `icon-192.png?v=${buildId}`, shortcut.name);
+    }
+  }
 
   const legacyMermaid = await worker.fetch(request("/vendor/mermaid.min.js"), env);
   assert.equal(legacyMermaid.status, 200);

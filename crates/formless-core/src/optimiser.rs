@@ -1262,7 +1262,7 @@ impl Daemon {
                             &cand.code,
                             &cand_caps,
                             cand.memory_mb,
-                            &cand.output_schema,
+                            &ver.output_schema,
                             input.clone(),
                             Some(cand),
                             0,
@@ -1732,7 +1732,8 @@ impl Daemon {
         })
     }
 
-    /// One replayed invocation as a pass/fail gate (output must validate).
+    /// One replayed invocation. Both arms must meet the baseline output contract;
+    /// the candidate also runs and validates under its own declared schema.
     #[allow(clippy::too_many_arguments)]
     pub fn replay_one(
         self: &Arc<Self>,
@@ -1740,35 +1741,46 @@ impl Daemon {
         code: &str,
         caps: &Capabilities,
         memory_mb: u32,
-        output_schema: &str,
+        baseline_output_schema: &str,
         input: Value,
         override_cand: Option<&CandidateData>,
         depth: usize,
         overlay: Overlay,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         let this = self.clone();
-        let (tool_name, code, output_schema) = (
-            tool_name.to_string(),
-            code.to_string(),
-            output_schema.to_string(),
-        );
+        let tool_name = tool_name.to_owned();
+        let code = code.to_owned();
+        let baseline_output_schema = baseline_output_schema.to_owned();
         let caps = caps.clone();
         let override_cand = override_cand.cloned();
         Box::pin(async move {
-            let validator =
-                match serde_json::from_str::<Value>(&output_schema)
-                    .ok()
-                    .and_then(|schema| {
-                        formless_runtime::structured_output::JsonOutputSchema::compile(schema).ok()
-                    }) {
-                    Some(validator) => validator,
-                    None => return false,
+            let compile = |schema: &str| {
+                formless_runtime::structured_output::JsonOutputSchema::compile(
+                    serde_json::from_str(schema).ok()?,
+                )
+                .ok()
+            };
+            let Some(baseline) = compile(&baseline_output_schema) else {
+                return false;
+            };
+            let execution_schema = override_cand
+                .as_ref()
+                .map_or(baseline_output_schema.as_str(), |cand| {
+                    cand.output_schema.as_str()
+                });
+            let candidate = if execution_schema != baseline_output_schema {
+                let Some(schema) = compile(execution_schema) else {
+                    return false;
                 };
+                Some(schema)
+            } else {
+                None
+            };
             match this
                 .replay_exec(
                     &tool_name,
                     &code,
-                    &output_schema,
+                    execution_schema,
                     &caps,
                     memory_mb,
                     input,
@@ -1779,8 +1791,12 @@ impl Daemon {
                 )
                 .await
             {
-                Ok(output) => serde_json::to_string(&output)
-                    .is_ok_and(|output| validator.parse_and_validate(&output).is_ok()),
+                Ok(output) => serde_json::to_string(&output).is_ok_and(|output| {
+                    baseline.parse_and_validate(&output).is_ok()
+                        && candidate
+                            .as_ref()
+                            .is_none_or(|schema| schema.parse_and_validate(&output).is_ok())
+                }),
                 Err(_) => false,
             }
         })

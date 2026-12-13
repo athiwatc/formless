@@ -16,9 +16,17 @@ The default is the most recent Session. `chat --new` starts a fresh one;
 selects the plain client when launching the TUI. Complete provider setup in
 the full TUI first if the plain client reports that Formless is not set up.
 
-Events and answers print in order. Approvals list capabilities and prompt
-for a line containing `y`, `o` or `n`; questions show numbered choices and
-accept the next line. Prompts are answered one at a time.
+Events and answers print in order. Questions show numbered choices. Answer
+one prompt at a time. For a Tool approval, type `y` (always), `o` (once),
+`s` (this Session), or `h` (one hour). As in earlier plain chat versions,
+both `n` and `N` deny only this request. To remember a denial instead, type
+`always deny`. Use `/security` to see the count and
+`formless approvals denials` to list or forget individual denials.
+
+When the prompt lists wider path choices, append an offered scope to `y`,
+`s` or `h`, such as `s folder` for a Session grant. The scope must be
+offered for every path. A reply without a scope keeps the requested paths.
+Headless `run --yes` remains once-only: it does not widen or save grants.
 
 ## Commands
 
@@ -33,6 +41,7 @@ user-defined slash commands.
 | `/stop` | Stop the Run. |
 | `/files [RUN]` | Show tracked changes. |
 | `/rewind [PATH]` | Attempt restoration of tracked changes and report the result. |
+| `/security` | Show the security overview, including grants and remembered denials. |
 | `/recap` | Show the recorded recap. |
 | `/docs [topic]` | Print guide addresses. |
 | `/help` | Show command help. |

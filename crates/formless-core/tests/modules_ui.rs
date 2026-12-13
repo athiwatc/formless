@@ -112,6 +112,7 @@ async fn modules_open_edit_roll_back_and_delete() {
     let get = |d: Arc<formless_core::daemon::Daemon>| async move {
         d.handle(Request::GetModule {
             id: "text_utils".into(),
+            versions: formless_protocol::RegistryVersions::All,
         })
         .await
     };
