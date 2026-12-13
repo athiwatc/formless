@@ -2936,8 +2936,9 @@ None ship by default (principle 1).
   metrics kept), `RestartMcpServer`, and the `McpServersChanged` event.
   CLI: `formless mcp add NAME -- CMD [ARGS]` / `add NAME --url URL
   [--header K=V]`, `remove`, `list` (state, tool count, last error),
-  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
-  Settings view lists servers with Restart/Remove.
+  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); plain mode
+  lists MCP commands in `/help` and rejects `/mcp*` instead of forwarding them
+  to the model; the web Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
   (running without a recorded error), `idle` (starts on first use),
   `failed` (the latest start, sync, or call failed) or `auth needed` (an
@@ -2965,7 +2966,7 @@ None ship by default (principle 1).
   log with its path and byte size for stdio servers. Returned lines are
   redacted before display. A remote HTTP server reports that it has no
   stderr log. Removing or replacing a server clears its old log.
-  Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
+  Clients expose this via `formless mcp log NAME [--json]`, TUI `/mcp log NAME`
   in the pager, and the web Log button for stdio. The web shows Login
   (the `formless mcp login` command) only for HTTP servers in `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
@@ -2980,7 +2981,7 @@ None ship by default (principle 1).
   sums definitions in a fresh Session prefix;
   `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
   from that prefix. Membership and costs reflect the registry even if a
-  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME [--json]`, TUI
   `/mcp tools NAME`, and the web Tools dialog show these distinctions.
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
@@ -2994,6 +2995,7 @@ None ship by default (principle 1).
   reflect the availability change until sync succeeds. A successful
   `ListMcpTools` retries pending filter changes without republishing unrelated
   Tools. CLI, TUI, and web report this timing and the affected Session costs.
+  CLI `formless mcp tool NAME TOOL --on|--off [--json]` updates the preference.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
@@ -3028,7 +3030,8 @@ None ship by default (principle 1).
   placeholders (e.g. `path`) and adds it like `AddMcpServer`, reporting the
   environment variables it needs and whether it needs `formless mcp
   login`. CLI `formless mcp catalog` and `formless mcp add ID [--param
-  k=v]` (no command or URL means a catalog id); TUI `/mcp catalog`, `/mcp
+  k=v]` (no command or URL means a catalog id); `mcp catalog --json` returns
+  the daemon's catalog value unchanged; TUI `/mcp catalog`, `/mcp
   add ID [k=v]`; web Catalog dialog. Nothing is added without the user
   choosing it.
   Secret parameters use a masked terminal/form input or CLI `--param-env
@@ -3044,22 +3047,31 @@ None ship by default (principle 1).
   Candidates expose fields containing unresolved placeholders in
   `unresolved`; `missing_env` remains a legacy alias. The default response
   remains the legacy candidate array; clients opt into
-  `{safe_import: true, candidates: [...], errors: [{source, message}]}`
-  with `include_errors: true`. New clients can still list a legacy array,
-  but only import when `safe_import` is true; older daemons return the array
-  and require an update before import. The default array remains compatible
-  with old clients, whose import requests default to refusing unresolved
-  placeholders and replacement. Absent expected config files are ignored,
-  while other read failures and parse failures are reported per source.
-  Sanitized-name collisions receive unique numeric suffixes.
-  Candidate JSON never contains env/header values. Adding uses a ten-minute
-  opaque daemon-side candidate reference, re-reading its source file and
-  original name and rejecting changes since review. Importing unresolved
-  placeholders or replacing an existing server is refused by default;
-  `allow_unresolved: true` or `replace: true` must be explicit.
+  `{safe_import: true, candidates: [...], errors: [...], searched: [...]}`
+  with `include_errors: true`. That response includes per-source errors and
+  searched source/file pairs even when there are no candidates. New clients
+  can still list a legacy array, but only import when `safe_import` is true;
+  older daemons return the array and require an update before import. The
+  default array remains compatible with old clients, whose import requests
+  default to refusing unresolved placeholders and replacement. Absent
+  expected config files are ignored, while other read failures and parse
+  failures are reported per source. Sanitized-name collisions receive unique
+  numeric suffixes that also avoid configured server names. A replacement
+  must still match the destination reviewed by the user when it is saved.
+  Candidate JSON never contains env/header values. Adding
+  uses a ten-minute opaque daemon-side candidate reference, re-reading its
+  source file and original name and rejecting changes since review. Importing
+  unresolved placeholders or replacing an existing server is refused by
+  default; `allow_unresolved: true` or `replace: true` must be explicit.
   Replacing or removing a server clears its stored resource approval, and
-  disabled servers retire their registered tools.
-  Clients disclose each env/header key with a value and explain plaintext
+  disabled servers retire their registered tools. The web Import dialog
+  passes the current Session's working directory and displays searched source
+  paths when there are no candidates. CLI `formless mcp import --json`
+  requests and returns the daemon's safe candidate result unchanged as a
+  list-only dry run; `--yes` does not import candidates in JSON mode. CLI
+  `mcp catalog`, `mcp log`, `mcp tools` and `mcp tool` also accept `--json`
+  and preserve their daemon values. Clients disclose each env/header key
+  with a value and explain plaintext
   `config.toml` storage; skipping values is the default and leaves env names
   available for manual setup. CLI
   `formless mcp import [--yes] [--copy-secrets] [--allow-unresolved] [--replace]`
