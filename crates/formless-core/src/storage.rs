@@ -1360,6 +1360,20 @@ BEGIN
 END;
 ";
 
+/// Preserve only links whose two endpoints still exist on upgrade.
+const SCHEMA_V88_RUN_MEMORIES: &str = "
+CREATE TABLE run_memories_new (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  PRIMARY KEY (run_id, memory_id));
+INSERT INTO run_memories_new(run_id,memory_id)
+  SELECT rm.run_id, rm.memory_id FROM run_memories rm
+  JOIN runs r ON r.id=rm.run_id JOIN memories m ON m.id=rm.memory_id;
+DROP TABLE run_memories;
+ALTER TABLE run_memories_new RENAME TO run_memories;
+CREATE INDEX idx_run_memories_memory ON run_memories(memory_id);
+";
+
 /// Full-text index over message content (SPEC §5.1 search), kept in step
 /// with `messages` by triggers and backfilled once.
 /// Orchestration scripts (SPEC §7.12). Nested Invocations link to theirs
@@ -1649,7 +1663,7 @@ fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 87;
+pub const SCHEMA_VERSION: i64 = 88;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1957,7 +1971,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 85] = [
+const MIGRATIONS: [(i64, MigrationStep); 86] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2346,6 +2360,7 @@ const MIGRATIONS: [(i64, MigrationStep); 85] = [
             "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
         )
     }),
+    (88, |c| Ok(c.execute_batch(SCHEMA_V88_RUN_MEMORIES)?)),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -10208,7 +10223,8 @@ impl Store {
     pub fn set_run_memories(&self, run_id: &str, ids: &[String]) -> Result<()> {
         for id in ids {
             self.ex(
-                "INSERT OR IGNORE INTO run_memories(run_id, memory_id) VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO run_memories(run_id, memory_id)
+                 SELECT ?1,id FROM memories WHERE id=?2 AND EXISTS(SELECT 1 FROM runs WHERE id=?1)",
                 params![run_id, id],
             )?;
         }
@@ -14534,6 +14550,165 @@ mod session_selection_store;
 #[cfg(test)]
 #[path = "storage_full_tests.rs"]
 mod storage_full_tests;
+
+#[cfg(test)]
+mod run_memory_migration_tests {
+    use super::*;
+
+    fn legacy() -> Result<Connection> {
+        let conn = schema_at(87)?;
+        conn.execute_batch(
+            "PRAGMA user_version=87;
+             PRAGMA foreign_keys=ON;
+             INSERT INTO sessions(id,name,created_at,updated_at)
+               VALUES('s','active','',''),('t','other','','');
+             INSERT INTO runs(id,session_id,status,steps,run_usd_parent_id,created_at,updated_at) VALUES
+               ('a','s','paused',7,NULL,'',''),('b','s','completed',2,'a','',''),
+               ('c','t','completed',1,NULL,'','');
+             INSERT INTO run_usage(session_id,run_id,model,prompt_tokens,completion_tokens,reasoning_tokens,cached_tokens,cost,created_at)
+               VALUES('s','a','test',1,2,0,0,0.25,'');
+             INSERT INTO memories(id,text,dedup_key,enabled,created_at,updated_at)
+               VALUES('m','one','one',1,'',''),('n','two','two',0,'','');
+             INSERT INTO run_memories VALUES
+               ('a','m'),('b','n'),('c','n'),('a','gone'),('missing','n'),('missing','gone');
+             INSERT INTO jobs(id,prompt,session_id,created_at) VALUES('j','test','t','');
+             INSERT INTO job_runs(id,job_id,session_id,trigger,status,started_at)
+               VALUES('h','j','t','manual','done','');",
+        )?;
+        Ok(conn)
+    }
+
+    fn links(conn: &Connection) -> Result<Vec<String>> {
+        let mut stmt =
+            conn.prepare("SELECT run_id || ':' || memory_id FROM run_memories ORDER BY 1")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn scalar(conn: &Connection, sql: &str) -> Result<i64> {
+        Ok(conn.query_row(sql, [], |row| row.get(0))?)
+    }
+
+    #[test]
+    fn v87_run_memory_upgrade_preserves_backup_lineage_and_live_links() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("fl-v87-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("legacy.db");
+        let conn = legacy()?;
+        conn.execute("UPDATE sessions SET deleted_at=?1 WHERE id='s'", [now()])?;
+        let original = links(&conn)?;
+        conn.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
+        drop(conn);
+
+        let store = Store::open(&path)?;
+        let backup = newest_backup(&path).expect("mandatory pre-migration backup");
+        let report = crate::backup_verification::inspect(&backup)?;
+        assert_eq!(report.schema_version, 87);
+        assert_eq!(report.tables["run_memories"], 6);
+        let before =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(links(&before)?, original);
+        assert_eq!(
+            scalar(
+                &before,
+                "SELECT COUNT(*) FROM sessions WHERE id='s' AND deleted_at IS NOT NULL"
+            )?,
+            1
+        );
+        drop(before);
+
+        assert_eq!(scalar(&store.conn, "PRAGMA user_version")?, SCHEMA_VERSION);
+        assert_eq!(links(&store.conn)?, ["a:m", "b:n", "c:n"]);
+        assert!(store.session_deleted("s")?);
+        assert_eq!(store.run_memories("a")?[0].id, "m");
+        assert!(!store.run_memories("b")?[0].enabled);
+        assert_eq!(store.run_usd_ancestor_ids("b")?, ["a"]);
+        assert_eq!(store.run_usd_usage_rows("b")?[0].6, Some(0.25));
+        assert_eq!(store.run_steps("a")?, 7);
+        assert_eq!(
+            store.get_job("j")?.unwrap().session_id.as_deref(),
+            Some("t")
+        );
+        assert_eq!(store.job_runs("j", 1)?[0].session_id.as_deref(), Some("t"));
+        assert_eq!(scalar(&store.conn, "SELECT count(*) FROM pragma_foreign_key_list('run_memories') WHERE on_delete='CASCADE'")?, 2);
+        assert_eq!(scalar(&store.conn, "SELECT count(*) FROM pragma_index_info('idx_run_memories_memory') WHERE seqno=0 AND name='memory_id'")?, 1);
+        drop(store);
+
+        let store = Store::open(&path)?;
+        assert_eq!(newest_backup(&path).as_ref(), Some(&backup));
+        // A stale capture must not prevent a later valid link in the same batch.
+        store.set_run_memories("missing", &["m".into()])?;
+        store.set_run_memories("a", &["gone".into(), "m".into(), "n".into()])?;
+        assert_eq!(links(&store.conn)?, ["a:m", "a:n", "b:n", "c:n"]);
+        assert!(store.session_deleted("s")?);
+        store.set_run_memories("c", &["m".into()])?;
+        assert_eq!(links(&store.conn)?, ["a:m", "a:n", "b:n", "c:m", "c:n"]);
+        assert!(store.delete_memory("m")?);
+        assert!(store.get_memory("m")?.is_none());
+        store.set_run_memories("a", &["m".into()])?;
+        assert_eq!(
+            store
+                .run_memories("a")?
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["n"]
+        );
+        assert_eq!(
+            store
+                .run_memories("c")?
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["n"]
+        );
+        assert_eq!(links(&store.conn)?, ["a:n", "b:n", "c:n"]);
+        assert!(store.restore_session("s")?.is_some());
+        assert!(!store.session_deleted("s")?);
+        assert_eq!(links(&store.conn)?, ["a:n", "b:n", "c:n"]);
+        assert!(store.get_memory("m")?.is_none());
+        assert!(store.soft_delete_session("s")?);
+        assert_eq!(links(&store.conn)?, ["a:n", "b:n", "c:n"]);
+        assert!(store.restore_session("s")?.is_some());
+        assert!(store.delete_session("s")?);
+        assert_eq!(links(&store.conn)?, ["c:n"]);
+        assert_eq!(
+            scalar(&store.conn, "SELECT count(*) FROM pragma_foreign_key_check")?,
+            0
+        );
+        drop(store);
+        assert_eq!(
+            crate::backup_verification::inspect(&backup)?.sha256,
+            report.sha256
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_run_memory_rebuild_rolls_back_original_table_and_version() -> Result<()> {
+        let conn = legacy()?;
+        let original = links(&conn)?;
+        // A collision on the final CREATE INDEX forces failure after the rename.
+        conn.execute_batch("CREATE INDEX idx_run_memories_memory ON runs(session_id);")?;
+        let error = migrate(&conn, None, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("idx_run_memories_memory"));
+        assert_eq!(scalar(&conn, "PRAGMA user_version")?, 87);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT count(*) FROM pragma_foreign_key_list('run_memories')"
+            )?,
+            0
+        );
+        assert_eq!(links(&conn)?, original);
+        conn.execute_batch("DROP INDEX idx_run_memories_memory;")?;
+        migrate(&conn, None, &mut |_, _| {})?;
+        assert_eq!(links(&conn)?, ["a:m", "b:n", "c:n"]);
+        assert_eq!(scalar(&conn, "PRAGMA user_version")?, SCHEMA_VERSION);
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod job_schedule_migration_tests {
