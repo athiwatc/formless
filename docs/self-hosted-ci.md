@@ -1,15 +1,16 @@
 # CI runners
 
-Regular CI, documentation checks, optional desktop CI and the manual cold
-release baseline use standard GitHub-hosted runners. Regular CI retains the
-Linux x64 and Apple Silicon matrix and its same-repository PR policy. Documentation
-checks remain restricted to main, and the cold baseline remains manual on main.
+Automatic CI runs the workspace and model-free core tests on Linux, plus
+Windows smoke tests and a Linux relay check. The workspace and model-free
+jobs run on same-repository PRs, not fork PRs. Manual dispatch adds macOS
+to the workspace and desktop workflows. Documentation checks run only on
+main, and the cold release baseline is manual on main.
 
-| Workflow | Runner labels |
+| Workflow | GitHub-hosted runners |
 | --- | --- |
-| CI | `ubuntu-24.04`, `macos-15` |
-| docs | `macos-15` |
-| Desktop | `ubuntu-latest`, `macos-latest`, `windows-latest` |
+| CI | `ubuntu-24.04`, `windows-latest`; manual also `macos-15` |
+| docs | `ubuntu-24.04` |
+| Desktop | `ubuntu-latest`, `windows-latest`; manual also `macos-latest` |
 | release-baseline | `ubuntu-24.04`, `macos-15`, `macos-15-intel`, `windows-latest` |
 
 In the release workflow, the Linux x64 CLI build and native package install
@@ -20,11 +21,28 @@ runs on `ubuntu-24.04`.
 
 The release preflight and the version-tag Docker build, release publishing,
 Docker publishing, and channel summary jobs still use self-hosted Linux x64.
-Main-branch preview CLI builds (including manual dispatches on main) use
-GitHub-hosted `macos-15` (ARM64) and `macos-15-intel` (Intel) runners. Version-tag
-CLI builds retain self-hosted Apple Silicon and Intel Macs. A version-tag
+Automatic main previews omit macOS. Manual dispatch on main adds GitHub-hosted
+`macos-15` (ARM64) and `macos-15-intel` (Intel) runners. Version-tag CLI builds
+retain self-hosted Apple Silicon and Intel Macs. A version-tag
 release can queue if a required self-hosted runner is offline. Do not use a
 personal self-hosted runner for untrusted contributions to this public repository.
+
+## Core without the embedded naming model
+
+The independent Linux job checks that Cargo has not enabled `embedded-llm`,
+builds the core library without default features, then exercises session
+naming with and without cached fixture files. Run the build and test from
+the repository root with the pinned compiler:
+
+```sh
+cargo build --locked -p formless-core --no-default-features
+cargo test --locked -p formless-core --no-default-features --test naming_features
+```
+
+Select the core package explicitly. Building the whole workspace enables
+its default model through the CLI and TUI dependencies, even with
+`--no-default-features` on the command line. The Linux workspace job and the
+optional macOS job continue to test the default configuration.
 
 ## Linux relay browser checks
 
