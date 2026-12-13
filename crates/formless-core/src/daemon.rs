@@ -1672,13 +1672,21 @@ struct ComparisonReceipt {
     answer_id: Option<String>,
 }
 
+/// Each offer has its own lifetime, even if a client re-subscribes on
+/// the same connection. Never let a delayed ACK consume its replacement.
+#[derive(Clone, PartialEq, Eq)]
+struct ComparisonLease {
+    conn: u64,
+    revoked: CancellationToken,
+}
+
 #[derive(Clone)]
 struct ComparisonNotice {
     origin: String,
     retries: Vec<ComparisonReceipt>,
     ack_required: bool,
     /// Volatile lease only. Crash/restart must not consume a notice.
-    in_flight: Option<u64>,
+    in_flight: Option<ComparisonLease>,
 }
 
 type ComparisonNotices = StdMutex<BTreeMap<String, ComparisonNotice>>;
@@ -1709,10 +1717,13 @@ impl ComparisonNotice {
         notices
             .iter_mut()
             .filter_map(|(id, notice)| {
-                if notice.in_flight.is_some_and(|conn| live.contains(&conn)) {
-                    return None;
+                if let Some(lease) = &notice.in_flight {
+                    if live.contains(&lease.conn) {
+                        return None;
+                    }
+                    lease.revoked.cancel();
+                    notice.in_flight = None;
                 }
-                notice.in_flight = None;
                 Some((id.clone(), notice.clone()))
             })
             .collect()
@@ -1740,7 +1751,10 @@ impl ComparisonNotice {
             flush_gaps(sub);
             match sub.tx.try_send(ServerMessage::Event(event.clone())) {
                 Ok(()) => {
-                    notice.in_flight = Some(sub.conn);
+                    notice.in_flight = Some(ComparisonLease {
+                        conn: sub.conn,
+                        revoked: sub.kick.child_token(),
+                    });
                     true
                 }
                 Err(_) => {
@@ -1754,28 +1768,87 @@ impl ComparisonNotice {
     fn release(pending: &ComparisonNotices, conn: u64) -> bool {
         let mut released = false;
         for notice in pending.locked().values_mut() {
-            if notice.in_flight == Some(conn) {
+            if let Some(lease) = notice.in_flight.as_ref().filter(|lease| lease.conn == conn) {
+                lease.revoked.cancel();
                 notice.in_flight = None;
                 released = true;
             }
         }
         released
     }
+}
 
-    fn acknowledge(
-        pending: &ComparisonNotices,
-        store: &Store,
-        id: &str,
-        conn: u64,
-    ) -> Result<bool> {
-        let mut notices = pending.locked();
-        if notices.get(id).and_then(|notice| notice.in_flight) != Some(conn) {
-            // A late ACK from a former owner must not consume a new offer.
+/// A receipt is tied to the exact offer that was live when the request began.
+struct ComparisonAck<'a> {
+    pending: &'a ComparisonNotices,
+    id: &'a str,
+    lease: ComparisonLease,
+}
+
+impl<'a> ComparisonAck<'a> {
+    fn new(pending: &'a ComparisonNotices, id: &'a str, conn: u64) -> Option<Self> {
+        let lease = pending
+            .locked()
+            .get(id)?
+            .in_flight
+            .as_ref()
+            .filter(|lease| lease.conn == conn)
+            .cloned()?;
+        Some(Self { pending, id, lease })
+    }
+
+    fn commit(&self, store: &Store, retry: bool) -> Result<bool> {
+        let mut notices = self.pending.locked();
+        if self.lease.revoked.is_cancelled()
+            || notices
+                .get(self.id)
+                .and_then(|notice| notice.in_flight.as_ref())
+                != Some(&self.lease)
+        {
             return Ok(false);
         }
-        store.dispatch_comparison_notice(id, || true)?;
-        notices.remove(id);
+        store.acknowledge_comparison_notice(self.id, retry)?;
+        notices.remove(self.id);
+        self.lease.revoked.cancel();
         Ok(true)
+    }
+
+    /// A client that has presented a comparison may stay connected and never
+    /// send another ACK. Retry transient database contention, not the offer.
+    async fn persist(
+        pending: &'a ComparisonNotices,
+        subs: &Subs,
+        id: &'a str,
+        conn: u64,
+        write: impl Fn(&Self, bool) -> Result<bool>,
+    ) -> Result<bool> {
+        let Some(ack) = Self::new(pending, id, conn) else {
+            return Ok(false);
+        };
+        let mut result = write(&ack, false);
+        for delay_ms in [50, 150] {
+            if !result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .is_some_and(crate::storage::is_sqlite_busy_or_locked)
+            }) {
+                break;
+            }
+            // Neither the Store nor a delivery lock crosses this await.
+            tokio::select! {
+                _ = ack.lease.revoked.cancelled() => return Ok(false),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+            }
+            if !subs
+                .locked()
+                .iter()
+                .any(|sub| sub.conn == conn && !sub.tx.is_closed())
+            {
+                return Ok(false);
+            }
+            result = write(&ack, true);
+        }
+        result
     }
 }
 
@@ -7030,15 +7103,15 @@ impl Daemon {
             }
             Request::AckComparisonNotice { comparison_id } => {
                 let (conn, _) = current_client().context("comparison ACK requires a connection")?;
-                self.with_store(|st| {
-                    let acknowledged = ComparisonNotice::acknowledge(
-                        &self.comparison_notices,
-                        st,
-                        &comparison_id,
-                        conn,
-                    )?;
-                    Ok(json!({"acknowledged": acknowledged}))
-                })
+                let acknowledged = ComparisonAck::persist(
+                    &self.comparison_notices,
+                    &self.subs,
+                    &comparison_id,
+                    conn,
+                    |ack, retry| self.with_store(|st| ack.commit(st, retry)),
+                )
+                .await?;
+                Ok(json!({"acknowledged": acknowledged}))
             }
             Request::GetComparison { comparison_id } => self.with_reader(|st| {
                 st.comparison_group(&comparison_id)?

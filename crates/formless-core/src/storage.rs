@@ -2533,7 +2533,7 @@ impl Drop for ScopedBusyTimeout<'_> {
     }
 }
 
-fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
+pub(crate) fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(error, _)
@@ -4522,6 +4522,16 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Preserve the normal busy timeout on the first ACK. Later attempts
+    /// must not multiply that timeout while holding the shared writer.
+    pub(crate) fn acknowledge_comparison_notice(&self, group: &str, retry: bool) -> Result<()> {
+        let _timeout = retry
+            .then(|| ScopedBusyTimeout::nonblocking(&self.conn))
+            .transpose()?;
+        self.dispatch_comparison_notice(group, || true)?;
+        Ok(())
     }
 
     /// Clear every original receipt atomically. For acknowledged delivery,
