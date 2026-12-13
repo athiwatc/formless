@@ -5858,7 +5858,9 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
     message (a steer while a Run is active); unknown slash commands are
     reported locally. Unsupported `/skill:NAME`, `/remember`, `/forget` and
     `/jobs` commands are rejected before they can answer a pending question
-    or approval. Begin with `//` to send a literal leading slash.
+    or approval. Begin a message with `//` to send a literal leading slash.
+    In question replies, add one leading slash to quote a rejected command
+    (`//jobs` answers `/jobs`); other replies such as `//server/share` stay literal.
     The client opens the most recent Session. See [the plain-client
     reference](docs/plain.md) for launch forms and current command usage.
   - `formless chat [--session ID | --new]` is the same line-mode client

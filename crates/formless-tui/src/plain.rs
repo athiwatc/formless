@@ -1433,15 +1433,14 @@ pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
 
 // Reject unsupported built-ins before a line can reach a pending prompt,
 // template or message. A double slash is an explicit literal.
-fn plain_prompt_for_line<'a>(
-    prompts: &'a mut VecDeque<Prompt>,
-    command: &str,
-) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
+fn plain_command_rejection(command: &str) -> Option<&'static str> {
     if command
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/mcp"))
     {
-        return Err("MCP commands are not available in plain mode; use the full TUI, web, or CLI.");
+        return Some(
+            "MCP commands are not available in plain mode; use the full TUI, web, or CLI.",
+        );
     }
     if command.starts_with("/skill:")
         || matches!(
@@ -1449,7 +1448,17 @@ fn plain_prompt_for_line<'a>(
             Some("/remember" | "/forget" | "/jobs")
         )
     {
-        return Err("Plain mode cannot run /skill:NAME, /remember, /forget or /jobs. Use the full TUI instead.");
+        return Some("Plain mode cannot run /skill:NAME, /remember, /forget or /jobs. Use the full TUI instead.");
+    }
+    None
+}
+
+fn plain_prompt_for_line<'a>(
+    prompts: &'a mut VecDeque<Prompt>,
+    command: &str,
+) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
+    if let Some(reason) = plain_command_rejection(command) {
+        return Err(reason);
     }
     Ok(prompts.front_mut())
 }
@@ -1458,6 +1467,21 @@ fn plain_literal_message(line: &str) -> &str {
     line.strip_prefix('/')
         .filter(|text| text.starts_with('/'))
         .unwrap_or(line)
+}
+
+fn plain_question_reply(question: &Question, text: &str) -> QuestionAnswer {
+    // Only reserved commands need escaping in answers. Leave //server/share
+    // and other ordinary text alone; ///jobs can still answer "//jobs".
+    let mut command = text;
+    while command.starts_with("//") {
+        command = &command[1..];
+    }
+    let answer = if plain_command_rejection(command).is_some() {
+        plain_literal_message(text)
+    } else {
+        text
+    };
+    question.parse_reply(answer)
 }
 
 const PLAIN_MCP_HELP: &str = "Plain mode recognizes but cannot run /mcp, /mcp catalog, /mcp import, /mcp log, /mcp tools, /mcp tool and /mcp:SERVER:PROMPT. Use the full TUI, web, or CLI instead.";
@@ -1742,7 +1766,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                         say("Too many prompt replies await confirmation; wait before replying again.");
                         continue;
                     }
-                    let answer = questions[answers.len()].parse_reply(&text);
+                    let answer = plain_question_reply(&questions[answers.len()], &text);
                     answers.push(answer);
                     if answers.len() < questions.len() {
                         say(&question_text(
@@ -2162,6 +2186,39 @@ mod tests {
             ));
             assert_eq!(plain_literal_message(input), expected);
         }
+    }
+
+    #[test]
+    fn plain_question_escapes_only_reserved_commands() {
+        let mut question = Question::single("Pick".into(), vec!["first".into(), "second".into()]);
+        for (input, expected) in [
+            ("//jobs", "/jobs"),
+            ("//jobs run example", "/jobs run example"),
+            ("///jobs", "//jobs"),
+            ("//skill:example", "/skill:example"),
+            ("//remember example", "/remember example"),
+            ("//forget example", "/forget example"),
+            ("//mcp log", "/mcp log"),
+            ("//server/share", "//server/share"),
+            ("//jobs/data", "//jobs/data"),
+            ("//jobsworth", "//jobsworth"),
+            ("my answer", "my answer"),
+        ] {
+            let answer = plain_question_reply(&question, input);
+            assert!(answer.selected.is_empty());
+            assert_eq!(answer.text.as_deref(), Some(expected));
+            assert_eq!(QuestionAnswer::summary_of(&[answer]), expected);
+        }
+        assert_eq!(
+            plain_question_reply(&question, "2"),
+            question.parse_reply("2")
+        );
+        question.multi_select = true;
+        assert_eq!(
+            plain_question_reply(&question, "1,2"),
+            question.parse_reply("1,2")
+        );
+        assert!(plain_approval_reply("review", ApprovalKind::Tool, &[], "//jobs").is_err());
     }
 
     #[test]
