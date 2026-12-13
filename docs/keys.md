@@ -136,7 +136,7 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/tools` | open the Tools view |
 | `/tool NAME` | open a Tool's detail in the Tools view |
 | `/modules` | list shared modules |
-| `/module NAME [edit\|rollback N\|delete]` | open a shared module: code, versions, Tools using it |
+| `/module NAME [version N\|edit\|rollback N\|delete]` | open a shared module: code, versions, Tools using it |
 | `/tooloff NAME` | switch a Tool off for the agent, or back on (not a retirement) |
 | `/toolpin NAME` | pin or unpin a Tool: pinned Tools are always listed to the agent |
 | `/tooltag NAME [TAG…]` | set a Tool's tags (none clears them); filter the Tools view with #tag |
@@ -144,7 +144,7 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/proposals` | open the prompt Proposals view |
 | `/propose` | generate a measured prompt proposal |
 | `/revoke TOOL [CAPABILITY] \| all [FAMILY]` | revoke a Tool's granted Capabilities, or every grant (of a family) |
-| `/approvals [FAMILY]` | every approval: Tool, Capability, scope, when, by whom, last used |
+| `/approvals [FAMILY \| forget CAPABILITY]` | every approval: Tool, Capability, scope, when, by whom, last used |
 | `/audit [FILTER]` | show the audit log |
 | `/descriptionreviews` | retained description warnings and before/after changes |
 | `/security` | what the daemon can reach: grants, denials, trusted folders, MCP, hooks, relay, web |

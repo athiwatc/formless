@@ -1,3 +1,18 @@
+//! # Unsafe code inventory
+//!
+//! - `console_encoding` borrows Windows console handles to enable and restore
+//!   UTF-8 and terminal modes. Its smoke test also attaches or allocates a console
+//!   and queries the code pages and mode before and after the guard drops.
+//! - `external_editor` checks Unix file ownership and saves, installs and
+//!   restores signal handlers. Its Unix subprocess tests limit core dumps,
+//!   raise signals, and inspect signal masks and handlers.
+//! - On Windows, `external_editor` registers a console callback, creates private
+//!   files and directories, and reads or sets owner and DACL information on
+//!   open handles. Its tests alter a fixture DACL, query and convert descriptors,
+//!   and read bounded UTF-16 strings before releasing their native allocations.
+//! - `theme::query_background` checks terminal descriptors, polls stdin and
+//!   reads the terminal's background-color response into a fixed-size buffer.
+
 mod branch_summary;
 pub mod client;
 mod clipboard_write;
@@ -34,6 +49,7 @@ pub mod plain;
 mod profile_context_tests;
 pub mod qr;
 mod query;
+mod registry_history;
 mod review_wrap;
 mod search_display;
 mod search_jump;
@@ -389,6 +405,10 @@ enum Pending {
     StepLimit,
     /// `/approvals [family]`: the central list (SPEC §10.3).
     Approvals,
+    ApprovalDenials {
+        family: Option<String>,
+    },
+    ForgotDenial,
     /// `/revoke all [family]`: revoke what the list returns.
     RevokeAll,
     DryRunTool,
@@ -551,7 +571,7 @@ enum Pending {
     MentionAttach {
         attachment_index: Option<usize>,
     },
-    ApprovalCode,
+    Source(registry_history::Source),
     /// Providers and Roles for the Settings view.
     SettingsProviders,
     SaveSetting,
@@ -2065,6 +2085,8 @@ struct App {
     session_idx: usize,
     session_filter: lists::ListFilter,
     session_comparison_revision: u64,
+    /// Only IDs, never answers. Kept across daemon reconnects, not App restarts.
+    presented_comparisons: std::collections::VecDeque<String>,
     branch_summary: branch_summary::State,
     hunk_review: hunk_ui::State,
     editor_generation: u64,
@@ -2267,8 +2289,8 @@ struct App {
     quit_confirm: bool,
     /// `?` in an approval: explain each capability under it.
     approval_explain: bool,
-    /// The version whose full code `v` asked for.
-    approval_code: Option<i64>,
+    /// Late source replies cannot overwrite a newer version selection.
+    source_serial: u64,
     image_placed: Vec<images::Placed>,
     painted_images: Vec<images::Placed>,
     /// Chat rows when the user scrolled away from the bottom, to count
@@ -2527,6 +2549,7 @@ impl App {
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
+            presented_comparisons: Default::default(),
             branch_summary: branch_summary::State::default(),
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
@@ -2652,7 +2675,7 @@ impl App {
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
             on_start: cfg.tui.on_start.clone(),
-            approval_code: None,
+            source_serial: 0,
             image_placed: Vec::new(),
             painted_images: Vec::new(),
             unseen_from: None,
@@ -2935,7 +2958,7 @@ impl App {
         self.scope_focus.clear();
         self.batch_answers.clear();
         self.broad_arm = None;
-        self.approval_code = None;
+        self.source_serial = self.source_serial.wrapping_add(1);
         self.approval_explain = false;
         self.input_focus = false;
     }
@@ -3295,7 +3318,10 @@ impl App {
             Pending::GetTool {
                 description_revision: self.description_editor_revision,
             },
-            Request::GetTool { id },
+            Request::GetTool {
+                id,
+                versions: RegistryVersions::History,
+            },
         );
     }
 
@@ -4238,7 +4264,13 @@ impl App {
                             if let Some(id) =
                                 self.module_detail.as_ref().map(|d| d.module.id.clone())
                             {
-                                self.request(Pending::GetModule, Request::GetModule { id });
+                                self.request(
+                                    Pending::GetModule,
+                                    Request::GetModule {
+                                        id,
+                                        versions: RegistryVersions::History,
+                                    },
+                                );
                             }
                         }
                         Pending::UpdateTool => {
@@ -4277,6 +4309,26 @@ impl App {
                                 viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                            // Only the latest grants page owns the follow-up denials list.
+                            self.pending.retain(|_, pending| {
+                                !matches!(pending, Pending::ApprovalDenials { .. })
+                            });
+                            self.request(Pending::ApprovalDenials { family }, Request::ListDenials);
+                        }
+                        Pending::ApprovalDenials { family } => {
+                            if let Some(pager) = self
+                                .pager
+                                .as_mut()
+                                .filter(|p| p.title == "Approvals" && self.grants_family == family)
+                            {
+                                if let Ok(rows) = serde_json::from_value::<Vec<DenialInfo>>(result)
+                                {
+                                    pager.append_lines(denial_lines(&rows, family.as_deref()));
+                                }
+                            }
+                        }
+                        Pending::ForgotDenial => {
+                            self.request(Pending::Approvals, Request::ListApprovals);
                         }
                         Pending::HarnessPermissions { closed } => {
                             let events: Vec<Event> =
@@ -4629,32 +4681,19 @@ impl App {
                                 self.replace_session_runs(runs);
                             }
                         }
-                        Pending::ApprovalCode => {
-                            if let Ok(d) = serde_json::from_value::<ToolDetail>(result) {
-                                let want = self.approval_code.take();
-                                let v = d
-                                    .versions
-                                    .iter()
-                                    .find(|v| Some(v.version) == want)
-                                    .or(d.versions.last());
-                                if let Some(v) = v {
-                                    self.pager = Some(code_pager(
-                                        &format!(
-                                            "{} v{} code",
-                                            text::escape_approval_controls(&d.tool.name),
-                                            v.version
-                                        ),
-                                        &text::escape_approval_controls(&v.code),
-                                        self.color,
-                                    ));
-                                }
-                            }
-                        }
+                        Pending::Source(source) => self.show_source(source, result),
                         Pending::Subscribed => {
                             // The client list can arrive before this reply.
                             self.conn = result["conn"].as_u64();
                             let me = self.conn;
                             self.others.retain(|c| Some(c.conn) != me);
+                            if result["comparison_ack_v1"] == true {
+                                if let (Some(client), Some(session_id)) =
+                                    (&self.client, self.current.clone())
+                                {
+                                    client.send(Request::WatchComparisonNotices { session_id });
+                                }
+                            }
                         }
                         Pending::Usage => {
                             self.usage_rows = result
@@ -5909,6 +5948,11 @@ impl App {
                                 "comparing {} in forked Sessions; the answers show here when both finish",
                                 models.join(" vs ")
                             ));
+                            if let Some(id) = result["comparison_id"].as_str() {
+                                self.notes.push(format!(
+                                    "Read these results with `formless sessions comparison {id}`"
+                                ));
+                            }
                             self.request(Pending::ListSessions, Request::ListSessions);
                         }
                         Pending::RunFiles => {
@@ -6270,24 +6314,22 @@ impl App {
         else {
             return;
         };
+        let history = d.history();
         let (last, name, current) = (
-            d.versions.len().saturating_sub(1),
+            history.len().saturating_sub(1),
             d.tool.name.clone(),
             d.tool.current_version,
         );
-        if d.versions.is_empty() {
+        if history.is_empty() {
             return;
         }
         let pick = RollbackPick {
             idx: pick.idx.min(last),
             ..pick
         };
-        if let Some(index) = query::navigate(
-            &key,
-            pick.idx,
-            d.versions.len(),
-            self.rollback_page_rows.get(),
-        ) {
+        if let Some(index) =
+            query::navigate(&key, pick.idx, history.len(), self.rollback_page_rows.get())
+        {
             self.rollback_pick = Some(RollbackPick {
                 idx: index,
                 armed_version: None,
@@ -6295,8 +6337,19 @@ impl App {
             });
             return;
         }
-        let version = d.versions[pick.idx].version;
+        let version = history[pick.idx].version;
+        drop(history);
         let next = match key.code {
+            KeyCode::Char('v' | 'd') => {
+                let review = if key.code == KeyCode::Char('d') {
+                    registry_history::Review::Changes(current)
+                } else {
+                    registry_history::Review::Tool
+                };
+                self.invalidate_rollback_viewport();
+                self.inspect_source(review, pick.tool_id, version);
+                None
+            }
             // A queued Enter after a resize or a change of selection can
             // reach the handler before the chosen version has been drawn.
             KeyCode::Enter if self.rollback_visible_version.get() != Some(version) => Some(pick),
@@ -6748,6 +6801,20 @@ impl App {
         self.refresh_tour();
     }
 
+    fn acknowledge_comparison(&mut self, comparison_id: String) {
+        if !self.presented_comparisons.contains(&comparison_id) {
+            if self.presented_comparisons.len() == 128 {
+                self.presented_comparisons.pop_front();
+            }
+            self.presented_comparisons.push_back(comparison_id.clone());
+        }
+        // A Subscribe reply and its events may precede the reconnect snapshot.
+        // This is a receipt on the live connection, not a new offline action.
+        if let Some(client) = &self.client {
+            client.send(Request::AckComparisonNotice { comparison_id });
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
         if ev.session_id().is_some_and(|id| self.is_current(id)) {
             self.voice.observe(&ev);
@@ -6996,13 +7063,43 @@ impl App {
             }
             Event::ComparisonReady {
                 session_id,
+                comparison_id,
                 results,
-                ..
+                ack_required,
+                error,
             } => {
                 if !self.is_current(&session_id) {
                     return;
                 }
+                if ack_required && self.presented_comparisons.contains(&comparison_id) {
+                    self.acknowledge_comparison(comparison_id);
+                    return;
+                }
+                if let Some(error) = error {
+                    self.notes.push(error);
+                    if ack_required {
+                        self.acknowledge_comparison(comparison_id);
+                    }
+                    return;
+                }
+                if ack_required && self.pager.is_some() {
+                    // A reconnect can deliver several reports in one drain.
+                    // Never replace an unread pager with the next one.
+                    self.notes.push(format!(
+                        "Comparison ready. Read with: formless sessions comparison {comparison_id}"
+                    ));
+                    self.acknowledge_comparison(comparison_id);
+                    return;
+                }
                 let width = self.chat_area.map_or(100, |a| a.width as usize);
+                let viewport = pager_view::View::comparison(&results, &session_id);
+                let mut lines = compare_lines(&results, width);
+                if !viewport.comparison_forks.is_empty() {
+                    lines.push(format!(
+                        "Press 1–{} to choose a fork to keep and confirm deletion of the others.",
+                        results.len()
+                    ));
+                }
                 self.pager = Some(Pager {
                     title: format!(
                         "Compare: {}",
@@ -7012,12 +7109,15 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(" vs ")
                     ),
-                    lines: compare_lines(&results, width),
+                    lines,
                     top: 0,
                     left: 0,
-                    viewport: Default::default(),
+                    viewport,
                     styled: Vec::new(),
                 });
+                if ack_required {
+                    self.acknowledge_comparison(comparison_id);
+                }
             }
             Event::StepPending {
                 session_id,
@@ -9009,6 +9109,7 @@ impl App {
 
     /// Switch view and fetch what it shows.
     fn open_view(&mut self, view: View) {
+        self.source_serial = self.source_serial.wrapping_add(1);
         self.settings_download_armed = false;
         self.search_serial = self.search_serial.wrapping_add(1);
         if view != View::Chat {
@@ -9547,6 +9648,14 @@ impl App {
                     before: None,
                 },
             ),
+            cmd if cmd == "approvals forget" || cmd.starts_with("approvals forget ") => {
+                let capability = cmd["approvals forget".len()..].trim();
+                if capability.is_empty() {
+                    self.notes.push("Usage: /approvals forget CAPABILITY".into());
+                } else {
+                    self.request(Pending::ForgotDenial, Request::ForgetDenial { capability: Some(capability.into()) });
+                }
+            }
             cmd if cmd == "approvals" || cmd.starts_with("approvals ") => {
                 let family = cmd["approvals".len()..].trim();
                 self.grants_family = (!family.is_empty()).then(|| family.to_string());
@@ -9970,6 +10079,7 @@ impl App {
                 self.request(
                     Pending::Compare,
                     Request::CompareModels {
+                        ack_notice: true,
                         session_id,
                         models: vec![a.to_string(), b.to_string()],
                         prompt: Some(prompt).filter(|p| !p.is_empty()),
@@ -11200,6 +11310,24 @@ impl App {
                 }
             }
         }
+        if let KeyCode::Char(choice @ '1'..='4') = key.code {
+            if let Some(pager) = &self.pager {
+                let forks = &pager.viewport.comparison_forks;
+                if let Some((keep, model)) = forks.get(choice as usize - '1' as usize) {
+                    let ids = forks
+                        .iter()
+                        .filter(|(id, _)| id != keep)
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    self.notes.push(format!(
+                        "Keep {model} and delete the other comparison forks."
+                    ));
+                    self.pager = None;
+                    self.bulk_key(KeyCode::Char('d'), ids);
+                    return;
+                }
+            }
+        }
         if let Some(p) = &mut self.pager {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 self.pager = None;
@@ -11345,9 +11473,11 @@ impl App {
                 let req = self.approvals.front().or(self.promotions.front()).cloned();
                 match req {
                     Some(r) if r.tool_id.is_some() => {
-                        self.approval_code = Some(r.version);
-                        let id = r.tool_id.unwrap_or_default();
-                        self.request(Pending::ApprovalCode, Request::GetTool { id });
+                        self.inspect_source(
+                            registry_history::Review::Approval(r.approval_id),
+                            r.tool_id.unwrap_or_default(),
+                            r.version,
+                        );
                     }
                     // A non-Tool approval (an MCP call): its whole detail.
                     Some(ApprovalReq {
@@ -11378,7 +11508,7 @@ impl App {
                 let remember = req.tool_id.is_some();
                 let _ = self.take_paths(&req.approval_id);
                 let note = if remember {
-                    format!("denied {} and will always deny its new access (formless approvals denials to undo)", req.tool_name)
+                    format!("denied {} and will always deny its new access (see /approvals; undo with /approvals forget CAPABILITY)", req.tool_name)
                 } else {
                     format!(
                         "denied {} (always-deny is for Tool approvals; this asks again next time)",
@@ -11901,8 +12031,13 @@ impl App {
                     if let Some(tool) = self.selected_tool().cloned() {
                         match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
                             Some(d) => self.start_run_editor(&d),
-                            None => self
-                                .request(Pending::RunToolInput, Request::GetTool { id: tool.id }),
+                            None => self.request(
+                                Pending::RunToolInput,
+                                Request::GetTool {
+                                    id: tool.id,
+                                    versions: RegistryVersions::History,
+                                },
+                            ),
                         }
                     }
                 }
@@ -12024,13 +12159,13 @@ impl App {
                 KeyCode::Char('b') => {
                     if let Some(tool) = self.selected_tool().cloned() {
                         match &self.tool_detail {
-                            Some(d) if d.tool.id == tool.id && d.versions.len() > 1 => {
+                            Some(d) if d.tool.id == tool.id && d.history().len() > 1 => {
                                 // Start on the version before the current one.
-                                let idx = d
-                                    .versions
+                                let history = d.history();
+                                let idx = history
                                     .iter()
-                                    .position(|v| v.version == tool.current_version)
-                                    .unwrap_or(d.versions.len() - 1)
+                                    .position(|v| v.version == d.tool.current_version)
+                                    .unwrap_or(history.len() - 1)
                                     .saturating_sub(1);
                                 self.invalidate_rollback_viewport();
                                 self.rollback_pick = Some(RollbackPick {
@@ -12220,7 +12355,7 @@ impl App {
         }
     }
 
-    /// `/module NAME [edit | rollback N | delete]` (SPEC §7.7).
+    /// `/module NAME [version N | edit | rollback N | delete]` (SPEC §7.7).
     fn module_cmd(&mut self, args: &str) {
         let mut words = args.split_whitespace();
         let name = words.next().unwrap_or_default().to_string();
@@ -12230,11 +12365,32 @@ impl App {
                 .push(format!("No module named {name}; /modules lists them."));
             return;
         };
+        if action == "version" {
+            match words
+                .next()
+                .and_then(|v| v.trim_start_matches('v').parse::<i64>().ok())
+                .filter(|v| *v > 0)
+            {
+                Some(version) => {
+                    self.inspect_source(registry_history::Review::Module, m.id, version)
+                }
+                None => self.notes.push(format!(
+                    "/module {name} version N, with a positive version number"
+                )),
+            }
+            return;
+        }
         let loaded = self.module_detail.clone().filter(|d| d.module.id == m.id);
         match (action, loaded) {
             ("", _) => {
                 self.open_view(View::Tools);
-                self.request(Pending::GetModule, Request::GetModule { id: m.id });
+                self.request(
+                    Pending::GetModule,
+                    Request::GetModule {
+                        id: m.id,
+                        versions: RegistryVersions::History,
+                    },
+                );
             }
             ("edit", Some(d)) => {
                 let code = d
@@ -12288,12 +12444,18 @@ impl App {
             }
             (_, None) => {
                 self.open_view(View::Tools);
-                self.request(Pending::GetModule, Request::GetModule { id: m.id });
+                self.request(
+                    Pending::GetModule,
+                    Request::GetModule {
+                        id: m.id,
+                        versions: RegistryVersions::History,
+                    },
+                );
                 self.notes
                     .push(format!("loading module {name}; repeat the command"));
             }
             (other, _) => self.notes.push(format!(
-                "/module NAME [edit | rollback N | delete], not {other}"
+                "/module NAME [version N | edit | rollback N | delete], not {other}"
             )),
         }
     }
@@ -13990,13 +14152,14 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
     let area = f.area();
     let w = 64.min(area.width.saturating_sub(2)).max(1);
     let inner_width = usize::from(w.saturating_sub(2));
-    let count = d.versions.len();
+    let history = d.history();
+    let count = history.len();
     let selected = pick.idx.min(count.saturating_sub(1));
-    let selected_version = d.versions.get(selected);
+    let selected_version = history.get(selected);
     let selected_width = selected_version.map_or(0, |v| 4 + v.version.to_string().len());
     if area.height < 4 || inner_width < 12.max(selected_width) {
         app.rollback_page_rows.set(1);
-        let message = if d.versions.is_empty() {
+        let message = if history.is_empty() {
             "No versions · Esc cancel"
         } else {
             "Resize for rollback · Esc cancel"
@@ -14023,7 +14186,7 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
         };
         lines.push(Line::styled(header, ui::dim(app.color)));
     }
-    for (i, v) in d.versions.iter().enumerate().skip(start).take(rows) {
+    for (i, v) in history.iter().enumerate().skip(start).take(rows) {
         let m = d
             .version_metrics
             .iter()
@@ -14043,8 +14206,11 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
                 v.version,
                 truncate_chars(&v.author, 11),
                 ui::clock_time(&v.created_at).unwrap_or_else(|| truncate_chars(&v.created_at, 18)),
-                m.map_or(0, |m| m.total),
-                ui::rate_display(app.color, m.and_then(|m| m.success_rate)),
+                v.calls.unwrap_or_else(|| m.map_or(0, |m| m.total)),
+                ui::rate_display(
+                    app.color,
+                    v.success_rate.or_else(|| m.and_then(|m| m.success_rate))
+                ),
             )
         };
         let style = if i == selected {
@@ -14065,7 +14231,7 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
             ("  Enter again to confirm · Esc cancel", "Enter again")
         } else {
             (
-                "  ↑/↓ PgUp/PgDn Home/End · Enter roll back · Esc cancel",
+                "  ↑↓ · v code · d changes · Enter roll back · Esc cancel",
                 "↑↓ Enter Esc",
             )
         };
@@ -15274,6 +15440,28 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, focus: Option<keys::ChatFoc
 }
 
 /// The central approvals list (SPEC §10.3), optionally one family.
+fn denial_lines(rows: &[DenialInfo], family: Option<&str>) -> Vec<String> {
+    let mut lines = vec![String::new(), "Remembered denials".into()];
+    let matching = rows
+        .iter()
+        .filter(|row| family.is_none_or(|f| cap_family(&row.capability) == f));
+    let mut any = false;
+    for row in matching {
+        any = true;
+        lines.push(format!(
+            "{} · {}",
+            text::escape_approval_controls(&row.capability),
+            text::escape_approval_controls(&row.tool_name)
+        ));
+    }
+    lines.push(if any {
+        "Forget one with /approvals forget CAPABILITY.".into()
+    } else {
+        "No matching denials.".into()
+    });
+    lines
+}
+
 fn approval_lines(grants: &[GrantInfo], family: Option<&str>) -> Vec<String> {
     let rows: Vec<&GrantInfo> = grants
         .iter()
@@ -16130,9 +16318,13 @@ fn status_lines(v: &serde_json::Value) -> Vec<String> {
         ));
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         out.push(format!(
-            "memory      {} · cpu {}% (total {})",
+            "memory      {} · CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -16309,7 +16501,11 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
             r.cost.map(|c| format!(" · ${c:.4}")).unwrap_or_default()
         )
     };
-    let mut out: Vec<String> = results.iter().map(|r| format!("▍{}", head(r))).collect();
+    let mut out: Vec<String> = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("▍{} · {}", i + 1, head(r)))
+        .collect();
     out.push(String::new());
     let n = results.len().max(1);
     let col = (width.saturating_sub(3 * (n - 1)) / n).max(1);
@@ -20973,8 +21169,19 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                 if let Some(d) = &s.cwd {
                     meta.push_str(&format!(" · {}", short_dir(d)));
                 }
-                if !s.tags.is_empty() {
-                    meta.push_str(&format!(" · #{}", s.tags.join(" #")));
+                if s.forked_from.is_some()
+                    && s.tags.iter().any(|tag| tag.starts_with("comparison:cmp1:"))
+                {
+                    meta.push_str(" · Comparison");
+                }
+                let visible_tags = s
+                    .tags
+                    .iter()
+                    .filter(|tag| !tag.starts_with("comparison:cmp1:"))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                if !visible_tags.is_empty() {
+                    meta.push_str(&format!(" · #{}", visible_tags.join(" #")));
                 }
                 if !row.note.is_empty() {
                     meta.push_str(&format!(" · {}", row.note));
@@ -22068,7 +22275,7 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
         Some(d) => {
             let m = &d.metrics;
             let mut versions: Vec<Span> = vec![label("versions")];
-            for v in &d.versions {
+            for v in d.history().iter() {
                 let text = format!("v{} {}  ", v.version, v.author);
                 versions.push(if v.version == d.tool.current_version {
                     Span::styled(text, bold_fg(app.color, Color::Yellow))
@@ -22318,7 +22525,13 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                 .versions
                 .iter()
                 .position(|v| v.version == d.tool.current_version);
-            if let Some(i) = current.filter(|i| *i > 0) {
+            if d.version_summaries.len() > 1 {
+                lines.push(Line::styled(
+                    "History: b then v for code or d for changes",
+                    ui::dim(app.color),
+                ));
+            } else if let Some(i) = current.filter(|i| *i > 0) {
+                // Older daemons already sent the previous body.
                 // What the current version changed (optimiser or agent edit).
                 let (prev, cur) = (&d.versions[i - 1], &d.versions[i]);
                 lines.push(Line::raw(""));
@@ -22411,7 +22624,7 @@ fn description_review_text(
 fn module_detail_lines(d: &ModuleDetail, color: bool) -> Vec<Line<'static>> {
     let m = &d.module;
     let mut versions = vec![Span::styled("versions  ", ui::dim(color))];
-    for v in &d.versions {
+    for v in d.history().iter() {
         let text = format!("v{} {}  ", v.version, v.author);
         versions.push(if v.version == m.current_version {
             Span::styled(text, bold_fg(color, Color::Yellow))
@@ -22434,7 +22647,7 @@ fn module_detail_lines(d: &ModuleDetail, color: bool) -> Vec<Line<'static>> {
             }),
         ]),
         Line::styled(
-            format!("/module {} edit · rollback N · delete", m.name),
+            format!("/module {} version N · edit · rollback N · delete", m.name),
             ui::dim(color),
         ),
         Line::raw(""),
@@ -22748,6 +22961,16 @@ fn draw_approval(
                 format!("⚠ {}", approval_text(warning)),
                 bold_fg(color, Color::Yellow),
             ));
+        }
+        if let Some(environment) = &context.environment {
+            for line in formless_protocol::approval_environment_lines(environment) {
+                let line = approval_text(&line).into_owned();
+                if line.starts_with('⚠') {
+                    lines.push(Line::styled(line, bold_fg(color, Color::Yellow)));
+                } else {
+                    lines.push(Line::raw(line));
+                }
+            }
         }
         if !context.sources.is_empty() {
             lines.push(Line::styled(
@@ -24675,6 +24898,7 @@ mod tests {
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
+            presented_comparisons: Default::default(),
             branch_summary: branch_summary::State::default(),
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
@@ -24798,7 +25022,7 @@ mod tests {
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
             on_start: "last".into(),
-            approval_code: None,
+            source_serial: 0,
             image_placed: Vec::new(),
             painted_images: Vec::new(),
             hyperlinks: false,
@@ -27042,6 +27266,139 @@ mod tests {
             .iter()
             .any(|l| l == "── alpha → alpha-fallback (via fallback) ──"));
         assert!(!narrow.iter().any(|l| l.contains('│')));
+        let mut app = test_app();
+        app.current = Some("s-alpha".into());
+        app.on_event(Event::ComparisonReady {
+            session_id: "s-alpha".into(),
+            comparison_id: "comparison-id".into(),
+            ack_required: false,
+            error: None,
+            results: results.clone(),
+        });
+        assert!(!app
+            .pager
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.contains("confirm deletion")));
+        app.key(key(KeyCode::Char('2')));
+        assert!(app.bulk.is_none());
+        app.current = Some("origin".into());
+        app.on_event(Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "comparison-id".into(),
+            ack_required: false,
+            error: None,
+            results,
+        });
+        app.key(key(KeyCode::Char('2')));
+        assert!(matches!(&app.bulk, Some((BulkAction::Delete, ids)) if ids == &["s-alpha"]));
+    }
+
+    #[test]
+    fn comparison_ack_reconnect_presents_once_and_reacknowledges_same_id() {
+        let mut app = test_app();
+        app.current = Some("origin".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        app.pending.insert(99, Pending::Subscribed);
+        tx.send(ServerMessage::ok(
+            99,
+            serde_json::json!({"conn": 1,"comparison_ack_v1":true}),
+        ))
+        .unwrap();
+        app.drain_daemon();
+        let request = || {
+            serde_json::from_str::<RequestEnvelope>(&sent.try_recv().unwrap())
+                .unwrap()
+                .request
+        };
+        assert!(
+            matches!(request(), Request::WatchComparisonNotices{session_id} if session_id=="origin")
+        );
+        app.slash("compare-models alpha beta fixture request");
+        let paid: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(paid.request, Request::CompareModels{ack_notice:true, session_id, ..} if session_id=="origin")
+        );
+        tx.send(ServerMessage::ok(
+            paid.id,
+            serde_json::json!({"comparison_id":"cmp1:g", "forks":[{"model":"alpha"},{"model":"beta"}]}),
+        )).unwrap();
+        app.drain_daemon();
+        assert!(matches!(request(), Request::ListSessions));
+        assert!(app
+            .notes
+            .iter()
+            .any(|n| n.contains("formless sessions comparison cmp1:g")));
+        let event = Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "cmp1:g".into(),
+            ack_required: true,
+            error: None,
+            results: ["alpha", "beta"]
+                .map(|model| ComparisonResult {
+                    model: model.into(),
+                    served_model: None,
+                    session_id: format!("s-{model}"),
+                    status: "completed".into(),
+                    answer: "kept".into(),
+                    duration_ms: 1,
+                    tokens: 2,
+                    cost: None,
+                    steps: 1,
+                })
+                .to_vec(),
+        };
+        app.current = Some("elsewhere".into());
+        tx.send(ServerMessage::Event(event.clone())).unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err() && app.pager.is_none());
+        app.current = Some("origin".into());
+        tx.send(ServerMessage::Event(event.clone())).unwrap();
+        tx.send(ServerMessage::Event(Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "cmp1:other".into(),
+            ack_required: true,
+            error: None,
+            results: Vec::new(),
+        }))
+        .unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("formless sessions comparison cmp1:other"));
+        assert!(app
+            .pager
+            .take()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.contains("kept")));
+        assert!(
+            matches!(request(), Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:g")
+        );
+        assert!(
+            matches!(request(), Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:other")
+        );
+        let (client, reconnected) = DaemonClient::recording();
+        app.client = Some(client);
+        app.offline = Some((Instant::now(), Instant::now()));
+        tx.send(ServerMessage::Event(event)).unwrap();
+        app.drain_daemon();
+        assert!(
+            app.pager.is_none(),
+            "same comparison must not reopen on replay"
+        );
+        let ack: RequestEnvelope = serde_json::from_str(&reconnected.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(ack.request, Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:g")
+        );
     }
 
     #[test]
@@ -29313,6 +29670,78 @@ mod tests {
     }
 
     #[test]
+    fn summary_picker_reads_exact_code_or_changes_without_arming_rollback() {
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        let mut app = rollback_test_app(3);
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let mut full = app.tool_detail.clone().unwrap();
+        full.versions[1].code = "before();".into();
+        full.versions[2].code = "after();".into();
+        let mut projected = full.clone();
+        projected.version_summaries = full.history().into_owned();
+        projected.version_summaries[1].calls = Some(123);
+        projected.version_summaries[1].success_rate = Some(0.5);
+        projected.versions = vec![full.versions[2].clone()];
+        app.tool_detail = Some(projected);
+        for mode in ['v', 'd'] {
+            app.key(key('b'));
+            let screen = render(&mut app, 100, 30);
+            assert!(
+                screen.contains("› v2") && screen.contains("123") && screen.contains("50%"),
+                "{screen}"
+            );
+            assert!(sent.try_recv().is_err(), "navigation must not fetch source");
+            app.key(key(mode));
+            assert!(app.rollback_pick.is_none());
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(request.request, Request::GetTool { id, versions: RegistryVersions::Version(2) } if id == "t1")
+            );
+            let mut response = full.clone();
+            response.versions = vec![full.versions[1].clone()];
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::to_value(response).unwrap()),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+            let pager = app.pager.take().expect("historical source");
+            let text = pager.lines.join("\n");
+            assert!(text.contains("before()"));
+            assert_eq!(text.contains("after()"), mode == 'd');
+            assert!(sent.try_recv().is_err(), "no rollback");
+            assert_eq!(app.tool_detail.as_ref().unwrap().versions[0].version, 3);
+        }
+
+        // A new list selection can precede replacement of its detail pane.
+        app.key(key('b'));
+        app.key(key('v'));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let mut other = app.tools[0].clone();
+        other.id = "t2".into();
+        other.name = "second".into();
+        app.tools.push(other);
+        app.tool_idx = 1;
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::to_value(full).unwrap()),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(
+            app.pager.is_none(),
+            "do not show the previous tool's source"
+        );
+    }
+
+    #[test]
     fn rollback_picker_chooses_any_version_and_confirms() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(3);
@@ -31364,6 +31793,7 @@ mod tests {
             code: code.into(),
         };
         app.module_detail = Some(ModuleDetail {
+            version_summaries: vec![],
             description_review: Default::default(),
             description_reviews: Vec::new(),
             module,
@@ -31377,6 +31807,32 @@ mod tests {
         assert!(screen.contains("module text_utils"), "{screen}");
         assert!(screen.contains("used by   shout"), "{screen}");
         assert!(screen.contains("module.exports = 2;"), "{screen}");
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let mut detail = app.module_detail.clone().unwrap();
+        let history = detail.history().into_owned();
+        let displayed = app.module_detail.as_mut().unwrap();
+        displayed.version_summaries = history;
+        displayed.versions.remove(0);
+        assert!(render(&mut app, 100, 30).contains("v1 agent"));
+        app.slash("module text_utils version v1");
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::GetModule { id, versions: RegistryVersions::Version(1) } if id == "m1")
+        );
+        detail.versions.truncate(1);
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::to_value(detail).unwrap()),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app.pager.take().unwrap().lines[0].contains("module.exports = 1;"));
+        assert!(sent.try_recv().is_err());
         // Deleting a module others load takes a second command.
         app.slash("module text_utils delete");
         assert!(app
@@ -31788,6 +32244,107 @@ mod tests {
             app.notes.last().unwrap(),
             "approved sweeper for this Session"
         );
+    }
+
+    #[test]
+    fn always_deny_points_to_the_tui_after_acknowledgement() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut event = reconnect_approval("decision", "s1");
+        if let Event::ApprovalRequested { tool_id, .. } = &mut event {
+            *tool_id = Some("fixture".into());
+        }
+        app.on_event(event);
+        app.input_focus = false;
+        app.key(key(KeyCode::Char('N')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::ApprovalDecision {
+                approved: false,
+                remember_denial: true,
+                ..
+            }
+        ));
+        let hint = "/approvals forget CAPABILITY";
+        assert!(!app.notes.iter().any(|line| line.contains(hint)));
+        approval_ack_test_reply(&mut app, true);
+        assert!(app.notes.iter().any(|line| line.contains(hint)));
+    }
+
+    #[test]
+    fn approvals_forget_preserves_the_exact_capability_and_refreshes_the_list() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, inbox) = mpsc::channel();
+        app.inbox = Some(inbox);
+        let next =
+            || -> RequestEnvelope { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let reply = |app: &mut App, id, value| {
+            tx.send(ServerMessage::Response {
+                id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+        };
+        app.slash("approvals forget");
+        assert!(sent.try_recv().is_err(), "never clear all by omission");
+        let cap = "fs:read:/My Fixture/First";
+        app.slash("approvals fs");
+        for initial in [true, false] {
+            let grants = next();
+            assert!(matches!(grants.request, Request::ListApprovals));
+            reply(&mut app, grants.id, serde_json::json!([]));
+            let denials = next();
+            assert!(matches!(denials.request, Request::ListDenials));
+            let listed = if initial {
+                serde_json::json!([{
+                    "capability":cap, "tool_name":"Reader",
+                    "denied_by":"TUI", "created_at":"2026-01-01"
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            reply(&mut app, denials.id, listed);
+            let lines = &app.pager.as_ref().unwrap().lines;
+            assert_eq!(lines.iter().any(|line| line.contains(cap)), initial);
+            if initial {
+                app.pager = None;
+                app.slash(&format!("approvals forget {cap}"));
+                let forget = next();
+                assert!(matches!(
+                    forget.request,
+                    Request::ForgetDenial { capability: Some(ref value) } if value == cap
+                ));
+                reply(&mut app, forget.id, serde_json::json!({"forgotten":1}));
+            } else {
+                assert!(lines.iter().any(|line| line == "No matching denials."));
+            }
+        }
+    }
+
+    #[test]
+    fn denial_pager_lists_only_matching_capabilities_and_forget_instructions() {
+        let row = DenialInfo {
+            capability: "fs:read:/fixture".into(),
+            tool_name: "Reader".into(),
+            denied_by: "plain".into(),
+            created_at: "2026-01-01".into(),
+        };
+        assert!(denial_lines(std::slice::from_ref(&row), Some("net"))
+            .contains(&"No matching denials.".into()));
+        let lines = denial_lines(&[row], Some("fs"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("fs:read:/fixture") && line.contains("Reader")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("/approvals forget CAPABILITY")));
     }
 
     #[test]
@@ -34837,8 +35394,21 @@ mod tests {
     fn approval_shows_full_code_and_explains_capabilities() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
         app.approvals.push_back(ApprovalReq {
-            context: None,
+            context: Some(formless_protocol::ApprovalContext {
+                environment: Some(Box::new(formless_protocol::ApprovalEnvironment {
+                    declared_keys: vec!["HOME".into()],
+                    invocation_keys: vec!["FOO".into(), "PATH".into()],
+                    invocation_keys_incomplete: true,
+                    runtime_unknown: true,
+                    missing_grants: vec!["PATH".into()],
+                })),
+                ..Default::default()
+            }),
             approval_id: "a".into(),
             tool_name: "save_report".into(),
             version: 3,
@@ -34856,9 +35426,57 @@ mod tests {
             screen.contains("can create, overwrite or delete files under /Users/x/out"),
             "{screen}"
         );
+        assert!(screen.contains("Environment names declared for this Tool (values hidden): HOME"));
+        assert!(screen.contains("FOO") && screen.contains("env:PATH"));
+        assert!(
+            screen.contains("Invocation environment-name preview is incomplete"),
+            "{screen}"
+        );
+        assert!(screen.contains("If passed to a child process"), "{screen}");
+        assert!(screen.contains("not known before execution"), "{screen}");
         assert_eq!(app.approvals.len(), 1, "? doesn't decide");
         app.key(key(KeyCode::Char('v')));
-        assert_eq!(app.approval_code, Some(3), "asks for v3's code");
+        let reply = |app: &mut App, d: &ToolDetail| {
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(request.request, Request::GetTool { id, versions: RegistryVersions::Version(3) } if id == "t1")
+            );
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::to_value(d).unwrap()),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+        };
+        // An older daemon ignores the request selector. Even then we must
+        // never substitute the latest body, or one from a different Tool.
+        let mut detail = rollback_test_app(4).tool_detail.clone().unwrap();
+        detail.versions[2].code = "exact_body();".into();
+        detail.versions[3].code = "latest_body();".into();
+        let mut wrong = detail.clone();
+        wrong.versions.remove(2);
+        reply(&mut app, &wrong);
+        assert!(app.pager.is_none());
+        app.key(key(KeyCode::Char('v')));
+        wrong = detail.clone();
+        wrong.tool.id = "other".into();
+        reply(&mut app, &wrong);
+        assert!(app.pager.is_none());
+        app.key(key(KeyCode::Char('v')));
+        reply(&mut app, &detail);
+        let pager = app.pager.take().expect("exact version");
+        assert!(pager.title.contains("v3 code"));
+        assert!(pager.lines[0].contains("exact_body"));
+        app.key(key(KeyCode::Char('v')));
+        app.approvals.front_mut().unwrap().approval_id = "new".into();
+        reply(&mut app, &detail);
+        assert!(
+            app.pager.is_none(),
+            "old request must not open for a new approval"
+        );
+        assert_eq!(app.approvals.len(), 1);
         let p = code_pager(
             "save_report v3 code",
             "function run(i) {\n  return 1;\n}",
@@ -36382,7 +37000,7 @@ mod tests {
         app.slash("compare-models cheap costly explicit prompt");
         let paid: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
-            matches!(paid.request,Request::CompareModels{models,prompt:Some(prompt),..} if models == ["cheap","costly"] && prompt == "explicit prompt")
+            matches!(paid.request,Request::CompareModels{models,prompt:Some(prompt),ack_notice:true,..} if models == ["cheap","costly"] && prompt == "explicit prompt")
         );
     }
 
@@ -36966,6 +37584,7 @@ mod tests {
             }],
             metrics: Default::default(),
             optimiser_attempts: vec![],
+            version_summaries: vec![],
             version_metrics: vec![],
             approval: None,
             recent_calls: vec![],
@@ -37527,6 +38146,7 @@ mod tests {
             versions: vec![],
             metrics: Default::default(),
             optimiser_attempts: vec![],
+            version_summaries: vec![],
             version_metrics: vec![],
             approval: None,
             listing_tokens: 0,
@@ -39052,6 +39672,7 @@ mod tests {
             versions: vec![],
             metrics: Default::default(),
             optimiser_attempts: vec![],
+            version_summaries: vec![],
             version_metrics: vec![],
             approval: None,
             recent_calls: vec![],
@@ -39525,6 +40146,7 @@ mod tests {
                 truncated: false,
                 note: "Actual attempted read, not a directory grant".into(),
             }),
+            environment: None,
             sources: vec![formless_protocol::ApprovalSource {
                 tool: "page_reader".into(),
                 kind: "url".into(),
@@ -39688,6 +40310,7 @@ mod tests {
                 truncated: false,
                 note: "Computed JavaScript destinations remain unresolved".into(),
             }),
+            environment: None,
             sources: vec![formless_protocol::ApprovalSource {
                 tool: "fetch_page".into(),
                 kind: "url".into(),
@@ -41432,5 +42055,30 @@ mod tests {
             screens.push(screen);
         }
         assert_eq!(screens[0], screens[1]);
+    }
+
+    #[test]
+    fn daemon_status_labels_cpu_using_daemon_semantics() {
+        for (semantics, label) in [
+            ("lifetime_average", "CPU lifetime average 12.5%"),
+            ("decaying_average", "CPU decaying average 12.5%"),
+            ("best_effort", "CPU best-effort 12.5%"),
+            ("unknown", "CPU best-effort 12.5%"),
+        ] {
+            let lines = status_lines(&serde_json::json!({
+                "pid": 1,
+                "version": "1.0",
+                "protocol": 1,
+                "sessions": 0,
+                "running_sessions": [],
+                "resources": {
+                    "memory_bytes": 1024,
+                    "cpu_percent": 12.5,
+                    "cpu_percent_semantics": semantics,
+                    "cpu_time": "00:01:00"
+                }
+            }));
+            assert!(lines.iter().any(|line| line.contains(label)));
+        }
     }
 }
