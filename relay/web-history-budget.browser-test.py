@@ -32,6 +32,70 @@ def check_lazy_diagram(page, vendor):
     return row
 
 
+def check_diagram_image(row):
+    image = row.locator(".diagram-img")
+    image.wait_for(state="visible")
+    assert image.evaluate("async img => { await img.decode(); return img.naturalWidth > 0; }")
+
+
+def check_cold_diagram(page, vendor):
+    # A genuinely visible fence on a fresh, unrestricted page. The offscreen
+    # case alone never exercises the first evaluation of the vendored script.
+    page.evaluate("prepareFixture(false); fixtureSwapDiagram()")
+    field = page.locator("#input")
+    field.tap()
+    page.evaluate("""() => {
+      const field = document.querySelector("#input");
+      window.fixtureKeys = [];
+      field.addEventListener("keydown", e => {
+        if (e.isTrusted) fixtureKeys.push(performance.now() - e.timeStamp);
+      });
+      field.addEventListener("input", e => {
+        if (!e.isTrusted) return;
+        const value = field.value;
+        // Two frames give the browser a paint opportunity after each edit.
+        requestAnimationFrame(() => requestAnimationFrame(() => { window.fixturePaintedValue = value; }));
+      });
+    }""")
+    page.evaluate("openFixtureHistory()")
+    page.keyboard.press("a")
+    row = page.locator('[data-message-id="fixture-499"]')
+    source = row.locator(".diagram-src")
+    source.wait_for(state="visible")
+    page.wait_for_function("window.fixturePaintedValue === 'a'")
+    assert source.evaluate("""el => {
+      const r = el.getBoundingClientRect(), t = document.querySelector("#transcript").getBoundingClientRect();
+      return r.top < t.bottom && r.bottom > t.top;
+    }"""), "Diagram source was outside the transcript viewport"
+    page.keyboard.press("b")
+    page.wait_for_function("window.fixturePaintedValue === 'ab'")
+    assert field.input_value() == "ab" and field.evaluate("el => el === document.activeElement")
+    assert "A-->B" in source.text_content()
+    assert_window(page)
+    assert not vendor and page.evaluate("!window.mermaid && !document.querySelector('script[src*=mermaid]')")
+    tasks, delays = page.evaluate("[finishFixtureTasks(), fixtureKeys]")
+    assert max(tasks, default=0) <= 200, tasks
+    assert len(delays) == 2 and max(delays) <= 200, delays
+    print("Visible cold diagram: long tasks (ms)", tasks, "trusted key delays (ms)", [round(d, 1) for d in delays])
+
+    # The expensive first render is opt-in; do not count it as a fast action.
+    page.evaluate("startFixtureTasks()")
+    row.get_by_role("button", name="Render diagram", exact=True).tap()
+    check_diagram_image(row)
+    print("Explicit first render: long tasks (ms)", page.evaluate("finishFixtureTasks()"))
+    assert len(vendor) == 1 and field.input_value() == "ab"
+    page.evaluate("reopenFixture('warm')")
+    check_diagram_image(row)
+    assert len(vendor) == 1
+    assert_window(page)
+    # A loaded renderer must not override the user's data-saving policy.
+    for kind in ("slow-2g", "2g", "3g", "saveData"):
+        page.evaluate("kind => reopenFixture(kind, 500, kind)", kind)
+        source.wait_for(state="visible")
+        assert row.get_by_role("button", name="Render diagram", exact=True).count() == 1
+        assert not row.locator(".diagram-img").count()
+
+
 def check_visible_disclosure(page):
     page.evaluate("fixtureFollow(); fixtureUpdateTool('First sample')")
     chip = page.locator('[data-message-id="fixture-499"] details.result')
@@ -249,6 +313,7 @@ try:
           Object.defineProperty(navigator, "connection", {configurable:true, value:{saveData,effectiveType:"4g"}});
           S.daemonOnline = true;
           S.view = "chat";
+          $("pair").classList.add("hidden");
           $("app").classList.remove("hidden");
           $("view-chat").classList.remove("hidden");
           const messages = Array.from({length:500}, (_, index) => ({
@@ -258,6 +323,21 @@ try:
           }));
           renderHistory();
           window.fixtureCachedIds = () => Array.from(rendered.keys());
+          window.fixtureSwapDiagram = () => {
+            [messages[486].content, messages[499].content] = [messages[499].content, messages[486].content];
+            if (messages.length !== 500 || messages.filter(m => m.content.startsWith("```mermaid")).length !== 20)
+              throw new Error("Expected 500 messages and 20 diagrams");
+          };
+          window.reopenFixture = (id, count = 500, kind = "4g", nested = false) => {
+            Object.assign(navigator.connection, {saveData:kind === "saveData", effectiveType:kind === "saveData" ? "4g" : kind});
+            S.current = id;
+            S.messages = messages.slice(-count);
+            if (nested) {
+              const m = S.messages.at(-1);
+              S.messages[count - 1] = {...m, content:"> - " + m.content.replaceAll("\n", "\n>   ")};
+            }
+            renderHistory();
+          };
           const event = (type, extra = {}) => onEvent({type, session_id:S.current, run_id:"sample", ...extra});
           window.fixtureStartRun = () => event("run_started");
           window.fixtureStream = () => event("message_delta", {delta:"Latest sample"});
@@ -339,10 +419,18 @@ try:
             }));
             renderHistory();
           };
-          window.openFixtureHistory = () => {
-            const tasks = window.fixtureTasks = [];
+          window.startFixtureTasks = () => {
+            const tasks = [];
             const observer = new PerformanceObserver(list => tasks.push(...list.getEntries().map(entry => entry.duration)));
             observer.observe({type:"longtask"});
+            window.finishFixtureTasks = () => {
+              tasks.push(...observer.takeRecords().map(entry => entry.duration));
+              observer.disconnect();
+              return tasks;
+            };
+          };
+          window.openFixtureHistory = () => {
+            startFixtureTasks();
             S.current = "budget";
             S.messages = messages;
             window.fixtureFollow = resumeReadingFollow;
@@ -354,13 +442,16 @@ try:
         vendor = []
         page.on("request", lambda request: vendor.append(request.url) if "mermaid.min.js" in request.url else None)
         page.goto(f"http://127.0.0.1:{server.server_port}/")
+        check_cold_diagram(page, vendor)
+        page.reload()
+        vendor.clear()
         page.evaluate("prepareFixture()")
         # Start from the visible, settled chat shell, as for a session switch.
         page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         page.evaluate("openFixtureHistory()")
         page.wait_for_selector(".msg .md", state="attached")
         page.wait_for_timeout(500)
-        tasks = page.evaluate("fixtureTasks")
+        tasks = page.evaluate("finishFixtureTasks()")
         assert max(tasks, default=0) <= 200, tasks
         assert_window(page)
         assert page.locator(".msg .bubble").count() <= 64
@@ -416,8 +507,23 @@ try:
         vendor.clear()
         page.evaluate("prepareFixture(false); openFixtureHistory()")
         row = check_lazy_diagram(page, vendor)
-        row.locator(".diagram-img").wait_for(state="attached")
+        row.locator(".diagram-src").wait_for(state="visible")
+        assert not vendor
+        # The same cold policy includes nested fences at exactly 64 rows.
+        page.evaluate("fixtureSwapDiagram(); reopenFixture('boundary', 64, '4g', true)")
+        tail = page.locator('[data-message-id="fixture-499"]')
+        tail.locator("blockquote li .diagram-src").wait_for(state="visible")
+        assert not vendor
+        # A shorter history still loads automatically. With the renderer now
+        # warm, a long history also renders on approach without another tap.
+        page.evaluate("reopenFixture('short', 63)")
+        check_diagram_image(tail)
         assert len(vendor) == 1, vendor
+        vendor.clear()
+        page.evaluate("fixtureSwapDiagram(); reopenFixture('warm-scroll')")
+        row = check_lazy_diagram(page, vendor)
+        check_diagram_image(row)
+        assert not vendor
         check_visible_disclosure(page)
         check_parked_output(page, streamed=True)
         check_parked_output(page, streamed=False)

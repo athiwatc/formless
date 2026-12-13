@@ -4357,6 +4357,7 @@
   const MERMAID_FONT = "ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"; // = .mermaid-measure
   const mermaidCache = new Map();
   let mermaidReady = null;
+  let mermaidLoaded = false;
   let mermaidQueue = Promise.resolve();
   let mermaidSeq = 0;
   const diagramStates = new WeakMap();
@@ -4427,8 +4428,10 @@
       const job = new Promise((resolve, reject) => {
         script.onload = () => {
           const mermaid = window.mermaid;
-          if (mermaid && ["initialize", "parse", "render"].every((key) => typeof mermaid[key] === "function")) resolve(mermaid);
-          else reject(mermaidLoadError("mermaid missing"));
+          if (mermaid && ["initialize", "parse", "render"].every((key) => typeof mermaid[key] === "function")) {
+            mermaidLoaded = true;
+            resolve(mermaid);
+          } else reject(mermaidLoadError("mermaid missing"));
         };
         script.onerror = () => reject(mermaidLoadError("could not load " + MERMAID_SRC));
       });
@@ -4488,7 +4491,7 @@
     }
     return mermaidCache.get(key);
   }
-  function diagramBlock(src, closed) {
+  function diagramBlock(src, closed, { deferColdDiagrams = false } = {}) {
     // Mermaid requires live layout. Keep the source readable in a DOM-only renderer.
     if (dom) return codeBlock(src, "mermaid");
     const code = h("pre", { class: "diagram-src" }, h("code", null, src));
@@ -4496,7 +4499,10 @@
     const box = h("div", { class: "codeblock diagram" });
     const errorMessage = h("div", { class: "diagram-error error", role: "status", hidden: true });
     const connection = globalThis.navigator?.connection;
-    let deferred = closed && (connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType));
+    // Even a precached script blocks input while it is first evaluated. In
+    // long histories, leave that work to an explicit request, not an idle timer.
+    let deferred = closed && ((deferColdDiagrams && !mermaidLoaded) ||
+      connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType));
     let wantedSource = !closed || deferred;
     let generation = 0, theme = null, pending = false;
     const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? (deferred ? "Render diagram" : "Diagram") : "Source"; };
@@ -4571,7 +4577,7 @@
   }
 
   /** Append blocks and return the next line index (lazy Setext tails remain outside). */
-  function blocks(lines, root, depth = 0, lazy = [], start = 0) {
+  function blocks(lines, root, options, depth = 0, lazy = [], start = 0) {
     if (depth >= MD_DEPTH) { root.append(h("pre", { class: "md-plain" }, lines.slice(start).join("\n"))); return lines.length; }
     let i = start;
     while (i < lines.length) {
@@ -4590,7 +4596,7 @@
         const closed = i < lines.length;
         i++;
         const lang = fence[3];
-        root.append(lang.toLowerCase() === "mermaid" ? diagramBlock(buf.join("\n"), closed) : codeBlock(buf.join("\n"), lang));
+        root.append(lang.toLowerCase() === "mermaid" ? diagramBlock(buf.join("\n"), closed, options) : codeBlock(buf.join("\n"), lang));
         continue;
       }
       if (MATH_BLOCK.test(line)) {
@@ -4637,14 +4643,14 @@
         const alert = quote.lines[from].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
         const q = h("blockquote", { class: alert ? "callout " + alert[1].toLowerCase() : null });
         if (alert) q.append(h("div", { class: "callout-title" }, ALERTS[alert[1].toUpperCase()]));
-        const consumed = blocks(quote.lines, q, depth + 1, quote.lazy, from + (alert ? 1 : 0));
+        const consumed = blocks(quote.lines, q, options, depth + 1, quote.lazy, from + (alert ? 1 : 0));
         root.append(q);
         i = quote.start + consumed;
         if (i < quote.end && lazy[i]) return i;
         continue;
       }
       if (ITEM.test(line)) {
-        const result = list(lines, i, root, depth, lazy);
+        const result = list(lines, i, root, options, depth, lazy);
         i = result.next;
         if (result.stopped && lazy[i]) return i;
         continue;
@@ -4667,7 +4673,7 @@
   }
 
   /** A list plus its next index and whether a Setext heading ended lazy collection. */
-  function list(lines, i, root, depth = 0, lazy = []) {
+  function list(lines, i, root, options, depth = 0, lazy = []) {
     const first = lines[i].match(ITEM);
     const base = indentOf(first[1]);
     const ordered = /\d/.test(first[2]);
@@ -4721,7 +4727,7 @@
         li.className = "task";
         li.append(h("input", { type: "checkbox", disabled: true, checked: task[1] !== " ", "aria-label": task[1] !== " " ? "done" : "not done" }));
       }
-      const consumed = blocks(body, li, depth + 1, bodyLazy);
+      const consumed = blocks(body, li, options, depth + 1, bodyLazy);
       // Ignore blank separators collected beyond a heading's rejected lazy tail.
       if (looseAfter <= consumed) loose = true;
       el.append(li);
@@ -4732,11 +4738,11 @@
     return { next: i, stopped };
   }
 
-  function markdown(text) {
+  function markdown(text, options) {
     text = String(text || "");
     const root = h("div", { class: "md bubble" });
     if (text.length > MD_FORMAT_CHARS) { root.append(h("pre", { class: "md-plain" }, text)); return root; }
-    blocks(text.replace(/\r\n?/g, "\n").split("\n"), root);
+    blocks(text.replace(/\r\n?/g, "\n").split("\n"), root, options);
     return root;
   }
 
@@ -5805,6 +5811,7 @@
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
     node.currentMessage = m;
     if (Number.isSafeInteger(m.seq)) node.setAttribute("data-seq", String(m.seq));
+    const longHistory = S.messages.length >= 64;
     node.showBody = () => {
       if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
         // A detached cached body missed the document-wide theme change.
@@ -5816,7 +5823,7 @@
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
       if (node.observedMessage) node.style.minHeight = "";
-      build(node);
+      build(node, longHistory);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
       if (m.role !== "system-note" || Number.isSafeInteger(m.seq)) {
@@ -5832,7 +5839,7 @@
         node.focus({ preventScroll: true });
       }
     };
-    const lazy = S.messages.length >= 64 && !viewportPrinting && typeof IntersectionObserver === "function";
+    const lazy = longHistory && !viewportPrinting && typeof IntersectionObserver === "function";
     if (lazy && !node.observedMessage) {
       node.observedMessage = true;
       if (!node.messageSignature) {
@@ -6201,7 +6208,7 @@
         } else if (m.role === "system-note") {
           open("system-note", m.created_at).push(messageBody(m, (n) => n.append(h("div", { class: "bubble" }, m.content))));
         } else {
-          open("assistant", m.created_at).push(messageBody(m, (n) => {
+          open("assistant", m.created_at).push(messageBody(m, (n, longHistory) => {
             let served = null;
             try { served = JSON.parse(m.meta || "{}").model; } catch (_) {}
             if (served && served.name) n.append(h("div", { class: "muted sent-from", title: "The Session asked for " + (served.requested || "another model") }, "via " + served.name + " (" + (served.via || "fallback") + ")"));
@@ -6209,7 +6216,7 @@
             try { placeholder = JSON.parse(m.meta || "{}").placeholder === true; } catch (_) {}
             // An empty refusal/filter stop: the daemon's note, not the model's words.
             if (placeholder) n.append(h("div", { class: "muted stop-note" }, m.content));
-            else if (m.content) n.append(markdown(m.content));
+            else if (m.content) n.append(markdown(m.content, { deferColdDiagrams: longHistory }));
             const stopNote = assistantStopNote(m);
             if (stopNote) n.append(h("div", { class: "muted stop-note" }, stopNote));
             let calls = [];
