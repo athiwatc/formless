@@ -242,7 +242,7 @@ fn legacy_object_input_schemas_are_omitted_from_provider_definitions() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let root = std::env::temp_dir().join(format!(
@@ -250,14 +250,16 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
         uuid::Uuid::new_v4()
     ));
     let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
-    Config::default().save(&paths).unwrap();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
-    let (session_id, run_id) = daemon
+    let (session_id, run_id, target_id, caller_id) = daemon
         .with_store(|st| {
             let (target, _) = st.create_tool_version(
                 "target",
                 "fixture target",
-                "{}",
+                r#"{"type":"object"}"#,
                 "{}",
                 "function run() { return 'target'; }",
                 &Capabilities::default(),
@@ -267,9 +269,9 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
             let (caller, _) = st.create_tool_version(
                 "caller",
                 "fixture caller",
+                r#"{"type":"object"}"#,
                 "{}",
-                "{}",
-                "function run() { return tools.call('target', {}); }",
+                "async function run() { return await tools.call('target', {}); }",
                 &Capabilities::default(),
                 64,
                 "fixture",
@@ -279,11 +281,33 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
                 .create_session(Some("unrelated private fixture".into()))?
                 .id;
             st.load_session_tools(&unrelated, std::slice::from_ref(&target.id), "found")?;
-            st.load_session_tools(&session, &[target.id.clone(), caller.id], "found")?;
+            st.load_session_tools(&session, &[target.id.clone(), caller.id.clone()], "found")?;
             let run = st.create_run(&session)?;
-            Ok((session, run))
+            Ok((session, run, target.id, caller.id))
         })
         .unwrap();
+    // Use the normal client path for the dependent, both before and after retirement.
+    let run_caller = || Request::RunTool {
+        id: caller_id.clone(),
+        input: json!({}),
+        session_id: session_id.clone(),
+    };
+    let before = daemon.handle(run_caller()).await.unwrap();
+    assert_eq!(before["ok"], true, "{before}");
+    assert_eq!(before["result"], "target");
+    let full_preview = daemon
+        .handle(Request::PreviewRegistryImpact {
+            id: target_id,
+            target: RegistryImpactTarget::Tool,
+            action: RegistryImpactAction::Retire,
+        })
+        .await
+        .unwrap();
+    assert_eq!(full_preview["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        full_preview["dependents"][0]["derived_from"],
+        json!(["code_reference", "recorded_invocation"])
+    );
     let cfg = daemon.config().unwrap();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel = CancellationToken::new();
@@ -352,6 +376,13 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
             .retired
     );
 
+    let retire_audit = || {
+        daemon
+            .with_store(|st| st.recent_audit(Some("tool.retire"), 2))
+            .unwrap()
+    };
+    assert!(retire_audit().is_empty(), "a preview is not a retirement");
+
     let confirm_call = ToolCall {
         id: "retire-confirm".into(),
         name: toolreg::RETIRE_TOOL.into(),
@@ -385,6 +416,25 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
             .0
             .retired
     );
+    let records = retire_audit();
+    assert_eq!(records.len(), 1);
+    let (actor, action, detail, _) = &records[0];
+    assert_eq!(actor, "agent");
+    assert_eq!(action, "tool.retire");
+    assert!(!detail.contains("confirmation_token"));
+    assert!(!detail.contains(confirmation_token.as_str()));
+    let payload = detail
+        .strip_prefix("target: fixture lifecycle preview; impact=")
+        .expect("audit includes the target and reason");
+    assert_eq!(
+        serde_json::from_str::<Value>(payload).unwrap(),
+        full_preview
+    );
+
+    let after = daemon.handle(run_caller()).await.unwrap();
+    assert_eq!(after["ok"], false, "{after}");
+    let message = after["result"].as_str().unwrap();
+    assert!(message.contains("tool 'target' is retired"), "{message}");
     drop(daemon);
     std::fs::remove_dir_all(root).unwrap();
 }
