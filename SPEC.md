@@ -4119,7 +4119,7 @@ such as `read_file`, `read_text_file` and `file_read`.
   optional behavior; without `ask_user`, the TUI leaves the question open,
   explains the missing capability, and sends no answer request.
 - `GetSession` remains the complete transcript snapshot for existing clients.
-  `GetSessionPage` is the additive web path: `after_seq` returns only later
+  `GetSessionPage` is the additive web and TUI path: `after_seq` returns only later
   messages, `before_seq` returns a bounded older page, and `limit` without a
   cursor returns the newest page. Pages remain in transcript order and report
   `history_has_older` and `history_revision`; a reconnect may provide its known
@@ -4130,7 +4130,7 @@ such as `read_file`, `read_text_file` and `file_read`.
   primary anchor is available, retaining newer pages and preserving the
   visible reading-block anchor. Opening a message link outside loaded history
   also loads older pages while preserving the link's message identity check.
-  A reconnect retains loaded messages and asks
+  A web reconnect retains loaded messages and asks
   only for messages after the last loaded sequence. `GetToolsSnapshot`,
   `GetSettingsSnapshot`, and `GetProposalsSnapshot` accept an opaque
   `known_version` and omit `value` when the current version is unchanged;
@@ -4874,6 +4874,16 @@ run_tool = "network_policy"     # a registry Tool, or…
   with live elapsed + `possibly stalled` flags, §6), compaction notices,
   optimiser activity notes. Full scrollback is preserved across modal
   overlays and view switches.
+- **Bounded history (TUI).** Opening, reconnecting and reloading changed
+  content use a 100-message newest tail. Metadata-only refreshes retain the
+  loaded window. Small transcripts remain complete. Scrolling up requests
+  an exclusive `before_seq` page from the first loaded message and keeps the
+  visible content row when prepending; prepended history is not new output.
+  Reconnect keeps cached history only if the revision is unchanged and the
+  newest tail overlaps or abuts it. Unchanged revisions alone do not rule out
+  gaps, since appends do not advance them. Unsupported page requests fall
+  back to legacy `GetSession`. Explicit search and tool-call jumps still
+  load their full context, as do CLI history and exports.
 - **Which Session gets the input (TUI).** The input box's border names
   the target Session (`Message › to: refactor-auth`) and briefly flashes
   when it changes.

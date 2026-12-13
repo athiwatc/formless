@@ -190,7 +190,7 @@ impl App {
         self.view = View::Chat;
         if self.current.as_deref() != Some(id.as_str()) {
             self.switch_session(id.clone());
-            self.request(Pending::GetSession, Request::GetSession { id });
+            self.request_session_page(id);
         }
     }
 
@@ -588,12 +588,7 @@ impl App {
                         let name = topic.name.clone();
                         self.topic.upsert_topic(topic, false);
                         if self.current.as_deref() == Some(source_session_id.as_str()) {
-                            self.request(
-                                Pending::GetSession,
-                                Request::GetSession {
-                                    id: source_session_id,
-                                },
-                            );
+                            self.request_session_page(source_session_id);
                         }
                         self.notes.push(format!(
                             "Approved “{name}”: the selected requests moved into the topic."
@@ -1012,7 +1007,7 @@ mod tests {
         let after = wire.requests();
         assert!(after
             .iter()
-            .any(|e| matches!(&e.request, Request::GetSession { id } if id == "main")));
+            .any(|e| matches!(&e.request, Request::GetSessionPage { id, limit: Some(100), .. } if id == "main")));
         let starts: Vec<_> = after
             .iter()
             .filter(|e| matches!(&e.request, Request::StartTopicWorkflow { topic_id } if topic_id == "t1"))

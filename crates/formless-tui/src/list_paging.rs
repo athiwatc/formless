@@ -361,7 +361,7 @@ mod session_list_page_tests {
                 assert_eq!(app.current.as_deref(), Some("latest"));
                 assert!(requests
                     .iter()
-                    .any(|r| matches!(r,Request::GetSession{id} if id=="latest")));
+                    .any(|r| matches!(r, Request::GetSessionPage { id, limit: Some(100), .. } if id == "latest")));
                 assert_eq!(app.reconnect_request.is_some(), reconnect);
                 if mode == "picker" {
                     assert!(app.view == View::Sessions);

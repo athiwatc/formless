@@ -12,11 +12,11 @@ fn step_notice_snapshot() -> serde_json::Value {
 }
 
 fn step_notice_read(app: &mut App, sent: &mpsc::Receiver<String>) -> u64 {
-    app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+    app.request_session_page("s1".into());
     sent.try_iter()
         .find_map(|line| {
             let req: RequestEnvelope = serde_json::from_str(&line).unwrap();
-            matches!(req.request, Request::GetSession { .. }).then_some(req.id)
+            matches!(req.request, Request::GetSessionPage { limit: Some(100), .. }).then_some(req.id)
         })
         .unwrap()
 }
@@ -242,15 +242,20 @@ fn step_notice_uses_stored_run_and_protocol_inventory_and_stop_is_explicit() {
         Pending::SwitcherSession {
             session_id: session.id.clone(),
             run_event_seen: false,
+            paged: true,
         },
-        Request::GetSession {
+        Request::GetSessionPage {
             id: session.id.clone(),
+            after_seq: None,
+            known_revision: None,
+            before_seq: None,
+            limit: Some(CHAT_HISTORY_PAGE_SIZE),
         },
     );
     let read = sent
         .try_iter()
         .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
-        .find(|request| matches!(&request.request, Request::GetSession { id } if id == &session.id))
+        .find(|request| matches!(&request.request, Request::GetSessionPage { id, .. } if id == &session.id))
         .unwrap();
     call_jump_reply(&mut app, &tx, read.id, Some(value));
     assert!(app.step_notice_line().is_some() && app.step.is_none());
@@ -278,8 +283,11 @@ fn check_unprimed_step_notice(listed_switch: bool) {
             app.key(key(KeyCode::Enter));
         }
         assert_eq!(app.current.as_deref(), Some("s1"));
-        let read = call_jump_subscribed_read(&sent);
-        assert!(matches!(app.pending.get(&read), Some(Pending::GetSession)));
+        let read = sent.try_iter()
+            .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
+            .find(|request| matches!(&request.request, Request::GetSessionPage { id, limit: Some(100), .. } if id == "s1"))
+            .unwrap().id;
+        assert!(matches!(app.pending.get(&read), Some(Pending::GetSessionPage { .. })));
         if resolved_before_reply {
             app.on_event(step_notice_resolved("p1"));
         }
