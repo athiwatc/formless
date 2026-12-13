@@ -2276,7 +2276,8 @@
     // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
     if ($("sidebar").classList.contains("open")) closeSidebar();
     if (S.view !== "chat") setView("chat");
-    const index = S.messages.findIndex(m => m.seq === target.seq);
+    const index = target.index != null && S.messages[target.index]?.seq === target.seq
+      ? target.index : S.messages.findIndex(m => m.seq === target.seq);
     if (index < 0) {
       note("This message is unavailable in the Session.", true);
       return;
@@ -2340,14 +2341,17 @@
     setTimeout(() => node.classList.remove("message-target"), 1800);
   }
 
-  function findInSession(step = 0) {
-    const box = $("message-find"),
-      query = $("message-query").value.trim(),
-      hits = [];
-    const needle = foldMap(query, foldSearchCharacter).folded;
+  function messageMatches(query) {
+    // Keep only one query and its row offsets, not message text or parsed arguments.
+    // A replay replaces the array and appends change its length. The event
+    // reducer and metadata refresh also invalidate in-place replacements.
+    const cached = S.messageMatches?.get(S.messages);
+    if (cached && cached.session === S.current && cached.query === query && cached.count === S.messages.length)
+      return cached;
+    const hits = [], needle = foldMap(query, foldSearchCharacter).folded;
     let total = 0;
     if (needle)
-      for (const m of S.messages) {
+      for (const [index, m] of S.messages.entries()) {
         let calls = [];
         try {
           const parsed = JSON.parse(m.meta || "{}")?.tool_calls;
@@ -2359,8 +2363,17 @@
         const text = fields.filter(Boolean).join("\n").replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
         const start = total;
         for (let offset = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length) total++;
-        if (total > start) hits.push({ seq: m.seq, start, end: total });
+        if (total > start) hits.push({ index, seq: m.seq, start, end: total });
       }
+    const result = { session: S.current, query, count: S.messages.length, hits, total };
+    S.messageMatches = new WeakMap([[S.messages, result]]);
+    return result;
+  }
+
+  function findInSession(step = 0) {
+    const box = $("message-find"),
+      query = $("message-query").value.trim(),
+      { hits, total } = messageMatches(query);
     const current = box.findQuery === query && box.findSession === S.current ? box.findIndex : 0;
     box.findIndex = total ? (current + step + total) % total : 0;
     box.findQuery = query;
@@ -2372,8 +2385,15 @@
         : "No matches";
     $("message-prev").disabled = $("message-next").disabled = !total;
     if (total) {
-      const hit = hits.find(row => row.end > box.findIndex);
-      void focusMessage({ session: S.current, seq: hit.seq }, query, box.findIndex - hit.start);
+      // Locate the selected occurrence even when every row matched.
+      let lo = 0, hi = hits.length - 1;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (hits[mid].end > box.findIndex) hi = mid;
+        else lo = mid + 1;
+      }
+      const hit = hits[lo];
+      void focusMessage({ session: S.current, seq: hit.seq, index: hit.index }, query, box.findIndex - hit.start);
     } else {
       S.messageFocusTicket = null;
       clearMessageHighlight();
@@ -2386,6 +2406,7 @@
     if (reset) {
       // A different Session has its own results. Do not cancel an incoming
       // link/search jump or steal focus from the new route.
+      S.messageMatches = null;
       box.findSession = null;
       box.findIndex = 0;
       box.findQuery = $("message-query").value = "";
@@ -10854,6 +10875,7 @@
     for (const updated of result.messages || []) {
       const message = current.get(updated.id);
       if (!message || message.content !== updated.content || message.seq !== updated.seq) continue;
+      if (message.meta !== updated.meta) S.messageMatches = null;
       message.meta = updated.meta;
     }
     if (S.view === "chat") renderHistory();
@@ -12293,7 +12315,10 @@
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
-        if (here && reduceMessage(S.messages, ev)) scheduleEventRender({ history: true, newContent: true });
+        if (here && reduceMessage(S.messages, ev)) {
+          S.messageMatches = null;
+          scheduleEventRender({ history: true, newContent: true });
+        }
         break;
       case "message_delta":
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
@@ -14698,7 +14723,7 @@
         queueMicrotask(record);
       }
     };
-    window.addEventListener("popstate", async event => {
+    window.addEventListener("popstate", event => {
       if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
       const next = trail[event.state.position];
       if (!next) return;
@@ -14716,8 +14741,11 @@
           dismissDialog(before);
           if (activeDialog() === before) return; // A required decision still owns focus.
         }
+        // openSession selects synchronously and guards its delayed response
+        // with sessionSeq. Apply this entry's view and drawer now too: an
+        // older response must never replay its route over a later Back.
         if (S.current !== next.session && S.sessions.some(s => s.id === next.session))
-          await openSession(next.session, true);
+          void openSession(next.session, true);
         if (next.view !== S.view) setView(next.view);
         setSidebar(next.drawer);
       } finally {

@@ -57,6 +57,57 @@ try:
               data.A = [...data.A, message];  // Subsequent get_session returns the completion, too.
               onEvent({type:"message_complete", session_id:"A", message});
             };
+
+            window.fixtureRequired = () => { modal("Required decision", "Select explicitly.", {canDismiss:false}); };
+            window.delaySession = () => {
+              const normal = act;
+              act = async r => {
+                if (r.type === "get_session" && r.id === "A") {
+                  act = normal;
+                  await new Promise(resolve => { window.finishRestore = resolve; });
+                }
+                return normal(r);
+              };
+            };
+            window.readyA = () => S.current === "A" && S.sessionLoad?.status === "loaded";
+            window.largeHistory = () => {
+              const filler = '{"fixture":"retained"}';
+              let reads = 0, parses = 0;
+              const parse = JSON.parse;
+              JSON.parse = (s, ...args) => {
+                if (s === filler) parses++;
+                return parse(s, ...args);
+              };
+              const source = Array.from({length:10000}, (_,seq) => ({
+                id:"A-"+seq, seq, role:"assistant", meta:filler,
+                content:seq === 5000 || seq === 5001 ? "Retained signal" : "Other text "+seq
+              }));
+              data.A = source;
+              S.messages = new Proxy(source, { get(target,key) {
+                if (typeof key==="string" && /^\d+$/.test(key)) reads++;
+                return target[key];
+              }});
+              S.follow = true;
+              renderHistory({newContent:true});
+              window.findCounts = () => {
+                const result = {reads, parses};
+                reads = parses = 0;
+                return result;
+              };
+              window.replaceHit = () => {
+                onEvent({type:"message_complete",session_id:"A",message:{...source[5000],content:"Changed"}});
+              };
+              window.editHit = () => {
+                data.A = data.A.slice();
+                data.A[5002] = {...data.A[5002],meta:JSON.stringify({tool_calls:[{function:{name:"fixture",arguments:"Retained signal"}}]})};
+                return onEvent({type:"messages_edited",session_id:"A",metadata_only:true});
+              };
+              window.replayHits = () => {
+                data.A = data.A.map(m=>m.seq===5001 ? {...m,content:"New version"} : m);
+                onEvent({type:"messages_edited",session_id:"A"});
+              };
+              window.doneCounts = () => { JSON.parse = parse; };
+            };
             window.syncOnRestore = () => {
               // A viewport update can land after opening a disclosure but before
               // the browser dispatches toggle and creates its scrollable payload.
@@ -239,8 +290,78 @@ try:
         page.locator("#view-proposals").wait_for()
         page.go_back()
         page.locator("#view-chat").wait_for()
+
+        # A decision that cannot be dismissed must stay focused with its
+        # background inert and its history entry intact, even on repeated Back.
+        page.evaluate("fixtureRequired()")
+        decision = page.get_by_role("dialog", name="Required decision")
+        decision.wait_for()
+        decision_step = page.evaluate("history.state.position")
+        for _ in range(2):
+            page.go_back()
+            settle()
+            assert decision.evaluate("el => el.contains(document.activeElement) && document.getElementById('app').inert")
+            assert page.evaluate("history.state.position") == decision_step
+        decision.get_by_role("button", name="Close").click()
+        page.wait_for_function("pos => history.state.position === pos - 1", arg=decision_step)
+
+        # The first Back waits on a Session snapshot. The second one selects
+        # an older view; the delayed response must not navigate away from it.
+        page.locator('#tabs [data-view="proposals"]').click()
+        page.locator('#tabs [data-view="chat"]').click()
+        page.evaluate("location.hash='s=B&m=150'")
+        page.wait_for_selector('[data-message-id="B-150"].message-target')
+        page.evaluate("delaySession()")
+        page.go_back()
+        page.wait_for_function("typeof window.finishRestore === 'function'")
+        page.go_back()
+        page.locator("#view-proposals").wait_for()
+        selected = page.evaluate("history.state.position")
+        page.evaluate("finishRestore()")
+        page.wait_for_function("readyA()")
+        settle()
+        assert page.locator("#view-proposals").is_visible()
+        assert page.evaluate("history.state.position") == selected
+        page.go_back()
+        page.locator("#view-chat").wait_for()
+
+        # Count actual array reads and metadata parses, not wall-clock time.
+        # Repeated navigation between adjacent hits touches just the window.
+        page.evaluate("largeHistory()")
+        page.keyboard.press("Control+f")
+        page.evaluate("findCounts()")
+        query.fill("Retained signal")
+        visible_hit("A-5000")
+        cold = page.evaluate("findCounts()")
+        assert cold["reads"] >= 10000 and cold["parses"] >= 10000, cold
+        for key, row in [("Enter", "A-5001"), ("Shift+Enter", "A-5000")] * 2:
+            query.press(key)
+            visible_hit(row)
+            cost = page.evaluate("findCounts()")
+            assert cost["reads"] < 250 and cost["parses"] < 250, cost
+        page.evaluate("doneCounts()")
+
+        # Same-array completion, metadata-only Tool edit, replacement snapshot
+        # and Session switches must all discard earlier search results.
+        for change, row, count in [
+            ("replaceHit()", "A-5001", "1 of 1"),
+            ("editHit()", "A-5002", "2 of 2"),
+            ("replayHits()", "A-5002", "1 of 1"),
+        ]:
+            page.evaluate(change)
+            page.wait_for_function("readyA()")
+            settle()
+            query.press("Enter")
+            visible_hit(row)
+            assert page.locator("#message-find-count").inner_text() == count
+        page.evaluate("location.hash='s=B&m=5'")
+        page.wait_for_selector('[data-message-id="B-5"].message-target')
+        page.keyboard.press("Control+f")
+        assert query.input_value() == ""
+        query.fill("Retained signal")
+        assert page.locator("#message-find-count").inner_text() == "No matches"
         assert not errors, errors
-        print("PASS visible Tool inputs/results, distinct occurrences, generated details, message-only links, saved reading and layered Back")
+        print("PASS visible Tool inputs/results, cached Find, disclosure and Session links, saved reading, required dialog and rapid Back")
         browser.close()
 finally:
     server.shutdown()
