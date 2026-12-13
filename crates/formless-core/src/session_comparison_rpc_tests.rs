@@ -917,7 +917,7 @@ impl AckFixture {
     }
 
     async fn ack(&self, conn: u64) -> Result<bool> {
-        ComparisonAck::persist(&self.pending, &self.subs, &self.id, conn, |ack, retry| {
+        ComparisonAck::persist(&self.pending, &self.id, conn, |ack, retry| {
             self.writes.set(self.writes.get() + 1);
             ack.commit(&self.store.locked(), retry)
         })
@@ -1026,6 +1026,78 @@ async fn comparison_ack_busy_retries_stop_and_constraint_failure_is_immediate() 
     f.db.execute_batch("DROP TRIGGER reject_ack").unwrap();
     assert!(f.ack(1).await.unwrap());
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn comparison_ack_rechecks_the_writer_after_waiting_for_store() {
+    let f = AckFixture::new();
+    let owner = std::cell::Cell::new(Some(f.watch(1)));
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut old = Box::pin(ComparisonAck::persist(
+        &f.pending,
+        &f.id,
+        1,
+        |ack, retry| {
+            if retry {
+                // A competing Store owner outlasts the writer. Close the queue
+                // after the retry delay but before the ACK can acquire Store.
+                let _holder = f.store.locked();
+                drop(owner.take().unwrap());
+            }
+            ack.commit(&f.store.locked(), retry)
+        },
+    ));
+    assert!(futures_util::poll!(&mut old).is_pending());
+    f.db.execute_batch("ROLLBACK").unwrap();
+    assert!(!old.await.unwrap());
+    assert!(owner.into_inner().is_none());
+    f.check_pending(2);
+    let mut fresh = f.watch(2);
+    assert!(f.ack(2).await.unwrap());
+    assert!(fresh.try_recv().is_err());
+    f.check_pending(0);
+}
+
+#[test]
+fn comparison_ack_lease_observes_relay_closure_without_owning_the_writer() {
+    use crate::relay_buffers::{ConnectionSender, Pool, RelayOutput};
+    let f = AckFixture::new();
+    let pool = Arc::new(Pool::default());
+    let kick = CancellationToken::new();
+    let memory = pool.client(kick.clone()).unwrap();
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut filter = EventFilter {
+        sessions: Some(HashSet::from([f.origin.clone()])),
+        ..EventFilter::default()
+    };
+    assert!(filter.watch_comparison_notices(&f.origin));
+    f.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: ConnectionSender::Relay(RelayOutput { tx, memory }),
+        filter: Arc::new(StdMutex::new(filter)),
+        kick,
+        gaps: BTreeMap::new(),
+    });
+    f.offer();
+    drop(rx.try_recv().unwrap());
+    let ack = ComparisonAck::new(&f.pending, &f.id, 1).unwrap();
+    assert!(!ack.lease.writer.is_closed());
+    assert_eq!(rx.sender_strong_count(), 1);
+    drop(rx);
+    assert!(!ack.commit(&f.store.locked(), true).unwrap());
+    f.check_pending(2);
+    f.subs.locked().clear();
+    assert_eq!(pool.usage(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn comparison_ack_received_before_writer_closure_still_gets_its_first_attempt() {
+    let f = AckFixture::new();
+    let owner = f.watch(1);
+    let ack = ComparisonAck::new(&f.pending, &f.id, 1).unwrap();
+    drop(owner);
+    assert!(ack.commit(&f.store.locked(), false).unwrap());
+    f.check_pending(0);
 }
 
 #[tokio::test]

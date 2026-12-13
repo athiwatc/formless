@@ -1674,10 +1674,27 @@ struct ComparisonReceipt {
 
 /// Each offer has its own lifetime, even if a client re-subscribes on
 /// the same connection. Never let a delayed ACK consume its replacement.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct ComparisonLease {
     conn: u64,
     revoked: CancellationToken,
+    writer: ComparisonWriter,
+}
+
+// Observe the exact queue we offered to without keeping it or relay memory alive.
+#[derive(Clone)]
+enum ComparisonWriter {
+    Raw(mpsc::WeakSender<ServerMessage>),
+    Relay(mpsc::WeakSender<crate::relay_buffers::Serialized>),
+}
+
+impl ComparisonWriter {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Raw(tx) => tx.upgrade().is_none_or(|tx| tx.is_closed()),
+            Self::Relay(tx) => tx.upgrade().is_none_or(|tx| tx.is_closed()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1751,9 +1768,16 @@ impl ComparisonNotice {
             flush_gaps(sub);
             match sub.tx.try_send(ServerMessage::Event(event.clone())) {
                 Ok(()) => {
+                    use crate::relay_buffers::ConnectionSender;
                     notice.in_flight = Some(ComparisonLease {
                         conn: sub.conn,
                         revoked: sub.kick.child_token(),
+                        writer: match &sub.tx {
+                            ConnectionSender::Raw(tx) => ComparisonWriter::Raw(tx.downgrade()),
+                            ConnectionSender::Relay(out) => {
+                                ComparisonWriter::Relay(out.tx.downgrade())
+                            }
+                        },
                     });
                     true
                 }
@@ -1799,11 +1823,18 @@ impl<'a> ComparisonAck<'a> {
 
     fn commit(&self, store: &Store, retry: bool) -> Result<bool> {
         let mut notices = self.pending.locked();
-        if self.lease.revoked.is_cancelled()
-            || notices
-                .get(self.id)
-                .and_then(|notice| notice.in_flight.as_ref())
-                != Some(&self.lease)
+        let Some(active) = notices
+            .get(self.id)
+            .and_then(|notice| notice.in_flight.as_ref())
+        else {
+            return Ok(false);
+        };
+        // Recheck after acquiring Store and notices, without taking the subscriber
+        // lock. Closure after this observation is not atomic with the SQLite commit.
+        if active.conn != self.lease.conn
+            || active.revoked != self.lease.revoked
+            || active.revoked.is_cancelled()
+            || (retry && active.writer.is_closed())
         {
             return Ok(false);
         }
@@ -1817,7 +1848,6 @@ impl<'a> ComparisonAck<'a> {
     /// send another ACK. Retry transient database contention, not the offer.
     async fn persist(
         pending: &'a ComparisonNotices,
-        subs: &Subs,
         id: &'a str,
         conn: u64,
         write: impl Fn(&Self, bool) -> Result<bool>,
@@ -1838,13 +1868,6 @@ impl<'a> ComparisonAck<'a> {
             tokio::select! {
                 _ = ack.lease.revoked.cancelled() => return Ok(false),
                 _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
-            }
-            if !subs
-                .locked()
-                .iter()
-                .any(|sub| sub.conn == conn && !sub.tx.is_closed())
-            {
-                return Ok(false);
             }
             result = write(&ack, true);
         }
@@ -7105,7 +7128,6 @@ impl Daemon {
                 let (conn, _) = current_client().context("comparison ACK requires a connection")?;
                 let acknowledged = ComparisonAck::persist(
                     &self.comparison_notices,
-                    &self.subs,
                     &comparison_id,
                     conn,
                     |ack, retry| self.with_store(|st| ack.commit(st, retry)),
