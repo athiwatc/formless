@@ -2349,6 +2349,31 @@ pattern (§4.4).
   Session). Retirement is instant and global (uncallable everywhere), data
   retained, restorable from the Tool browser. **Purge** (permanent deletion
   of code, history, and metric tallies) is user-only, from the TUI.
+- **Lifecycle impact preview:** `PreviewRegistryImpact` is a read-only daemon
+  request used before retire, purge, rollback, switch-off and module delete or
+  rollback. It reports direct and transitive dependent Tools (from literal code
+  references and recorded nested Invocations), including affected Tool
+  versions and per-edge provenance for each dependency path, Sessions that list
+  or pin the affected Tools, counts of retained Invocations from the last 30 days, and
+  affected Tool-store namespace key/byte totals. Module previews include saved
+  consumer versions; module-browser `used_by` remains the current active
+  consumer list. It never returns store keys or values;
+  purge marks only the target Tool's `tool:<id>` namespace for deletion, while
+  shared namespaces and other Tool data are retained. Only literal shared
+  namespace declarations can be attributed to Tools. The CLI, TUI and web
+  show this preview before the lifecycle request; dependent Tools require an
+  explicit second confirmation. `retire_tool` returns the preview with
+  `requires_confirmation` when dependent Tools exist and retires only after a
+  confirming call with the matching one-use token. The token is bound to the
+  Session, Tool and preview, expires after five minutes, and cannot be replaced
+  by setting `confirm=true` on the first call. Retirement reasons must contain
+  at least eight non-whitespace characters. The preview itself changes no
+  registry, Session or store state. If current module sources are unavailable,
+  the read-only preview marks known results `module_sources_incomplete`.
+  Clients warn instead of confirming, and the daemon refuses these changes.
+  Agent retirement clears pending confirmation and reports no module names.
+  Only explicit user recovery (§7.7) can replace a missing current source.
+  Reads, previews, ordinary edits, agent creation and imports never repair it.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 
@@ -2693,6 +2718,14 @@ pattern (§4.4).
   - **Editing:** `UpdateModuleCode` saves new code as a new version
     (author `user`) through the same syntax and load check as
     `create_module`. Module code needs no `run()`.
+  - **Missing source:** if the current version is absent, module detail flags
+    `current_source_missing`. A projection omitting source is not evidence of
+    loss. TUI and web mark the missing version and open an empty replacement
+    editor, never a previous body. Save uses `RecoverMissingModuleSource
+    {id, expected_current_version, code}`, not an ordinary edit. Nonblank
+    source must pass the same syntax and load checks. The writer rechecks
+    the active ID and exact absent version, then appends a new user version
+    and records `module.recover` atomically. A stale request is refused.
   - **Rollback:** `RollbackModule {id, version}` makes an earlier
     version's code current again, as a new version.
   - **Deleting:** `DeleteModule` removes the module and its versions
@@ -3450,8 +3483,15 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
     sensitive.
   - `mcp`: `mcp.add` / `mcp.remove`.
   - `skills`: `skills.add` (a folder, git URL or zip, validated before
-    install and enabled because the approval was the review),
-    `skills.remove` and `skills.enable`.
+    install) leaves every version disabled. The user reviews the installed
+    body and files with `GetSkill` and enables it separately. The install approval
+    shows the source verbatim. Agent-proposed URLs must omit user information,
+    query parameters and fragments. Optional `subdir` must be null or a
+    displayable, secret-free relative directory (maximum 1024 bytes); empty
+    and `.` select the root. `skills.remove` removes a Skill, and `skills.enable`
+    accepts `enabled: false` to disable one. A disable and its user undo are
+    bound to that installation's ID and version. Old records without identity
+    cannot be undone; the user can inspect and explicitly toggle the current Skill.
   - `models`: `models.set` for the model keys (`provider.model`,
     effort, context tokens, fallback and routing lists).
   - `providers`: `providers.upsert` (the endpoint must answer before
@@ -6935,6 +6975,18 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Message links and Find:** the message menu copies
+  `#s=<session-id>&m=<seq>&i=<message-id>` without a pairing key or message
+  text, including for persisted system notes. A link to a replaced message
+  reports it unavailable, even if Edit & re-run reused the sequence. Existing
+  links without `i` still resolve by sequence. In a connected browser, the
+  link or a Session search result opens the destination, expands its Tool
+  details and briefly highlights the message. Find in Session (Ctrl/Cmd+F
+  or the Find control) searches the
+  rendered message text and Tool inputs/results, including unmounted rows.
+  Previous/Next moves between occurrences. Back dismisses the top dialog or
+  mobile Sessions or Activity drawer before returning to a previous Session or
+  view in this tab. Back and Forward skip deleted Sessions and dismissed dialogs.
   **Long transcripts:** the web client mounts a sliding window of 16 messages
   for Sessions with at least 64 messages. Scroll or use the earlier/later
   controls to move the window. Keyboard activation focuses the nearest
@@ -7817,6 +7869,7 @@ configuration interface): `FORMLESS_CLIPBOARD_CHILD_FIXTURE`,
 `FORMLESS_TEST_MAINTENANCE_CONFIG`, `FORMLESS_TEST_MAINTENANCE_DATA`,
 `FORMLESS_TEST_MAINTENANCE_ISOLATION`, `FORMLESS_TEST_MAINTENANCE_OPERATION`,
 `FORMLESS_TEST_OWNERSHIP_CONFIG`, `FORMLESS_TEST_OWNERSHIP_DATA`,
+`FORMLESS_TEST_RELEASE_CASE` (fixed loopback response for the CLI release check),
 `FORMLESS_TEST_PANIC_MARKER`, `FORMLESS_TEST_CONFIG_EDIT_ARGS` (JSON CLI
 arguments for the test-only config-edit subprocess, which uses a fake editor to
 verify unknown-key warnings), `FORMLESS_TEST_DOCTOR_ARGS` (JSON CLI arguments for

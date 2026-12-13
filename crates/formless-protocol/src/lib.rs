@@ -2002,6 +2002,9 @@ pub struct ModuleDetail {
     #[serde(default)]
     pub description_reviews: Vec<DescriptionReview>,
     pub module: ModuleInfo,
+    /// The current version is absent from the registry, not just omitted by a projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_source_missing: bool,
     /// Oldest first.
     pub versions: Vec<ModuleVersionInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2025,6 +2028,85 @@ impl ModuleDetail {
             }),
         )
     }
+}
+
+/// A read-only view of the state a registry lifecycle operation can affect.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryImpactTarget {
+    Tool,
+    Module,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryImpactAction {
+    Retire,
+    Purge,
+    Rollback,
+    Disable,
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactDependency {
+    pub id: String,
+    pub name: String,
+    /// Versions that reference the target. For Tool dependencies this is the
+    /// current version; module previews include every requiring version.
+    pub versions: Vec<i64>,
+    /// Caller-to-target paths, including both endpoint names.
+    pub paths: Vec<Vec<String>>,
+    /// Per-path, per-edge provenance aligned with `paths` in caller-to-target order.
+    #[serde(default)]
+    pub path_provenance: Vec<Vec<Vec<String>>>,
+    /// `code_reference` and/or `recorded_invocation`.
+    pub derived_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactSession {
+    pub id: String,
+    pub name: String,
+    pub listed_tools: Vec<String>,
+    pub pinned_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactInvocationCount {
+    pub tool: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactStoreNamespace {
+    /// Namespace name only; values and key names are never included.
+    pub name: String,
+    pub key_count: i64,
+    pub bytes: i64,
+    pub deleted: bool,
+    pub used_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactPreview {
+    pub target: RegistryImpactTarget,
+    pub action: RegistryImpactAction,
+    pub id: String,
+    pub name: String,
+    /// Known dependencies remain useful for inspection, not confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_sources_incomplete: bool,
+    pub dependents: Vec<RegistryImpactDependency>,
+    pub sessions: Vec<RegistryImpactSession>,
+    /// Retained Invocation records from the last 30 days; excludes pruned records.
+    pub recent_invocations: Vec<RegistryImpactInvocationCount>,
+    pub store_namespaces: Vec<RegistryImpactStoreNamespace>,
+}
+
+impl RegistryImpactPreview {
+    pub const INCOMPLETE_WARNING: &'static str =
+        "Impact preview incomplete: current module source unavailable. No change made.";
 }
 
 /// One audit-log entry (SPEC §14).
@@ -2702,7 +2784,7 @@ pub struct SkillInfo {
     pub enabled: bool,
     /// Where it was installed from (folder, git URL, zip).
     pub source: String,
-    /// "user", "import" or "auto".
+    /// "user", "agent", "import" or "auto".
     pub author: String,
     /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
@@ -4171,6 +4253,12 @@ pub enum Request {
     },
     ListTools,
     ListModules,
+    /// Read-only impact summary before a registry lifecycle operation.
+    PreviewRegistryImpact {
+        id: String,
+        target: RegistryImpactTarget,
+        action: RegistryImpactAction,
+    },
     /// A module by id or name, with versions and the Tools using it.
     GetModule {
         id: String,
@@ -4181,6 +4269,13 @@ pub enum Request {
     /// same syntax and load check as `create_module`.
     UpdateModuleCode {
         id: String,
+        code: String,
+    },
+    /// User-supplied replacement for an exact missing current version. Keep
+    /// separate from ordinary edits so older daemons reject it, not ignore a precondition.
+    RecoverMissingModuleSource {
+        id: String,
+        expected_current_version: i64,
         code: String,
     },
     /// Make an earlier version's code current again, as a new version.

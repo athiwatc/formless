@@ -1876,6 +1876,7 @@
       cancelEventRender();
     }
     S.view = view;
+    S.navigation?.changed();
     renderWakeLock();
     prefs.set("view", view);
     if (view === "tools") { refreshTools(); refreshModules(); }
@@ -2144,11 +2145,13 @@
         if (chrome) revealViewportControl(focused, chrome, safeViewportBounds(), { partial: true });
       }
     }, { newContent: false, geometryChanged });
+    if (geometryChanged) S.navigation?.layoutChanged();
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    // Session layout can settle before a resumed stream has a live block.
-    // Do not replace a pending stream bookmark with unrelated history.
-    const waiting = reading.anchor?.candidates.some(c => c.live && c.stream && !c.node?.isConnected);
+    // Session layout can settle before a resumed stream has a live block
+    // or before a reopened Tool has mounted its payload on toggle. Preserve
+    // that bookmark rather than adopting the temporary summary in its place.
+    const waiting = reading.anchor?.candidates.some(c => ((c.live && c.stream) || c.disclosure) && !c.node?.isConnected);
     if (!S.follow && !waiting && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
@@ -2215,6 +2218,286 @@
     return secret ? base + "#k=" + encodeURIComponent(secret) + "&s=" + encodeURIComponent(s.id)
       : base + "#s=" + encodeURIComponent(s.id);
   }
+  function messageDestination(fragment) {
+    if (!fragment.s || !/^\d+$/.test(fragment.m || "")) return null;
+    const seq = Number(fragment.m);
+    return Number.isSafeInteger(seq) ? { session: fragment.s, seq, id: fragment.i } : null;
+  }
+
+  function clearMessageHighlight() {
+    $("transcript").querySelector(".message-target")?.classList.remove("message-target");
+    for (const mark of document.querySelectorAll("mark.message-find-match")) {
+      const parent = mark.parentNode;
+      mark.replaceWith(mark.textContent);
+      parent.normalize();
+    }
+  }
+
+  // Count and mark exactly the same fields. Include rendered inline text,
+  // not Markdown delimiters, generated Tool labels, summaries or controls.
+  // The DOM-only renderer never loads Mermaid or mounts offscreen rows.
+  let findMarkdown;
+  function messageFindText(m, node, chunks) {
+    let text = "";
+    function field(raw, root) {
+      if (!root && (!raw || node)) return;
+      if (text) text += "\n";
+      if (!root) { text += raw; return; }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      while (walker.nextNode()) {
+        const chunk = walker.currentNode;
+        if (chunk.nodeType !== Node.TEXT_NODE) {
+          if (chunk.tagName === "BR") text += "\n";
+          continue;
+        }
+        if (chunk.parentElement.closest("[aria-hidden=true]")) continue;
+        chunks?.push({ chunk, start: text.length });
+        text += chunk.data;
+      }
+    }
+    const body = m.content || "";
+    if (m.role === "tool") field(body, node?.querySelector("details.result > pre"));
+    else if (m.role === "user" || m.role === "system-note")
+      field(body, node?.querySelector(".bubble, .generated-details > pre"));
+    else {
+      let meta;
+      try { meta = JSON.parse(m.meta || "{}"); } catch (_) {}
+      if (meta?.placeholder === true) field(body, node?.querySelector(".stop-note"));
+      else if (body) {
+        // The common plain line and over-limit text need no detached DOM.
+        if (!node && (body.length > MD_FORMAT_CHARS ||
+            (!/[\r\n*_~\x60\[$\\<]/.test(body) && !startsBlock([body], 0)))) field(body);
+        else {
+          const bubble = node ? node.querySelector(".bubble")
+            : (findMarkdown ||= createClient({ document, Node }).markdown)(body);
+          for (const block of bubble.querySelectorAll("p, pre, .md-heading, .callout-title, th, td"))
+            field(null, block);
+        }
+      }
+      if (Array.isArray(meta?.tool_calls)) {
+        const chips = node?.querySelectorAll("details.tool-call");
+        for (const [i, call] of meta.tool_calls.entries()) {
+          field(call?.function?.name || "tool", chips?.[i]?.querySelector(".tname"));
+          field(call?.function?.arguments, chips?.[i]?.querySelector("pre"));
+        }
+      }
+    }
+    return text;
+  }
+
+  function markMessageMatch(node, query, occurrence, terms) {
+    const chunks = [];
+    const text = messageFindText(node.currentMessage, node, chunks);
+    const haystack = foldMap(text, foldSearchCharacter),
+      needle = foldMap(query, foldSearchCharacter).folded;
+    if (!needle) return;
+    let range;
+    for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length) {
+      range = [haystack.from[at], haystack.from[at + needle.length]];
+      if (!occurrence) break;
+      occurrence--;
+    }
+    const matches = range ? [range] : searchHighlightRanges(text, query, terms);
+    let first;
+    for (const [start, end] of matches.reverse())
+      for (const { chunk, start: base } of chunks) {
+        const lo = Math.max(0, start - base),
+          hi = Math.min(chunk.length, end - base);
+        if (hi <= lo) continue;
+        const selected = chunk.splitText(lo);
+        selected.splitText(hi - lo);
+        const mark = h("mark", { class: "message-find-match" }, selected.data);
+        selected.replaceWith(mark);
+        first ||= mark;
+      }
+    return first;
+  }
+
+  async function focusMessage(target, query = "", occurrence = 0, terms = null) {
+    const ticket = Symbol();
+    S.messageFocusTicket = ticket;
+    if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session, false, ticket);
+    if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
+    // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
+    if ($("sidebar").classList.contains("open")) closeSidebar();
+    if (S.view !== "chat") setView("chat");
+    const index = target.index != null && S.messages[target.index]?.seq === target.seq
+      ? target.index : S.messages.findIndex(m => m.seq === target.seq);
+    // Edit & re-run can reuse an old sequence. Never silently retarget a
+    // copied link to another answer. Legacy links have only the sequence.
+    if (index < 0 || (target.id != null && S.messages[index].id !== target.id)) {
+      clearMessageHighlight();
+      note("This message is unavailable in the Session.", true);
+      return;
+    }
+    S.follow = false;
+    reading.anchor = null;
+    const view = historyRender.window;
+    if (view?.session === target.session) {
+      view.jump = ticket;
+      view.start = Math.max(0, index - 8);
+    }
+    renderHistory();
+    const message = S.messages[index],
+      node = rendered.get(message.id);
+    if (!node) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    node.showBody?.();
+    const box = $("transcript");
+    writeReadingTop(
+      box.scrollTop + node.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    const pending = [];
+    for (const chip of node.querySelectorAll("details.chip")) {
+      if (!chip.open) {
+        pending.push(new Promise(resolve => chip.addEventListener("toggle", resolve, { once: true })));
+        chip.open = true;
+      }
+    }
+    await Promise.all(pending);
+    if (ticket !== S.messageFocusTicket || !node.isConnected) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    clearMessageHighlight();
+    const match = query && markMessageMatch(node, query, occurrence, terms);
+    if (match) {
+      // Generated instructions live in their own disclosure, and long Tool
+      // payloads scroll inside the message. Reveal the specific hit there
+      // before anchoring the outer transcript, not merely its parent row.
+      const details = match.closest("details");
+      if (details && !details.open) details.open = true;
+      match.closest(".diagram:not(.show-src)")?.querySelector(".lang > button")?.click();
+      match.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    }
+    node.classList.add("message-target");
+    const destination = match || node;
+    writeReadingTop(
+      box.scrollTop +
+        destination.getBoundingClientRect().top -
+        box.getBoundingClientRect().top -
+        box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (view?.jump === ticket) view.jump = null;
+      })
+    );
+    setTimeout(() => node.classList.remove("message-target"), 1800);
+  }
+
+  function messageMatches(query) {
+    // Keep only one query and its row offsets, not message text or parsed arguments.
+    // A replay replaces the array and appends change its length. The event
+    // reducer and metadata refresh also invalidate in-place replacements.
+    const cached = S.messageMatches?.get(S.messages);
+    if (cached && cached.session === S.current && cached.query === query && cached.count === S.messages.length)
+      return cached;
+    const hits = [], needle = foldMap(query, foldSearchCharacter).folded;
+    let total = 0;
+    if (needle)
+      for (const [index, m] of S.messages.entries()) {
+        // Only the selected row needs an offset map. Count repeated matches
+        // without making an object for every character in a large payload.
+        const text = messageFindText(m).replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
+        const start = total;
+        for (let offset = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length) total++;
+        if (total > start) hits.push({ index, seq: m.seq, start, end: total });
+      }
+    const result = { session: S.current, query, count: S.messages.length, hits, total };
+    S.messageMatches = new WeakMap([[S.messages, result]]);
+    return result;
+  }
+
+  function findInSession(step = 0) {
+    const box = $("message-find"),
+      query = $("message-query").value.trim(),
+      { hits, total } = messageMatches(query);
+    const current = box.findQuery === query && box.findSession === S.current ? box.findIndex : 0;
+    box.findIndex = total ? (current + step + total) % total : 0;
+    box.findQuery = query;
+    box.findSession = S.current;
+    $("message-find-count").textContent = !query
+      ? ""
+      : total
+        ? box.findIndex + 1 + " of " + total
+        : "No matches";
+    $("message-prev").disabled = $("message-next").disabled = !total;
+    if (total) {
+      // Locate the selected occurrence even when every row matched.
+      let lo = 0, hi = hits.length - 1;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (hits[mid].end > box.findIndex) hi = mid;
+        else lo = mid + 1;
+      }
+      const hit = hits[lo];
+      void focusMessage({ session: S.current, seq: hit.seq, index: hit.index }, query, box.findIndex - hit.start);
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+    }
+  }
+  function toggleMessageFind(open, { reset = false } = {}) {
+    const box = $("message-find");
+    box.hidden = !open;
+    $("find-session").setAttribute("aria-expanded", String(open));
+    if (reset) {
+      // A different Session has its own results. Do not cancel an incoming
+      // link/search jump or steal focus from the new route.
+      S.messageMatches = null;
+      box.findSession = null;
+      box.findIndex = 0;
+      box.findQuery = $("message-query").value = "";
+      $("message-find-count").textContent = "";
+      $("message-prev").disabled = $("message-next").disabled = true;
+      clearMessageHighlight();
+      return;
+    }
+    if (open) {
+      $("message-query").focus();
+      $("message-query").select();
+      findInSession();
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+      $("find-session").focus();
+    }
+  }
+  $("find-session").onclick = () => toggleMessageFind($("message-find").hidden);
+  $("message-query").oninput = () => findInSession();
+  $("message-prev").onclick = () => findInSession(-1);
+  $("message-next").onclick = () => findInSession(1);
+  $("message-find-close").onclick = () => toggleMessageFind(false);
+  $("message-query").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      findInSession(e.shiftKey ? -1 : 1);
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMessageFind(false);
+    }
+  });
+  window.addEventListener("keydown", e => {
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      e.key.toLowerCase() === "f" &&
+      S.view === "chat" &&
+      S.current &&
+      !activeDialog()
+    ) {
+      e.preventDefault();
+      toggleMessageFind(true);
+    }
+  });
+
   function copySessionLink(s) {
     const withKey = !S.local && !!rememberedSecret();
     navigator.clipboard.writeText(sessionLink(s)).then(
@@ -3301,8 +3584,11 @@
       if (cursor < text.length) snippet.append(text.slice(cursor));
       box.append(h("div", {
         class: "hit", tabindex: 0,
-        onclick: () => openSession(hit.session_id),
-        onkeydown: (e) => { if (e.key === "Enter") openSession(hit.session_id); },
+        role: "button",
+        onclick: () => focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms),
+        onkeydown: e => { if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault(); void focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms);
+        } },
       }, h("div", { class: "meta" }, hit.session_name + " · #" + hit.seq + " " + hit.role), snippet));
     }
   }
@@ -5518,6 +5804,7 @@
     }
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
     node.currentMessage = m;
+    if (Number.isSafeInteger(m.seq)) node.setAttribute("data-seq", String(m.seq));
     node.showBody = () => {
       if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
         // A detached cached body missed the document-wide theme change.
@@ -5532,7 +5819,7 @@
       build(node);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
-      if (m.role !== "system-note") {
+      if (m.role !== "system-note" || Number.isSafeInteger(m.seq)) {
         node.append(h("button", { class: "msg-menu", type: "button", title: "Message actions", "aria-label": "Message actions", "aria-haspopup": "menu",
           onkeydown: (e) => menuTriggerKey(e, (last) => messageMenu(e.currentTarget, node.currentMessage, node, last)),
           onclick: (e) => { e.stopPropagation(); messageMenu(e.currentTarget, node.currentMessage, node); } }, "⋯"));
@@ -5591,6 +5878,9 @@
       items.push(item("Copy", () => copy(text, "the message")));
       items.push(item("Copy as Markdown", () => copy(m.content, "as Markdown")));
     }
+    if (Number.isSafeInteger(m.seq) && m.id) items.push(item("Copy link", () =>
+      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) +
+        "&m=" + m.seq + "&i=" + encodeURIComponent(m.id), "message link")));
     for (const c of calls) {
       const f = c.function || {};
       items.push(item("Copy " + (f.name || "tool") + " input", () => copy(f.arguments || "", "the input")));
@@ -5602,7 +5892,7 @@
       const last = S.messages[S.messages.length - 1]?.id === m.id;
       items.push(item(last ? "Edit & re-run" : "Edit & re-run (drops the later turns)", () => beginEdit(m)));
     }
-    if (!currentTopicAttempt()) items.push(item("Fork from here", async () => {
+    if (m.role !== "system-note" && !currentTopicAttempt()) items.push(item("Fork from here", async () => {
       const s = await act({ type: "fork_session", id: S.current, name: null, up_to_seq: m.seq }, "Forked from this message");
       if (s && s.id) { S.sessions = [s, ...S.sessions.filter((x) => x.id !== s.id)]; await openSession(s.id); }
     }));
@@ -5714,7 +6004,7 @@
         if (view !== historyRender.window || view.frame) return;
         view.frame = requestAnimationFrame(() => {
           view.frame = 0;
-          if (view !== historyRender.window || S.follow || viewportPrinting) return;
+          if (view !== historyRender.window || S.follow || viewportPrinting || view.jump) return;
           // Tab can scroll a spacer's button into view. Do not skip another
           // window before Enter or Space has activated that control.
           if (performance.now() >= reading.intentUntil &&
@@ -6693,6 +6983,21 @@
     // A saved block can be deep inside a tall message. Its short placeholder
     // may never intersect if we restore the old scrollTop before building it.
     if (candidate.block >= 0 && message?.observedMessage && !message.messageSignature) message.showBody();
+    if (message && candidate.disclosure) {
+      const { index, payload, top, left } = candidate.disclosure;
+      const detail = message.querySelectorAll("details.chip, details.generated-details")[index];
+      if (detail) {
+        if (!detail.open) detail.open = true;
+        const pre = detail.querySelector("pre");
+        // Tool payloads are created on toggle. The transcript observer will
+        // restore this anchor again when the payload has been mounted.
+        if (!pre) return null;
+        pre.scrollTop = top;
+        pre.scrollLeft = left;
+        candidate.node = payload ? pre : detail.querySelector("summary");
+        return candidate.node;
+      }
+    }
     const node = message && (candidate.block < 0 ? message : message.querySelectorAll(anchorBlocks)[candidate.block]);
     if (node) candidate.node = node;
     return node;
@@ -6746,7 +7051,21 @@
         (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest("[data-live-root]"));
       reading.saved.delete(reading.session);
       reading.saved.set(reading.session, { follow: S.follow,
-        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => ({ ...candidate, node: null })) }, unseenIds,
+        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => {
+          const saved = { ...candidate, node: null };
+          // Only a disclosure containing the saved passage, never other
+          // messages, its text, or a detached DOM node, follows Back.
+          const detail = candidate.id && candidate.node?.closest?.("details.chip[open], details.generated-details[open]");
+          if (detail) {
+            const row = detail.closest("[data-message-id]");
+            const pre = detail.querySelector("pre");
+            saved.disclosure = {
+              index: [...row.querySelectorAll("details.chip, details.generated-details")].indexOf(detail),
+              payload: pre === candidate.node, top: pre?.scrollTop || 0, left: pre?.scrollLeft || 0
+            };
+          } else if (candidate.node) delete saved.disclosure;
+          return saved;
+        }) }, unseenIds,
         pendingContent: reading.pendingContent, unseenLive,
         afterSeq: reading.pendingLive ? reading.afterSeq : S.messages.reduce((seq, message) => Math.max(seq, message.seq || 0), -1) });
       // Reading bookmarks retain IDs/offsets rather than detached transcript DOM.
@@ -7370,11 +7689,18 @@
     if (activityToggle.getAttribute("aria-label") !== activityLabel) activityToggle.setAttribute("aria-label", activityLabel);
   }
 
-  function setActivityDrawer(open) {
-    $("notes-panel").classList.toggle("hidden", !open);
-    $("notes-btn").setAttribute("aria-expanded", String(open));
+  function setActivityDrawer(open, { layout = false } = {}) {
+    const panel = $("notes-panel"), button = $("notes-btn");
+    const returnFocus = !open && panel.contains(document.activeElement);
+    panel.classList.toggle("hidden", !open);
+    button.setAttribute("aria-expanded", String(open));
+    if (layout) {
+      if (returnFocus) button.focus({ preventScroll: true });
+      return;
+    }
+    S.navigation?.activityChanged();
     if (open) { S.unread = 0; renderStatus(); }
-    (open ? $("notes-close") : $("notes-btn")).focus({ preventScroll: true });
+    (open ? $("notes-close") : button).focus({ preventScroll: true });
   }
 
   function renderNotes() {
@@ -7818,6 +8144,7 @@
     // nested prompt/viewer instead becomes the active layer.
     if (options.background && dialogStack.length) dialogStack.unshift(entry);
     else dialogStack.push(entry);
+    S.navigation?.changed();
     let pointerStartedOutside = false, pointerEndedOutside = false;
     entry.pointerdown = (e) => {
       pointerStartedOutside = e.target === node;
@@ -7862,6 +8189,7 @@
     if (entry) {
       if (popover && node.contains(popover)) closePopover({ restore: false });
       dialogStack.splice(index, 1);
+      S.navigation?.changed();
       releaseDialog(entry);
     }
     if (remove) node.remove();
@@ -8308,6 +8636,8 @@
     const history = d.version_summaries?.length ? d.version_summaries : d.versions;
     const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
     const select = h("select", { "aria-label": owner.name + " source version" },
+      kind === "module" && d.current_source_missing
+        ? h("option", { value: "", selected: true, disabled: true }, "v" + owner.current_version + " (missing)") : [],
       history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
         "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
         (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
@@ -8324,7 +8654,7 @@
       pre.hidden = version === owner.current_version;
       if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
       const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
-      if (loaded && active()) action.replaceChildren(h("button", {
+      if (loaded && active() && !d.current_source_missing) action.replaceChildren(h("button", {
         type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
       }, "Roll back to v" + version));
     });
@@ -8343,28 +8673,40 @@
   }
   function moduleDetail(d) {
     const m = d.module;
-    const cur = d.versions.find((v) => v.version === m.current_version) || d.versions[d.versions.length - 1] || { code: "" };
+    const cur = d.versions.find((v) => v.version === m.current_version);
+    const missing = !cur && d.current_source_missing === true;
+    const recovery = missing && !m.retired && Number.isSafeInteger(m.current_version) && m.current_version > 0;
+    const editable = cur || recovery;
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, async (version) => {
-          if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
-        })),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, (version) => rollbackModule(m, version))),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
-    if (S.moduleEditing) {
+    if (!cur) box.append(h("p", { role: "alert" }, missing
+      ? "Current v" + m.current_version + " source is missing. Earlier versions are for reference only."
+      : "Current source not loaded. Reopen this module to edit."));
+    if (S.moduleEditing && editable) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
-      area.value = cur.code;
+      area.value = cur ? cur.code : "";
       box.append(area, h("div", { class: "detail-actions" },
         h("button", { class: "btn small primary", type: "button", onclick: async () => {
-          const r = await act({ type: "update_module_code", id: m.id, code: area.value });
+          if (S.moduleDetail !== d || !S.moduleEditing) return;
+          if (recovery && !area.value.trim()) return toast("Replacement source is required.", true);
+          const r = await act(recovery
+            ? { type: "recover_missing_module_source", id: m.id, expected_current_version: m.current_version, code: area.value }
+            : { type: "update_module_code", id: m.id, code: area.value });
           if (r) { toast("Saved " + m.name + " v" + r.version); openModule(m.id); }
-        } }, "Save as new version"),
+        } }, recovery ? "Save replacement as new version" : "Save as new version"),
         h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = false; renderTools(); } }, "Cancel")));
     } else {
-      box.append(h("pre", { class: "code" }, cur.code), h("div", { class: "detail-actions" },
-        h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } }, "Edit code"),
+      if (cur) box.append(h("pre", { class: "code" }, cur.code));
+      box.append(h("div", { class: "detail-actions" },
+        editable ? h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } },
+          recovery ? "Replace missing source" : "Edit code") : null,
         h("button", { class: "btn small danger", type: "button", onclick: async () => {
-          const ok = await ask({ title: "Delete module " + m.name + "?", text: (d.used_by.length ? "It is loaded by " + d.used_by.join(", ") + "; they will fail. " : "") + "All its versions are deleted.", ok: "Delete", danger: true });
+          const impact = await registryImpact(m.id, "module", "delete");
+          if (!impact) return;
+          const ok = await ask({ title: "Delete module " + m.name + "?", text: impactText(impact) + "\nAll its versions are deleted.", ok: "Delete", danger: true });
           if (ok && (await act({ type: "delete_module", id: m.id }, "Deleted module " + m.name))) { S.moduleDetail = null; renderTools(); }
         } }, "Delete")));
     }
@@ -8585,9 +8927,9 @@
       editing ? null : h("button", { class: "btn small", type: "button", onclick: () => { S.editingCode = { toolId: t.id, code: current ? current.code : "", focusPending: true }; renderTools(); } }, "Edit code"),
       t.retired ? null : h("button", { class: "btn small", type: "button", onclick: () => tryTool(t, current) }, "Try it"),
       h("button", { class: "btn small", type: "button", onclick: () => act({ type: "run_optimiser", tool_id: t.id }, "Optimiser started for " + t.name) }, "Optimise"),
-      h("button", { class: "btn small", type: "button", onclick: () => retireTool(t, d) }, t.retired ? "Restore" : "Retire"),
+      h("button", { class: "btn small", type: "button", onclick: () => retireTool(t) }, t.retired ? "Restore" : "Retire"),
       t.current_version > 1 ? h("button", { class: "btn small", type: "button", onclick: () => rollbackTool(t, t.current_version - 1) }, "Roll back") : null,
-      t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => act({ type: "set_tool_disabled", id: t.id, disabled: !t.disabled }, (t.disabled ? "Switched on " : "Switched off ") + t.name) }, t.disabled ? "Switch on" : "Switch off"),
+      t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => setToolDisabled(t, !t.disabled) }, t.disabled ? "Switch on" : "Switch off"),
       h("button", { class: "btn small", type: "button", title: "Pinned Tools are listed to the agent in every Session (from its next listing)", onclick: () => act({ type: "set_tool_pinned", id: t.id, pinned: !t.pinned }, (t.pinned ? "Unpinned " : "Pinned ") + t.name) },
         t.pinned ? "Unpin" : "Pin (~" + (d.listing_tokens || 0) + " tokens/request)"),
       h("button", { class: "btn small", type: "button", onclick: () => exportTool(t) }, "Export"),
@@ -10600,11 +10942,13 @@
     for (const updated of result.messages || []) {
       const message = current.get(updated.id);
       if (!message || message.content !== updated.content || message.seq !== updated.seq) continue;
+      if (message.meta !== updated.meta) S.messageMatches = null;
       message.meta = updated.meta;
     }
     if (S.view === "chat") renderHistory();
   }
-  async function openSession(id, stay) {
+  async function openSession(id, stay, messageTicket = null) {
+    S.messageFocusTicket = messageTicket;
     const sameSession = S.current === id;
     const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
     const editingMessageId = sameSession ? S.editMessageId : null;
@@ -10613,9 +10957,11 @@
     if (S.current !== id) invalidateBranchSummary();
     cancelEventRender();
     resetReadingSession(id);
+    if (!sameSession && $("message-find")?.findSession != null) toggleMessageFind(false, { reset: true });
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
+    S.navigation?.changed();
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
@@ -10974,9 +11320,56 @@
     renderComposer();
   }
 
-  function rollbackTool(t, version) {
-    ask({ title: "Roll back " + t.name + " to v" + version + "?", text: "Later Invocations use v" + version + "; every version is kept.", ok: "Roll back" })
-      .then((ok) => { if (ok) act({ type: "rollback_tool", id: t.id, version }, t.name + " rolled back to v" + version).then(() => selectTool(t.id, true)); });
+  async function registryImpact(id, target, action) {
+    const impact = await act({ type: "preview_registry_impact", id, target, action });
+    if (impact && impact.module_sources_incomplete) {
+      toast("Impact preview incomplete: current module source unavailable. No change made.", true);
+      return null;
+    }
+    return impact;
+  }
+  function impactText(impact) {
+    const lines = [impact.dependents.length ? impact.dependents.length + " Tools call this" : "Dependent Tools: none"];
+    for (const dependent of impact.dependents || []) {
+      const path = (dependent.paths || []).map((entry, pathIndex) => {
+        const edgeSources = ((dependent.path_provenance || [])[pathIndex] || []).map((sources, edgeIndex) =>
+          entry[edgeIndex] && entry[edgeIndex + 1] ? entry[edgeIndex] + "→" + entry[edgeIndex + 1] + ": " + sources.join("+") : "");
+        const provenance = edgeSources.filter(Boolean).join("; ");
+        return entry.join(" → ") + (provenance ? " [" + provenance + "]" : "");
+      }).join("; ");
+      const versions = (dependent.versions || []).map((version) => "v" + version).join(", ");
+      const provenance = (dependent.path_provenance || []).some((edges) => edges.length)
+        ? ""
+        : " · " + (dependent.derived_from || []).join(", ");
+      lines.push("• " + dependent.name + (versions ? " (" + versions + ")" : "") + (path ? " · " + path : "") + provenance);
+    }
+    lines.push("Affected Sessions: " + (impact.sessions || []).length);
+    for (const session of impact.sessions || []) {
+      lines.push("• " + session.name + " · listed: " + (session.listed_tools || []).join(", ") + " · pinned: " + (session.pinned_tools || []).join(", "));
+    }
+    const calls = impact.recent_invocations || [];
+    if (calls.length) lines.push("Retained Invocations (last 30 days): " + calls.map((entry) => entry.count + " " + entry.tool).join(", "));
+    for (const namespace of impact.store_namespaces || []) {
+      lines.push("Store " + namespace.name + ": " + namespace.key_count + " keys, " + namespace.bytes + " bytes" + (namespace.deleted ? " · deleted" : " · retained") + ((namespace.used_by || []).length ? " · used by " + namespace.used_by.join(", ") : ""));
+    }
+    return lines.join("\n");
+  }
+  async function rollbackModule(m, version) {
+    const impact = await registryImpact(m.id, "module", "rollback");
+    if (!impact) return;
+    if (impact.dependents.length) {
+      const ok = await ask({ title: "Roll back " + m.name + " to v" + version + "?", text: impactText(impact), ok: "Roll back" });
+      if (!ok) return;
+    } else {
+      toast(impactText(impact), false);
+    }
+    if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+  }
+  async function rollbackTool(t, version) {
+    const impact = await registryImpact(t.id, "tool", "rollback");
+    if (!impact) return;
+    const ok = await ask({ title: "Roll back " + t.name + " to v" + version + "?", text: impactText(impact) + "\nLater Invocations use v" + version + "; every version is kept.", ok: "Roll back" });
+    if (ok) act({ type: "rollback_tool", id: t.id, version }, t.name + " rolled back to v" + version).then(() => selectTool(t.id, true));
   }
   /** Names of Tools, each opening its detail. */
   function dependencyLinks(names) {
@@ -10985,17 +11378,39 @@
       if (t) selectTool(t.id);
     } }, n)]);
   }
-  /** Retire (warning first when other Tools call it) or restore. */
-  async function retireTool(t, d) {
-    if (!t.retired && d && d.used_by && d.used_by.length) {
-      const ok = await ask({ title: "Retire " + t.name + "?", text: "It is used by " + d.used_by.join(", ") + "; their calls to it will fail until it is restored.", ok: "Retire", danger: true });
-      if (!ok) return;
+  /** Retire (preview first) or restore. */
+  async function retireTool(t) {
+    if (!t.retired) {
+      const impact = await registryImpact(t.id, "tool", "retire");
+      if (!impact) return;
+      if (impact.dependents.length) {
+        const ok = await ask({ title: "Retire " + t.name + "?", text: impactText(impact), ok: "Retire", danger: true });
+        if (!ok) return;
+      } else {
+        toast(impactText(impact), false);
+      }
     }
     act({ type: t.retired ? "restore_tool" : "retire_tool", id: t.id }, (t.retired ? "Restored " : "Retired ") + t.name);
   }
+  async function setToolDisabled(t, disabled) {
+    if (!disabled) {
+      act({ type: "set_tool_disabled", id: t.id, disabled: false }, "Switched on " + t.name);
+      return;
+    }
+    const impact = await registryImpact(t.id, "tool", "disable");
+    if (!impact) return;
+    if (impact.dependents.length) {
+      const ok = await ask({ title: "Switch off " + t.name + "?", text: impactText(impact), ok: "Switch off", danger: true });
+      if (!ok) return;
+    } else {
+      toast(impactText(impact), false);
+    }
+    act({ type: "set_tool_disabled", id: t.id, disabled: true }, "Switched off " + t.name);
+  }
   async function purgeTool(t) {
-    const users = S.toolDetail && S.toolDetail.tool.id === t.id ? S.toolDetail.used_by || [] : [];
-    const typed = await ask({ title: "Purge " + t.name + " permanently?", inputKind: "machine", text: (users.length ? "It is used by " + users.join(", ") + "; their calls to it will fail. " : "") + "All versions, metrics, and history are deleted. Type the Tool name to confirm.", input: true, placeholder: t.name, ok: "Purge", danger: true });
+    const impact = await registryImpact(t.id, "tool", "purge");
+    if (!impact) return;
+    const typed = await ask({ title: "Purge " + t.name + " permanently?", inputKind: "machine", text: impactText(impact) + "\nAll versions, metrics, and history are deleted. Type the Tool name to confirm.", input: true, placeholder: t.name, ok: "Purge", danger: true });
     if (typed == null) return;
     if (typed.trim() !== t.name) { toast("Name did not match; nothing was purged.", true); return; }
     const r = await act({ type: "purge_tool", id: t.id }, "Purged " + t.name);
@@ -11685,6 +12100,7 @@
   }
   function setSidebar(open, { focus = false } = {}) {
     $("sidebar").classList.toggle("open", open);
+    S.navigation?.changed();
     syncSidebar();
     if (open && focus && getComputedStyle($("sidebar")).position === "absolute" && focusVisible($("new-session"))) {
       $("new-session").focus({ preventScroll: true });
@@ -12039,7 +12455,10 @@
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
-        if (here && reduceMessage(S.messages, ev)) scheduleEventRender({ history: true, newContent: true });
+        if (here && reduceMessage(S.messages, ev)) {
+          S.messageMatches = null;
+          scheduleEventRender({ history: true, newContent: true });
+        }
         break;
       case "message_delta":
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
@@ -12736,7 +13155,14 @@
     if (S.linkedSession && !linked) note("That Session link points to a Session that no longer exists.", true);
     S.linkedSession = null;
     const target = linked || S.sessions.find((s) => s.id === S.current) || S.sessions.find((s) => s.id === saved) || S.mainChat || S.sessions[0];
-    if (target) await openSession(target.id, true);
+    if (target) {
+      await openSession(target.id, true);
+      if (linked && S.linkedMessage?.session === linked.id && S.current === linked.id) {
+        const destination = S.linkedMessage;
+        S.linkedMessage = null;
+        await focusMessage(destination);
+      }
+    }
     else renderAll();
     if (S.view !== "chat") setView(S.view);
     refreshTools();
@@ -14248,7 +14674,7 @@
     { keys: ["k", "ArrowUp"], help: "previous Session or Tool", run: () => moveSelection(-1) },
     { keys: ["n"], help: "new Session", run: () => newSession() },
     { keys: ["a"], help: "show the pending approval or question", run: () => focusPending() },
-    { keys: ["x"], view: "tools", help: "retire / restore the selected Tool", run: () => { const t = selectedTool(); if (t) retireTool(t, S.toolDetail && S.toolDetail.tool.id === t.id ? S.toolDetail : null); } },
+    { keys: ["x"], view: "tools", help: "retire / restore the selected Tool", run: () => { const t = selectedTool(); if (t) retireTool(t); } },
     { keys: ["b"], view: "tools", help: "roll the selected Tool back one version", run: () => { const t = selectedTool(); if (t && t.current_version > 1) rollbackTool(t, t.current_version - 1); } },
     { keys: ["e"], view: "tools", help: "export the selected Tool", run: () => { const t = selectedTool(); if (t) exportTool(t); } },
     { keys: ["o"], view: "tools", help: "optimise the selected Tool", run: () => { const t = selectedTool(); if (t) act({ type: "run_optimiser", tool_id: t.id }, "Optimiser started for " + t.name); } },
@@ -14333,7 +14759,10 @@
           roomFor(bytes).then((room) => {
             bytes.fill(0);
             if (room !== S.room) return note("That link is for another daemon: open it in a new tab.", true);
-            if (S.sessions.some((x) => x.id === frag.s)) openSession(frag.s);
+            if (S.sessions.some((x) => x.id === frag.s)) {
+              const destination = frag.m ? messageDestination(frag) : null;
+              if (destination) void focusMessage(destination); else openSession(frag.s);
+            }
             else note("That Session link points to a Session that no longer exists.", true);
           });
         }
@@ -14342,14 +14771,17 @@
     }
     const local = document.querySelector('meta[name="formless-local"]');
     if (frag.s && !frag.local && (S.channel || local)) {
-      history.replaceState(null, "", location.pathname);
-      if (!S.channel) S.linkedSession = frag.s;
-      else if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
+      history.replaceState(S.navigation?.fragment() || null, "", location.pathname);
+      const destination = frag.m ? messageDestination(frag) : null;
+      if (!S.channel) { S.linkedSession = frag.s; S.linkedMessage = destination; }
+      else if (S.sessions.some(s => s.id === frag.s)) {
+        if (destination) void focusMessage(destination); else openSession(frag.s);
+      }
       else note("That Session link points to a Session that no longer exists.", true);
       return;
     }
     if (!local || !frag.local) return;
-    if (frag.s) S.linkedSession = frag.s;
+    if (frag.s) { S.linkedSession = frag.s; S.linkedMessage = frag.m ? messageDestination(frag) : null; }
     const token = frag.local;
     const old = S.ws;
     S.ws = null;
@@ -14357,6 +14789,188 @@
     if (old) old.close();
     connectLocal(token);
   });
+
+  function installAppHistory() {
+    let trail = [],
+      position = -1,
+      scope = null,
+      tag,
+      scheduled = false,
+      restoring = false;
+    let returningTo = null, fragmentEntry = false, dockedOnly = false;
+    const mobileActivity = () => getComputedStyle($("notes-panel")).position === "absolute";
+    const activityOpen = () => !$("notes-panel").classList.contains("hidden");
+    const snapshot = () => ({
+      session: S.current,
+      view: S.view,
+      drawer: $("sidebar").classList.contains("open") && getComputedStyle($("sidebar")).position === "absolute",
+      activity: activityOpen() && mobileActivity(),
+      dialogs: dialogStack.filter(entry => entry.node.isConnected).length
+    });
+    const equal = (a, b) =>
+      a && a.session === b.session && a.view === b.view && a.drawer === b.drawer && a.activity === b.activity && a.dialogs === b.dialogs;
+    const state = i => ({ formlessNavigation: tag, position: i });
+    const record = () => {
+      scheduled = false;
+      let replace = fragmentEntry;
+      fragmentEntry = false;
+      if (!S.storageScope || !S.current || restoring || returningTo !== null) return;
+      const next = snapshot();
+      if (scope !== S.storageScope || position < 0) {
+        scope = S.storageScope;
+        dockedOnly = false;
+        tag = crypto.getRandomValues(new Uint32Array(2)).join("-");
+        position = 0;
+        trail = [next];
+        history.replaceState(state(0), "", location.pathname + location.search);
+        return;
+      }
+      const previous = trail[position];
+      if (equal(previous, next)) return;
+      // Closing an overlay with its Close button consumes the same entry
+      // as Back, so a second Back immediately reaches the previous route.
+      if (
+        previous.session === next.session &&
+        previous.view === next.view &&
+        (previous.dialogs > next.dialogs || (previous.drawer && !next.drawer) || (previous.activity && !next.activity))
+      ) {
+        let index = position - 1;
+        while (
+          index >= 0 &&
+          !equal(trail[index], next) &&
+          trail[index].session === next.session &&
+          trail[index].view === next.view &&
+          (trail[index].dialogs || trail[index].drawer || trail[index].activity)
+        )
+          index--;
+        if (index >= 0 && equal(trail[index], next)) {
+          for (let i = index + 1; i <= position; i++) trail[i].dismissed = true;
+          returningTo = index;
+          history.go(index - position);
+          return;
+        }
+      }
+      // A pasted fragment already pushed an entry. Reuse it instead of
+      // making Back stop twice on the same Session.
+      const push = route => {
+        trail.splice(++position, Infinity, route);
+        if (replace) history.replaceState(state(position), "", location.pathname + location.search);
+        else history.pushState(state(position), "", location.pathname + location.search);
+        replace = false;
+      };
+      if (next.activity && (previous.view !== next.view || previous.session !== next.session)) {
+        // Activity can float above more than one route layer (Sessions,
+        // dialog). Retire that stack down to the actual bare route.
+        const bare = route => ({ ...route, drawer: false, activity: false, dialogs: 0 });
+        const layered = route => route.drawer || route.activity || route.dialogs;
+        let index = position;
+        while (index > 0 && layered(trail[index]) &&
+               trail[index].session === previous.session && trail[index].view === previous.view) index--;
+        if (index < position && !trail[index].dismissed && equal(trail[index], bare(previous))) {
+          for (let i = index + 1; i < position; i++) trail[i].dismissed = true;
+          trail[position] = bare(next);
+        } else {
+          // A docked panel may have become a drawer just before navigation.
+          if (layered(previous)) trail[position] = bare(previous);
+          push(bare(next));
+        }
+      }
+      // Two dialogs can open within the same microtask. Keep one step per layer.
+      for (let count = previous.dialogs + 1; count < next.dialogs; count++) push({ ...next, dialogs: count });
+      push(next);
+    };
+    const changed = () => {
+      if (!scheduled && !restoring) {
+        scheduled = true;
+        queueMicrotask(record);
+      }
+    };
+    window.addEventListener("popstate", event => {
+      if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
+      const next = trail[event.state.position];
+      if (!next) return;
+      const from = position;
+      position = event.state.position;
+      const direction = Math.sign(position - from);
+      // A deleted Session or an already dismissed dialog cannot be restored.
+      // Traverse in the user's direction, without recording a replacement
+      // route that would send Back (or Forward) into the same entry again.
+      const stale = route => route.dismissed || route.dialogs > dialogStack.length ||
+        !S.sessions.some(s => s.id === route.session);
+      if (direction && stale(next)) {
+        returningTo = null;
+        let cursor = position + direction;
+        while (trail[cursor] && stale(trail[cursor])) cursor += direction;
+        if (trail[cursor]) history.go(cursor - position);
+        else if (direction > 0) {
+          // No live Forward destination. Leave the last real route selected.
+          returningTo = from;
+          history.go(from - position);
+        } else {
+          // Even the original Session is gone. This becomes the app root.
+          trail[0] = snapshot();
+          if (position) history.go(-position);
+        }
+        return;
+      }
+      if (returningTo === position) {
+        returningTo = null;
+        changed();
+        return;
+      }
+      returningTo = null;
+      restoring = true;
+      try {
+        while (dialogStack.length > next.dialogs) {
+          const before = activeDialog();
+          dismissDialog(before);
+          if (activeDialog() === before) return; // A required decision still owns focus.
+        }
+        // openSession selects synchronously and guards its delayed response
+        // with sessionSeq. Apply this entry's view and drawer now too: an
+        // older response must never replay its route over a later Back.
+        if (next.session === S.current && next.view === S.view && direction < 0) {
+          for (let i = position + 1; i <= from; i++) {
+            const layer = trail[i];
+            if (layer.session === next.session && layer.view === next.view &&
+                (layer.dialogs > next.dialogs || (layer.drawer && !next.drawer) || (layer.activity && !next.activity)))
+              layer.dismissed = true;
+          }
+        }
+        if (S.current !== next.session) void openSession(next.session, true);
+        if (next.view !== S.view) setView(next.view);
+        setSidebar(next.drawer);
+        if (mobileActivity() && next.activity !== activityOpen()) setActivityDrawer(next.activity);
+      } finally {
+        restoring = false;
+        changed();
+      }
+    });
+    return { changed, activityChanged() { dockedOnly = false; changed(); }, layoutChanged() {
+      // pushState would discard Forward. If the user has gone Back, keep
+      // a docked panel desktop-only rather than opening an unsolicited
+      // mobile drawer. An explicit toggle supersedes that preference.
+      const route = trail[position];
+      if (!route || (!dockedOnly && !activityOpen())) return;
+      const mobile = mobileActivity();
+      if (dockedOnly && !mobile) {
+        dockedOnly = false;
+        setActivityDrawer(true, { layout: true });
+      } else if (mobile && activityOpen() && !route.activity &&
+                 trail.slice(position + 1).some(entry => !entry.dismissed)) {
+        dockedOnly = true;
+        setActivityDrawer(false, { layout: true });
+      } else if (!dialogStack.length && activityOpen() && route.activity !== mobile) {
+        // Required dialogs keep their own entries until explicitly closed.
+        changed();
+      }
+    }, fragment() {
+      fragmentEntry = true;
+      changed();
+      return position >= 0 ? state(position) : null;
+    } };
+  }
+  S.navigation = installAppHistory();
 
   (function init() {
     if (history.state?.forgetWarning) {
@@ -14372,6 +14986,7 @@
     }
     // A Session link (#s=…) opens that Session once connected.
     S.linkedSession = frag.s || null;
+    if (frag.s && frag.m) S.linkedMessage = messageDestination(frag);
     if (document.querySelector('meta[name="formless-local"]')) {
       if (!frag.local && location.hash) history.replaceState(null, "", location.pathname);
       connectLocal(frag.local || null);

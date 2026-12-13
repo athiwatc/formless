@@ -1749,6 +1749,114 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_preserves_both_review_markers_across_literal_draft_restore() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Trip notes");
+        app.input.project_review_pending = true;
+        app.input.mark_mcp_preview();
+        app.save_drafts();
+        app.input.clear();
+        app.load_drafts();
+        app.input = app.drafts.remove("main").unwrap().input;
+        assert_eq!(app.input.expanded(), "Trip notes");
+        assert!(app.input.project_review_pending);
+        assert!(app.input.is_literal() && app.input.is_mcp_preview());
+        assert!(app.input.mcp_submit.is_none());
+        assert_eq!(app.forecast_input(), ForecastInput::default());
+        press(&mut app, KeyCode::Enter);
+        assert!(render(&mut app, 90).contains("F4: send"));
+        assert!(app.input.project_review_pending && wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_edit_cue_offers_replacement_or_cancel_for_both_edit_modes() {
+        for queued in [false, true] {
+            for cancel in [false, true] {
+                let (mut app, wire) = connected(vec![]);
+                app.current = Some("main".into());
+                app.input.set("Trip notes");
+                app.input.mark_mcp_preview();
+                app.input.kill_to_start();
+                app.input.set("Original ");
+                app.input.set_literal(true);
+                if queued {
+                    app.editing_queued = Some(QueuedEdit {
+                        id: 7,
+                        revision: 3,
+                        stale: false,
+                    });
+                } else {
+                    app.editing_id = Some("m".into());
+                }
+                app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+                assert_eq!(app.input.expanded(), "Original Trip notes");
+                let screen = render(&mut app, 90);
+                assert!(
+                    screen.contains("Replace the entire MCP draft to save · Esc: cancel edit"),
+                    "{screen}"
+                );
+                assert!(!screen.contains("Enter review"));
+                if cancel {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.editing_id.is_none() && app.editing_queued.is_none());
+                    assert!(app.input.is_empty() && wire.requests().is_empty());
+                    continue;
+                }
+                app.input.prepare_selection(true);
+                app.input.home();
+                app.paste("Revised");
+                assert!(app.input.is_literal() && !app.input.is_mcp_preview());
+                press(&mut app, KeyCode::Enter);
+                let sent = wire.requests();
+                assert_eq!(sent.len(), 1);
+                if queued {
+                    assert!(
+                        matches!(&sent[0].request, Request::EditQueuedIfCurrent { id: 7, revision: 3, content, .. } if content == "Revised")
+                    );
+                } else {
+                    assert!(
+                        matches!(&sent[0].request, Request::EditMessage { message_id, content, .. } if message_id == "m" && content == "Revised")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_confirmation_yields_to_lifecycle_review_scroll_and_escape() {
+        for key in [KeyCode::Esc, KeyCode::Down] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input.set("Trip notes");
+            app.input.mark_mcp_preview();
+            press(&mut app, KeyCode::Enter);
+            assert!(app.input.mcp_submit.is_some());
+            app.lifecycle_review = Some(LifecycleImpactReview {
+                preview: serde_json::from_value(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fixture",
+                    "dependents":[], "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                }))
+                .unwrap(),
+                instruction: "Review".into(),
+                scroll: 0,
+                max_scroll: std::cell::Cell::new(3),
+                visible: std::cell::Cell::new(true),
+            });
+            assert!(app.mcp_submit_mode(false).is_none());
+            press(&mut app, key);
+            assert!(app.input.mcp_submit.is_none());
+            assert_eq!(app.input.expanded(), "Trip notes");
+            assert!(wire.requests().is_empty());
+            if key == KeyCode::Down {
+                assert_eq!(app.lifecycle_review.as_ref().unwrap().scroll, 1);
+            } else {
+                assert!(app.lifecycle_review.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn mcp_prompt_can_be_replaced_by_a_yanked_question_answer() {
         let (mut app, wire) = connected(vec![]);
         app.current = Some("main".into());
