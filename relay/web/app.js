@@ -5709,23 +5709,24 @@
     }
     if (S.follow) view.start = count - size;
     view.start = Math.min(view.start, count - size);
-    // A persisted tail outside the window produces no message DOM mutation.
-    // Keep its ID (not a detached node) until it mounts or the reader follows.
-    const latest = S.messages[count - 1], previous = view.tail;
+    // Off-window completions and corrections produce no DOM mutation. Keep
+    // only references to the omitted records below the reader, never nodes.
+    const previous = view.below;
+    view.below = new Map();
     if (!S.follow && view.start + size < count) {
-      const added = reading.changed && (!previous || previous.id !== latest.id ||
-        previous.content !== latest.content || previous.meta !== latest.meta);
-      const row = rendered.get(latest.id);
-      const evicted = row && [...reading.unseen.keys(), ...reading.deferred.keys()].some(node => row.contains(node));
-      if (added || evicted || (reading.pendingLive && latest.seq > reading.afterSeq)) {
-        if (previous) reading.unseenIds.delete(previous.id);
-        reading.unseenIds.add(latest.id);
+      const pending = [...reading.unseen.keys(), ...reading.deferred.keys()];
+      for (let i = view.start + size; i < count; i++) {
+        const message = S.messages[i], row = rendered.get(message.id);
+        const old = previous?.get(message.id) || row?.currentMessage;
+        const changed = reading.changed && (!old || old.content !== message.content || old.meta !== message.meta);
+        const evicted = row && pending.some(node => row.contains(node));
+        if (changed || evicted || (reading.pendingLive && message.seq > reading.afterSeq)) reading.unseenIds.add(message.id);
+        view.below.set(message.id, message);
       }
     }
-    view.tail = latest;
     view.before.style.height = (view.start * 96) + "px";
     view.after.style.height = ((count - view.start - size) * 96) + "px";
-    return { rows: S.messages.slice(view.start, view.start + size), before: view.start ? view.before : null,
+    return { rows: S.messages.slice(view.start, view.start + size), start: view.start, before: view.start ? view.before : null,
       after: view.start + size < count ? view.after : null };
   }
   function renderHistory({ newContent = false } = {}) {
@@ -5785,15 +5786,25 @@
         const g = speaker(role);
         if (g === group && turn) return turn.items;
         group = g;
-        // A turn's first message is its stable key. Users always start a turn.
-        const key = g + ":" + currentMessage.id;
+        // A window can start inside one long assistant/Tool turn. Preserve
+        // its real key so moving the window never detaches the focused row.
+        let first = currentMessage;
+        if (window.before && currentMessage === window.rows[0] && g !== "user") {
+          for (let i = window.start - 1; i >= 0; i--) {
+            const prior = S.messages[i];
+            if (speaker(prior.role === "user" && prior.generated_by != null ? "assistant" : prior.role) !== g) break;
+            first = prior;
+          }
+          when = first.created_at;
+        }
+        const key = g + ":" + first.id;
         turn = historyRender.turns.get(key);
         if (!turn) {
           const who = h("div", { class: "who " + g }, WHO[g]);
           const time = h("span");
           who.append(time);
           const body = h("div");
-          turn = { el: h("div", { class: "turn " + g, "data-turn-id": currentMessage.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
+          turn = { el: h("div", { class: "turn " + g, "data-turn-id": first.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
           historyRender.turns.set(key, turn);
         }
         turn.items = [];
@@ -6612,6 +6623,9 @@
     }
     const message = candidate.live ? box.querySelector("[data-live-root]")
       : [...box.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === candidate.id);
+    // A saved block can be deep inside a tall message. Its short placeholder
+    // may never intersect if we restore the old scrollTop before building it.
+    if (candidate.block >= 0 && message?.observedMessage && !message.messageSignature) message.showBody();
     const node = message && (candidate.block < 0 ? message : message.querySelectorAll(anchorBlocks)[candidate.block]);
     if (node) candidate.node = node;
     return node;
@@ -6749,7 +6763,8 @@
     for (const [node, start] of reading.unseen) {
       if (!node.isConnected || !box.contains(node) || outputBottom(node, start) <= bottom + 1) reading.unseen.delete(node);
     }
-    const omitted = historyRender.window?.after.isConnected && reading.unseenIds.has(S.messages.at(-1)?.id);
+    const omitted = historyRender.window?.after.isConnected &&
+      [...reading.unseenIds].some(id => historyRender.window.below.has(id));
     $("jump").classList.toggle("hidden", S.follow || !(reading.unseen.size || omitted));
   }
   function observeReadingNodes(records) {

@@ -112,6 +112,76 @@ def check_tall_placeholder(page):
     assert_window(page)
 
 
+def check_saved_passage(page):
+    page.reload()
+    page.evaluate("prepareFixture(); fixturePassage(); openFixtureHistory()")
+    page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+    for _ in range(4):
+        page.get_by_role("button", name="Show earlier messages").press("Enter")
+    row = page.locator('[data-message-id="fixture-459"]')
+    paragraph = row.locator("p").nth(130)
+    paragraph.wait_for(state="attached")
+    page.locator("#transcript").hover()
+    page.wait_for_timeout(250)
+    offset = "p => p.getBoundingClientRect().top - document.querySelector('#transcript').getBoundingClientRect().top"
+    page.mouse.wheel(0, round(paragraph.evaluate(offset)) + 12)
+    page.wait_for_function("fixtureAtPassage()")
+    before = paragraph.evaluate(offset)
+    assert abs(before) < 50, before
+    page.evaluate("openPrintHistory()")
+    assert row.count() == 0
+    page.evaluate("openFixtureHistory()")
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    assert paragraph.count() == 1, "The bookmarked paragraph is still an off-screen placeholder"
+    after = paragraph.evaluate(offset)
+    assert abs(after - before) <= 1, (before, after)
+    assert page.locator("#jump").is_hidden()
+    assert_window(page)
+
+
+def check_long_turn(page):
+    page.reload()
+    page.evaluate("prepareFixture(); fixtureLongTurn(); openFixtureHistory()")
+    summary = page.locator('[data-message-id="fixture-499"] details.result summary')
+    summary.wait_for(state="visible")
+    summary.focus()
+    page.keyboard.press("Enter")
+    assert summary.evaluate("node => document.activeElement === node && node.parentElement.open")
+    page.evaluate("fixtureComplete()")
+    page.wait_for_function("fixtureCommitted()")
+    page.wait_for_selector('[data-message-id="fixture-500"] .md', state="visible")
+    assert summary.evaluate("""node => document.activeElement === node && node.parentElement.open &&
+      node.closest("[data-turn-id]").dataset.turnId === "fixture-476" &&
+      node.getBoundingClientRect().bottom > document.querySelector("#transcript").getBoundingClientRect().top"""), \
+        "A window shift detached the focused tool disclosure or changed its turn"
+    assert_window(page)
+
+
+def check_omitted_edit(page):
+    page.reload()
+    page.evaluate("prepareFixture(); openFixtureHistory()")
+    page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+    keyboard_paging(page)
+    jump = page.locator("#jump")
+    page.wait_for_selector('[data-message-id="fixture-497"]', state="detached")
+    before = reading_position(page)
+    # A duplicate completion and an earlier correction are not new output below.
+    page.evaluate("fixtureCorrect(497); fixtureCorrect(31, 'Earlier edit')")
+    page.wait_for_function("fixturePainted()")
+    assert jump.is_hidden()
+    page.evaluate("fixtureCorrect(497, 'Corrected answer')")
+    page.wait_for_function("fixturePainted()")
+    assert reading_position(page) == before
+    assert jump.is_visible(), "Correcting an omitted non-tail message lost New output"
+    jump.tap()
+    page.wait_for_selector('[data-message-id="fixture-497"] .md', state="attached")
+    assert "Corrected answer" in page.locator('[data-message-id="fixture-497"]').inner_text()
+    assert page.evaluate("fixtureFollowing()") and jump.is_hidden()
+    keyboard_paging(page)
+    assert jump.is_hidden(), "Paging back over old content must not create an unread badge"
+    assert_window(page)
+
+
 def keyboard_paging(page):
     for direction in ("earlier", "earlier", "later"):
         page.get_by_role("button", name=f"Show {direction} messages").press("Enter")
@@ -159,6 +229,22 @@ try:
           window.fixtureCommitted = () => S.messages.at(-1)?.id === "fixture-500" && !S.streaming && !eventPaint;
           window.fixturePaused = () => !S.follow && reading.anchor && !reading.inputFrame;
           window.fixtureFollowing = () => S.follow;
+          window.fixturePassage = () => {
+            messages[459].content = Array.from({length:170}, (_, i) => "Passage " + i + ". A sample paragraph.").join("\n\n");
+          };
+          window.fixtureAtPassage = () => !reading.inputFrame && !S.follow &&
+            reading.anchor?.candidates[0]?.id === "fixture-459" && reading.anchor.candidates[0].block >= 120;
+          window.fixtureLongTurn = () => {
+            messages[475].role = "user";
+            for (let i = 476; i < 500; i++) {
+              const role = i === 476 ? "assistant" : i === 480 ? "user" : "tool";
+              messages[i] = {...messages[i], role, generated_by:i === 480 ? "workflow" : null,
+                content:"Sample " + i, meta:'{"name":"example"}'};
+            }
+          };
+          window.fixtureCorrect = (i, content = messages[i].content) =>
+            event("message_complete", {message:{...messages[i], content}});
+          window.fixturePainted = () => !eventPaint;
           window.fixtureTall = () => {
             S.messages[484] = {...S.messages[484], content:"A tall sample paragraph. ".repeat(700)};
             renderHistory();
@@ -264,6 +350,9 @@ try:
         page.reload()
         page.evaluate("prepareFixture(); openFixtureHistory()")
         check_tall_placeholder(page)
+        check_saved_passage(page)
+        check_long_turn(page)
+        check_omitted_edit(page)
         # An embedded browser without IntersectionObserver still bounds the
         # transcript. The mounted window builds eagerly and remains navigable.
         page.add_init_script("window.IntersectionObserver = undefined")
