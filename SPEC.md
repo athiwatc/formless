@@ -3710,8 +3710,10 @@ its status. A 👎 also marks the primary role's `task_stats` row
 the rating arrives before task insertion. Clearing it restores the
 outcome without the rating, including a later `edited` or `corrected`
 follow-up. Run ratings and follow-ups do not change the outcomes of
-sub-agent tasks in that Run, even when the role is the same. The summary
-includes 👍 as a non-additive rating annotation and 👎 as an outcome share.
+sub-agent tasks in that Run, even when the role is the same. Clearing or
+replacing an older 👎 also restores any completed child tasks that older
+versions incorrectly marked `rated_bad` in that Run. The summary includes
+👍 as a non-additive rating annotation and 👎 as an outcome share.
 The outcomes are used in three places:
 
 - `RunMetrics` returns the recent Runs and a summary: outcome shares and

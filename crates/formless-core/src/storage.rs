@@ -5946,29 +5946,46 @@ impl Store {
         comment: Option<&str>,
     ) -> Result<Option<String>> {
         self.transaction(|st| {
-            let changed: Option<String> = st
+            let prior: Option<(String, bool)> = st
                 .conn
                 .query_row(
-                    "UPDATE runs SET rating=?3, rating_comment=?4
-                 WHERE id=COALESCE(?1, (SELECT id FROM runs WHERE session_id=?2
-                         AND (status NOT IN ('running','paused','resumed') OR rating<>'')
-                         ORDER BY created_at DESC, rowid DESC LIMIT 1))
-                   AND session_id=?2
-                   AND (status NOT IN ('running','paused','resumed')
-                     OR (?3='' AND rating<>'')) RETURNING id",
-                    params![
-                        run_id,
-                        session_id,
-                        rating,
-                        comment.filter(|c| !c.trim().is_empty())
-                    ],
-                    |row| row.get(0),
+                    "SELECT id, rating='bad' FROM runs WHERE session_id=?2
+                   AND id=COALESCE(?1, (SELECT id FROM runs WHERE session_id=?2
+                       AND (status NOT IN ('running','paused','resumed') OR rating<>'')
+                       ORDER BY created_at DESC, rowid DESC LIMIT 1))",
+                    params![run_id, session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            if let Some(run_id) = &changed {
-                st.sync_primary_feedback(session_id, run_id)?;
+            let Some((run_id, was_bad)) = prior else {
+                return Ok(None);
+            };
+            let changed = st.ex(
+                "UPDATE runs SET rating=?3, rating_comment=?4
+                 WHERE id=?1 AND session_id=?2
+                   AND (status NOT IN ('running','paused','resumed')
+                     OR (?3='' AND rating<>''))",
+                params![
+                    run_id,
+                    session_id,
+                    rating,
+                    comment.filter(|c| !c.trim().is_empty())
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
             }
-            Ok(changed)
+            st.sync_primary_feedback(session_id, &run_id)?;
+            if was_bad && rating != "bad" {
+                // Older versions also changed completed child rows to rated_bad.
+                // Undo only that legacy transition, not native child outcomes.
+                st.ex(
+                    "UPDATE task_stats SET outcome='completed'
+                     WHERE run_id=?1 AND session_id=?2 AND task_hash<>'' AND outcome='rated_bad'",
+                    params![run_id, session_id],
+                )?;
+            }
+            Ok(Some(run_id))
         })
     }
 
@@ -13367,6 +13384,89 @@ mod primary_task_rating_tests {
         assert_eq!(primary_outcome(&st, &run), "edited");
         assert_eq!(child_outcome(), "respawned");
         assert_eq!(primary_outcome(&st, &other), "completed");
+    }
+
+    #[test]
+    fn clearing_or_replacing_legacy_bad_rating_repairs_only_its_completed_children() {
+        for replacement in ["", "good"] {
+            let st = Store::open_in_memory().unwrap();
+            let sid = st.create_session(None).unwrap().id;
+            let other_sid = st.create_session(None).unwrap().id;
+            let run = st.create_run(&sid).unwrap();
+            st.set_run_status(&run, "completed").unwrap();
+            let other = st.create_run(&sid).unwrap();
+            st.set_run_status(&other, "completed").unwrap();
+            record_primary(&st, &sid, &run, "primary");
+
+            // Shape left by the old Run-wide downvote, followed by a correction.
+            st.ex(
+                "UPDATE runs SET rating='bad', followup='corrected' WHERE id=?1",
+                [&run],
+            )
+            .unwrap();
+            st.ex(
+                "UPDATE task_stats SET outcome='rated_bad' WHERE id='primary'",
+                [],
+            )
+            .unwrap();
+            let child = |id: &str, session: &str, parent: &str, outcome: &str| {
+                st.record_task_with_id(
+                    id,
+                    "worker",
+                    "model",
+                    session,
+                    parent,
+                    "child-hash",
+                    1,
+                    1,
+                    1,
+                    outcome,
+                )
+                .unwrap();
+            };
+            child("legacy", &sid, &run, "rated_bad");
+            child("other-run", &sid, &other, "rated_bad");
+            child("other-session", &other_sid, &run, "rated_bad");
+            let unchanged = [
+                "completed",
+                "respawned",
+                "failed",
+                "limit",
+                "edited",
+                "corrected",
+            ];
+            for outcome in unchanged {
+                child(outcome, &sid, &run, outcome);
+            }
+            let outcome = |id: &str| {
+                st.conn
+                    .query_row("SELECT outcome FROM task_stats WHERE id=?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .unwrap()
+            };
+            st.rate_run(&sid, Some(&run), "bad", None).unwrap();
+            assert_eq!(outcome("legacy"), "rated_bad");
+            st.rate_run(&sid, Some(&run), replacement, None).unwrap();
+            assert_eq!(outcome("legacy"), "completed");
+            assert_eq!(outcome("primary"), "corrected");
+            assert_eq!(outcome("other-session"), "rated_bad");
+            for expected in unchanged {
+                assert_eq!(outcome(expected), expected);
+            }
+
+            // An unrelated legacy row without a bad Run verdict is not rewritten.
+            assert_eq!(outcome("other-run"), "rated_bad");
+            st.rate_run(&sid, Some(&other), replacement, None).unwrap();
+            assert_eq!(outcome("other-run"), "rated_bad");
+            st.rate_run(&sid, Some(&run), "bad", None).unwrap();
+            assert_eq!(outcome("primary"), "rated_bad");
+            assert_eq!(
+                outcome("legacy"),
+                "completed",
+                "new downvotes exclude children"
+            );
+        }
     }
 
     #[test]
