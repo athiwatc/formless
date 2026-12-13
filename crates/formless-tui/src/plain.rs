@@ -1645,9 +1645,15 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
     run_inner(paths, start, label, false)
 }
 
+fn load_plain_config(paths: &Paths) -> Result<Config> {
+    let _ = Config::persist_naming_download_migration(paths);
+    let cfg = Config::load(paths)?;
+    crate::i18n::set(&cfg.tui.language);
+    Ok(cfg)
+}
+
 fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Result<()> {
-    let _ = Config::persist_naming_download_migration(&paths);
-    let cfg = Config::load(&paths)?;
+    let cfg = load_plain_config(&paths)?;
     if !cfg.provider.is_configured() {
         return Err(anyhow::anyhow!(
             formless_core::profile_setup::missing_setup_message(&paths)
@@ -2645,6 +2651,25 @@ mod tests {
         let envelope: formless_protocol::RequestEnvelope =
             serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(envelope.request, Request::RetryRun { .. }));
+    }
+
+    #[test]
+    fn plain_startup_uses_configured_locale_for_forecasts() {
+        let app = crate::tests::test_app();
+        let mut cfg = Config::default();
+        let forecast = serde_json::json!({"cost_usd": {"p50": 0.00005, "p90": 1234.5}});
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            for (language, expected) in [
+                ("th", "p50 US$0.0001, p90 US$1,234.5000"),
+                ("en", "p50 $0.0001, p90 $1,234.5000"),
+            ] {
+                cfg.tui.language = language.into();
+                cfg.save(&app.paths).unwrap();
+                load_plain_config(&app.paths).unwrap();
+                let prompt = forecast_confirmation_prompt(&forecast);
+                assert!(prompt.contains(expected), "{language}: {prompt}");
+            }
+        });
     }
 
     #[test]
