@@ -252,11 +252,18 @@ function roomHasState(room) {
 }
 function newRoom(id) {
   const state = new DevState(roomDatabase(id));
-  const room = new RelayRoom(state, env);
-  const record = { state, room, closing: false };
-  state.room = room;
-  state.onEmpty = () => releaseEmptyRoom(id, record);
-  return record;
+  try {
+    const room = new RelayRoom(state, env);
+    const record = { state, room, closing: false };
+    state.room = room;
+    state.onEmpty = () => releaseEmptyRoom(id, record);
+    return record;
+  } catch (error) {
+    // Cancel an inherited timer now, even if the transport ledger failed
+    // to load. Closing the handle does not consume the on-disk alarm.
+    state.storage.close().catch(() => console.error("relay: failed room close"));
+    throw error;
+  }
 }
 function releaseEmptyRoom(id, room) {
   if (room.closing || room.state.webSockets.length || roomHasState(room)) return;

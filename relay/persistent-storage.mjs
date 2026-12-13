@@ -169,6 +169,16 @@ export class PersistentStorage extends DevStorage {
   constructor(onAlarm = () => {}, database = ":memory:") {
     const fresh = prepareDatabase(database);
     super(onAlarm, database);
+    try {
+      this.#restore(database, fresh);
+    } catch (error) {
+      // No storage instance reaches the caller on constructor failure.
+      super.close();
+      throw error;
+    }
+  }
+
+  #restore(database, fresh) {
     if (fresh) initialize(this.database, database);
     this.file = database === ":memory:" ? undefined : checkFile(database);
     this.onMutation = () => {};
@@ -180,6 +190,7 @@ export class PersistentStorage extends DevStorage {
     this.closing = false;
     this.closePromise = null;
     const alarm = this.database.prepare("SELECT alarm_at FROM relay_persistent_alarm WHERE id=1").get();
+    if (alarm && (!Number.isSafeInteger(alarm.alarm_at) || alarm.alarm_at < 0)) ambiguous();
     const alarmCallback = this.onAlarm;
     this.onAlarm = async () => {
       await this.deleteAlarm();

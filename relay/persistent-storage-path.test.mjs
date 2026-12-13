@@ -186,3 +186,55 @@ test("unsupported versions, WAL mode, and invalid ledgers are not reclaimed", as
     assert.ok(!existsSync(path + "-wal") && !existsSync(path + "-shm"), name);
   }
 });
+
+test("malformed room data returns 503 and releases SQLite and alarm handles", { timeout: 15000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "formless-relay-failed-open-"));
+  let relay;
+  t.after(async () => {
+    try { await relay?.close(); }
+    finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+  const database = join(directory, "relay.sqlite");
+  const trace = join(directory, "handles.txt");
+  const preload = join(directory, "count-handles.cjs");
+  writeFileSync(preload, [
+    'const sqlite = require("node:sqlite");',
+    'const { basename } = require("node:path");',
+    'const log = value => require("node:fs").appendFileSync(process.env.ROOM_TRACE, value);',
+    'sqlite.DatabaseSync = class extends sqlite.DatabaseSync {',
+    '  constructor(path, ...args) {',
+    '    super(path, ...args);',
+    '    this.tracked = /^relay-[a-f0-9]{64}[.]sqlite$/.test(basename(path));',
+    '    if (this.tracked) log("+");',
+    '  }',
+    '  close() { super.close(); if (this.tracked) log("-"); }',
+    '};',
+    'require("node:module").syncBuiltinESMExports();',
+  ].join("\n"));
+  const retained = new Map();
+  for (const [id, insert] of [
+    ["a".repeat(32), "INSERT INTO relay_persistent_kv VALUES('push:fixture','{')"],
+    ["b".repeat(32), "INSERT INTO relay_transport_state VALUES(1, 'malformed')"],
+  ]) {
+    const path = roomDatabase(database, id);
+    const storage = new PersistentStorage(() => {}, path);
+    storage.database.exec(insert);
+    storage.database.exec("INSERT INTO relay_persistent_alarm VALUES(1,1)");
+    await storage.close();
+    retained.set(id, readFileSync(path));
+  }
+  relay = await server({ database, nodeArgs: ["--require", preload], env: { ROOM_TRACE: trace } });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    for (const id of retained.keys()) {
+      await assert.rejects(relay.openRoom(id, "client"), /upgrade status 503/);
+    }
+  }
+  const handles = readFileSync(trace, "utf8");
+  assert.ok(handles.includes("+"));
+  assert.equal(handles.replaceAll("-", "").length, handles.replaceAll("+", "").length, "every failed open closed its database");
+  const peer = new EndpointPeer(await relay.openRoom("c".repeat(32), "client"), "client");
+  await peer.waitFor(() => peer.cid);
+  for (const [id, bytes] of retained) {
+    assert.ok(readFileSync(roomDatabase(database, id)).equals(bytes), "failed open must not fire an inherited alarm");
+  }
+});
