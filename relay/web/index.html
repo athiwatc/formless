@@ -91,11 +91,19 @@
           <h2 id="session-title" class="session-title">No session</h2>
           <div class="chat-head-actions">
             <button class="btn small" id="propose-topic" type="button" hidden>Move to topic…</button>
+            <button class="btn ghost small" id="find-session" type="button" aria-expanded="false" aria-controls="message-find">Find</button>
             <button class="btn ghost small" id="canvas-list" type="button">Canvas</button>
             <label class="toggle"><input type="checkbox" id="show-thinking" checked> thinking</label>
             <button class="btn ghost small" id="keep-awake" type="button" aria-pressed="false" title="Keep the screen awake while watching this Run" hidden>Keep awake</button>
             <button class="btn ghost small" id="fork-btn" type="button" title="Fork this session (/fork)">Fork</button>
             <button class="btn ghost small" id="export-session" type="button" title="Download session bundle">Export</button>
+          </div>
+          <div id="message-find" role="search" aria-label="Find in Session" hidden>
+            <input id="message-query" type="search" aria-label="Find in Session" placeholder="Find in Session">
+            <button class="btn ghost small" id="message-prev" type="button">Previous</button>
+            <button class="btn ghost small" id="message-next" type="button">Next</button>
+            <span id="message-find-count" role="status"></span>
+            <button class="btn ghost small" id="message-find-close" type="button" aria-label="Close find">Close</button>
           </div>
         </div>
         <div id="topic-context" class="topic-context hidden" aria-label="Topic workflow"></div>

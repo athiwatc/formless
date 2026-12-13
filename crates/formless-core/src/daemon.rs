@@ -14751,7 +14751,29 @@ impl Daemon {
         if op == "read" {
             return self.harness_read().await;
         }
+        if op == "skills.enable" && args["enabled"].as_bool() == Some(true) {
+            bail!(
+                "Enabling a Skill requires user review. {}",
+                self.skill_review_hint("NAME")
+            );
+        }
         let before = self.harness_snapshot(op, args)?;
+        // Use the exact same reviewed fields for approval, apply and history.
+        let skill_args = match op {
+            "skills.add" => {
+                let source = args["source"].as_str().context("source required")?;
+                crate::skills::validate_agent_source(source)?;
+                let subdir = crate::skills::agent_subdir(&args["subdir"])?;
+                Some(json!({"source": source, "subdir": subdir}))
+            }
+            "skills.enable" => {
+                let enabled = args["enabled"].as_bool().context("enabled required")?;
+                Some(json!({"name": args["name"], "enabled": enabled,
+                    "skill_id": before["skill_id"], "version": before["version"]}))
+            }
+            _ => None,
+        };
+        let args = skill_args.as_ref().unwrap_or(args);
         let target = harness_target(op, args);
         let scope = op.split('.').next().unwrap_or_default().to_string();
         let detail = format!(
@@ -14784,17 +14806,27 @@ impl Daemon {
         };
         let id = self
             .with_store(|st| st.record_harness_change(op, &target, &before, args, tool, reason))?;
-        let _ = self.with_store(|st| {
-            st.audit(
-                "agent",
-                &format!("harness.{op}"),
-                &format!("{target} via {tool}: {reason}"),
+        let detail = if op == "skills.add" {
+            format!(
+                "{target} from {} via {tool}: {reason}",
+                args["source"].as_str().unwrap_or_default()
             )
-        });
+        } else {
+            format!("{target} via {tool}: {reason}")
+        };
+        let _ = self.with_store(|st| st.audit("agent", &format!("harness.{op}"), &detail));
         Ok(
             json!({"applied": op, "target": target, "change_id": id, "result": result,
                   "undo": "the user can revert it with /harness undo"}),
         )
+    }
+
+    fn skill_review_hint(&self, name: &str) -> String {
+        if crate::paths::validate_profile_name(&self.paths.profile).is_err() {
+            return "Ask the user to review and enable the installed Skill in this profile.".into();
+        }
+        let cli = crate::profile_setup::open_command(&self.paths.profile);
+        format!("Ask the user to review the installed Skill with `{cli} skills show {name}` and enable it with `{cli} skills enable {name}`.")
     }
 
     /// Harness state for `harness:read`: never keys or tokens.
@@ -14837,9 +14869,12 @@ impl Daemon {
         let name = args["name"].as_str().unwrap_or_default();
         Ok(match op {
             "mcp.add" | "mcp.remove" => json!(cfg.mcp.servers.get(name)),
-            "skills.enable" => json!(self
-                .with_reader(|st| st.get_skill(name))?
-                .map(|s| s.enabled)),
+            "skills.enable" => {
+                let (skill_id, version, enabled) = self
+                    .with_reader(|st| st.skill_toggle_state(name))?
+                    .context("no such Skill to disable")?;
+                json!({"skill_id": skill_id, "version": version, "enabled": enabled})
+            }
             "skills.add" | "skills.remove" => Value::Null,
             "models.set" | "config.set" => {
                 let key = args["key"].as_str().context("key required")?;
@@ -14894,14 +14929,13 @@ impl Daemon {
                     crate::skills::prepare(&paths, &source, subdir.as_deref(), None)
                 })
                 .await??;
-                // The approval was the review: install enabled.
-                let info = self.with_store(|st| {
-                    let info = crate::skills::commit(&self.paths, st, &staged, "agent")?;
-                    st.set_skill_enabled(&info.name, true)?;
-                    Ok(info)
-                })?;
+                let info =
+                    self.with_store(|st| crate::skills::commit(&self.paths, st, &staged, "agent"))?;
                 self.broadcast(Event::SkillsChanged);
-                Ok(json!({"name": info.name, "version": info.version}))
+                Ok(
+                    json!({"name": info.name, "version": info.version, "enabled": info.enabled,
+                    "next": self.skill_review_hint(&info.name)}),
+                )
             }
             "skills.remove" => {
                 if self.with_store(|st| st.remove_skill(&name))?.is_empty() {
@@ -14915,10 +14949,14 @@ impl Daemon {
             }
             "skills.enable" => {
                 let enabled = args["enabled"].as_bool().context("enabled required")?;
-                if !self.with_store(|st| st.set_skill_enabled(&name, enabled))? {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no skill named '{name}'"
-                    ))));
+                let id = args["skill_id"]
+                    .as_str()
+                    .context("Skill identity required")?;
+                let version = args["version"].as_i64().context("Skill version required")?;
+                if !self
+                    .with_store(|st| st.set_reviewed_skill_enabled(&name, id, version, enabled))?
+                {
+                    bail!("Skill installation changed; review the current Skill and enable or disable it explicitly");
                 }
                 self.broadcast(Event::SkillsChanged);
                 Ok(json!({"name": name, "enabled": enabled}))
@@ -15057,7 +15095,18 @@ impl Daemon {
             "mcp.add" => ("mcp.remove", json!({"name": name})),
             "mcp.remove" => ("mcp.add", json!({"name": name, "server": before})),
             "skills.add" => ("skills.remove", json!({"name": change["target"]})),
-            "skills.enable" => ("skills.enable", json!({"name": name, "enabled": before})),
+            "skills.enable" => {
+                // Older snapshots were just a boolean; never guess which
+                // version they referred to from a potentially reused name.
+                if !before.is_object() {
+                    bail!("This change lacks Skill identity; review the current Skill and enable or disable it explicitly");
+                }
+                (
+                    "skills.enable",
+                    json!({"name": name, "enabled": before["enabled"],
+                    "skill_id": before["skill_id"], "version": before["version"]}),
+                )
+            }
             "models.set" | "config.set" => (op, json!({"key": after["key"], "value": before})),
             "providers.upsert" if before.is_null() => ("providers.remove", json!({"name": name})),
             "providers.upsert" | "providers.remove" => ("providers.upsert", before.clone()),
