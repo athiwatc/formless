@@ -713,7 +713,7 @@ fn print_pairing_qr(url: &str) {
 enum RelayAction {
     /// Enable the relay (generates a pairing secret on first use) and print the browser URL
     Enable {
-        /// Relay websocket base URL (default: relay.url from config.toml)
+        /// Relay websocket origin (preflighted before saving; default: relay.url from config.toml)
         #[arg(long)]
         url: Option<String>,
         /// Generate a fresh pairing secret (invalidates old browser links)
@@ -2161,6 +2161,10 @@ enum DaemonAction {
         /// Never stop for being idle (how the login service runs it)
         #[arg(long)]
         stay: bool,
+        /// Open the Windows log in this process, rather than using shell redirection.
+        #[cfg(windows)]
+        #[arg(long, hide = true, requires = "stay")]
+        own_log: bool,
     },
     /// Start the daemon at login (launchd, systemd user unit or a Windows
     /// logon task), so scheduled jobs run on time
@@ -2520,6 +2524,21 @@ fn validate_tui_start(cli: &mut Cli) -> Result<()> {
     Ok(())
 }
 
+fn tracing_uses_ansi(_cmd: Option<&Cmd>, stderr_is_terminal: bool, color_allowed: bool) -> bool {
+    // The Windows managed daemon changes its stderr after tracing is set up.
+    // Choose based on its final file sink, even when launched from a console.
+    #[cfg(windows)]
+    if matches!(
+        _cmd,
+        Some(Cmd::Daemon {
+            action: DaemonAction::Serve { own_log: true, .. }
+        })
+    ) {
+        return false;
+    }
+    stderr_is_terminal && color_allowed
+}
+
 fn run_cli(mut cli: Cli) -> Result<()> {
     cli_attach::validate_runs_limit(&cli)?;
     validate_runs_filters(&cli)?;
@@ -2558,7 +2577,11 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
-            .with_ansi(std::io::stderr().is_terminal() && table::color_allowed())
+            .with_ansi(tracing_uses_ansi(
+                cli.cmd.as_ref(),
+                std::io::stderr().is_terminal(),
+                table::color_allowed(),
+            ))
             .init();
     }
     // Documentation needs no profile/config/daemon, even for invalid topics.
@@ -3537,9 +3560,26 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
+    use formless_core::relay_preflight::{preflight_relay, PushStatus};
     match action {
         RelayAction::Enable { url, rotate } => {
             let mut cfg = Config::load_file_only(&paths)?;
+            let requested_url = url.map(|url| url.trim_end_matches('/').to_string());
+            // A self-hosted relay.url stays unless --url replaces it (#897).
+            if let Some(url) = &requested_url {
+                cfg.relay.url = url.clone();
+            }
+            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            let preflight = requested_url
+                .as_deref()
+                .map(preflight_relay)
+                .transpose()
+                .map_err(|e| usage(format!("relay preflight failed: {e:#}")))?;
+            if let Some(checked) = &preflight {
+                cfg = Config::load_file_only(&paths)?;
+                cfg.relay.url = checked.websocket_origin.clone();
+                cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            }
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3548,13 +3588,15 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
                 ensure_relay_secret(&paths)?
             };
             cfg.relay.enabled = true;
-            // A self-hosted relay.url stays unless --url replaces it (#897).
-            if let Some(url) = url {
-                cfg.relay.url = url.trim_end_matches('/').to_string();
-            }
-            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
             cfg.save(&paths)?;
             println!("relay:      enabled ({})", cfg.relay.url);
+            if let Some(preflight) = preflight {
+                if preflight.push == PushStatus::Ready {
+                    println!("push:       ready");
+                } else {
+                    eprintln!("warning: relay push notifications are {}; configure VAPID keys if desired (see relay/README.md)", preflight.push);
+                }
+            }
             println!(
                 "browser:    {}",
                 formless_core::relay::browser_url(&cfg.relay, &secret)
@@ -3660,7 +3702,16 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
 
 fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
     match action {
-        DaemonAction::Serve { stay } => {
+        DaemonAction::Serve {
+            stay,
+            #[cfg(windows)]
+            own_log,
+        } => {
+            #[cfg(windows)]
+            if own_log {
+                formless_core::logs::reopen_stdio(&paths).context("open daemon log")?;
+                std::env::set_var(formless_core::logs::DAEMON_LOG_ENV, "1");
+            }
             if stay {
                 std::env::set_var(formless_core::daemon::STAY_ENV, "1");
             }
@@ -10999,6 +11050,22 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn owned_daemon_log_disables_ansi_even_with_a_color_terminal() {
+        use super::{tracing_uses_ansi, Cli};
+        use clap::Parser;
+
+        let managed =
+            Cli::try_parse_from(["formless", "daemon", "serve", "--stay", "--own-log"]).unwrap();
+        let foreground = Cli::try_parse_from(["formless", "daemon", "serve", "--stay"]).unwrap();
+
+        assert!(!tracing_uses_ansi(managed.cmd.as_ref(), true, true));
+        assert!(tracing_uses_ansi(foreground.cmd.as_ref(), true, true));
+        assert!(!tracing_uses_ansi(foreground.cmd.as_ref(), false, true));
+        assert!(!tracing_uses_ansi(foreground.cmd.as_ref(), true, false));
+    }
+
     #[test]
     fn voice_speak_is_plain_only() {
         use clap::Parser;

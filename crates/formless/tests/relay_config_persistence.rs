@@ -32,6 +32,7 @@ impl Fixture {
             .args(args)
             .env("FORMLESS_DATA_DIR", &self.paths.data_dir)
             .env("FORMLESS_CONFIG_DIR", &self.paths.config_dir)
+            .env("FORMLESS_RELAY_SECRET", "synthetic-pairing-secret")
             .env("FORMLESS_MODEL", "environment-model")
             .env("FORMLESS_SECURE", "1")
             .output()
@@ -72,7 +73,7 @@ impl Fixture {
 #[test]
 fn relay_enable_keeps_environment_overrides_out_of_config_file() {
     let fixture = Fixture::new(false);
-    let output = fixture.command(&["relay", "enable", "--url", "wss://relay.example.invalid"]);
+    let output = fixture.command(&["relay", "enable"]);
     assert!(
         output.status.success(),
         "{}",

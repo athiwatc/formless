@@ -3694,16 +3694,27 @@ wanted. Each Run therefore records:
 - the user's own **rating** (schema v50, `runs.rating` /
   `rating_comment`): `RateRun {session_id, run_id?, rating, comment?}`
   with `good`, `bad` or `""` to clear, on the latest finished Run by
-  default. The TUI has `/good [comment]`, `/bad [comment]` and `/unrate`;
+  default. Default selection also includes a newer unfinished Run if it has
+  an existing legacy rating, regardless of the requested rating; new ratings
+  on that Run are refused rather than targeting an older finished Run. Running,
+  paused and resumed Runs cannot receive new ratings, but an existing legacy
+  rating on one may be cleared. The TUI has
+  `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
   comment).
 
 A Run's **outcome** is `rated_bad` after a 👎 (an explicit verdict
 outranks inferred ones), else its follow-up when it has one, otherwise
 its status. A 👎 also marks the primary role's `task_stats` row
-`rated_bad`, so routing stops counting it as a success (§4.6); clearing
-it restores `completed`. The summary includes the 👍 / 👎 shares. The
-outcomes are used in three places:
+`rated_bad`, so routing stops counting it as a success (§4.6), even when
+the rating arrives before task insertion. Clearing it restores the
+outcome without the rating, including a later `edited` or `corrected`
+follow-up. Run ratings and follow-ups do not change the outcomes of
+sub-agent tasks in that Run, even when the role is the same. Clearing or
+replacing an older 👎 also restores any completed child tasks that older
+versions incorrectly marked `rated_bad` in that Run. The summary includes
+👍 as a non-additive rating annotation and 👎 as an outcome share.
+The outcomes are used in three places:
 
 - `RunMetrics` returns the recent Runs and a summary: outcome shares and
   averages. `formless runs [--json]` prints them, and the TUI Metrics
@@ -4094,11 +4105,17 @@ such as `read_file`, `read_text_file` and `file_read`.
   exceeds `daemon.log_max_bytes`, the daemon shifts numbered history, renames
   the live file to `.1`, then reopens stdout/stderr on a fresh `daemon.log`.
   This rename-and-reopen behavior also works on Windows, so new output does
-  not remain in `.1`. With `log_keep = 0`, no history is kept: when the live
-  log exceeds its size cap, Unix unlinks it and reopens stdio, while Windows
-  truncates a regular live log in place. Symlink paths are unlinked rather
-  than followed. Setting `daemon.log_max_bytes = 0` disables size-triggered
-  rotation.
+  not remain in `.1`. With `log_keep = 0`, no numbered history is kept.
+  Once the live log exceeds `daemon.log_max_bytes`, Unix unlinks the live
+  name and reopens stdio. Windows requests removal of the opened live
+  name without truncating the underlying file. On an unsupported extended
+  deletion request it attempts a non-replacing rename to the single
+  `daemon.log.discard-pending` slot and marks the renamed link for deletion
+  after its handles close. If marking fails the daemon still reopens the
+  live log; the preserved entry blocks subsequent fallback renames even
+  after restart. The daemon never reclaims an unidentified pending entry.
+  See the Windows install guide for manual recovery. Setting
+  `daemon.log_max_bytes = 0` disables size-triggered rotation.
 - **SQLite** holds Sessions, Runs, Tool metadata/versions index,
   Invocations, metrics tallies, compaction checkpoints, approvals, audit
   events. Schema is versioned; the daemon auto-migrates on start and takes a
@@ -6730,7 +6747,11 @@ platform APIs leave the feature inactive and do not retry automatically.
   but derive a new room. Reload the browser after updating; existing opt-in
   push subscriptions re-register only after a current authenticated handshake,
   never by copying old-room state or requesting new notification permission.
-  Hosted deployment is a separate operation. Frames remain version 2: each
+  Hosted deployment is a separate operation. `GET /health` reports
+  `service: "formless-relay"`, `version: 2`, `mux: 1`, and push readiness.
+  `formless relay enable --url` preflights that contract before saving an
+  explicit relay origin; push being off or misconfigured warns without
+  preventing relay use. Frames remain version 2: each
   browser connection opens with a handshake (`{"v":2,"hello":<16 random
   bytes>}` from each side) and derives a session key with HKDF-SHA256
   over the pairing key, salted with both nonces. Each side proves it holds
@@ -7101,7 +7122,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `provider.base_url` | — (wizard) | Verbatim endpoint base (§4.1) |
 | `provider.preset` | — (endpoint inferred) | Preset ID selected by setup; an explicit ID takes precedence over matching the endpoint (§4.2) |
 | `relay.enabled` | `false` | Dial out to the hosted Relay on daemon start (§12) |
-| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
+| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket origin (no credentials, path, query, or fragment) |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
 | `provider.utility_model` | unset | Cheaper model for compaction, approval summaries, skill distillation and prompt proposals when their task-specific models are unset; utility failure retries once with the main model (§4.2) |
