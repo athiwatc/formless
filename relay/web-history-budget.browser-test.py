@@ -50,6 +50,68 @@ def check_visible_disclosure(page):
     assert_window(page)
 
 
+def reading_position(page):
+    return page.evaluate("""() => {
+      const box = document.querySelector("#transcript").getBoundingClientRect();
+      const row = [...document.querySelectorAll("#transcript [data-message-id]")]
+        .find(node => node.getBoundingClientRect().bottom > box.top + 1);
+      return [row.dataset.messageId, row.getBoundingClientRect().top - box.top];
+    }""")
+
+
+def check_parked_output(page, streamed):
+    page.reload()
+    page.evaluate("prepareFixture(); openFixtureHistory(); fixtureStartRun()")
+    page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+    keyboard_paging(page)
+    page.wait_for_selector('[data-message-id="fixture-499"]', state="detached")
+    page.wait_for_timeout(250)
+    before = reading_position(page)
+    jump = page.locator("#jump")
+    assert jump.is_hidden()
+    if streamed:
+        page.evaluate("fixtureStream()")
+        jump.wait_for(state="visible")
+        assert reading_position(page) == before
+    page.evaluate("fixtureComplete()")
+    page.wait_for_function("fixtureCommitted()")
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    assert reading_position(page) == before
+    assert page.locator('[data-message-id="fixture-500"]').count() == 0
+    assert jump.is_visible(), "A persisted off-window message lost the New output button"
+    jump.tap()
+    page.wait_for_selector('[data-message-id="fixture-500"] .md', state="visible")
+    latest = page.locator('[data-message-id="fixture-500"]')
+    assert "Latest sample" in latest.inner_text()
+    assert latest.evaluate("""node => {
+      const visible = document.querySelector("#transcript").getBoundingClientRect();
+      const rect = node.getBoundingClientRect();
+      return rect.top < visible.bottom && rect.bottom > visible.top;
+    }""")
+    assert page.evaluate("fixtureFollowing()") and jump.is_hidden()
+    assert_window(page)
+
+
+def check_tall_placeholder(page):
+    page.evaluate("fixtureFollow(); fixtureTall()")
+    page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+    page.locator("#transcript").hover()
+    page.mouse.wheel(0, -140)
+    page.wait_for_function("fixturePaused()")
+    page.wait_for_timeout(250)
+    row = page.locator('[data-message-id="fixture-484"]')
+    button = row.get_by_role("button", name="Show message", exact=True)
+    assert button.count() == 1
+    assert row.evaluate("e => e.getBoundingClientRect().bottom < document.querySelector('#transcript').getBoundingClientRect().top")
+    before = reading_position(page)
+    button.evaluate("e => e.click()")
+    page.wait_for_function("""document.querySelector('[data-message-id="fixture-484"]').getBoundingClientRect().height > 3000""")
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    assert reading_position(page) == before
+    assert page.locator("#jump").is_hidden()
+    assert_window(page)
+
+
 def keyboard_paging(page):
     for direction in ("earlier", "earlier", "later"):
         page.get_by_role("button", name=f"Show {direction} messages").press("Enter")
@@ -88,6 +150,19 @@ try:
           }));
           renderHistory();
           window.fixtureCachedIds = () => Array.from(rendered.keys());
+          const event = (type, extra = {}) => onEvent({type, session_id:S.current, run_id:"sample", ...extra});
+          window.fixtureStartRun = () => event("run_started");
+          window.fixtureStream = () => event("message_delta", {delta:"Latest sample"});
+          window.fixtureComplete = () => event("message_complete", {message:{
+            ...S.messages[499], id:"fixture-500", seq:500, role:"assistant", content:"Latest sample"
+          }});
+          window.fixtureCommitted = () => S.messages.at(-1)?.id === "fixture-500" && !S.streaming && !eventPaint;
+          window.fixturePaused = () => !S.follow && reading.anchor && !reading.inputFrame;
+          window.fixtureFollowing = () => S.follow;
+          window.fixtureTall = () => {
+            S.messages[484] = {...S.messages[484], content:"A tall sample paragraph. ".repeat(700)};
+            renderHistory();
+          };
           window.fixtureUpdateTool = content => {
             S.messages[499] = {...S.messages[499], role:"tool", content, meta:'{"name":"example"}'};
             renderHistory();
@@ -184,6 +259,11 @@ try:
         row.locator(".diagram-img").wait_for(state="attached")
         assert len(vendor) == 1, vendor
         check_visible_disclosure(page)
+        check_parked_output(page, streamed=True)
+        check_parked_output(page, streamed=False)
+        page.reload()
+        page.evaluate("prepareFixture(); openFixtureHistory()")
+        check_tall_placeholder(page)
         # An embedded browser without IntersectionObserver still bounds the
         # transcript. The mounted window builds eagerly and remains navigable.
         page.add_init_script("window.IntersectionObserver = undefined")

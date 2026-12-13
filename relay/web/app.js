@@ -5709,6 +5709,20 @@
     }
     if (S.follow) view.start = count - size;
     view.start = Math.min(view.start, count - size);
+    // A persisted tail outside the window produces no message DOM mutation.
+    // Keep its ID (not a detached node) until it mounts or the reader follows.
+    const latest = S.messages[count - 1], previous = view.tail;
+    if (!S.follow && view.start + size < count) {
+      const added = reading.changed && (!previous || previous.id !== latest.id ||
+        previous.content !== latest.content || previous.meta !== latest.meta);
+      const row = rendered.get(latest.id);
+      const evicted = row && [...reading.unseen.keys(), ...reading.deferred.keys()].some(node => row.contains(node));
+      if (added || evicted || (reading.pendingLive && latest.seq > reading.afterSeq)) {
+        if (previous) reading.unseenIds.delete(previous.id);
+        reading.unseenIds.add(latest.id);
+      }
+    }
+    view.tail = latest;
     view.before.style.height = (view.start * 96) + "px";
     view.after.style.height = ((count - view.start - size) * 96) + "px";
     return { rows: S.messages.slice(view.start, view.start + size), before: view.start ? view.before : null,
@@ -6735,7 +6749,8 @@
     for (const [node, start] of reading.unseen) {
       if (!node.isConnected || !box.contains(node) || outputBottom(node, start) <= bottom + 1) reading.unseen.delete(node);
     }
-    $("jump").classList.toggle("hidden", S.follow || !reading.unseen.size);
+    const omitted = historyRender.window?.after.isConnected && reading.unseenIds.has(S.messages.at(-1)?.id);
+    $("jump").classList.toggle("hidden", S.follow || !(reading.unseen.size || omitted));
   }
   function observeReadingNodes(records) {
     const changed = readingGeometryChanged(records);

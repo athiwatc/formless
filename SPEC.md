@@ -6798,7 +6798,10 @@ platform APIs leave the feature inactive and do not retry automatically.
   available, message bodies are built near the visible area, across animation frames.
   Without it, the same window is rendered eagerly. Print and PDF output
   temporarily render all loaded messages, including unvisited rows, then
-  restore the screen window. Collapsed historical Tool calls and results
+  restore the screen window. Browser Find in Page can only search mounted,
+  rendered content; it does not search the omitted ranges. While reading
+  earlier messages, **New output** still returns to a completed answer
+  outside the mounted window. Collapsed historical Tool calls and results
   build their full payload the first time they open.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
