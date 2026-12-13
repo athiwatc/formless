@@ -19599,6 +19599,32 @@ impl Daemon {
                 }
                 Err(e) => return Err(format!("tool has invalid input schema: {e}")),
             }
+            // A saved Tool may predate offline schema resolution. Reject an
+            // unusable contract before running code, not after its effects.
+            let invalid_output = |reason: &str| {
+                let error = format!("tool has invalid output schema: {reason}");
+                self.record_inv(
+                    &info,
+                    ver.version,
+                    &session_id,
+                    &run_id,
+                    parent.as_deref(),
+                    "failure",
+                    "validation",
+                    &input_text,
+                    "",
+                    &error,
+                    dur(&started),
+                    &cfg,
+                );
+                error
+            };
+            // Validator diagnostics can include the original schema or URI.
+            let out_schema: Value = serde_json::from_str(&ver.output_schema)
+                .map_err(|_| invalid_output("the stored schema is not valid JSON"))?;
+            let out_validator = toolreg::compile_schema(&out_schema).map_err(|_| {
+                invalid_output("provide a valid JSON Schema with all references bundled locally")
+            })?;
             let caps = match bound_caps(&ver, &input) {
                 Ok(c) => c,
                 Err(e) => {
@@ -19766,7 +19792,7 @@ impl Daemon {
                 artifact_dir: self.paths.data_dir.join("artifacts"),
             });
             let req = ExecRequest {
-                output_schema: serde_json::from_str(&ver.output_schema).ok(),
+                output_schema: Some(out_schema),
                 code: ver.code.clone(),
                 input: input.clone(),
                 caps,
@@ -19824,24 +19850,19 @@ impl Daemon {
                             out.output = json!({"result": out.output, "emitted_artifact": id, "emitted_bytes": bytes});
                         }
                     }
-                    // Output validation.
-                    let out_schema: Value =
-                        serde_json::from_str(&ver.output_schema).unwrap_or(json!({}));
-                    if let Ok(v) = toolreg::compile_schema(&out_schema) {
-                        if let Err(e) = toolreg::validate_against(&v, &out.output) {
-                            self.finish_inv(
-                                &inv_id,
-                                &info,
-                                "failure",
-                                "validation",
-                                &toolreg::redact(&out.output).to_string(),
-                                &e,
-                                elapsed,
-                                &cfg,
-                            );
-                            finish(false, &self);
-                            return Err(format!("output failed schema validation: {e}"));
-                        }
+                    if let Err(e) = toolreg::validate_against(&out_validator, &out.output) {
+                        self.finish_inv(
+                            &inv_id,
+                            &info,
+                            "failure",
+                            "validation",
+                            &toolreg::redact(&out.output).to_string(),
+                            &e,
+                            elapsed,
+                            &cfg,
+                        );
+                        finish(false, &self);
+                        return Err(format!("output failed schema validation: {e}"));
                     }
                     self.finish_inv(
                         &inv_id,
