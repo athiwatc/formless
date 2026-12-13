@@ -384,8 +384,8 @@ enum Pending {
     Storage,
     Gc,
     Backup,
-    /// `/mcp:SERVER:PROMPT`: the rendered prompt is sent as a message.
-    SendMcpPrompt,
+    /// A draft preview belongs only to the Session that requested it.
+    ReviewMcpPrompt(Option<String>),
     McpLog,
     McpTools,
     McpToolToggle,
@@ -502,7 +502,6 @@ enum Pending {
     GetSubagent,
     ListMcpServers,
     ListMcpPrompts,
-    GetMcpPrompt,
     ListSkills,
     LoadSkill,
     ListMemories,
@@ -5745,19 +5744,6 @@ impl App {
                                 ));
                             }
                         }
-                        Pending::SendMcpPrompt => {
-                            if self.cancel_pending_bulk_for_mcp_prompt() {
-                                continue;
-                            }
-                            let text = result["text"].as_str().unwrap_or_default().to_string();
-                            if text.trim().is_empty() {
-                                self.notes.push("the prompt came back empty".into());
-                            } else {
-                                self.input.set(&text);
-                                self.input.set_literal(true);
-                                self.submit_chat(false);
-                            }
-                        }
                         Pending::DaemonStatus => {
                             self.pager = Some(Pager {
                                 title: "Daemon".into(),
@@ -6096,13 +6082,42 @@ impl App {
                                 }
                             }
                         }
-                        Pending::GetMcpPrompt => {
+                        Pending::ReviewMcpPrompt(session) => {
+                            if self.current != session {
+                                self.notes.push(
+                                    "MCP prompt discarded because the active chat changed.".into(),
+                                );
+                                continue;
+                            }
                             if self.cancel_pending_bulk_for_mcp_prompt() {
                                 continue;
                             }
-                            self.input.set(result["text"].as_str().unwrap_or_default());
-                            self.notes
-                                .push("prompt loaded into the input; edit it, then Enter".into());
+                            if !self.input.is_empty()
+                                || self.editing_id.is_some()
+                                || self.editing_queued.is_some()
+                                || self.instructing.is_some()
+                                || self.renaming.is_some()
+                                || self.import_mode.is_some()
+                                || self.search_mode
+                                || self.editing_step
+                                || self.current_question().is_some()
+                            {
+                                self.notes.push(
+                                    "MCP prompt was not inserted because the composer changed."
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            if let Some(text) =
+                                result["text"].as_str().filter(|s| !s.trim().is_empty())
+                            {
+                                self.input.set(text);
+                                self.input.mark_mcp_preview();
+                                self.forecast.revision = self.forecast.revision.wrapping_add(1);
+                                self.notes.push(
+                                    "Review the server-authored MCP draft. Press Enter or queue, then F4 to confirm.".into(),
+                                );
+                            }
                         }
                         Pending::GetSubagent => {
                             let lines: Vec<String> = result["messages"]
@@ -7083,6 +7098,8 @@ impl App {
         self.vim_input.reset();
         if self.current.as_deref() != Some(&id) {
             self.invalidate_forget();
+            // A late preview must not reappear after switching away and back.
+            self.discard_mcp_previews();
             if self
                 .tour
                 .as_ref()
@@ -7924,6 +7941,7 @@ impl App {
                 open.user_only = user_only;
                 self.notes.push(open.prompt());
                 if self.is_current(&open.session_id) {
+                    self.input.mcp_submit = None;
                     self.set_activity("awaiting your answer");
                 }
                 self.questions.push(open);
@@ -8599,7 +8617,8 @@ impl App {
         match action {
             ForecastAction::Send { queued } => {
                 self.forecast.approved = Some(generation);
-                self.submit_chat(queued);
+                // The original submit already passed any MCP confirmation.
+                self.submit_reviewed_chat(queued);
             }
             ForecastAction::Resume { session_id } => {
                 self.request(Pending::RunControl, Request::ResumeRun { session_id });
@@ -8660,7 +8679,50 @@ impl App {
         );
     }
 
+    fn chat_send_mode(&self, queued: bool) -> SendMode {
+        if queued {
+            SendMode::Queue
+        } else if self.running() {
+            SendMode::Steer
+        } else {
+            SendMode::Send
+        }
+    }
+
+    fn mcp_submit_mode(&self, queued: bool) -> Option<(SendMode, bool)> {
+        (self.input.is_mcp_preview()
+            && self.view == View::Chat
+            && self.lifecycle_review.is_none()
+            && self.current.is_some()
+            && self.current_question().is_none()
+            && self.approvals.is_empty()
+            && self.promotions.is_empty()
+            && self.find.is_none()
+            && self.input.searching().is_none()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && !self.search_mode
+            && !self.editing_step)
+            // Queue starts a Run if the daemon is idle. Recheck both the
+            // wire mode and the state that determined the visible action.
+            .then(|| (self.chat_send_mode(queued), self.running()))
+    }
+
     fn submit_chat(&mut self, queued: bool) {
+        // Legacy terminals report a held Enter as ordinary presses. No
+        // number of send/queue keys can confirm a server-authored draft.
+        if self.input.is_mcp_preview() && !self.input.trim().is_empty() {
+            self.input.mcp_submit = self.mcp_submit_mode(queued);
+            return;
+        }
+        self.submit_reviewed_chat(queued);
+    }
+
+    fn submit_reviewed_chat(&mut self, queued: bool) {
         if self.offline.is_some() {
             // Nothing can be sent: keep the draft until the daemon is back.
             self.notes
@@ -8713,9 +8775,9 @@ impl App {
         }
         self.restored_send = None;
         let literal_input = self.input.is_literal();
-        let text = self.input.take();
+        let raw_text = self.input.take();
         self.vim_input.reset();
-        let text = text.trim().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
             // Enter on an empty input retries a failed or paused Run
             // from the banner, without retyping (SPEC §5.4).
@@ -8810,8 +8872,8 @@ impl App {
             return;
         }
         if !literal_input {
-            if let Some(cmd) = text.strip_prefix('/') {
-                self.slash(cmd.trim());
+            if let Some(cmd) = raw_text.trim_start().strip_prefix('/') {
+                self.slash(cmd.trim_start());
                 return;
             }
         }
@@ -8828,13 +8890,7 @@ impl App {
             self.answer_question(i, answer);
             return;
         }
-        let mode = if queued {
-            SendMode::Queue
-        } else if self.running() {
-            SendMode::Steer
-        } else {
-            SendMode::Send
-        };
+        let mode = self.chat_send_mode(queued);
         self.follow_chat_bottom();
         // `@path` mentions are attached first: the daemon handles requests
         // concurrently, so the message waits for them.
@@ -9516,6 +9572,11 @@ impl App {
         }
     }
 
+    fn discard_mcp_previews(&mut self) {
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::ReviewMcpPrompt(_)));
+    }
+
     fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
         if self.bulk.take().is_some() {
             self.notes
@@ -9526,7 +9587,9 @@ impl App {
         }
     }
 
-    fn slash(&mut self, cmd: &str) {
+    fn slash(&mut self, raw_cmd: &str) {
+        // Only MCP's daemon parser needs the original trailing whitespace.
+        let cmd = raw_cmd.trim_end();
         let forget_query = cmd.strip_prefix("forget ").map(str::trim);
         if cmd == "forget" || forget_query.is_some() {
             self.forget_generation = self.forget_generation.wrapping_add(1);
@@ -10261,57 +10324,25 @@ impl App {
                         .push("usage: /memory [rm|on|off ID | edit ID TEXT]".into()),
                 }
             }
-            cmd if cmd.starts_with("prompt ") => {
-                let mut words = cmd["prompt ".len()..].split_whitespace();
-                let target = words.next().unwrap_or_default();
-                match target.split_once(':') {
-                    Some((server, name)) => {
-                        let arguments = words
-                            .filter_map(|w| w.split_once('='))
-                            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
-                            .collect();
-                        self.request(
-                            Pending::GetMcpPrompt,
-                            Request::GetMcpPrompt {
-                                server: server.into(),
-                                name: name.into(),
-                                arguments,
-                                positional: Vec::new(),
-                            },
-                        );
-                    }
-                    None => self
-                        .notes
-                        .push("usage: /prompt SERVER:NAME [key=value …] (see /prompts)".into()),
-                }
-            }
-            cmd if cmd.starts_with("mcp:") => {
-                // `/mcp:SERVER:PROMPT [ARG …] [key=value …]`: the rendered
-                // prompt is sent as your message (SPEC §7.9).
-                let rest = &cmd["mcp:".len()..];
-                let (target, args) = rest.split_once(' ').unwrap_or((rest, ""));
-                let Some((server, name)) = target.split_once(':').filter(|(s, n)| !s.is_empty() && !n.is_empty())
-                else {
+            cmd if is_mcp_prompt_command(cmd) => {
+                let raw = raw_cmd.strip_prefix("mcp:")
+                    .or_else(|| raw_cmd.strip_prefix("prompt"))
+                    .unwrap_or_default()
+                    .trim_start();
+                let (target, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+                let Some((server, name)) = target.split_once(':').filter(|(s, n)| !s.is_empty() && !n.is_empty()) else {
                     self.request(Pending::ListMcpPrompts, Request::ListMcpPrompts);
                     self.notes.push("usage: /mcp:SERVER:PROMPT [ARGS] — prompts:".into());
                     return;
                 };
-                let (mut arguments, mut positional) = (serde_json::Map::new(), Vec::new());
-                for w in shell_words(args) {
-                    match w.split_once('=') {
-                        Some((k, v)) if !k.is_empty() && !k.contains(' ') => {
-                            arguments.insert(k.to_string(), serde_json::Value::String(v.to_string()));
-                        }
-                        _ => positional.push(w),
-                    }
-                }
+                // Only the most recently requested preview may populate the composer.
+                self.discard_mcp_previews();
                 self.request(
-                    Pending::SendMcpPrompt,
-                    Request::GetMcpPrompt {
+                    Pending::ReviewMcpPrompt(self.current.clone()),
+                    Request::PrepareMcpPrompt {
                         server: server.into(),
                         name: name.into(),
-                        arguments,
-                        positional,
+                        raw_arguments: args.trim_start().into(),
                     },
                 );
             }
@@ -11586,6 +11617,8 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // Higher-priority dialogs keep their keys and cancel any intent.
+        let mcp_submit = self.input.mcp_submit.take();
         if key.code == KeyCode::Esc {
             let review_open = self.lifecycle_review.is_some();
             self.cancel_registry_impact();
@@ -12076,6 +12109,24 @@ impl App {
                 self.rename_key(key);
             }
             return;
+        }
+        if let Some(intent @ (mode, _)) = mcp_submit {
+            let queued = mode == SendMode::Queue;
+            let current = self.mcp_submit_mode(queued);
+            match key.code {
+                // A Run may have started while the user was reviewing. Esc
+                // still cancels this intent, never interrupts that new Run.
+                KeyCode::Esc if current.is_some() => return,
+                KeyCode::F(4)
+                    if current == Some(intent)
+                        && key.kind == KeyEventKind::Press
+                        && key.modifiers.is_empty() =>
+                {
+                    self.submit_reviewed_chat(queued);
+                    return;
+                }
+                _ => {}
+            }
         }
         if key.code == KeyCode::Esc
             && self.editing_step
@@ -13894,6 +13945,9 @@ impl App {
             input.set_literal(literal_input);
             input.project_review_pending =
                 literal_input && value["project_review_pending"].as_bool() == Some(true);
+            if literal_input && value["mcp_preview"] == true {
+                input.mark_mcp_preview();
+            }
             self.drafts.insert(
                 sid,
                 Draft {
@@ -13907,8 +13961,12 @@ impl App {
     /// Persist every Session's text draft, the current one included.
     fn save_drafts(&self) {
         let encode = |input: &input::InputLine, literal: bool| {
-            if input.project_review_pending {
+            if input.project_review_pending && input.is_mcp_preview() {
+                serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true,"mcp_preview":true})
+            } else if input.project_review_pending {
                 serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true})
+            } else if input.is_mcp_preview() {
+                serde_json::json!({"text":input.expanded(),"literal":true,"mcp_preview":true})
             } else if literal {
                 serde_json::json!({"text":input.expanded(),"literal":true})
             } else {
@@ -13930,6 +13988,24 @@ impl App {
         } else if let Ok(json) = serde_json::to_string(&out) {
             let _ = std::fs::write(file, json);
         }
+    }
+
+    fn at_typed_mcp_prompt_end(&self) -> bool {
+        !self.input.is_literal()
+            && self.input.cursor_byte() == self.input.len()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && !self.search_mode
+            && !self.editing_step
+            && self
+                .input
+                .trim_start()
+                .strip_prefix('/')
+                .is_some_and(|cmd| is_mcp_prompt_command(cmd.trim_start()))
     }
 
     fn interrupt_step_edit(&mut self) {
@@ -14118,8 +14194,13 @@ impl App {
             KeyCode::End if self.input.is_empty() => self.follow_chat_bottom(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.input.newline(),
             _ if is_queue_key(&key) => self.submit_chat(true),
-            // A trailing `\` + Enter is a newline in any terminal.
-            KeyCode::Enter if self.input.before_cursor().ends_with('\\') => {
+            // A final backslash can belong to a typed MCP argument or the
+            // staged preview. Unrelated drafts keep the newline shortcut.
+            KeyCode::Enter
+                if self.input.before_cursor().ends_with('\\')
+                    && !self.input.is_mcp_preview()
+                    && !self.at_typed_mcp_prompt_end() =>
+            {
                 self.input.backspace();
                 self.input.newline();
             }
@@ -14225,6 +14306,7 @@ impl App {
 
     /// A bracketed paste: one block, wherever text is being typed.
     fn paste(&mut self, text: &str) {
+        self.input.mcp_submit = None;
         // These full-screen views return before drawing the ordinary overlays.
         if let Some(wizard) = &self.wizard {
             if !wizard.confirm_key_change
@@ -15592,6 +15674,26 @@ fn draw_input(
     if let Some(notice) = app.input.edit_notice() {
         title = format!(" {notice} ");
     }
+    let replacing_for_answer = app.input.is_mcp_preview() && app.current_question().is_some();
+    let replacing_for_edit =
+        app.input.is_mcp_preview() && (app.editing_id.is_some() || app.editing_queued.is_some());
+    if replacing_for_answer {
+        title = " Replace the entire MCP draft to answer ".to_owned();
+    } else if replacing_for_edit {
+        title = " Replace the entire MCP draft to save · Esc: cancel edit ".to_owned();
+    } else if let Some((mode, busy)) = app.input.mcp_submit {
+        let action = match (mode, busy) {
+            (SendMode::Send, _) => "send",
+            (SendMode::Steer, _) => "steer",
+            (SendMode::Queue, true) => "queue (sends if idle)",
+            (SendMode::Queue, false) => "send if idle, else queue",
+        };
+        title = if app.running() == busy {
+            format!(" F4: {action} · Esc: edit · MCP ·{title}")
+        } else {
+            " Run changed · review again · Esc: edit ".to_owned()
+        };
+    }
     let flashing =
         app.input.edit_notice().is_some() || app.target_flash.is_some_and(|t| Instant::now() < t);
     let mut block = ui::panel(
@@ -15602,9 +15704,19 @@ fn draw_input(
     if flashing {
         block = block.border_style(bold_fg(app.color, Color::Yellow));
     }
-    if area.width > 64 && focus.is_none() {
+    if area.width > 64
+        && focus.is_none()
+        && app.input.mcp_submit.is_none()
+        && !replacing_for_answer
+        && !replacing_for_edit
+    {
         block = block.title(ui::hint(
-            &if app.running() {
+            &if app.input.is_mcp_preview() {
+                format!(
+                    "Enter review · {} review queue · Shift+Enter newline",
+                    app.queue_label()
+                )
+            } else if app.running() {
                 format!("Enter steer · {} queue · Esc stop", app.queue_label())
             } else {
                 format!(
@@ -17099,28 +17211,6 @@ fn pretty_json(text: &str) -> String {
         .unwrap_or_else(|_| text.to_string())
 }
 
-/// Words with simple quoting: `a "b c" d` → [a, b c, d].
-fn shell_words(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quote) = (Vec::new(), String::new(), None);
-    for c in s.chars() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, '"' | '\'') => quote = Some(c),
-            (None, c) if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            (None, c) => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 /// The provider turn whose request context first included this steering message.
 fn steer_step(m: &MessageInfo) -> Option<i64> {
     let meta: serde_json::Value = serde_json::from_str(m.meta.as_deref()?).ok()?;
@@ -17277,6 +17367,13 @@ fn chat_header_at(
         spans.push(Span::styled(format!("  {t}"), ui::dim(app.color)));
     }
     Line::from(spans)
+}
+
+fn is_mcp_prompt_command(cmd: &str) -> bool {
+    cmd.starts_with("mcp:")
+        || cmd
+            .strip_prefix("prompt")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Keys that queue a message (SPEC §10.5): Ctrl+Enter where the terminal

@@ -11633,14 +11633,8 @@
       if (!list.length) return note("no MCP prompts available");
       for (const p of list) note("/mcp:" + p.server + ":" + p.name + " " + (p.arguments || []).map((a) => a.name.toUpperCase()).join(" ") + " — " + (p.description || ""));
     } },
-    { name: "mcp:", args: "SERVER:PROMPT [ARGS]", group: "Integrations", desc: "send an MCP prompt as your message (/prompts lists them)", run: () => note("usage: /mcp:SERVER:PROMPT [ARGS] — /prompts lists them") },
-    { name: "prompt", args: "SERVER:NAME [KEY=VALUE …]", group: "Integrations", desc: "load an MCP prompt into the composer", run: async (arg) => {
-      const [target, ...pairs] = arg.split(/\s+/);
-      const [server, name] = (target || "").split(":");
-      if (!server || !name) return note("usage: /prompt SERVER:NAME [key=value …] (see /prompts)", true);
-      const r = await act({ type: "get_mcp_prompt", server, name, arguments: Object.fromEntries(pairs.filter((p) => p.includes("=")).map((p) => p.split(/=(.*)/s).slice(0, 2))) });
-      if (r) { $("input").value = r.text; saveDraft(S.current, r.text); autosize(); $("input").focus(); note("prompt loaded into the composer; edit it, then send"); }
-    } },
+    { name: "mcp:", args: "SERVER:PROMPT [ARGS]", group: "Integrations", desc: "review an MCP prompt before sending (/prompts lists them)", run: () => note("usage: /mcp:SERVER:PROMPT [ARGS] — /prompts lists them") },
+    { name: "prompt", args: "SERVER:NAME [ARGS]", group: "Integrations", desc: "load an MCP prompt into the composer", run: stageMcpPrompt },
     { name: "help", group: "App", desc: "all commands and keys (also ? on an empty input)", run: () => showHelp() },
     { name: "quit", group: "App", desc: "disconnect from the daemon", run: () => forget() },
   ];
@@ -11782,21 +11776,30 @@
     note("context: " + r.used_tokens + " of " + r.context_tokens + " tokens (" + pct + "%" + (r.measured ? "" : ", estimated") + ") on " + r.model + " · window " + source);
     note("≈ system prompt " + b.system_prompt + " · Tool schemas " + b.tool_schemas + " · history " + b.history + " tokens · " + b.attachments + " attachment(s)");
   }
-  async function slash(cmd) {
-    // `/mcp:SERVER:PROMPT [ARGS]`: send the rendered MCP prompt (SPEC §7.9).
-    const mp = /^mcp:([^:\s]+):(\S+)\s*(.*)$/s.exec(cmd);
-    if (mp) {
-      const words = mp[3].match(/"[^"]*"|'[^']*'|\S+/g) || [];
-      const args = {}, positional = [];
-      for (let w of words) {
-        w = w.replace(/^["']|["']$/g, "");
-        const eq = /^([A-Za-z_][\w-]*)=(.*)$/s.exec(w);
-        if (eq) args[eq[1]] = eq[2]; else positional.push(w);
-      }
-      const r = await act({ type: "get_mcp_prompt", server: mp[1], name: mp[2], arguments: args, positional }, null, 60000);
-      if (r && r.text && r.text.trim()) { $("input").value = r.text; saveDraft(S.current, r.text); autosize(); return submit(false); }
-      return;
+  async function stageMcpPrompt(arg) {
+    const match = /^([^:\s]+):(\S+)(?:\s+([\s\S]*))?$/.exec(arg.trimStart());
+    if (!match) return note("usage: /mcp:SERVER:PROMPT [ARGS] (see /prompts)", true);
+    const session = S.current, scope = S.storageScope, channel = S.channel, load = S.sessionLoad;
+    const input = $("input");
+    const attempt = S.mcpPromptAttempt = {};
+    const r = await act({
+      type: "prepare_mcp_prompt", server: match[1], name: match[2], raw_arguments: match[3] || "",
+    }, null, 60000);
+    if (S.mcpPromptAttempt !== attempt || typeof r?.text !== "string" || !r.text.trim()) return;
+    if (S.current !== session || S.storageScope !== scope || S.channel !== channel || S.sessionLoad !== load
+        || currentTopicAttempt() || S.editMessageId || input.value || loadDraft(scope, session)) {
+      return note("MCP prompt was not inserted because the active chat or draft changed.", true);
     }
+    input.value = r.text;
+    if (input.value.trimStart().startsWith("/")) rememberSharedSlashDraft(scope, session, input.value);
+    saveDraft(session, input.value, scope);
+    autosize();
+    note("Review the server-authored MCP draft before sending it from the composer.");
+  }
+
+  async function slash(cmd, raw = cmd) {
+    if (cmd.startsWith("mcp:")) return stageMcpPrompt(raw.slice(4));
+    if (/^prompt\s/.test(cmd)) return stageMcpPrompt(raw.slice(6));
     const [first, ...rest] = cmd.split(/\s+/);
     const name = ALIASES[first] !== undefined ? ALIASES[first] : first;
     const c = COMMANDS.find((x) => x.name === name);
@@ -11834,7 +11837,8 @@
       input.value = "";
       saveDraft(S.current, "");
       autosize();
-      return slash(text.slice(1).trim());
+      // Retain escaped trailing spaces for MCP; all other commands use the trimmed text.
+      return slash(text.slice(1).trim(), draftSnapshot.trimStart().slice(1).trimStart());
     }
     const submitKey = [S.storageScope || "", text].join("\u0000");
     if (S.submitting.has(submitKey)) return;

@@ -1478,6 +1478,796 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_waits_in_composer_until_explicit_send() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set(r#"/mcp:fixture:prompt "two words" """#);
+        app.submit_chat(false);
+        let prompt = wire.requests().into_iter().find(|request| {
+            matches!(&request.request, Request::PrepareMcpPrompt { raw_arguments, .. } if raw_arguments == r#""two words" """#)
+        }).unwrap();
+        wire.respond(&mut app, prompt.id, serde_json::json!({"text": "/help"}));
+        assert_eq!(app.input.expanded(), "/help");
+        assert!(!wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        app.submit_chat(false);
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::F(4));
+        assert!(wire.requests().iter().any(
+            |r| matches!(&r.request, Request::SendMessage { content, .. } if content == "/help")
+        ));
+    }
+
+    #[test]
+    fn mcp_prompt_requires_a_fresh_submit_and_preserves_a_trailing_backslash() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("/mcp:fixture:prompt");
+        press(&mut app, KeyCode::Enter);
+        let request = wire
+            .requests()
+            .into_iter()
+            .find(|r| matches!(r.request, Request::PrepareMcpPrompt { .. }))
+            .unwrap();
+        let preview = r"MCP prompt from fixture:prompt
+
+[user] C:\work\";
+        wire.respond(&mut app, request.id, serde_json::json!({"text": preview}));
+        for (code, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::CONTROL),
+            (KeyCode::Enter, KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            let mut repeat = KeyEvent::new(code, modifiers);
+            repeat.kind = KeyEventKind::Repeat;
+            app.key(repeat);
+            assert_eq!(app.input.expanded(), preview);
+            assert!(!wire
+                .requests()
+                .iter()
+                .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::F(4));
+        let requests = wire.requests();
+        let sent: Vec<_> = requests
+            .iter()
+            .filter_map(|r| match &r.request {
+                Request::SendMessage { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [preview]);
+    }
+
+    #[test]
+    fn mcp_prompt_send_and_queue_require_distinct_f4_even_for_legacy_repeats() {
+        for (code, modifiers, mode, action) in [
+            (KeyCode::Enter, KeyModifiers::NONE, SendMode::Send, "send"),
+            (KeyCode::Enter, KeyModifiers::NONE, SendMode::Steer, "steer"),
+            (
+                KeyCode::Enter,
+                KeyModifiers::CONTROL,
+                SendMode::Queue,
+                "queue",
+            ),
+            (KeyCode::Enter, KeyModifiers::ALT, SendMode::Queue, "queue"),
+            (
+                KeyCode::Char('j'),
+                KeyModifiers::CONTROL,
+                SendMode::Queue,
+                "queue",
+            ),
+        ] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            if mode != SendMode::Send {
+                app.running_sessions.insert("main".into());
+            }
+            let preview = r"MCP prompt from fixture:summary
+
+[user] C:\work\";
+            app.input.set(preview);
+            app.input.mark_mcp_preview();
+            press(&mut app, KeyCode::F(4));
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Release,
+            ] {
+                let mut key = KeyEvent::new(code, modifiers);
+                key.kind = kind;
+                app.key(key);
+                assert_eq!(app.input.expanded(), preview);
+                assert_eq!(app.input.mcp_submit, Some((mode, app.running())));
+            }
+            let label = if mode == SendMode::Queue {
+                "queue (sends if idle)"
+            } else {
+                action
+            };
+            assert!(render(&mut app, 90).contains(&format!("F4: {label} · Esc: edit")));
+            assert!(!wire
+                .requests()
+                .iter()
+                .any(|r| matches!(r.request, Request::SendMessage { .. })));
+            press(&mut app, KeyCode::F(4));
+            press(&mut app, KeyCode::F(4));
+            let requests = wire.requests();
+            let sent: Vec<_> = requests
+                .iter()
+                .filter_map(|r| match &r.request {
+                    Request::SendMessage {
+                        session_id,
+                        content,
+                        mode,
+                        ..
+                    } => Some((session_id.as_str(), content.as_str(), *mode)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, [("main", preview, mode)]);
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_queue_identifies_idle_send_and_rechecks_run_state() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        let preview = "Trip notes";
+        app.input.set(preview);
+        app.input.mark_mcp_preview();
+        let queue = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        for key in [KeyCode::F(4), KeyCode::Esc] {
+            app.key(queue);
+            assert!(render(&mut app, 90).contains("F4: send if idle, else queue"));
+            app.running_sessions.insert("main".into());
+            assert!(render(&mut app, 90).contains("Run changed"));
+            press(&mut app, key);
+            assert!(wire.requests().is_empty());
+            app.key(queue);
+            assert!(render(&mut app, 90).contains("F4: queue (sends if idle)"));
+            app.running_sessions.clear();
+            press(&mut app, key);
+            assert!(wire.requests().is_empty());
+            assert_eq!(app.input.expanded(), preview);
+        }
+        app.key(queue);
+        assert!(render(&mut app, 90).contains("F4: send if idle, else queue"));
+        press(&mut app, KeyCode::F(4));
+        assert!(wire.requests().iter().any(|r| matches!(&r.request,
+            Request::SendMessage { content, mode: SendMode::Queue, .. } if content == preview)));
+        app.input.set("ordinary");
+        app.key(queue);
+        assert!(wire.requests().iter().any(|r| matches!(&r.request,
+            Request::SendMessage { content, mode: SendMode::Queue, .. } if content == "ordinary")));
+    }
+
+    #[test]
+    fn mcp_prompt_full_selection_can_be_replaced_by_a_typed_question_answer() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.running_sessions.insert("main".into());
+        app.input.set("Trip notes");
+        app.input.mark_mcp_preview();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.input.mcp_submit.is_some());
+        app.on_event(Event::UserQuestion {
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q1".into(),
+            session_id: "main".into(),
+            question: "Which folder?".into(),
+            options: vec![],
+            questions: vec![],
+            user_only: true,
+        });
+        assert_eq!(app.input.mcp_submit, None);
+        assert!(render(&mut app, 90).contains("Replace the entire MCP draft to answer"));
+        press(&mut app, KeyCode::F(4));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.expanded(), "Trip notes");
+        assert!(wire.requests().is_empty());
+        app.input.prepare_selection(true);
+        app.input.home();
+        for c in "docs".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.input.expanded(), "docs");
+        assert!(!app.input.is_mcp_preview() && app.input.is_literal());
+        press(&mut app, KeyCode::Enter);
+        let replies = wire.requests();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].request,Request::AnswerQuestion { question_id, answer, .. }
+            if question_id == "q1" && answer == "docs")
+        );
+    }
+
+    #[test]
+    fn mcp_prompt_yank_only_replaces_a_whole_different_selection_and_undo_is_unarmed() {
+        for (cut, whole, expected, preview) in [
+            ("Report", true, "Report", true),
+            ("ts", false, "Reports", true),
+            ("docs", true, "docs", false),
+        ] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input.set(cut);
+            app.input.kill_to_start();
+            app.input.set("Report");
+            app.input.mark_mcp_preview();
+            press(&mut app, KeyCode::Enter);
+            assert!(app.input.mcp_submit.is_some());
+            app.input.prepare_selection(true);
+            if whole {
+                app.input.home();
+            } else {
+                app.input.left();
+            }
+            app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+            assert_eq!(app.input.expanded(), expected);
+            assert_eq!(app.input.is_mcp_preview(), preview);
+            assert!(app.input.is_literal());
+            assert_eq!(app.input.mcp_submit, None);
+            assert!(app.input.undo());
+            assert_eq!(app.input.expanded(), "Report");
+            assert!(app.input.is_mcp_preview() && app.input.is_literal());
+            assert_eq!(app.input.mcp_submit, None);
+            press(&mut app, KeyCode::F(4));
+            assert!(wire.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_private_yank_retains_the_explicit_composer_review() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Morning notes");
+        app.input.mark_mcp_preview();
+        app.input.kill_to_start();
+        app.input.clear();
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.expanded(), "Morning notes");
+        assert!(app.input.is_literal() && app.input.is_mcp_preview());
+        assert_eq!(app.input.mcp_submit, None);
+        press(&mut app, KeyCode::Enter);
+        assert!(render(&mut app, 90).contains("F4: send"));
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::F(4));
+        let sent = wire.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0].request, Request::SendMessage { content, mode: SendMode::Send, .. }
+            if content == "Morning notes")
+        );
+    }
+
+    #[test]
+    fn mcp_prompt_preserves_both_review_markers_across_literal_draft_restore() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Trip notes");
+        app.input.project_review_pending = true;
+        app.input.mark_mcp_preview();
+        app.save_drafts();
+        app.input.clear();
+        app.load_drafts();
+        app.input = app.drafts.remove("main").unwrap().input;
+        assert_eq!(app.input.expanded(), "Trip notes");
+        assert!(app.input.project_review_pending);
+        assert!(app.input.is_literal() && app.input.is_mcp_preview());
+        assert!(app.input.mcp_submit.is_none());
+        assert_eq!(app.forecast_input(), ForecastInput::default());
+        press(&mut app, KeyCode::Enter);
+        assert!(render(&mut app, 90).contains("F4: send"));
+        assert!(app.input.project_review_pending && wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_edit_cue_offers_replacement_or_cancel_for_both_edit_modes() {
+        for queued in [false, true] {
+            for cancel in [false, true] {
+                let (mut app, wire) = connected(vec![]);
+                app.current = Some("main".into());
+                app.input.set("Trip notes");
+                app.input.mark_mcp_preview();
+                app.input.kill_to_start();
+                app.input.set("Original ");
+                app.input.set_literal(true);
+                if queued {
+                    app.editing_queued = Some(QueuedEdit {
+                        id: 7,
+                        revision: 3,
+                        stale: false,
+                    });
+                } else {
+                    app.editing_id = Some("m".into());
+                }
+                app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+                assert_eq!(app.input.expanded(), "Original Trip notes");
+                let screen = render(&mut app, 90);
+                assert!(
+                    screen.contains("Replace the entire MCP draft to save · Esc: cancel edit"),
+                    "{screen}"
+                );
+                assert!(!screen.contains("Enter review"));
+                if cancel {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.editing_id.is_none() && app.editing_queued.is_none());
+                    assert!(app.input.is_empty() && wire.requests().is_empty());
+                    continue;
+                }
+                app.input.prepare_selection(true);
+                app.input.home();
+                app.paste("Revised");
+                assert!(app.input.is_literal() && !app.input.is_mcp_preview());
+                press(&mut app, KeyCode::Enter);
+                let sent = wire.requests();
+                assert_eq!(sent.len(), 1);
+                if queued {
+                    assert!(
+                        matches!(&sent[0].request, Request::EditQueuedIfCurrent { id: 7, revision: 3, content, .. } if content == "Revised")
+                    );
+                } else {
+                    assert!(
+                        matches!(&sent[0].request, Request::EditMessage { message_id, content, .. } if message_id == "m" && content == "Revised")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_confirmation_yields_to_lifecycle_review_scroll_and_escape() {
+        for key in [KeyCode::Esc, KeyCode::Down] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input.set("Trip notes");
+            app.input.mark_mcp_preview();
+            press(&mut app, KeyCode::Enter);
+            assert!(app.input.mcp_submit.is_some());
+            app.lifecycle_review = Some(LifecycleImpactReview {
+                preview: serde_json::from_value(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fixture",
+                    "dependents":[], "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                }))
+                .unwrap(),
+                instruction: "Review".into(),
+                scroll: 0,
+                max_scroll: std::cell::Cell::new(3),
+                visible: std::cell::Cell::new(true),
+            });
+            assert!(app.mcp_submit_mode(false).is_none());
+            press(&mut app, key);
+            assert!(app.input.mcp_submit.is_none());
+            assert_eq!(app.input.expanded(), "Trip notes");
+            assert!(wire.requests().is_empty());
+            if key == KeyCode::Down {
+                assert_eq!(app.lifecycle_review.as_ref().unwrap().scroll, 1);
+            } else {
+                assert!(app.lifecycle_review.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_can_be_replaced_by_a_yanked_question_answer() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.running_sessions.insert("main".into());
+        app.input.set("docs");
+        app.input.kill_to_start();
+        app.input.set("Trip notes");
+        app.input.mark_mcp_preview();
+        app.on_event(Event::UserQuestion {
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q1".into(),
+            session_id: "main".into(),
+            question: "Which folder?".into(),
+            options: vec![],
+            questions: vec![],
+            user_only: true,
+        });
+        app.input.prepare_selection(true);
+        app.input.home();
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.expanded(), "docs");
+        assert!(!app.input.is_mcp_preview() && app.input.is_literal());
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::Enter);
+        let replies = wire.requests();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].request, Request::AnswerQuestion { question_id, answer, .. }
+            if question_id == "q1" && answer == "docs")
+        );
+    }
+
+    #[test]
+    fn mcp_prompt_selection_keeps_partial_or_identical_edits_and_undo_unarmed() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Trip notes");
+        app.input.mark_mcp_preview();
+        app.input.prepare_selection(true);
+        app.input.left();
+        app.input.insert_char('d');
+        assert_eq!(app.input.expanded(), "Trip noted");
+        assert!(app.input.is_mcp_preview());
+        app.input.prepare_selection(true);
+        app.input.home();
+        assert!(app.input.is_mcp_preview());
+        app.paste("Trip noted");
+        assert!(app.input.is_mcp_preview());
+        press(&mut app, KeyCode::Enter);
+        app.input.prepare_selection(true);
+        app.input.home();
+        app.paste("New answer");
+        assert!(!app.input.is_mcp_preview() && app.input.is_literal());
+        assert_eq!(app.input.mcp_submit, None);
+        assert!(app.input.undo());
+        assert_eq!(app.input.expanded(), "Trip noted");
+        assert!(app.input.is_mcp_preview() && app.input.is_literal());
+        press(&mut app, KeyCode::F(4));
+        assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_confirmation_rechecks_mode_and_yields_to_approvals() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        let preview = r"C:\work\";
+        app.input.set(preview);
+        app.input.mark_mcp_preview();
+        for key in [KeyCode::F(4), KeyCode::Esc] {
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.input.mcp_submit, Some((SendMode::Send, false)));
+            app.running_sessions.insert("main".into());
+            press(&mut app, key);
+            assert!(wire.requests().is_empty(), "no steer or interrupt");
+            assert_eq!(app.input.expanded(), preview);
+            assert_eq!(app.input.mcp_submit, None);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.input.mcp_submit, Some((SendMode::Steer, true)));
+            app.running_sessions.clear();
+            press(&mut app, key);
+            assert!(wire.requests().is_empty(), "no new Run");
+            assert_eq!(app.input.expanded(), preview);
+        }
+        press(&mut app, KeyCode::Enter);
+        app.approvals.push_back(ApprovalReq {
+            context: None,
+            approval_id: "fixture".into(),
+            tool_name: "fixture".into(),
+            version: 1,
+            capabilities: vec![],
+            memory_mb: 64,
+            detail: None,
+            already_allowed: vec![],
+            code_preview: None,
+            tool_id: None,
+            session_id: None,
+        });
+        press(&mut app, KeyCode::F(4));
+        assert_eq!(app.input.mcp_submit, None);
+        assert!(wire.requests().is_empty());
+        assert_eq!(app.approvals.len(), 1);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.approvals.is_empty());
+        let requests = wire.requests();
+        assert!(requests.iter().any(|r| matches!(&r.request,
+            Request::ApprovalDecision { approval_id, approved: false, .. } if approval_id == "fixture")));
+        assert!(!requests
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        assert_eq!(app.input.expanded(), preview);
+    }
+
+    #[test]
+    fn mcp_prompt_confirmation_cancels_on_escape_changes_and_session_switches() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        let preview = r"C:\work\";
+        app.input.set(preview);
+        app.input.mark_mcp_preview();
+        let arm = |app: &mut App| {
+            press(app, KeyCode::Enter);
+            assert_eq!(app.input.mcp_submit, Some((SendMode::Send, false)));
+        };
+        let check = |app: &mut App, expected: &str| {
+            assert_eq!(app.input.mcp_submit, None);
+            press(app, KeyCode::F(4));
+            assert_eq!(app.input.expanded(), expected);
+            assert!(!wire
+                .requests()
+                .iter()
+                .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        };
+        arm(&mut app);
+        press(&mut app, KeyCode::Esc);
+        check(&mut app, preview);
+        arm(&mut app);
+        let mut repeat = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        app.key(repeat);
+        check(&mut app, preview);
+        arm(&mut app);
+        press(&mut app, KeyCode::Char('x'));
+        check(&mut app, r"C:\work\x");
+        assert!(app.input.undo());
+        check(&mut app, preview);
+        arm(&mut app);
+        app.paste("file");
+        check(&mut app, r"C:\work\file");
+        arm(&mut app);
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        check(&mut app, "C:\\work\\file\n");
+        arm(&mut app);
+        app.switch_session("other".into());
+        app.switch_session("main".into());
+        check(&mut app, "C:\\work\\file\n");
+        arm(&mut app);
+        app.input.set("unrelated");
+        check(&mut app, "unrelated");
+        press(&mut app, KeyCode::Enter);
+        assert!(wire.requests().iter().any(
+            |r| matches!(&r.request, Request::SendMessage { content, .. } if content == "unrelated")
+        ));
+    }
+
+    #[test]
+    fn mcp_prompt_vim_put_and_dot_preserve_origin_and_exact_draft() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set(r"alpha beta\");
+        app.input.mark_mcp_preview();
+        app.input.set_modal_cursor(0);
+        app.vim_input.mode = vim::Mode::Normal;
+        let vim_key = |app: &mut App, code| {
+            app.vim_input.key(
+                &mut app.input,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                vim::Surface::Composer,
+            );
+        };
+        for c in "yiwwP".chars() {
+            vim_key(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.input.expanded(), r"alpha alphabeta\");
+        assert!(app.input.is_mcp_preview());
+        for c in "iX".chars() {
+            vim_key(&mut app, KeyCode::Char(c));
+        }
+        vim_key(&mut app, KeyCode::Esc);
+        vim_key(&mut app, KeyCode::Char('.'));
+        let edited = app.input.expanded();
+        assert_eq!(edited.matches('X').count(), 2);
+        assert!(app.input.is_mcp_preview() && app.input.is_literal());
+        app.input.end();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.expanded(), edited);
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::F(4));
+        assert!(wire.requests().iter().any(
+            |r| matches!(&r.request, Request::SendMessage { content, .. } if content == &edited)
+        ));
+    }
+
+    #[test]
+    fn mcp_prompt_allows_explicit_newlines_without_changing_typed_text_shortcuts() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set(r"C:\work\");
+        app.input.mark_mcp_preview();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input.expanded(), "C:\\work\\\n");
+        app.input.set("typed\\");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.expanded(), "typed\n");
+        assert!(!wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
+    fn mcp_prompt_origin_survives_edits_and_history_but_not_unrelated_drafts() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Preview");
+        app.input.mark_mcp_preview();
+        app.input.insert_char('\\');
+        assert!(app.input.is_mcp_preview());
+        let history = [r"recalled\"];
+        app.input.history_prev(&history);
+        assert!(app.input.is_literal());
+        assert!(!app.input.is_mcp_preview());
+        app.input.history_next(&history);
+        assert!(app.input.is_mcp_preview());
+        app.input.set("another");
+        app.input.set_literal(true);
+        assert!(!app.input.is_mcp_preview());
+        assert!(app.input.undo());
+        assert!(app.input.is_mcp_preview());
+        assert_eq!(app.input.expanded(), r"Preview\");
+        app.save_drafts();
+        app.input.clear();
+        app.load_drafts();
+        app.input = app.drafts.remove("main").unwrap().input;
+        assert!(app.input.is_mcp_preview());
+        app.input.history_prev(&history);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.expanded(), "recalled\n");
+        assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_does_not_disable_message_or_queue_edit_newlines() {
+        for queued in [false, true] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input.set("old preview");
+            app.input.mark_mcp_preview();
+            if queued {
+                app.queued.push(QueuedMessage {
+                    id: 7,
+                    content: "work\\".into(),
+                    revision: Some(0),
+                });
+                app.slash("queue edit 1");
+            } else {
+                app.messages.push(MessageInfo {
+                    generated_by: None,
+                    id: "m".into(),
+                    session_id: "main".into(),
+                    seq: 1,
+                    role: "user".into(),
+                    content: "work\\".into(),
+                    created_at: String::new(),
+                    meta: None,
+                });
+                app.slash("edit");
+            }
+            assert!(app.input.is_literal());
+            assert!(!app.input.is_mcp_preview());
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.input.expanded(), "work\n");
+            assert_eq!(app.editing_queued.is_some(), queued);
+            assert_eq!(app.editing_id.is_some(), !queued);
+            assert!(wire.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_typed_aliases_keep_a_final_backslash_but_other_lines_still_wrap() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        for command in [
+            r"/prompt fixture:prompt path=C:\work\",
+            r"/mcp:fixture:prompt path=C:\work\",
+        ] {
+            app.input.set(command);
+            press(&mut app, KeyCode::Enter);
+            assert!(wire.requests().iter().any(|r| matches!(&r.request,
+                Request::PrepareMcpPrompt { raw_arguments, .. } if raw_arguments == r"path=C:\work\")));
+        }
+        for ordinary in ["/prompts", "/promptly", "/mcp log"] {
+            app.input.set(&format!("{ordinary} work\\"));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.input.expanded(), format!("{ordinary} work\n"));
+        }
+        app.input.set(r"/prompt fixture:prompt path=C:\work\x");
+        app.input.left();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.input.expanded(),
+            "/prompt fixture:prompt path=C:\\work\nx"
+        );
+        app.input.clear();
+        app.input
+            .history_prev(&[r"/prompt fixture:prompt path=C:\work\"]);
+        assert!(app.input.is_literal());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.input.expanded(),
+            "/prompt fixture:prompt path=C:\\work\n"
+        );
+        assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_keeps_escaped_final_spaces_without_changing_normal_trim() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        for command in ["/mcp:fixture:prompt", "/prompt fixture:prompt"] {
+            app.input.set(&format!("  {command} path=end\\ "));
+            app.submit_chat(false);
+            assert!(
+                wire.requests().iter().any(|r| matches!(&r.request,
+                Request::PrepareMcpPrompt { raw_arguments, .. } if raw_arguments == "path=end\\ "))
+            );
+        }
+        app.input.set("  ordinary text  ");
+        app.submit_chat(false);
+        assert!(wire.requests().iter().any(|r| matches!(&r.request,
+            Request::SendMessage { content, .. } if content == "ordinary text")));
+    }
+
+    #[test]
+    fn mcp_prompt_preview_respects_the_session_and_new_drafts() {
+        for (session, draft) in [("other", ""), ("main", ""), ("main", "local draft")] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input
+                .set(r#"/prompt fixture:summary "a=b" title='two  words' """#);
+            app.submit_chat(false);
+            let prompt = wire.requests().into_iter().find(|request| {
+                matches!(&request.request, Request::PrepareMcpPrompt { server, name, raw_arguments }
+                    if server == "fixture" && name == "summary" && raw_arguments == r#""a=b" title='two  words' """#)
+            }).expect("the original quoted arguments must reach the daemon");
+            if draft.is_empty() {
+                app.switch_session("other".into());
+                if session == "main" {
+                    app.switch_session("main".into());
+                }
+            }
+            assert_eq!(app.current.as_deref(), Some(session));
+            app.input.set(draft);
+            wire.respond(
+                &mut app,
+                prompt.id,
+                serde_json::json!({"text": "MCP prompt from fixture:summary\n\n[user] Hello"}),
+            );
+            assert_eq!(app.input.expanded(), draft);
+            assert!(!wire
+                .requests()
+                .iter()
+                .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        }
+    }
+
+    #[test]
+    fn only_the_latest_mcp_prompt_preview_can_fill_the_composer() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        let request = |app: &mut App, command: &str| {
+            app.input.set(command);
+            app.submit_chat(false);
+            wire.requests()
+                .into_iter()
+                .find(|req| matches!(req.request, Request::PrepareMcpPrompt { .. }))
+                .unwrap()
+                .id
+        };
+        let first = request(&mut app, "/prompt fixture:first");
+        let second = request(&mut app, "/mcp:fixture:second");
+        wire.respond(
+            &mut app,
+            first,
+            serde_json::json!({"text": "First preview"}),
+        );
+        assert!(app.input.is_empty());
+        wire.respond(
+            &mut app,
+            second,
+            serde_json::json!({"text": "Second preview"}),
+        );
+        assert_eq!(app.input.expanded(), "Second preview");
+        assert!(app.input.is_literal());
+        assert!(!wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
     fn mcp_prompt_text_cannot_confirm_a_pending_nested_forget() {
         let mut running = topic("t1", TopicStatus::Running);
         running
@@ -1491,7 +2281,7 @@ mod tests {
         let prompt = wire
             .requests()
             .into_iter()
-            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .find(|request| matches!(request.request, Request::PrepareMcpPrompt { .. }))
             .expect("MCP prompt request should remain pending");
 
         let memories: Vec<_> = (0..6)
@@ -1554,7 +2344,7 @@ mod tests {
         let prompt = wire
             .requests()
             .into_iter()
-            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .find(|request| matches!(request.request, Request::PrepareMcpPrompt { .. }))
             .expect("MCP prompt request should remain pending");
 
         let memories: Vec<_> = (0..6)
@@ -1622,7 +2412,7 @@ mod tests {
         let prompt = wire
             .requests()
             .into_iter()
-            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .find(|request| matches!(request.request, Request::PrepareMcpPrompt { .. }))
             .expect("MCP prompt request should remain pending");
 
         let memories: Vec<_> = (0..6)
