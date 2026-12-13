@@ -66,6 +66,7 @@ fn approval_review_defaults_to_close_and_preserves_the_exact_composer(cx: &mut T
     ready(cx, handle, &shell, fixture_inventory());
     step(cx, handle, |window, cx| {
         assert_eq!(window.find("approval-review-close").focused(), Some(true));
+        assert!(window.try_find("approval-environment-guidance").is_some());
         assert_eq!(shell.read(cx).composer(), &input);
         assert_eq!(input.read(cx).value().as_ref(), "Unsent ไทย 😀");
         window.press("enter", cx);

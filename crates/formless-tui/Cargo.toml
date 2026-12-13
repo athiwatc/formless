@@ -9,7 +9,7 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 directories.workspace = true
-crossterm = "0.28"
+crossterm = "0.29"
 # Already locked via icu_decimal. Use the same half-expand rounding as Intl.
 fixed_decimal = { version = "~0.7.3", default-features = false }
 icu_collator = "~2.3.0"
@@ -44,7 +44,7 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 insta = { version = "1.43.2", default-features = false }
 tokio-util.workspace = true
 

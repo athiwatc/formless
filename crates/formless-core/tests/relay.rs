@@ -205,7 +205,7 @@ async fn relay_gives_each_browser_its_own_connection() {
 
     for cid in ["a", "b"] {
         let open = serde_json::json!({"relay": "client_open", "cid": cid});
-        ws.send(Message::Text(open.to_string())).await.unwrap();
+        ws.send(Message::text(open.to_string())).await.unwrap();
     }
     // A browser is a subscriber only once it has completed the handshake.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -224,13 +224,13 @@ async fn relay_gives_each_browser_its_own_connection() {
     for cid in ["a", "b"] {
         let browser_hello = new_hello();
         let frame = serde_json::json!({"cid": cid, "f": hello_frame(&browser_hello)});
-        ws.send(Message::Text(frame.to_string())).await.unwrap();
+        ws.send(Message::text(frame.to_string())).await.unwrap();
         let reply = recv(&mut ws).await;
         assert_eq!(reply["cid"], cid);
         let daemon_hello = parse_hello(reply["f"].as_str().unwrap()).unwrap();
         // Not a subscriber until it proves it has the key (#904).
         let confirm = serde_json::json!({"cid": cid, "f": confirm_frame(&key, &browser_hello, &daemon_hello)});
-        ws.send(Message::Text(confirm.to_string())).await.unwrap();
+        ws.send(Message::text(confirm.to_string())).await.unwrap();
         channels.insert(
             cid,
             Channel::new(&key, &browser_hello, &daemon_hello, Side::Browser),
@@ -249,7 +249,7 @@ async fn relay_gives_each_browser_its_own_connection() {
             .unwrap();
         sent.push(f.clone());
         let frame = serde_json::json!({"cid": cid, "f": f});
-        ws.send(Message::Text(frame.to_string())).await.unwrap();
+        ws.send(Message::text(frame.to_string())).await.unwrap();
     }
     let mut answered = Vec::new();
     while answered.len() < 2 {
@@ -271,7 +271,7 @@ async fn relay_gives_each_browser_its_own_connection() {
     // Replaying a's request is not answered: the daemon closes a's
     // channel as a link integrity failure instead (#905).
     let replay = serde_json::json!({"cid": "a", "f": sent[0]});
-    ws.send(Message::Text(replay.to_string())).await.unwrap();
+    ws.send(Message::text(replay.to_string())).await.unwrap();
     let frame = recv(&mut ws).await;
     assert_eq!(frame["relay"], "disconnect", "{frame}");
     assert_eq!(frame["cid"], "a");
@@ -527,7 +527,7 @@ async fn relay_browsers_are_listed_and_can_be_disconnected() {
         .is_empty());
     let key = key_from_secret(&secret).unwrap();
     let bh = new_hello();
-    ws.send(Message::Text(
+    ws.send(Message::text(
         serde_json::json!({"cid": "c1", "f": hello_frame(&bh)}).to_string(),
     ))
     .await
@@ -538,13 +538,13 @@ async fn relay_browsers_are_listed_and_can_be_disconnected() {
         }
     };
     let dh = parse_hello(reply["f"].as_str().unwrap()).unwrap();
-    ws.send(Message::Text(
+    ws.send(Message::text(
         serde_json::json!({"cid": "c1", "f": confirm_frame(&key, &bh, &dh)}).to_string(),
     ))
     .await
     .unwrap();
     let mut fixture_channel = Channel::new(&key, &bh, &dh, Side::Browser);
-    ws.send(Message::Text(serde_json::json!({"cid":"c1","f":fixture_channel.seal(r#"{"id":99,"protocol":1,"request":{"type":"ping"}}"#).unwrap()}).to_string())).await.unwrap();
+    ws.send(Message::text(serde_json::json!({"cid":"c1","f":fixture_channel.seal(r#"{"id":99,"protocol":1,"request":{"type":"ping"}}"#).unwrap()}).to_string())).await.unwrap();
     let _ = ws.next().await;
     let list = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -703,7 +703,7 @@ async fn relay_handshake_is_confirmed_and_idempotent() {
         }
     }
     let send =
-        |cid: &str, f: String| Message::Text(serde_json::json!({"cid": cid, "f": f}).to_string());
+        |cid: &str, f: String| Message::text(serde_json::json!({"cid": cid, "f": f}).to_string());
 
     // Before any proof: no subscriber, however many hellos arrive.
     let bh = new_hello();
@@ -802,7 +802,7 @@ async fn the_largest_attachment_crosses_the_relay_in_pieces() {
     });
     let (tcp, _) = listener.accept().await.unwrap();
     let mut ws = RoomPeer::accept(tcp).await;
-    let wrap = |f: String| Message::Text(serde_json::json!({"cid": "u", "f": f}).to_string());
+    let wrap = |f: String| Message::text(serde_json::json!({"cid": "u", "f": f}).to_string());
     let bh = new_hello();
     ws.send(wrap(hello_frame(&bh))).await.unwrap();
     let reply: serde_json::Value = loop {
@@ -859,7 +859,7 @@ async fn the_largest_attachment_crosses_the_relay_in_pieces() {
         );
         let frame = serde_json::json!({"cid": "u", "f": f}).to_string();
         biggest = biggest.max(frame.len());
-        ws.send(Message::Text(frame)).await.unwrap();
+        ws.send(Message::text(frame)).await.unwrap();
         answer(&mut ws, &mut chan, id).await;
     }
     assert!(
@@ -1054,7 +1054,7 @@ async fn exact_32mib_ipc_request_crosses_the_native_relay_wire() {
     let (tcp, _) = listener.accept().await.unwrap();
     let mut ws = RoomPeer::accept(tcp).await;
     let bh = new_hello();
-    ws.send(Message::Text(
+    ws.send(Message::text(
         serde_json::json!({"cid":"max","f":hello_frame(&bh)}).to_string(),
     ))
     .await
@@ -1062,7 +1062,7 @@ async fn exact_32mib_ipc_request_crosses_the_native_relay_wire() {
     let first = ws.next().await.unwrap().unwrap();
     let first: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
     let dh = parse_hello(first["f"].as_str().unwrap()).unwrap();
-    ws.send(Message::Text(
+    ws.send(Message::text(
         serde_json::json!({"cid":"max","f":confirm_frame(&key,&bh,&dh)}).to_string(),
     ))
     .await
@@ -1081,7 +1081,7 @@ async fn exact_32mib_ipc_request_crosses_the_native_relay_wire() {
     assert_eq!(line.len(), formless_protocol::MAX_FRAME_BYTES);
     let encrypted = channel.seal(&line).unwrap();
     drop(line);
-    ws.send(Message::Text(
+    ws.send(Message::text(
         serde_json::json!({"cid":"max","f":encrypted}).to_string(),
     ))
     .await
@@ -1089,6 +1089,12 @@ async fn exact_32mib_ipc_request_crosses_the_native_relay_wire() {
     loop {
         let frame = ws.next().await.unwrap().unwrap();
         let frame: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_ne!(
+            frame["relay"],
+            "disconnect",
+            "native relay closed the max-size request client before Ping response: code={}",
+            frame["code"].as_u64().unwrap_or_default()
+        );
         let line = channel.open(frame["f"].as_str().unwrap()).unwrap();
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         if response["kind"] == "response" && response["id"] == 701 {
@@ -1096,6 +1102,8 @@ async fn exact_32mib_ipc_request_crosses_the_native_relay_wire() {
             break;
         }
     }
+    // The Ping response alone does not prove that every delivery was ACKed.
+    ws.drain_up_to(0).await;
     assert!(ws.biggest <= 64 * 1024 + 1024);
     assert!(ws.biggest > 64 * 1024);
     shutdown.cancel();
@@ -1124,7 +1132,7 @@ async fn native_relay_client_cap_rejects_unconfirmed_peers_without_core_subscrib
     let (tcp, _) = listener.accept().await.unwrap();
     let mut ws = RoomPeer::accept(tcp).await;
     for n in 0..17 {
-        ws.send(Message::Text(
+        ws.send(Message::text(
             serde_json::json!({"relay":"client_open","cid":format!("c{n}")}).to_string(),
         ))
         .await
@@ -1227,7 +1235,7 @@ async fn exact_32mib_session_reply_crosses_the_native_relay_wire_with_all_fragme
     let (tcp, _) = listener.accept().await.unwrap();
     let mut peer = RoomPeer::accept(tcp).await;
     let bh = new_hello();
-    peer.send(Message::Text(
+    peer.send(Message::text(
         serde_json::json!({"cid":"maxdown","f":hello_frame(&bh)}).to_string(),
     ))
     .await
@@ -1235,7 +1243,7 @@ async fn exact_32mib_session_reply_crosses_the_native_relay_wire_with_all_fragme
     let reply = peer.next().await.unwrap().unwrap();
     let reply: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
     let dh = parse_hello(reply["f"].as_str().unwrap()).unwrap();
-    peer.send(Message::Text(
+    peer.send(Message::text(
         serde_json::json!({"cid":"maxdown","f":confirm_frame(&key,&bh,&dh)}).to_string(),
     ))
     .await
@@ -1245,7 +1253,7 @@ async fn exact_32mib_session_reply_crosses_the_native_relay_wire_with_all_fragme
         serde_json::json!({"id":801,"protocol":1,"request":{"type":"get_session","id":sid}})
             .to_string();
     let cipher = channel.seal(&request).unwrap();
-    peer.send(Message::Text(
+    peer.send(Message::text(
         serde_json::json!({"cid":"maxdown","f":cipher}).to_string(),
     ))
     .await

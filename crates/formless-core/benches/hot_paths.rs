@@ -1,8 +1,9 @@
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use formless_core::provider::{parse_sse_data_line, SseDataLine};
 use formless_core::storage::{build_context, Store};
 use formless_core::tools;
 use formless_runtime::Capabilities;
+use std::hint::black_box;
 
 fn session_store() -> Store {
     let store = Store::open_in_memory().unwrap();
