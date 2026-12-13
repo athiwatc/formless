@@ -3570,6 +3570,8 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     let paths = temp_paths("m4cmp");
     let slow_model = Arc::new(tokio::sync::Notify::new());
     let release_beta = slow_model.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_calls = calls.clone();
     let app = Router::new()
         .route(
             "/models",
@@ -3578,6 +3580,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         .route(
             "/chat/completions",
             post(move |Json(body): Json<Value>| {
+                observed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let release = release_beta.clone();
                 async move {
                     let m = body["model"].as_str().unwrap_or_default();
@@ -3600,6 +3603,11 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     write_cfg(&paths, &base, 30, false, 128_000);
     let mut config = formless_core::Config::load_file_only(&paths).unwrap();
     config.limits.run_usd = Some(2.0);
+    config
+        .provider
+        .aliases
+        .insert("fast".into(), "alpha".into());
+    config.provider.routing_models = vec!["alpha".into()];
     config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
@@ -3622,6 +3630,27 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     assert!(bad.is_err(), "needs two models");
     let store = formless_core::Store::open(&paths.db_file()).unwrap();
     let before = store.list_sessions().unwrap();
+    // The alias is known locally. The auto route resolves to alpha during
+    // admission, after the first fork's Run has been staged.
+    for duplicate in ["fast", "auto"] {
+        let error = c
+            .rpc_result(Request::CompareModels {
+                ack_notice: false,
+                session_id: id.clone(),
+                models: vec!["alpha".into(), duplicate.into()],
+                prompt: Some("do not charge twice".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(duplicate) && error.contains("alpha") && error.contains("default"),
+            "{error}"
+        );
+        assert_eq!(store.list_sessions().unwrap(), before);
+        assert!(store.run_metrics(100).unwrap().is_empty());
+        assert!(store.usage_rows(None, None).unwrap().0.is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
     let unknown = c
         .rpc_result(Request::CompareModels {
             ack_notice: false,

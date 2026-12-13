@@ -380,6 +380,11 @@ async fn wait_for_process_exit(pid: u32) -> bool {
 }
 
 pub fn temp_paths(tag: &str) -> Paths {
+    // Keep this test binary's synthetic records out of the OS keychain.
+    static MOCK: std::sync::Once = std::sync::Once::new();
+    MOCK.call_once(|| {
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    });
     let short = &uuid::Uuid::new_v4().to_string()[..8];
     let base = std::path::PathBuf::from(format!("/tmp/fl-{tag}-{short}"));
     // A unique profile: keychain entries derive from it, so tests never
@@ -3980,4 +3985,151 @@ async fn streamable_http_request_timeout_sends_cancellation() {
     })
     .await
     .expect("HTTP transport receives notifications/cancelled");
+}
+
+#[tokio::test]
+async fn expired_bearer_rechecks_rotation_and_address_under_the_server_lock() {
+    let _env = credential_env::EnvGuard::isolated();
+    use formless_core::auth::{delete_named_secret, refresh_file_lock, save_named_secret};
+    use std::time::Duration;
+
+    const ADDRESS: &str = "https://first.invalid/mcp";
+    for replacement in [ADDRESS, "https://second.invalid/mcp"] {
+        let paths = temp_paths("expiry-rotation");
+        let save = |url: &str, access: &str, expiry: i64| {
+            // No refresh token or token endpoint: this test never uses HTTP.
+            save_named_secret(
+                &paths,
+                "mcp-oauth-fixture",
+                &json!({
+                    "server_url": url,
+                    "tokens": {"access_token": access, "expires_at": expiry}
+                }),
+            )
+            .unwrap();
+        };
+        save(ADDRESS, "expired", 0);
+        let lock = refresh_file_lock(&paths, "mcp-fixture").await.unwrap();
+        let pending = formless_core::mcp_auth::bearer(&paths, "fixture", ADDRESS);
+        tokio::pin!(pending);
+        // Poll once on this single-thread runtime. The original observation
+        // is complete, but the detached worker has not taken the lock yet.
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        save(replacement, "rotated", i64::MAX);
+        drop(lock);
+        let result = tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .expect("refresh worker finished");
+        if replacement == ADDRESS {
+            assert_eq!(result.unwrap().as_deref(), Some("rotated"));
+        } else {
+            assert!(result.unwrap_err().to_string().contains("was made for"));
+        }
+        assert!(delete_named_secret(&paths, "mcp-oauth-fixture").is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_unauthorized_responses_share_one_rotating_refresh() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        extract::Form,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use tokio::sync::{watch, Barrier};
+
+    const CALLS: usize = 4;
+    let old_requests = Arc::new(AtomicUsize::new(0));
+    let all_old_sent = Arc::new(Barrier::new(CALLS));
+    let (rotated_seen, receiver) = watch::channel(false);
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/mcp", post(move |headers: HeaderMap, Json(message): Json<Value>| {
+            let all_old_sent = all_old_sent.clone();
+            let old_requests = old_requests.clone();
+            let rotated_seen = rotated_seen.clone();
+            let mut receiver = receiver.clone();
+            async move {
+                let method = message["method"].as_str().unwrap();
+                if method == "ping" {
+                    if headers["authorization"] == "Bearer old" {
+                        let index = old_requests.fetch_add(1, Ordering::SeqCst);
+                        all_old_sent.wait().await;
+                        if index != 0 {
+                            receiver.wait_for(|seen| *seen).await.unwrap();
+                        }
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    assert_eq!(headers["authorization"], "Bearer fresh-1");
+                    rotated_seen.send_replace(true);
+                }
+                if message.get("id").is_some() {
+                    Json(answer(&message["id"], method, &message["params"])).into_response()
+                } else {
+                    StatusCode::ACCEPTED.into_response()
+                }
+            }
+        }))
+        .route("/token", post({
+            let refreshes = refreshes.clone();
+            move |Form(fields): Form<HashMap<String, String>>| {
+                let index = refreshes.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(fields["refresh_token"], format!("rotating-{index}"));
+                    Json(json!({"access_token":format!("fresh-{}", index+1),
+                        "refresh_token":format!("rotating-{}", index+1),"token_type":"Bearer","expires_in":3600}))
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/mcp");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let paths = temp_paths("concurrent-401");
+    formless_core::auth::save_named_secret(&paths,"mcp-oauth-secure",&json!({
+        "tokens":{"access_token":"old","refresh_token":"rotating-0","token_type":"Bearer"},
+        "client_id":"fixture","token_url":format!("{base}/token"),"resource":url,"server_url":url,
+    })).unwrap();
+    let cfg = McpCfg {
+        servers: [(
+            "secure".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let manager = Manager::default();
+    let conn = manager.connection(&paths, &cfg, "secure").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        futures_util::future::try_join_all((0..CALLS).map(|_| conn.request("ping", json!({})))),
+    )
+    .await
+    .expect("all four stale challenges are handled")
+    .unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        formless_core::mcp_auth::refresh(&paths, "secure")
+            .await
+            .unwrap(),
+        "fresh-2"
+    );
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    assert!(formless_core::auth::delete_named_secret(&paths, "mcp-oauth-secure").is_empty());
+    server.abort();
 }

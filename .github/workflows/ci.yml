@@ -334,17 +334,31 @@ jobs:
         if: runner.os == 'Linux'
         run: fish --version
 
+      - name: Verify developer and shipping naming features
+        run: |
+          graph=(cargo tree --locked --color never -p formless-bin --edges normal --prefix none)
+          developer="$("${graph[@]}")"
+          if grep -Eq '^(candle-[^ ]+|tokenizers) ' <<< "$developer"; then
+            echo 'The default CLI must not pull in the naming runtime.' >&2
+            exit 1
+          fi
+          shipping="$("${graph[@]}" --features embedded-llm --invert formless-core --depth 0 --format '{f}')"
+          if [[ ",$shipping," != *,embedded-llm,* ]]; then
+            echo 'The CLI feature must enable embedded-llm on formless-core.' >&2
+            exit 1
+          fi
+
       - name: Workspace unit, integration and doc tests
-        run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$CI_DIR/logs/rust-tests.log"
+        run: cargo test --workspace --locked --features formless-bin/embedded-llm --no-fail-fast 2>&1 | tee "$CI_DIR/logs/rust-tests.log"
 
       - name: Reclaim completed debug artifacts
         run: bash scripts/ci-storage-budget.sh clean-debug
 
       - name: Build release workspace
-        run: cargo build --workspace --release --locked 2>&1 | tee "$CI_DIR/logs/release.log"
+        run: cargo build --workspace --release --locked --features formless-bin/embedded-llm 2>&1 | tee "$CI_DIR/logs/release.log"
 
       - name: Compile benchmark targets
-        run: cargo bench --workspace --no-run --locked
+        run: cargo bench --workspace --no-run --locked --features formless-bin/embedded-llm
 
       - name: Smoke test release binary and generated assets
         run: |
@@ -461,8 +475,7 @@ jobs:
           FORMLESS_DATA_DIR: ${{ runner.temp }}/formless-core-no-model/data
           FORMLESS_CONFIG_DIR: ${{ runner.temp }}/formless-core-no-model/config
         run: |
-          # Selecting the entire workspace would re-enable the default model
-          # through the binary and TUI dependencies on formless-core.
+          # Select the core alone to avoid feature unification with other packages.
           features="$(cargo tree --locked -p formless-core --no-default-features --depth 0 --prefix none --format '{f}')"
           if [[ ",$features," == *,embedded-llm,* ]]; then
             echo 'The model-free build unexpectedly enables embedded-llm.' >&2

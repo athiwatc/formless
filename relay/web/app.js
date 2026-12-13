@@ -7213,8 +7213,28 @@
   function approvalContextCard(context) {
     if (!context) return null;
     const call = context.call;
+    const environment = context.environment;
     return h("div", { class: "approval-context" },
       (context.scope_warnings || []).map(warning => h("p", { class: "error scope-warning" }, "⚠ " + approvalText(warning))),
+      environment ? h("section", { class: "environment-preview" },
+        (environment.declared_keys || []).length ? h("p", null,
+          "Environment names declared for this Tool (values hidden): ",
+          environment.declared_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        (environment.invocation_keys || []).length ? h("p", null,
+          "Environment names in this invocation preview (values hidden): ",
+          environment.invocation_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        environment.invocation_keys_incomplete ? h("p", { class: "muted" },
+          "⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.") : null,
+        (environment.missing_grants || []).map(key => h("p", { class: "error scope-warning" },
+          "⚠ If passed to a child process, " + approvalText(key) + " requires env:" + approvalText(key) + "; otherwise that process call is denied.")),
+        environment.runtime_unknown ? h("p", { class: "muted" },
+          "This Tool may set child environment variables at run time. Names computed by its code are not known before execution. When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.") : null) : null,
       (context.sources || []).length ? h("section", { class: "attention source-taint" },
         h("strong", null, "This Run read external content:"),
         h("ul", null, context.sources.map(source => h("li", null, approvalText(source.tool + " (" + source.kind + "): " + source.origin))))) : null,
@@ -9773,8 +9793,14 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const response = await act({ type: "mcp_import_candidates", cwd: null, include_errors: true });
-    if (!response) return;
+    const channel = S.channel, sessionId = S.current;
+    // Main Chat may not be in the sessions page after a refresh.
+    const projectCwd = () => (S.sessions.find((s) => s.id === sessionId)
+      || (S.mainChat?.id === sessionId ? S.mainChat : null))?.cwd || null;
+    const cwd = projectCwd();
+    const current = () => channel === S.channel && sessionId === S.current && cwd === projectCwd();
+    const response = await act({ type: "mcp_import_candidates", cwd, include_errors: true });
+    if (!response || !current()) return;
     const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
     const safeImport = list.safe_import === true;
     const candidates = (list.candidates || []).map(candidate => ({
@@ -9782,28 +9808,39 @@
       unresolved: candidate.unresolved || candidate.missing_env || [],
     }));
     const errors = list.errors || [];
-    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const searched = (Array.isArray(list.searched) ? list.searched : [])
+      .filter((location) => location && typeof location.source === "string")
+      .map((location) => location.file ? location.source + ": " + location.file : location.source)
+      .join(", ");
+    const emptyText = searched
+      ? "no MCP servers found. Searched: " + searched
+      : "no MCP servers found in Claude Desktop, Cursor or VS Code configs";
+    if (!candidates.length && !errors.length && !searched) return note(emptyText);
     const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
         c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
       h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
         ? h("span", { class: "error" }, "update the daemon for safe imports")
         : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
+          c.file ? h("p", null, "From ", h("code", null, c.file)) : null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
           h("label", null, skip, " Skip secrets; I'll set env/header values myself"));
         const warning = c.unresolved.length
           ? "\nUnresolved placeholders: " + c.unresolved.join(", ") + ". Confirm explicitly; this server may not work until they're resolved."
           : "";
         if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling." + warning, body, ok: "Import disabled" }))) return;
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked, allow_unresolved: c.unresolved.length > 0, replace: false }, null, 120000);
         if (!r) return;
         ev.target.replaceWith(h("span", { class: "muted" }, "imported disabled and untrusted"));
         refreshSettings();
       } }, "Add"))));
     modal("Import MCP servers", h("div", null,
-      h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      h("p", { class: "muted" }, rows.length
+        ? "Check each command before adding it: it runs on the daemon's machine." : emptyText),
       ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
       !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
       rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
