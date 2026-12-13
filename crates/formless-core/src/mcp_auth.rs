@@ -13,13 +13,17 @@ use crate::auth::{
     save_named_secret, OAuthTokens,
 };
 use crate::config::{AuthCfg, McpServerCfg};
+use crate::mcp::McpRequestFailure;
 use crate::Paths;
 use std::time::Duration;
 
 const MCP_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(30);
-const MCP_LOGOUT_LOCK_WAIT: Duration = Duration::from_secs(35);
+const MCP_LOGIN_CHANGE_LOCK_WAIT: Duration = Duration::from_secs(35);
 
 async fn acquire_server_lock(paths: &Paths, server: &str, wait: Duration) -> Result<std::fs::File> {
+    if !server_name_is_safe(server) {
+        bail!("invalid MCP server name");
+    }
     tokio::time::timeout(
         wait,
         crate::auth::refresh_file_lock(paths, &format!("mcp-{server}")),
@@ -89,28 +93,24 @@ fn auth_from_record(rec: &Value) -> AuthCfg {
     auth
 }
 
-/// Whether a server has stored OAuth credentials.
-pub fn has_login(paths: &Paths, server: &str) -> bool {
-    load_named_secret(paths, &secret_name(server)).is_some()
+fn resource_url(url: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.fragment().is_none())
 }
 
 /// Compare every recorded audience binding. Older records may have only
 /// the resource or the server URL; an entirely unbound record needs login.
 fn record_matches_server(record: &Value, server_url: &str) -> bool {
-    let Ok(expected) = reqwest::Url::parse(server_url) else {
+    let Some(expected) = resource_url(server_url) else {
         return false;
     };
-    if !matches!(expected.scheme(), "http" | "https") || expected.fragment().is_some() {
-        return false;
-    }
     let mut bound = false;
     for field in ["server_url", "resource"] {
         match &record[field] {
             Value::Null => continue,
             Value::String(url) if url.is_empty() => continue,
-            Value::String(url) if reqwest::Url::parse(url).ok().as_ref() == Some(&expected) => {
-                bound = true
-            }
+            Value::String(url) if resource_url(url).as_ref() == Some(&expected) => bound = true,
             _ => return false,
         }
     }
@@ -120,6 +120,37 @@ fn record_matches_server(record: &Value, server_url: &str) -> bool {
 /// None means no saved login; false means a saved login has a stale audience.
 pub(crate) fn login_binding(paths: &Paths, server: &str, server_url: &str) -> Option<bool> {
     stored_login_record(paths, server).map(|record| record_matches_server(&record, server_url))
+}
+
+/// The name-only API can resolve a configured endpoint only for on-disk profiles.
+fn configured_endpoint(paths: &Paths, server: &str) -> Result<Option<String>> {
+    if !paths.config_file().try_exists()? {
+        return Ok(None);
+    }
+    let cfg = crate::Config::load_file_only(paths)?;
+    let endpoint = cfg
+        .mcp
+        .servers
+        .get(server)
+        .filter(|cfg| cfg.transport == "http")
+        .context("no configured HTTP server for this MCP login")?;
+    Ok(Some(endpoint.url.clone()))
+}
+
+fn profile_has_login(record: Option<&Value>, endpoint: Option<&str>) -> bool {
+    record.is_some_and(|rec| endpoint.is_none_or(|url| record_matches_server(rec, url)))
+}
+
+/// With no profile file this reports record presence only, not authentication
+/// readiness. The daemon always passes its live URL to login_binding instead.
+pub fn has_login(paths: &Paths, server: &str) -> bool {
+    let Ok(endpoint) = configured_endpoint(paths, server) else {
+        return false;
+    };
+    profile_has_login(
+        stored_login_record(paths, server).as_ref(),
+        endpoint.as_deref(),
+    )
 }
 
 pub(crate) fn stored_login_record(paths: &Paths, server: &str) -> Option<Value> {
@@ -151,8 +182,25 @@ pub async fn logout_async(paths: &Paths, server: &str) -> Result<Vec<String>> {
     logout_inner(paths, server, false).await
 }
 
+/// Wait for token rotation outside the daemon's synchronous config edit.
+pub(crate) async fn lock_for_login_change(paths: &Paths, server: &str) -> Result<std::fs::File> {
+    acquire_server_lock(paths, server, MCP_LOGIN_CHANGE_LOCK_WAIT).await
+}
+
+/// Local deletion must complete before a server's name can be released.
+pub(crate) fn clear_login_locked(paths: &Paths, server: &str, _lock: &std::fs::File) -> Result<()> {
+    let left = delete_login_record(paths, server);
+    if !left.is_empty() {
+        bail!(
+            "could not delete MCP OAuth credentials for '{server}': {}",
+            left.join(", ")
+        );
+    }
+    Ok(())
+}
+
 async fn logout_inner(paths: &Paths, server: &str, revoke: bool) -> Result<Vec<String>> {
-    let lock = acquire_server_lock(paths, server, MCP_LOGOUT_LOCK_WAIT).await?;
+    let lock = lock_for_login_change(paths, server).await?;
     let paths = paths.clone();
     let server = server.to_string();
     let delete_server = server.clone();
@@ -185,7 +233,7 @@ async fn logout_inner(paths: &Paths, server: &str, revoke: bool) -> Result<Vec<S
 fn delete_login_under_lock(
     paths: &Paths,
     server: &str,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 ) -> Result<(Vec<String>, Option<(String, String, String, &'static str)>)> {
     let mut out = Vec::new();
     let mut revocation = None;
@@ -206,13 +254,7 @@ fn delete_login_under_lock(
             )),
         }
     }
-    let left = delete_named_secret(paths, &secret_name(server));
-    if !left.is_empty() {
-        bail!(
-            "could not delete MCP OAuth credentials for '{server}': {}",
-            left.join(", ")
-        );
-    }
+    clear_login_locked(paths, server, &lock)?;
     Ok((out, revocation))
 }
 
@@ -224,67 +266,102 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     let Some(rec) = load_named_secret(paths, &secret_name(server)) else {
         return Ok(None);
     };
-    if !record_matches_server(&rec, server_url) {
+    let Some(tokens) = bound_tokens(&rec, server_url)? else {
         return Ok(None);
-    }
-    let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
+    };
     if !tokens.is_expired(now_epoch()) {
         return Ok(Some(tokens.access_token));
     }
-    refresh_observed(paths, server, Some(tokens.access_token), Some(server_url))
+    refresh_observed(paths, server, server_url, &tokens.access_token)
         .await
         .map(Some)
 }
 
-/// Refresh the stored tokens now (e.g. after a 401). Serialised per server
-/// across processes; a token another caller already replaced is used as is
-/// (#865). The detached worker is bounded by the lock wait and token HTTP
-/// timeouts so request cancellation cannot strand it indefinitely.
-pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
-    let observed = load_named_secret(paths, &secret_name(server))
-        .and_then(|record| record["tokens"]["access_token"].as_str().map(str::to_owned));
-    refresh_observed(paths, server, observed, None).await
+fn bound_tokens(rec: &Value, server_url: &str) -> Result<Option<OAuthTokens>> {
+    if !record_matches_server(rec, server_url) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(rec["tokens"].clone())?))
 }
 
+fn tokens_for_server(rec: &Value, server: &str, server_url: &str) -> Result<OAuthTokens> {
+    bound_tokens(rec, server_url)?.ok_or_else(|| {
+        anyhow::Error::new(McpRequestFailure::authentication(format!(
+            "the stored login for MCP server '{server}' was made for another endpoint or resource: run `formless mcp login {server}`"
+        )))
+    })
+}
+
+fn required_login(paths: &Paths, server: &str) -> Result<Value> {
+    load_named_secret(paths, &secret_name(server)).ok_or_else(|| {
+        anyhow::Error::new(McpRequestFailure::authentication(format!(
+            "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+        )))
+    })
+}
+
+/// Explicitly refresh the login observed at the start of this call.
+pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
+    let rec = required_login(paths, server)?;
+    let endpoint =
+        configured_endpoint(paths, server)?.unwrap_or_else(|| about_from_record(&rec).server_url);
+    let tokens = tokens_for_server(&rec, server, &endpoint)?;
+    refresh_observed(paths, server, &endpoint, &tokens.access_token).await
+}
+
+/// Carry the token that actually expired or received a 401 into the per-server
+/// lock. Reading it again before taking the lock would miss a rotation that
+/// completed while the challenge was in flight (#942). Keep refresh detached
+/// and bounded so cancellation cannot discard a rotated login (#865).
 pub(crate) async fn refresh_observed(
     paths: &Paths,
     server: &str,
-    observed: Option<String>,
-    server_url: Option<&str>,
+    server_url: &str,
+    observed: &str,
 ) -> Result<String> {
     let paths = paths.clone();
     let server = server.to_owned();
-    let server_url = server_url.map(str::to_owned);
-    tokio::spawn(async move { refresh_inner(&paths, &server, observed, server_url).await })
+    let server_url = server_url.to_owned();
+    let observed = observed.to_owned();
+    tokio::spawn(async move { refresh_inner(&paths, &server, &server_url, &observed).await })
         .await
         .context("MCP OAuth refresh task failed")?
+}
+
+fn refresh_requires_login(error: &anyhow::Error) -> bool {
+    crate::auth::oauth_error_code(error).as_deref() == Some("invalid_grant")
 }
 
 async fn refresh_inner(
     paths: &Paths,
     server: &str,
-    observed: Option<String>,
-    server_url: Option<String>,
+    server_url: &str,
+    observed: &str,
 ) -> Result<String> {
     let _file = acquire_server_lock(paths, server, MCP_REFRESH_LOCK_WAIT).await?;
-    let rec = load_named_secret(paths, &secret_name(server)).with_context(|| {
-        format!("MCP server '{server}' needs authorization: run `formless mcp login {server}`")
-    })?;
-    let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
-    if server_url
-        .as_ref()
-        .is_some_and(|url| !record_matches_server(&rec, url))
-    {
-        bail!("MCP login audience changed: run `formless mcp login {server}`");
-    }
-    if observed.as_deref() != Some(tokens.access_token.as_str()) && !tokens.is_expired(now_epoch())
-    {
+    let rec = required_login(paths, server)?;
+    let tokens = tokens_for_server(&rec, server, server_url)?;
+    if observed != tokens.access_token && !tokens.is_expired(now_epoch()) {
         return Ok(tokens.access_token);
     }
     let auth = auth_from_record(&rec);
-    let fresh = refresh_tokens(&auth, &tokens).await.with_context(|| {
-        format!("refresh MCP login for '{server}' (run `formless mcp login {server}` again)")
-    })?;
+    if tokens.refresh_token.as_deref().is_none_or(str::is_empty) {
+        return Err(McpRequestFailure::authentication(format!(
+            "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+        ))
+        .into());
+    }
+    let fresh = match refresh_tokens(&auth, &tokens).await {
+        Ok(fresh) => fresh,
+        Err(error) if refresh_requires_login(&error) => {
+            return Err(error.context(McpRequestFailure::authentication(format!(
+                "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+            ))));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("refresh MCP login for '{server}'"));
+        }
+    };
     save_named_secret(
         paths,
         &secret_name(server),
@@ -309,9 +386,19 @@ fn get_json(client: &reqwest::blocking::Client, url: &str) -> Result<Value> {
     Ok(resp.json()?)
 }
 
+fn discovery_resource(metadata: &Value, endpoint: &reqwest::Url) -> Result<String> {
+    let resource = metadata["resource"]
+        .as_str()
+        .context("protected-resource metadata is missing its resource URL")?;
+    if resource_url(resource).as_ref() != Some(endpoint) {
+        bail!("protected-resource metadata audience differs from the configured MCP endpoint");
+    }
+    Ok(resource.to_string())
+}
+
 /// Discover the server's authorization setup (blocking; run outside Tokio).
 fn discover(client: &reqwest::blocking::Client, server_url: &str) -> Result<(String, Value)> {
-    let url = reqwest::Url::parse(server_url)?;
+    let url = resource_url(server_url).context("invalid MCP OAuth resource URL")?;
     // 1. Ask the server: a 401 names its protected-resource metadata.
     let probe = client
         .post(server_url)
@@ -326,13 +413,7 @@ fn discover(client: &reqwest::blocking::Client, server_url: &str) -> Result<(Str
     let origin = url.origin().ascii_serialization();
     let pr_url = hint.unwrap_or_else(|| format!("{origin}/.well-known/oauth-protected-resource"));
     let pr = get_json(client, &pr_url).context("fetch protected-resource metadata")?;
-    let resource = pr["resource"]
-        .as_str()
-        .context("protected-resource metadata is missing its resource URL")?;
-    if reqwest::Url::parse(resource).ok().as_ref() != Some(&url) || url.fragment().is_some() {
-        bail!("protected-resource metadata audience differs from the configured MCP endpoint");
-    }
-    let resource = resource.to_string();
+    let resource = discovery_resource(&pr, &url)?;
     let issuer = pr["authorization_servers"][0]
         .as_str()
         .context("protected-resource metadata names no authorization server")?;
@@ -366,6 +447,21 @@ where
         return Err(anyhow!(
             "MCP server '{server}' has no url; OAuth applies to http servers"
         ));
+    }
+    // Serialize the browser flow with removal, logout and refresh for this
+    // server only. A pending login must not save a new record after removal.
+    let _lock = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(lock_for_login_change(paths, server))?;
+    if paths.config_file().try_exists()?
+        && crate::Config::load_file_only(paths)?
+            .mcp
+            .servers
+            .get(server)
+            != Some(cfg)
+    {
+        bail!("MCP server '{server}' changed before login; reload the configuration");
     }
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -516,4 +612,87 @@ fn login_flow<F: FnMut(&str)>(
     )?;
     about.redirect_port = seen_port;
     Ok((tokens, used))
+}
+
+#[cfg(test)]
+mod refresh_failure_tests {
+    use super::refresh_requires_login;
+    use crate::auth::OAuthTokenFailure;
+
+    #[test]
+    fn only_structured_invalid_grant_requires_reauthorization() {
+        let invalid_grant = anyhow::Error::new(OAuthTokenFailure::new(
+            Some("invalid_grant".into()),
+            400,
+            "refresh token rejected",
+        ));
+        let transient = anyhow::Error::new(OAuthTokenFailure::new(
+            Some("temporarily_unavailable".into()),
+            503,
+            "token service unavailable",
+        ));
+
+        assert!(refresh_requires_login(&invalid_grant));
+        assert!(!refresh_requires_login(&transient));
+        assert!(!refresh_requires_login(&anyhow::anyhow!("invalid_grant")));
+    }
+}
+
+#[cfg(test)]
+mod resource_binding_tests {
+    use super::*;
+
+    #[test]
+    fn resource_binding_keeps_single_field_profiles_and_requires_consistent_identifiers() {
+        let endpoint = "https://example.invalid/mcp?team=a";
+        let canonical = "https://EXAMPLE.invalid:443/mcp?team=a";
+        for record in [
+            json!({"server_url":endpoint}),
+            json!({"resource":canonical}),
+            json!({"server_url":canonical,"resource":endpoint}),
+        ] {
+            assert!(record_matches_server(&record, endpoint));
+        }
+        for record in [
+            json!({}),
+            json!({"server_url":endpoint,"resource":"https://example.invalid/mcp?team=b"}),
+            json!({"server_url":"https://example.invalid/other","resource":endpoint}),
+            json!({"resource":false}),
+        ] {
+            assert!(!record_matches_server(&record, endpoint));
+        }
+    }
+
+    #[test]
+    fn name_only_login_reports_presence_only_when_no_endpoint_is_available() {
+        let endpoint = "https://example.invalid/mcp";
+        let record = json!({"resource":endpoint});
+        assert!(!profile_has_login(None, None));
+        assert!(profile_has_login(Some(&record), None));
+        assert!(profile_has_login(Some(&record), Some(endpoint)));
+        assert!(!profile_has_login(
+            Some(&record),
+            Some("https://example.invalid/other")
+        ));
+        let legacy = json!({});
+        assert!(profile_has_login(Some(&legacy), None));
+        assert!(!profile_has_login(Some(&legacy), Some(endpoint)));
+    }
+
+    #[test]
+    fn discovery_requires_an_explicit_matching_http_resource() {
+        let endpoint = resource_url("https://example.invalid/mcp").unwrap();
+        let resource = "https://EXAMPLE.invalid:443/mcp";
+        assert_eq!(
+            discovery_resource(&json!({"resource":resource}), &endpoint).unwrap(),
+            resource
+        );
+        for metadata in [
+            json!({}),
+            json!({"resource":"https://example.invalid/other"}),
+            json!({"resource":"https://example.invalid/mcp#fragment"}),
+        ] {
+            assert!(discovery_resource(&metadata, &endpoint).is_err());
+        }
+    }
 }

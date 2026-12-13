@@ -124,7 +124,9 @@ async fn repeated_raw_mcp_chains_are_suggested_until_a_tool_wraps_them() {
     let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
     formless_core::Config::default().save(&paths).unwrap();
     let store = Store::open(&paths.db_file()).unwrap();
-    let caps = Capabilities::parse(&["mcp:a".to_string()]).unwrap();
+    let server = "a_long_server_name_that_requires_truncation_for_hashed_keys";
+    let capability = format!("mcp:{server}");
+    let caps = Capabilities::parse(std::slice::from_ref(&capability)).unwrap();
     let tool = |name: &str, code: &str| {
         store
             .create_tool_version(
@@ -140,8 +142,14 @@ async fn repeated_raw_mcp_chains_are_suggested_until_a_tool_wraps_them() {
             .unwrap()
             .0
     };
-    let x = tool("mcp__a__x", "// MCP tool x");
-    let y = tool("mcp__a__y", "// MCP tool y");
+    let x = tool(
+        &formless_core::mcp::registry_name(server, "x.raw"),
+        "// MCP tool x.raw",
+    );
+    let y = tool(
+        &formless_core::mcp::registry_name(server, "y.raw"),
+        "// MCP tool y.raw",
+    );
     let call = |id: &str, run: &str, parent: Option<&str>| {
         store
             .record_invocation(
@@ -169,11 +177,12 @@ async fn repeated_raw_mcp_chains_are_suggested_until_a_tool_wraps_them() {
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let found = daemon.mcp_chain_suggestions().unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(
-        found[0]["calls"],
-        serde_json::json!(["mcp__a__x", "mcp__a__y"])
-    );
+    assert_eq!(found[0]["calls"], serde_json::json!([x.name, y.name]));
     assert_eq!(found[0]["runs"], 3);
+    assert!(found[0]["suggestion"]
+        .as_str()
+        .unwrap()
+        .contains(&capability));
 
     let w = tool("x_then_y", "async function run(){}");
     let p = call(&w.id, "r5", None);

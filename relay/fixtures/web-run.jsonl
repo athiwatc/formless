@@ -1,0 +1,14 @@
+{"kind":"event","type":"message_appended","session_id":"s","message":{"id":"m1","session_id":"s","seq":1,"role":"user","content":"Please remember the synthetic sample.","created_at":"2026-12-11T21:31:56.617194300+00:00","meta":"{\"client\":{\"conn\":5,\"label\":\"TUI (plain)\"}}"}}
+{"kind":"event","type":"run_started","session_id":"s","run_id":"r"}
+{"kind":"event","type":"message_delta","session_id":"s","run_id":"r","delta":"Checking the sample."}
+{"kind":"event","type":"message_appended","session_id":"s","message":{"id":"m2","session_id":"s","seq":2,"role":"assistant","content":"Checking the sample.","created_at":"2026-12-11T21:31:57.001793100+00:00","meta":"{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"text\\\": \\\"Synthetic voice fixture only\\\"}\",\"name\":\"remember\"},\"id\":\"synthetic-call\",\"type\":\"function\"}]}"}}
+{"kind":"event","type":"tool_call_started","invocation_id":"i","session_id":"s","run_id":"r","tool_name":"remember","version":0,"arguments":"{\"text\": \"Synthetic voice fixture only\"}","depth":0}
+{"kind":"event","type":"approval_requested","context":{"run_id":"r","call":null,"sources":[],"scope_warnings":[]},"approval_id":"a","session_id":"s","tool_name":"memory","version":0,"capabilities":["memory: Synthetic voice fixture only"],"memory_mb":0,"detail":"The agent wants to remember, for every future Session:\n\n  Synthetic voice fixture only\n\nApprove to keep it (edit it later with /memory edit), deny to discard it.","already_allowed":[],"code_preview":null,"tool_id":null,"batch":null}
+{"kind":"event","type":"approval_answered","approval_id":"a","approved":true,"by":"TUI (plain)"}
+{"kind":"event","type":"tool_call_finished","invocation_id":"i","session_id":"s","run_id":"r","tool_name":"remember","ok":true,"elapsed_ms":562}
+{"kind":"event","type":"message_appended","session_id":"s","message":{"id":"m3","session_id":"s","seq":3,"role":"tool","content":"{\"enabled\":true,\"id\":\"mb8be95b0\",\"note\":\"Applies from the next Session (or this one after compaction).\",\"saved\":\"new\"}","created_at":"2026-12-11T21:31:57.565870+00:00","meta":"{\"data_origins\":[],\"data_source_tool\":\"remember\",\"elapsed_ms\":563,\"is_error\":false,\"name\":\"remember\",\"tool_call_id\":\"synthetic-call\"}"}}
+{"kind":"event","type":"message_delta","session_id":"s","run_id":"r","delta":"first"}
+{"kind":"event","type":"message_delta","session_id":"s","run_id":"r","delta":" middle"}
+{"kind":"event","type":"message_delta","session_id":"s","run_id":"r","delta":" last"}
+{"kind":"event","type":"message_complete","session_id":"s","run_id":"r","message":{"id":"m4","session_id":"s","seq":4,"role":"assistant","content":"first middle last","created_at":"2026-12-11T21:31:58.118896400+00:00","meta":null}}
+{"kind":"event","type":"run_finished","session_id":"s","run_id":"r","status":"completed"}

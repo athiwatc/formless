@@ -332,6 +332,7 @@ impl PrivateDraft {
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             anyhow::ensure!(
+                // SAFETY: geteuid reads process credentials without taking pointers or changing ownership.
                 metadata.uid() == unsafe { libc::geteuid() } && metadata.nlink() == 1,
                 "returned editor draft must be an owned, unshared file"
             );
@@ -402,15 +403,19 @@ impl InterruptGuard {
             saved: Vec::with_capacity(2),
         };
         for signal in [libc::SIGINT, libc::SIGQUIT] {
+            // SAFETY: Zero is valid storage for the integer, pointer and mask fields of libc::sigaction.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = parent_interrupt as *const () as usize;
             action.sa_flags = libc::SA_RESTART;
             anyhow::ensure!(
+                // SAFETY: action owns writable storage for the signal mask.
                 unsafe { libc::sigemptyset(&mut action.sa_mask) } == 0,
                 std::io::Error::last_os_error()
             );
+            // SAFETY: Zero is valid storage for the integer, pointer and mask fields of libc::sigaction.
             let mut old = unsafe { std::mem::zeroed() };
             anyhow::ensure!(
+                // SAFETY: The signal is INT or QUIT; action contains a static C handler and old is writable.
                 unsafe { libc::sigaction(signal, &action, &mut old) } == 0,
                 std::io::Error::last_os_error()
             );
@@ -423,6 +428,7 @@ impl InterruptGuard {
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
         for (signal, action) in self.saved.iter().rev() {
+            // SAFETY: Each saved action was returned by sigaction for this signal; no old action is requested.
             unsafe {
                 libc::sigaction(*signal, action, std::ptr::null_mut());
             }
@@ -447,6 +453,7 @@ mod console_interrupt {
     impl Guard {
         pub(crate) fn install() -> Result<Self> {
             anyhow::ensure!(
+                // SAFETY: The callback has the Win32 handler ABI and remains callable for the process lifetime.
                 unsafe { SetConsoleCtrlHandler(Some(parent_interrupt), 1) } != 0,
                 std::io::Error::last_os_error()
             );
@@ -455,6 +462,7 @@ mod console_interrupt {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            // SAFETY: Remove the same static callback successfully registered by this guard.
             unsafe {
                 SetConsoleCtrlHandler(Some(parent_interrupt), 0);
             }
@@ -643,6 +651,7 @@ pub(crate) mod tests {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
+            // SAFETY: limit is an initialized rlimit, borrowed only for this call in the fixture process.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }, 0);
         }
         #[cfg(unix)]
@@ -715,6 +724,7 @@ pub(crate) mod tests {
             }
             #[cfg(unix)]
             "raise-int" => {
+                // SAFETY: SIGINT is a valid signal and raise targets the current fixture thread.
                 unsafe {
                     libc::raise(libc::SIGINT);
                 }
@@ -722,6 +732,7 @@ pub(crate) mod tests {
             }
             #[cfg(unix)]
             "raise-quit" => {
+                // SAFETY: SIGQUIT is a valid signal and raise targets the current fixture thread.
                 unsafe {
                     libc::raise(libc::SIGQUIT);
                 }
@@ -751,19 +762,24 @@ pub(crate) mod tests {
         }
         for (signal, mode) in [(libc::SIGINT, "raise-int"), (libc::SIGQUIT, "raise-quit")] {
             CALLS.store(0, Ordering::SeqCst);
+            // SAFETY: Zero is valid storage for the integer, pointer and mask fields of libc::sigaction.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = prior as *const () as usize;
             action.sa_flags = libc::SA_RESTART;
+            // SAFETY: The writable mask is initialized before adding the valid SIGUSR1 signal.
             unsafe {
                 libc::sigemptyset(&mut action.sa_mask);
                 libc::sigaddset(&mut action.sa_mask, libc::SIGUSR1);
             }
+            // SAFETY: Zero is valid storage for the integer, pointer and mask fields of libc::sigaction.
             let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
             assert_eq!(
+                // SAFETY: The action contains a static C handler and initialized mask; original is writable.
                 unsafe { libc::sigaction(signal, &action, &mut original) },
                 0
             );
             let guard = InterruptGuard::install().unwrap();
+            // SAFETY: The private fixture installed its handler for this INT or QUIT signal.
             assert_eq!(unsafe { libc::raise(signal) }, 0);
             assert_eq!(CALLS.load(Ordering::SeqCst), 0);
             let status = run_private(file, mode, "", None).unwrap();
@@ -773,8 +789,10 @@ pub(crate) mod tests {
                 "caught parent handlers must reset in editor exec, never inherit SIG_IGN"
             );
             drop(guard);
+            // SAFETY: Zero is valid storage for the integer, pointer and mask fields of libc::sigaction.
             let mut restored: libc::sigaction = unsafe { std::mem::zeroed() };
             assert_eq!(
+                // SAFETY: A null new action requests a query, with restored as live writable output.
                 unsafe { libc::sigaction(signal, std::ptr::null(), &mut restored) },
                 0
             );
@@ -784,12 +802,15 @@ pub(crate) mod tests {
                 action.sa_flags & libc::SA_RESTART
             );
             assert_eq!(
+                // SAFETY: The successful sigaction query initialized this mask, and SIGUSR1 is valid.
                 unsafe { libc::sigismember(&restored.sa_mask, libc::SIGUSR1) },
                 1
             );
+            // SAFETY: The restored handler for this signal is the static fixture callback.
             assert_eq!(unsafe { libc::raise(signal) }, 0);
             assert_eq!(CALLS.load(Ordering::SeqCst), 1);
             assert_eq!(
+                // SAFETY: original is the action saved for this signal, and no previous action is requested.
                 unsafe { libc::sigaction(signal, &original, std::ptr::null_mut()) },
                 0
             );
@@ -1049,6 +1070,7 @@ pub(crate) mod tests {
         // Deliberately differ from the protected returned-file policy. A guard
         // placed after SetSecurityInfo would observably alter this target.
         assert_eq!(
+            // SAFETY: The test owns the live file handle; the unused security components are null.
             unsafe {
                 SetSecurityInfo(
                     handle.as_raw_handle().cast(),
@@ -1077,10 +1099,9 @@ pub(crate) mod tests {
     }
     fn fixture_error(units: &[u16], capacity: u32) -> String {
         assert!(capacity as usize <= units.len());
-        // SAFETY: `units` is a live, aligned Vec allocation of at least
-        // `capacity` initialized u16 values.
         format!(
             "{:#}",
+            // SAFETY: the slice supplies at least capacity initialized, aligned u16 values.
             unsafe { acl_fixture_text(units.as_ptr(), capacity) }.unwrap_err()
         )
     }
@@ -1221,6 +1242,7 @@ mod windows_private {
     pub(super) fn create_dir(path: &Path) -> Result<()> {
         let security = formless_core::win_pipe::OwnerOnly::new()?;
         anyhow::ensure!(
+            // SAFETY: The UTF-16 path is terminated; security owns the attributes and descriptor through the call.
             unsafe { CreateDirectoryW(wide(path).as_ptr(), security.as_raw().cast()) } != 0,
             std::io::Error::last_os_error()
         );
@@ -1228,6 +1250,7 @@ mod windows_private {
     }
     pub(super) fn create_file(path: &Path) -> Result<File> {
         let security = formless_core::win_pipe::OwnerOnly::new()?;
+        // SAFETY: The terminated path and owned security attributes remain live for the synchronous open.
         let handle = unsafe {
             CreateFileW(
                 wide(path).as_ptr(),
@@ -1243,13 +1266,16 @@ mod windows_private {
             handle != INVALID_HANDLE_VALUE,
             std::io::Error::last_os_error()
         );
+        // SAFETY: CreateFileW returned a new valid handle, transferred exactly once into File.
         Ok(unsafe { File::from_raw_handle(handle) })
     }
     pub(super) fn protect_file(file: &File) -> Result<()> {
         let security = formless_core::win_pipe::OwnerOnly::new()?;
+        // SAFETY: OwnerOnly stores aligned SECURITY_ATTRIBUTES; security lives through every use of attrs.
         let attrs = unsafe { &*security.as_raw().cast::<SECURITY_ATTRIBUTES>() };
         let (mut present, mut defaulted, mut dacl) = (0, 0, std::ptr::null_mut());
         anyhow::ensure!(
+            // SAFETY: The descriptor is owned by security; each output points to writable local storage.
             unsafe {
                 GetSecurityDescriptorDacl(
                     attrs.lpSecurityDescriptor,
@@ -1264,6 +1290,7 @@ mod windows_private {
             present != 0 && !dacl.is_null(),
             "owner-only descriptor must contain a DACL"
         );
+        // SAFETY: file supplies a live handle and security keeps the validated DACL alive during the call.
         let error = unsafe {
             SetSecurityInfo(
                 file.as_raw_handle().cast(),
@@ -1281,6 +1308,7 @@ mod windows_private {
     struct Local(*mut std::ffi::c_void);
     impl Drop for Local {
         fn drop(&mut self) {
+            // SAFETY: Local uniquely owns the returned LocalAlloc pointer; LocalFree also accepts null.
             unsafe {
                 windows_sys::Win32::Foundation::LocalFree(self.0);
             }
@@ -1292,6 +1320,7 @@ mod windows_private {
             Security::OWNER_SECURITY_INFORMATION,
         };
         let (mut owner, mut descriptor) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: file supplies a live handle and both outputs are writable; the SID borrows the descriptor.
         let error = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle().cast(),
@@ -1312,15 +1341,18 @@ mod windows_private {
         );
         let mut sid = std::ptr::null_mut();
         anyhow::ensure!(
+            // SAFETY: The successful query supplied a non-null owner SID in the still-owned descriptor.
             unsafe { ConvertSidToStringSidW(owner, &mut sid) } != 0,
             std::io::Error::last_os_error()
         );
         let _sid = Local(sid.cast());
         let mut len = 0;
+        // SAFETY: Conversion returned a live, NUL-terminated UTF-16 string; traversal stops at its first NUL.
         while len < 256 && unsafe { *sid.add(len) } != 0 {
             len += 1;
         }
         anyhow::ensure!(len < 256, "returned editor file owner identity is invalid");
+        // SAFETY: len counts initialized UTF-16 units in the still-owned SID string.
         String::from_utf16(unsafe { std::slice::from_raw_parts(sid, len) })
             .context("invalid editor file owner identity")
     }
@@ -1328,8 +1360,10 @@ mod windows_private {
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         };
+        // SAFETY: BY_HANDLE_FILE_INFORMATION contains only integer and FILETIME fields, all zero-valid.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         anyhow::ensure!(
+            // SAFETY: The file owns the handle through this query and info is writable output.
             unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } != 0,
             std::io::Error::last_os_error()
         );
@@ -1354,6 +1388,7 @@ mod windows_private {
         };
         let mut descriptor = std::ptr::null_mut();
         let info = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
+        // SAFETY: file supplies a live handle and descriptor is writable; unused outputs may be null.
         let error = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle().cast(),
@@ -1371,6 +1406,7 @@ mod windows_private {
         let mut text = std::ptr::null_mut();
         let mut len = 0;
         anyhow::ensure!(
+            // SAFETY: The successful query yielded a live descriptor, and text and len are writable outputs.
             unsafe {
                 ConvertSecurityDescriptorToStringSecurityDescriptorW(
                     descriptor,

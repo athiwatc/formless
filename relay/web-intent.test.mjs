@@ -1,4 +1,4 @@
-import { installEventRenderFixture, installHistoryFixture } from './test-web-render.mjs';
+import { createRenderFixture, installEventRenderFixture, installHistoryFixture } from './test-web-render.mjs';
 // Run with node --test relay/web-intent.test.mjs. Exercise the shipped handlers
 // with controlled daemon replies, without a browser or network dependency.
 import { readFileSync } from 'node:fs';
@@ -91,8 +91,8 @@ function setup(names, extras = {}) {
   if (names.some(name => ['rateButtons', 'retryRun'].includes(name))) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
-  const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.includes('attachmentTags') ? ['attachmentReadWarning'] : []), ...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const storageFunctions = ['markCaptureText','hasCaptureText','clearCaptureText','outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
+  const dependencies = [...(names.includes('attachmentTags') ? ['attachmentReadWarning'] : []), ...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview','hasCaptureText','draftStorageKey'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -100,6 +100,7 @@ function setup(names, extras = {}) {
     assert.ok(start >= 0 && end > start, 'approval text helpers');
     vm.runInContext(source.slice(start, end), context);
   }
+  if (names.includes('renderApproval')) dependencies.push('approvalSource');
   const implementations = names.includes('applyIncomingShare') ? [...names, 'applyIncomingShareRecord'] : names;
   vm.runInContext([...new Set([...dependencies, ...implementations])].map(fn).join('\n'), context);
   return context;
@@ -252,6 +253,39 @@ test('leading-slash shared text submits literally until the user edits it', asyn
   assert.equal(commands, 0);
   c.clearEditedSharedSlashDraft('test-room', 'A', '/tmp/notes --edited');
   assert.equal(c.isSharedSlashDraft('test-room', 'A', '/tmp/notes --edited'), false);
+});
+
+test('edited slash scans stay literal across reload and tab-only storage until submitted or cleared', async () => {
+  for (const memoryOnly of [false, true]) {
+    const prefs = memoryPrefs(), save = prefs.set, commands = [];
+    if (memoryOnly) prefs.set = (key, value) => !key.startsWith('local-capture:') && save(key, value);
+    const create = () => setup(['submit', 'paletteItems'], {
+      prefs, crypto: { randomUUID: () => 'sample-id' }, closeMentions() {}, mentionsIn: () => [],
+      palette: { hidden: null }, matchCommands: () => [{}], slash: cmd => commands.push(cmd),
+    });
+    const initial = create();
+    initial.markCaptureText('test-room', 'A');
+    initial.saveDraft('A', '/sample-code');
+    const c = memoryOnly ? initial : create();
+    c.restoreDraft('A');
+    assert.equal(c.$('input').value, '/sample-code');
+    assert.equal(c.paletteItems().length, 0);
+    c.$('input').value += ' caption';
+    c.clearEditedSharedSlashDraft('test-room', 'A', c.$('input').value);
+    c.saveDraft('A', c.$('input').value);
+    c.S.daemonOnline = false;
+    await c.submit(false);
+    assert.deepEqual(commands, []);
+    assert.equal(c.loadOutbox('test-room')[0].content, '/sample-code caption');
+    assert.equal(c.hasCaptureText('test-room', 'A'), false);
+    c.markCaptureText('test-room', 'A');
+    c.saveDraft('A', '/another-scan');
+    c.saveDraft('A', '');
+    c.$('input').value = '/sample-manual';
+    assert.equal(c.paletteItems().length, 1);
+    await c.submit(false);
+    assert.deepEqual(commands, ['sample-manual']);
+  }
 });
 
 test('a later ordinary share carries literal-slash intent into the combined draft', async () => {
@@ -678,6 +712,34 @@ test('app shortcut launch opens Main Chat and approvals', async () => {
   assert.equal(c.launchRouteHandled, true);
 });
 
+test('New Session shortcut opens the creation picker once and requires a choice even with no templates', async () => {
+  const calls = [];
+  const c = setup(['handleLaunchRoute'], {
+    launchRouteHandled: false,
+    launchAction: 'new-session', launchShareError: false, launchShareToken: null, launchView: null,
+    stripLaunchParams: keys => calls.push(['strip', ...keys]),
+    pickNewSession: async options => calls.push(['pick', options.confirmBlank]),
+  });
+  await c.handleLaunchRoute();
+  await c.handleLaunchRoute();
+  assert.deepEqual(calls, [['strip', 'action'], ['pick', true]]);
+});
+
+test('cancelling a blank Session shortcut leaves the registry untouched', async () => {
+  let asked = 0, created = 0;
+  const c = setup(['pickNewSession'], {
+    request: async () => [],
+    h: () => ({}),
+    ask: async () => { asked++; return false; },
+    newSession: async () => { created++; },
+  });
+  await c.pickNewSession({ confirmBlank: true });
+  assert.equal(asked, 1);
+  assert.equal(created, 0);
+  await c.pickNewSession();
+  assert.equal(created, 1);
+});
+
 test('incoming share overrides a restored Approvals view and opens Chat', async () => {
   const views = [];
   const c = setup([
@@ -936,6 +998,7 @@ test('attachment batches use daemon limits before starting file reads', async ()
   for (const { attachments, files } of [
     { attachments: [{ bytes: 1 }, { bytes: 1 }], files: [{ name: 'third.txt', size: 1 }] },
     { attachments: [{ bytes: 4 }], files: [{ name: 'second.txt', size: 3 }] },
+    { attachments: [{ bytes: 2, source_bytes: 4 }], files: [{ name: 'after-photo.txt', size: 3 }] },
   ]) {
     const notes = [], uploads = [];
     const c = setup(['attachFiles'], {
@@ -1359,6 +1422,22 @@ test('approval decisions stay pending until confirmed; failures remain retryable
   assert.equal(c.S.approvals.length, 0); assert.equal(c.S.batchAnswers.b[1], 'once');
   assert.equal(notes.filter(x => x.startsWith('approved ')).length, 1);
 });
+test('only a confirmed Always deny points to Forget in web Approvals', async () => {
+  const notes = [], sent = [];
+  const c = setup(['decide'], {
+    request: async req => { sent.push(req); return { resolved: req.approval_id !== 'gone' }; },
+    renderApproval() {}, renderStatus() {}, note: x => notes.push(x), isRunning: () => false,
+    isBroad: () => false, pickedPaths: () => ({}),
+  });
+  c.S.approvalHelpSeen = true;
+  for (const [id, remember] of [['gone', true], ['once', false], ['remember', true]]) {
+    c.S.approvals = [{ kind: 'tool', id, tool_id: 'reader-id', tool_name: 'reader' }];
+    await c.decide(false, 'always', remember);
+  }
+  assert.deepEqual(sent.map(req => req.remember_denial), [true, false, true]);
+  assert.equal(notes.filter(line => line.includes('Remembered denials')).length, 1);
+  assert.match(notes.at(-1), /Approvals.*Remembered denials.*Forget/);
+});
 test('a stale approval response cannot be reported as an accepted denial', async () => {
   const notes = [];
   const c = setup(['decide'], { request: async () => ({ resolved: false }), renderApproval() {}, renderStatus() {},
@@ -1629,10 +1708,7 @@ test('editing a message preserves the draft in that Session', async () => {
 });
 
 test('hostile persisted Markdown has bounded nesting and preserves readable text', () => {
-  const c = setup(['link', 'inline', 'splitRow', 'blocks', 'list', 'markdown'], { h: node });
-  vm.runInContext(source.slice(source.indexOf('  const SAFE_URL'), source.indexOf('  function link')), c);
-  vm.runInContext(source.slice(source.indexOf('  const FENCE'), source.indexOf('  function splitRow')), c);
-  vm.runInContext('const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;', c);
+  const { client: c } = createRenderFixture();
   const corpus = [
     '> '.repeat(5000) + 'quote end',
     Array.from({ length: 1500 }, (_, i) => ' '.repeat(i * 2) + '- item').join('\n'),
@@ -1751,6 +1827,30 @@ function liveSetup(extras = {}) {
   c.S.running = new Set(); c.S.approvals = []; c.S.questions = []; c.S.liveTools = [];
   return { c, wait };
 }
+test('comparison watch follows only the current, capable subscription', async () => {
+  const sent = [], replies = [deferred(), deferred(), deferred()];
+  let n = 0;
+  const { c, wait } = liveSetup({ request: async req => {
+    if (req.type === 'subscribe') return replies[n++].promise;
+    if (req.type === 'watch_comparison_notices') sent.push(req.session_id);
+    return {};
+  } });
+  const opening = [c.openSession('A'), c.openSession('B')];
+  replies[0].resolve({ conn: 1, comparison_ack_v1: true }); // stale
+  replies[1].resolve({ conn: 2 }); // legacy
+  wait.resolve({ messages: [], running: false, pending_events: [] });
+  await Promise.all(opening);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  assert.equal(c.S.conn, 2);
+  const fresh = c.openSession('B');
+  replies[2].resolve({ conn: 3, comparison_ack_v1: true });
+  await fresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['B']);
+  assert.equal(c.S.conn, 3);
+});
+
 test('same-session foreground refresh preserves unsent text in a message edit', async () => {
   const { c, wait } = liveSetup();
   c.S.current = 'A';
@@ -1970,6 +2070,126 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
   }
 });
 
+test('import dialog uses the current Session cwd and reports searched locations when empty', async () => {
+  let request, table;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      request = req;
+      assert.equal(req.include_errors, true);
+      return {
+        safe_import: true,
+        candidates: [],
+        errors: [{ source: 'Cursor (project)', message: 'could not read /synthetic/other/.cursor/mcp.json' }],
+        searched: [{ source: 'Cursor (project)', file: '/synthetic/other/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.sessions = [
+    { id: 'A', cwd: '/synthetic/project' },
+    { id: 'B', cwd: '/synthetic/other' },
+  ];
+  c.S.current = 'B';
+  await c.showMcpImport();
+  assert.equal(request.cwd, '/synthetic/other');
+  assert.match(plainText(table), /no MCP servers found/);
+  assert.match(plainText(table), /Searched: Cursor \(project\): \/synthetic\/other\/\.cursor\/mcp\.json/);
+  assert.match(plainText(table), /could not read \/synthetic\/other\/\.cursor\/mcp\.json/);
+});
+
+test('empty import displays searched locations even without errors or a current Session', async () => {
+  let table, cwd;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      cwd = req.cwd;
+      return {
+        safe_import: true, candidates: [], errors: [],
+        searched: [{ source: 'Cursor', file: '/synthetic/home/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.current = null;
+  await c.showMcpImport();
+  assert.equal(cwd, null);
+  assert.match(plainText(table), /no MCP servers found\. Searched: Cursor: \/synthetic\/home\/\.cursor\/mcp\.json/);
+});
+
+test('import uses Main Chat outside the sessions page and discards stale project results', async () => {
+  for (const change of ['session', 'cwd', 'channel']) {
+    let request;
+    const c = setup(['showMcpImport'], {
+      h: node,
+      modal: () => assert.fail('stale results must not be displayed'),
+      act: async req => {
+        request = req;
+        if (change === 'session') c.S.current = 'B';
+        else if (change === 'cwd') c.S.mainChat.cwd = '/synthetic/new';
+        else c.S.channel = {};
+        return { safe_import: true, candidates: [{ name: 'stale' }], errors: [] };
+      },
+    });
+    c.S.sessions = [];
+    c.S.current = 'main';
+    c.S.mainChat = { id: 'main', cwd: '/synthetic/main' };
+    await c.showMcpImport();
+    assert.equal(request.cwd, '/synthetic/main');
+  }
+});
+
+test('import confirms the reviewed project path and submits only its candidate reference', async () => {
+  let table, submitted;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.cwd, '/synthetic/current');
+        return { safe_import: true, candidates: [{
+          candidate_id: 'reviewed', name: 'db', source: 'Cursor (project)',
+          target: 'fixture', file: req.cwd + '/.cursor/mcp.json',
+        }] };
+      }
+      submitted = req;
+      return { disabled: true };
+    },
+    ask: async opts => {
+      assert.match(plainText(opts.body), /From \/synthetic\/current\/\.cursor\/mcp\.json/);
+      return true;
+    },
+  });
+  c.S.current = 'B';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/other' }, { id: 'B', cwd: '/synthetic/current' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(submitted.type, 'import_mcp_candidate');
+  assert.equal(submitted.candidate_id, 'reviewed');
+  assert.equal(submitted.file, undefined);
+  assert.equal(submitted.cwd, undefined);
+});
+
+test('import does not submit a reviewed candidate after a Session switch during confirmation', async () => {
+  let table, message;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    toast: text => { message = text; },
+    act: async req => {
+      assert.equal(req.type, 'mcp_import_candidates');
+      return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'fixture' }] };
+    },
+    ask: async () => { c.S.current = 'B'; return true; },
+  });
+  c.S.current = 'A';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/A' }, { id: 'B', cwd: '/synthetic/B' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({});
+  assert.match(message, /Reopen MCP import/);
+});
+
 test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
   let table, imported;
   const c = setup(['showMcpImport'], {
@@ -2100,6 +2320,84 @@ test('forecast hints debounce and reject stale draft, model, Session and attachm
     if (change === 'files') c.S.chips.A = [{id:'new-file'}];
     wait.resolve({ hint: 'stale', warnings: [] }); await fire;
     assert.notEqual(c.$('forecast-hint').textContent, 'stale');
+  }
+});
+test('local capture text skips automatic forecasts and file lookups until submitted or cleared', async () => {
+  const prefs = memoryPrefs(), calls = [];
+  const options = { prefs, request: async frame => { calls.push(frame); return {}; }, closeMentions() {} };
+  const handlers = ['forecastStamp', 'scheduleForecast', 'markCaptureText', 'updateMentions', 'confirmForecast'];
+  const c = forecastContext(handlers, options);
+  c.$('input').value = 'ordinary';
+  c.scheduleForecast();
+  c.markCaptureText('test-room', 'A');
+  c.$('input').value = 'barcode';
+  c.saveDraft('A', 'barcode');
+  c.scheduleForecast();
+  await c.updateMentions();
+  await c.fire();
+  assert.deepEqual(calls, [], 'marking a capture cancels an outstanding draft preview');
+  const afterReload = forecastContext(handlers, options);
+  afterReload.$('input').value = afterReload.loadDraft('test-room', 'A') + ' with caption';
+  afterReload.saveDraft('A', afterReload.$('input').value);
+  afterReload.scheduleForecast();
+  await afterReload.fire();
+  assert.deepEqual(calls, []);
+  assert.equal(afterReload.hasCaptureText('other-room', 'A'), false);
+  assert.equal(afterReload.hasCaptureText('test-room', 'B'), false);
+  const confirming = afterReload.confirmForecast('A', afterReload.$('input').value);
+  afterReload.scheduleForecast(); // a composer repaint must not invalidate explicit Send
+  assert.equal(await confirming, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].for_send, true, 'explicit Send still runs the normal confirmation gate');
+  afterReload.clearSubmittedDraft('test-room', 'A', afterReload.$('input').value);
+  assert.equal(afterReload.hasCaptureText('test-room', 'A'), false);
+  afterReload.markCaptureText('test-room', 'A');
+  afterReload.saveDraft('A', 'another note');
+  afterReload.saveDraft('A', '');
+  assert.equal(afterReload.hasCaptureText('test-room', 'A'), false);
+  afterReload.$('input').value = 'ordinary again';
+  afterReload.scheduleForecast();
+  await afterReload.fire();
+  assert.equal(calls[1].input.draft, 'ordinary again');
+});
+test('a capture stays in memory when its local-only marker could not be saved', () => {
+  const prefs = memoryPrefs();
+  const save = prefs.set;
+  prefs.set = (key, value) => key.startsWith('local-capture:') ? false : save(key, value);
+  const c = setup(['markCaptureText'], { prefs });
+  c.markCaptureText('test-room', 'A');
+  assert.equal(c.saveDraft('A', 'local note'), false);
+  assert.equal(c.hasCaptureText('test-room', 'A'), true);
+  assert.equal(c.loadDraft('test-room', 'A'), 'local note');
+  assert.equal(prefs.get(c.draftStorageKey('test-room', 'A'), null), null);
+});
+test('clearing or sending a memory-only capture preserves the newer draft in another tab', () => {
+  for (const action of ['clear', 'submit']) {
+    const prefs = memoryPrefs(), save = prefs.set;
+    prefs.set = (key, value) => key.startsWith('local-capture:') ? false : save(key, value);
+    const c = setup(['markCaptureText'], { prefs });
+    c.saveDraft('A', 'earlier text');
+    c.markCaptureText('test-room', 'A');
+    c.saveDraft('A', 'local capture');
+    const sibling = setup(['saveDraft'], { prefs });
+    sibling.saveDraft('A', 'newer shared text');
+    c.onStorage({ key: 'formless.draft:test-room:A', newValue: JSON.stringify('newer shared text') });
+    assert.equal(c.loadDraft('test-room', 'A'), 'local capture');
+    assert.equal(c.saveDraft('A', 'local capture plus caption'), false);
+    c.clearSubmittedDraft('test-room', 'A', 'local capture');
+    assert.equal(c.loadDraft('test-room', 'A'), 'local capture plus caption', 'late cleanup preserves the newer local edit');
+    if (action === 'clear') {
+      c.$('input').value = '';
+      c.saveDraft('A', '');
+      assert.equal(c.$('input').value, 'newer shared text');
+    } else {
+      c.clearSubmittedDraft('test-room', 'A', 'local capture plus caption');
+    }
+    assert.equal(c.loadDraft('test-room', 'A'), 'newer shared text');
+    assert.equal(sibling.loadDraft('test-room', 'A'), 'newer shared text');
+    assert.equal(c.hasCaptureText('test-room', 'A'), false);
+    assert.equal(c.saveDraft('A', 'ordinary draft'), true);
+    assert.equal(sibling.loadDraft('test-room', 'A'), 'ordinary draft');
   }
 });
 test('current forecast hint shows compaction without changing the draft', async () => {
@@ -2538,19 +2836,115 @@ test('deferred enqueue removes an unchanged shared draft superseded by a failed 
   assert.equal(c.$('input').value, '');
 });
 
+test('both MCP spellings preserve raw arguments and stage an editable draft without submitting it', async () => {
+  const raw = '"a=b" title=\'two  words\' ""';
+  const text = 'MCP prompt from fixture:summary\n\n[user] Review the notes';
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return { text }; },
+    });
+    c.$('input').value = prefix + ' ' + raw;
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: raw }]);
+    assert.equal(c.$('input').value, text);
+    assert.equal(c.loadDraft('test-room', 'A'), text);
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('MCP commands retain an escaped final space without changing ordinary command trimming', async () => {
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return null; },
+      ALIASES: {}, COMMANDS: [{ name: 'local', run: arg => calls.push(arg) }],
+    });
+    c.$('input').value = '  ' + prefix + ' path=end\\ ';
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: 'path=end\\ ' }]);
+    c.$('input').value = '  /local trimmed   ';
+    await c.submit(false);
+    assert.equal(calls[1], 'trimmed');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('pending MCP previews never replace another Session, connection, edit or newer draft', async () => {
+  for (const change of [
+    c => { c.S.current = 'B'; },
+    c => { c.S.storageScope = 'next-room'; },
+    c => { c.S.channel = {}; },
+    c => { c.S.sessionLoad = { id: 'A', status: 'pending' }; },
+    c => { c.S.editMessageId = 'editing'; },
+    c => { c.$('input').value = 'local draft'; },
+    c => { c.saveDraft('A', 'draft in another tab'); },
+  ]) {
+    const gate = deferred();
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], { act: () => gate.promise });
+    c.$('input').value = '/prompt fixture:summary';
+    const pending = c.submit(false);
+    change(c);
+    const input = c.$('input').value, draft = c.loadDraft('test-room', 'A');
+    gate.resolve({ text: 'MCP prompt from fixture:summary\n\n[user] Hello' });
+    await pending;
+    assert.equal(c.$('input').value, input);
+    assert.equal(c.loadDraft('test-room', 'A'), draft);
+    assert.equal(c.loadDraft('test-room', 'B'), '');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('switching away and back discards a pending MCP preview', async () => {
+  const gate = deferred();
+  const { c } = liveSetup({
+    act: async req => req.type === 'prepare_mcp_prompt' ? gate.promise : { messages: [], running: false },
+  });
+  vm.runInContext(['stageMcpPrompt', 'slash', 'submit'].map(fn).join('\n'), c);
+  c.$('input').value = '/mcp:fixture:review';
+  const pending = c.submit(false);
+  await c.openSession('B');
+  await c.openSession('A');
+  gate.resolve({ text: 'MCP prompt from fixture:review\n\n[user] Review the notes' });
+  await pending;
+  assert.equal(c.S.current, 'A');
+  assert.equal(c.$('input').value, '');
+  assert.equal(c.loadDraft('test-room', 'A'), '');
+  assert.equal(c.loadDraft('test-room', 'B'), '');
+  assert.equal(c.S.outbox.length, 0);
+});
+
+test('only the latest pending MCP preview can become the draft', async () => {
+  const first = deferred(), second = deferred();
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+    act: req => req.name === 'first' ? first.promise : second.promise,
+  });
+  c.$('input').value = '/prompt fixture:first';
+  const pending = c.submit(false);
+  c.$('input').value = '/mcp:fixture:second';
+  const latest = c.submit(false);
+  first.resolve({ text: 'First preview' });
+  await pending;
+  assert.equal(c.$('input').value, '');
+  second.resolve({ text: 'Second preview' });
+  await latest;
+  assert.equal(c.$('input').value, 'Second preview');
+  assert.equal(c.S.outbox.length, 0);
+});
+
 test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespace', async () => {
   const prompt = 'First line\r\n  preserve  these spaces\r\nLast line';
   const textareaPrompt = prompt.replace(/\r\n?/g, '\n');
   const prefs = memoryPrefs(), set = prefs.set.bind(prefs), calls = [];
   prefs.set = (key, value) => key.startsWith('draft:') ? false : set(key, value);
   const enqueueStarted = deferred(), enqueueGate = deferred();
-  const c = setup(['slash', 'submit'], {
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
     prefs,
     crypto: { randomUUID: () => 'mcp-crlf-prompt' },
     askNotifyPermission() {}, closeMentions() {}, mentionsIn: () => [], renderOutbox() {},
     act: async request => {
       calls.push(request);
-      return request.type === 'get_mcp_prompt' ? { text: prompt } : null;
+      return request.type === 'prepare_mcp_prompt' ? { text: prompt } : null;
     },
     request: async request => {
       calls.push(request);
@@ -2573,15 +2967,19 @@ test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespa
     await enqueueGate.promise;
     return enqueue(...args);
   };
+  await c.submit(false);
+  assert.deepEqual(calls.filter(request => request.type === 'prepare_mcp_prompt').map(request => request.raw_arguments), ['']);
+  assert.equal(input.value, textareaPrompt);
+  assert.equal(c.S.outbox.length, 0);
   const submitting = c.submit(false);
   await enqueueStarted.promise;
   assert.equal(input.value, textareaPrompt);
-  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), prompt);
+  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), textareaPrompt);
   c.S.daemonOnline = false;
   c.S.channel = null;
   enqueueGate.resolve();
   await submitting;
-  assert.equal(calls.some(request => request.type === 'get_mcp_prompt'), true);
+  assert.equal(calls.some(request => request.type === 'prepare_mcp_prompt'), true);
   assert.equal(c.S.outbox[0].content, textareaPrompt.trim());
   assert.match(c.S.outbox[0].content, /  preserve  these spaces/);
   assert.equal(input.value, '');
@@ -3192,12 +3590,16 @@ test('invocation served-model details use the actual mechanism label', () => {
   assert.equal(context.servedModelText({ name: 'picked-model', via: 'routing:picked-model' }), 'via picked-model (routing:picked-model)');
 });
 
-test('model comparison event labels a fork with its served model', () => {
-  const shown = [];
+test('model comparison labels served models and confirms deletion of sibling forks', async () => {
+  const shown = [], deleted = [];
+  let confirmed = false;
   const c = setup(['onEvent'], {
     h: (tag, attrs, ...children) => ({ tag, attrs, children }),
     modal: (title, body) => shown.push({ title, body }),
     markdown: content => content,
+    ask: async () => confirmed,
+    act: async req => { deleted.push(req.id); return true; },
+    refreshSessions() {},
     branchSummaryEvent() {},
     notifyFor() {},
   });
@@ -3210,6 +3612,45 @@ test('model comparison event labels a fork with its served model', () => {
   assert.equal(shown[0].title, 'Compare: requested → served (via fallback) vs unchanged');
   assert.ok(plainText(shown[0].body.children[0][0]).includes('requested → served (via fallback)'));
   assert.ok(plainText(shown[0].body.children[0][1]).includes('unchanged'));
+  const keep = shown[0].body.children[0][0].children.at(-1).attrs.onclick;
+  const event = {currentTarget: {closest: () => ({})}};
+  await keep(event);
+  assert.deepEqual(deleted, []);
+  confirmed = true;
+  await keep(event);
+  assert.deepEqual(deleted, ['other']);
+
+  c.onEvent({type: 'comparison_ready', session_id: 'A', results: [
+    {model: 'alpha', session_id: 'A', status: 'completed', duration_ms: 1},
+    {model: 'beta', session_id: 'B', status: 'unavailable', duration_ms: 0},
+  ]});
+  const [adopted, missing] = shown[1].body.children[0];
+  assert.equal(adopted.children.at(-1), null, 'cannot delete the adopted report destination');
+  assert.equal(missing.children.at(-2), null, 'cannot continue in a removed fork');
+  assert.equal(missing.children.at(-1), null, 'cannot keep a removed fork');
+});
+
+test('comparison ACK follows presentation, ignores other Sessions and retries only the receipt on replay', () => {
+  const events = [];
+  const c = setup(['onEvent'], {
+    h: node, markdown: text => text, notifyFor() {},
+    modal: title => events.push(title),
+    note: text => events.push(text),
+    request: async req => events.push([req.type, req.comparison_id, c.S.conn]),
+  });
+  const ready = {type:'comparison_ready', session_id:'A', comparison_id:'cmp1:g', ack_required:true, results:[
+    {model:'alpha',session_id:'fork1',status:'completed',duration_ms:1},
+    {model:'beta',session_id:'fork2',status:'paused',duration_ms:1}
+  ]};
+  c.S.conn = 1;
+  c.onEvent({...ready, session_id:'B'});
+  assert.deepEqual(events, []);
+  c.onEvent(ready);
+  c.S.conn = 2;
+  c.onEvent(ready);
+  assert.deepEqual(events, ['Compare: alpha vs beta', ['ack_comparison_notice','cmp1:g',1], ['ack_comparison_notice','cmp1:g',2]]);
+  c.onEvent({...ready, comparison_id:'cmp1:large', error:'Read individual Runs', results:[]});
+  assert.deepEqual(events.slice(-2), ['Read individual Runs', ['ack_comparison_notice','cmp1:large',2]]);
 });
 
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
@@ -3231,12 +3672,13 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true, comparison_id:"cmp1:example"};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
   assert.equal(prompts.length,1);
   assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt',ack_notice:true}]);
   assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(notes.some(text => text.includes('formless sessions comparison cmp1:example')));
   assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
   assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
@@ -4443,4 +4885,34 @@ test('removed attachment rows do not allocate late playback object URLs', async 
   await playback;
   assert.deepEqual(created, []);
   assert.equal(row.children.some(child => child.tag === 'audio'), false);
+});
+
+test('Approvals forgets only the selected denial after confirmation and reloads the security report', async () => {
+  const requests = [], rows = [];
+  let confirmed = false, denied = true;
+  const c = setup(['refreshDenialOverview'], {
+    denialOverviewSeq: 0, S: { view: 'approvals', storageScope: 'local', ws: {} },
+    request: async req => {
+      requests.push({...req});
+      if (req.type === 'list_denials') return denied ? [{capability:'fs:read:/fixture',tool_name:'Reader'}] : [];
+      if (req.type === 'security_status') return {report: denied ? 'Always denied: 1' : 'Always denied: 0'};
+      assert.equal(req.type, 'forget_denial');
+      denied = false;
+      return {forgotten:1};
+    },
+    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    ask: async () => confirmed,
+  });
+  c.$('denial-overview').open = true;
+  c.$('remembered-denials').append = node => rows.push(node);
+  await c.refreshDenialOverview();
+  const forget = rows[0].children.find(node => node.tag === 'button').attrs.onclick;
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 1');
+  await forget();
+  assert.equal(requests.length, 2);
+  confirmed = true;
+  await forget();
+  assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
+  assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
 });

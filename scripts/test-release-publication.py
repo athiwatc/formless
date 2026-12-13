@@ -390,6 +390,49 @@ class ReleasePublication(unittest.TestCase):
                 self.assertIn(f"org.opencontainers.image.{label}=${{{{ github.{field} }}}}", text)
                 self.assertIn(f'index .Config.Labels "org.opencontainers.image.{label}"', text)
 
+    def test_release_cli_builds_always_enable_embedded_naming(self):
+        for file in (".github/workflows/ci.yml", ".github/workflows/release.yml",
+                     ".github/workflows/release-baseline.yml", "Dockerfile"):
+            with self.subTest(file=file):
+                commands = [line for line in (ROOT / file).read_text().splitlines()
+                            if "--release" in line and any(command in line for command in
+                                                          ("cargo build ", "cargo run ", "cargo chef cook "))]
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertIn("--features formless-bin/embedded-llm", command)
+        formula = (ROOT / "packaging/homebrew/formless.rb").read_text()
+        self.assertIn('"--features", "formless-core/embedded-llm"', formula)
+
+    def test_source_installer_enables_naming_for_checkout_git_and_older_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = ROOT / "scripts/install.sh"
+            standalone = root / "scripts/install.sh"
+            standalone.parent.mkdir()
+            shutil.copyfile(checkout, standalone)
+            cargo = root / "cargo"
+            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n')
+            cargo.chmod(0o755)
+            for script, version, feature in (
+                (checkout, "", "embedded-llm"),
+                (standalone, "", "embedded-llm"),
+                (standalone, "0.1.0", "formless-core/embedded-llm"),
+            ):
+                with self.subTest(script=script, version=version):
+                    env = {"HOME": tmp, "PATH": f"{tmp}:{os.environ['PATH']}",
+                           "PREFIX": str(root / "prefix"), "FORMLESS_FROM_SOURCE": "1",
+                           "FORMLESS_VERSION": version}
+                    subprocess.run(["sh", str(script)], capture_output=True, text=True,
+                                   check=True, timeout=10, env=env)
+                    args = (root / "args").read_text().splitlines()
+                    (root / "args").unlink()
+                    self.assertEqual(args[0], "install")
+                    self.assertIn("--locked", args)
+                    self.assertEqual(args[args.index("--features") + 1], feature)
+                    self.assertIn("--path" if script == checkout else "--git", args)
+                    if version:
+                        self.assertEqual(args[args.index("--tag") + 1], "v" + version)
+
     def test_release_uses_immutable_action_revisions(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         actions = re.findall(r"^\s*(?:- )?uses:\s+(\S+)", workflow, re.M)
@@ -417,7 +460,10 @@ class ReleasePublication(unittest.TestCase):
                     text=True,
                     timeout=5,
                 ).splitlines()
-                self.assertEqual(args, ["test", "--workspace", "--locked", *options])
+                self.assertEqual(
+                    args,
+                    ["test", "--workspace", "--locked", "--features", "formless-bin/embedded-llm", *options],
+                )
 
     def test_rpm_install_smoke_test_includes_documentation(self):
         for filename, step in (
@@ -672,7 +718,7 @@ class ReleasePublication(unittest.TestCase):
         )
         self.assertIn("pkg-config python3", linux)
 
-    def test_main_prerelease_waits_for_every_platform_without_publishing_stable_channels(self):
+    def test_main_prerelease_waits_for_selected_platforms_without_publishing_stable_channels(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn('  push:\n    branches: [main]\n    tags: ["v*"]', workflow)
         self.assertIn("format('main-{0}', github.sha)", workflow)
@@ -684,23 +730,25 @@ class ReleasePublication(unittest.TestCase):
             "runs-on: ${{ github.ref == 'refs/heads/main' && matrix.main_os || matrix.os }}",
             build,
         )
-        self.assertIn(
-            "os: [self-hosted, macOS, ARM64]\n            main_os: macos-15\n            target: aarch64-apple-darwin",
-            build,
-        )
-        self.assertIn(
-            "os: [self-hosted, macOS, X64]\n            main_os: macos-15-intel\n            target: x86_64-apple-darwin",
-            build,
-        )
-        self.assertIn(
-            "os: windows-latest\n            target: x86_64-pc-windows-msvc",
-            build,
-        )
+        def include_matrices(job):
+            full, automatic = re.findall(r"(?:&&|\|\|) '(\[.*\])'", job)
+            return json.loads(full), json.loads(automatic)
+
+        full_build, automatic_build = include_matrices(build)
+        self.assertIn("(github.event_name != 'push' || github.ref != 'refs/heads/main')", build)
+        self.assertEqual([row["target"] for row in full_build], [
+            "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc",
+        ])
+        self.assertEqual([row["main_os"] for row in full_build[:2]], ["macos-15", "macos-15-intel"])
+        self.assertEqual(automatic_build, full_build[2:])
+
         desktop = jobs["desktop"]
         self.assertIn("if: github.ref == 'refs/heads/main'", desktop)
         self.assertIn("needs: [build, linux]", desktop)
+        self.assertIn("github.event_name == 'workflow_dispatch'", desktop)
+        full_desktop, automatic_desktop = include_matrices(desktop)
         self.assertEqual(
-            re.findall(r"target: (\S+)\n +cli-artifact: (\S+)\n +archive: (\S+)\n +installer: (\S+)", desktop),
+            [tuple(row[k] for k in ("target", "cli-artifact", "archive", "installer")) for row in full_desktop],
             [
                 ("aarch64-apple-darwin", "formless-aarch64-apple-darwin", "tar.gz", "dmg"),
                 ("x86_64-apple-darwin", "formless-x86_64-apple-darwin", "tar.gz", "dmg"),
@@ -708,6 +756,7 @@ class ReleasePublication(unittest.TestCase):
                 ("x86_64-pc-windows-msvc", "formless-x86_64-pc-windows-msvc", "zip", "exe"),
             ],
         )
+        self.assertEqual(automatic_desktop, full_desktop[2:])
         publish = jobs["publish-main"]
         self.assertIn("if: github.ref == 'refs/heads/main'", publish)
         self.assertIn("needs: [build, linux, linux-install-test, desktop]", publish)
@@ -719,8 +768,10 @@ class ReleasePublication(unittest.TestCase):
         self.assertIn("prerelease: true", publish)
         self.assertIn("make_latest: false", publish)
         self.assertIn("fail_on_unmatched_files: true", publish)
-        for glob in ("*.tar.gz", "*.zip", "*.deb", "*.rpm", "formless-desktop-*.dmg", "formless-desktop-*.exe"):
+        for glob in ("*.tar.gz", "*.zip", "*.deb", "*.rpm", "formless-desktop-*.exe"):
             self.assertRegex(publish, r"assets/(?:formless-)?" + re.escape(glob) + r"\n")
+        self.assertIn("github.event_name == 'workflow_dispatch' && 'assets/formless-desktop-*.dmg'", publish)
+        self.assertIn("github.event_name == 'push' && '--without-macos'", publish)
         self.assertIn(
             "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
             jobs["publish"],
@@ -869,6 +920,24 @@ class ReleaseAssetInventory(unittest.TestCase):
             (directory / name).write_bytes(content)
             digest = hashlib.sha256(content).hexdigest()
             (directory / f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="ascii")
+
+    def test_automatic_main_needs_all_non_mac_assets_and_their_checksums(self):
+        release_id = "main-fixture"
+        required = [
+            name for name in self.main_required_assets(release_id)
+            if "apple-darwin" not in name
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            assets = Path(directory)
+            self.write_assets(assets, required)
+            assets_check.check_release_assets(release_id, "main", assets, include_macos=False)
+            with self.assertRaisesRegex(ValueError, "apple-darwin"):
+                assets_check.check_release_assets(release_id, "main", assets)
+            with self.assertRaisesRegex(ValueError, "macOS assets are required"):
+                assets_check.check_release_assets("v0.2.0", "tag", assets, include_macos=False)
+            (assets / f"{required[0]}.sha256").unlink()
+            with self.assertRaisesRegex(ValueError, "missing:"):
+                assets_check.check_release_assets(release_id, "main", assets, include_macos=False)
 
     def test_main_release_requires_all_cli_and_desktop_assets(self):
         release_id = "main-fixture"

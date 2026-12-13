@@ -480,6 +480,8 @@ fn availability_checks_version_without_discovering_credentials_and_bounds_hangin
         .unwrap()
         .parse::<libc::pid_t>()
         .unwrap();
+    assert!(pid > 1);
+    // SAFETY: signal zero checks the positive fixture PID without delivering a signal.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
@@ -519,7 +521,9 @@ fn availability_kills_outliving_helper_after_stdout_closes() {
         .parse::<libc::pid_t>()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    assert!(pid > 1);
     let alive = || {
+        // SAFETY: signal zero only checks the single PID written by the fixture.
         (unsafe { libc::kill(pid, 0) }) == 0
             && std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .map_or(true, |stat| !stat.contains(") Z "))

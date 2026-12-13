@@ -8,7 +8,7 @@ platform app-dirs (SPEC §9.4).
 
 1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`), and
    move the `CHANGELOG.md` entries under `## X.Y.Z - date`.
-2. Run `cargo test --workspace --locked`, and
+2. Run `cargo test --workspace --locked --features formless-bin/embedded-llm`, and
    run `scripts/release-check.sh vX.Y.Z` and `scripts/release-notes.sh vX.Y.Z`.
 3. Tag and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 4. `.github/workflows/release.yml` then:
@@ -89,8 +89,10 @@ jobs, but creates no release and does not update Homebrew, AUR, winget or Docker
 registries. Dispatch runs also skip repository provenance attestations; main
 and version-tag pushes retain them.
 Dispatches on other refs are unsupported and publish nothing.
-Pushes to `main` still publish the normal prerelease; version-tag pushes still
-use the regular stable/prerelease pipeline.
+Pushes to `main` publish a Linux and Windows preview without waiting for
+macOS. To build macOS preview artifacts, dispatch `release` on `main`; the
+result is a draft, not an automatic public preview. Version-tag pushes still
+use the regular stable/prerelease pipeline, including macOS.
 
 The baseline token has only `contents: read`; checkout does not persist its
 credentials. It never creates a tag/release, logs into or pushes a container or
