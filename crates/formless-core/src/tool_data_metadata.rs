@@ -4,6 +4,16 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use formless_protocol::{ToolDataEntry, ToolDataPage};
 use sha2::{Digest, Sha256};
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ToolDataInputError {
+    #[error("unknown Tool ID")]
+    UnknownTool,
+    #[error("shared store not declared by the current Tool version")]
+    UndeclaredScope,
+    #[error("invalid Tool data cursor for this scope")]
+    InvalidCursor,
+}
+
 const PAGE: usize = 100;
 const PREFIX: &str = "td1.";
 
@@ -33,18 +43,22 @@ impl Store {
         // The audit is the only write. A failed audit must not release a page.
         self.transaction(|st| {
             let caps: String = st
-                .ps("SELECT v.capabilities FROM tools t JOIN tool_versions v
-                 ON v.tool_id=t.id AND v.version=t.current_version WHERE t.id=?1")?
-                .query_row([id], |row| row.get(0))
+                .ps(
+                    "SELECT v.capabilities FROM tools t LEFT JOIN tool_versions v
+                 ON v.tool_id=t.id AND v.version=t.current_version WHERE t.id=?1",
+                )?
+                .query_row([id], |row| row.get::<_, Option<String>>(0))
                 .optional()?
-                .context("no current Tool for this ID")?;
+                .ok_or(ToolDataInputError::UnknownTool)?
+                .context("missing current Tool version")?;
             let namespace = if let Some(ns) = shared {
-                let specs: Vec<String> = serde_json::from_str(&caps)?;
+                let specs: Vec<String> = serde_json::from_str(&caps)
+                    .map_err(|_| anyhow!("could not read current Tool capabilities"))?;
                 let current = Capabilities::parse(&specs)
                     .map_err(|_| anyhow!("could not verify current Tool capabilities"))?;
                 anyhow::ensure!(
                     current.store_shared.iter().any(|name| name == ns),
-                    "shared store not declared by the current Tool version"
+                    ToolDataInputError::UndeclaredScope
                 );
                 format!("shared:{ns}")
             } else {
@@ -52,9 +66,7 @@ impl Store {
             };
             let scope = Sha256::digest(serde_json::to_vec(&(id, &namespace))?);
             let after = match cursor {
-                Some(c) => {
-                    boundary(&scope, c).context("invalid Tool data cursor for this scope")?
-                }
+                Some(c) => boundary(&scope, c).ok_or(ToolDataInputError::InvalidCursor)?,
                 None => String::new(), // keys are nonempty
             };
             let mut statement = st.ps(
@@ -182,7 +194,8 @@ mod tests {
             "CREATE TEMP TRIGGER paused BEFORE INSERT ON audit
             BEGIN SELECT RAISE(ABORT, 'audit paused'); END;",
         )?;
-        assert!(st.tool_data_page(&id, None, None).is_err());
+        let audit_error = st.tool_data_page(&id, None, None).unwrap_err();
+        assert!(!audit_error.is::<ToolDataInputError>());
         assert_eq!(st.kv_get("shared:common", "item")?, Some(json!(42)));
         Ok(())
     }

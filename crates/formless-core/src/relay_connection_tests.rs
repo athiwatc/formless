@@ -767,6 +767,34 @@ async fn relay_control_escape_diagnostic_is_refused_before_initial_typed_error_f
     assert_eq!(f.daemon.relay_memory.usage(), (0, 0, 0));
 }
 
+#[test]
+fn tool_data_metadata_input_codes_are_typed_and_do_not_echo_selectors() -> Result<()> {
+    let st = Store::open_in_memory()?;
+    let (tool, _) = st.create_tool_version(
+        "fixture",
+        "",
+        "{}",
+        "{}",
+        "",
+        &Capabilities::default(),
+        64,
+        "user",
+    )?;
+    for (id, shared, cursor, expected) in [
+        ("sample-input", None, None, codes::NOT_FOUND),
+        (tool.id.as_str(), Some("sample-input"), None, codes::INVALID),
+        (tool.id.as_str(), None, Some("sample-input"), codes::INVALID),
+    ] {
+        let err = st.tool_data_page(id, shared, cursor).unwrap_err();
+        let reply = error_reply(1, &tool_data_error(err));
+        assert_eq!(reply.error_code(), Some(expected));
+        assert!(!serde_json::to_string(&reply)?.contains("sample-input"));
+    }
+    let operational = tool_data_error(anyhow!("audit unavailable"));
+    assert_eq!(error_reply(1, &operational).error_code(), None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn tool_data_metadata_uses_owner_ipc_and_audits_only_the_returned_page() {
     let env = crate::credential_env::EnvGuard::isolated();

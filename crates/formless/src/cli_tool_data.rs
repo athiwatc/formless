@@ -106,6 +106,23 @@ mod tests {
     }
 
     #[test]
+    fn tool_data_argument_codes_exit_two_but_operational_failures_exit_one() {
+        use formless_protocol::codes;
+        for (code, expected) in [
+            (Some(codes::INVALID), 2),
+            (Some(codes::NOT_FOUND), 2),
+            (Some(codes::INTERNAL), 1),
+            (None, 1),
+        ] {
+            let error = formless_tui::client::DaemonError {
+                code: code.map(str::to_owned),
+                message: "Tool data request failed".into(),
+            };
+            assert_eq!(exit_code(&error.into()), expected);
+        }
+    }
+
+    #[test]
     fn tool_data_renders_only_typed_metadata_and_escapes_keys() {
         let page: ToolDataPage = serde_json::from_value(serde_json::json!({
             "tool_id":"t", "namespace":"shared:team", "next_cursor":"td1.next",

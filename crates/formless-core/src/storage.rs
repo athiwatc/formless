@@ -37,6 +37,7 @@ mod registry_versions;
 
 #[path = "tool_data_metadata.rs"]
 mod tool_data_metadata;
+pub(crate) use tool_data_metadata::ToolDataInputError;
 
 #[path = "short_ids.rs"]
 mod short_ids;
