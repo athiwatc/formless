@@ -409,7 +409,7 @@ export const SECURITY_HEADERS = {
 };
 
 export const WEB_ASSETS = [
-  "/", "/app.js", "/transport.mjs", "/app.css", "/vendor/mermaid.min.js",
+  "/", "/app.js", "/locale-policy.js", "/transport.mjs", "/app.css", "/vendor/mermaid.min.js",
   "/sw.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
   "/icon-maskable-192.png", "/icon-maskable-512.png",
 ];

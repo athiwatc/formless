@@ -188,6 +188,7 @@ test("install caches only assets whose build header matches the worker", async (
   await lifetime;
   assert.equal(cacheName, "formless-shell-" + BUILD_ID);
   assert.ok(files.some(([path]) => path === "/app.js?v=" + BUILD_ID));
+  assert.ok(files.some(([path]) => path === "/locale-policy.js?v=" + BUILD_ID));
   assert.ok(files.some(([path]) => path === "/transport.mjs?v=" + BUILD_ID));
   assert.ok(files.some(([path]) => path === "/vendor/mermaid.min.js?v=" + BUILD_ID));
   assert.equal(skipped, 0);
@@ -211,6 +212,7 @@ test("install defers Mermaid on a data-saving or slow connection", async () => {
     listeners.install({ waitUntil: promise => { installed = promise; } });
     await installed;
     assert.ok(fetched.includes("/app.js?v=" + BUILD_ID));
+    assert.ok(fetched.includes("/locale-policy.js?v=" + BUILD_ID));
     assert.ok(fetched.every(path => !path.includes("mermaid")));
   }
 });
@@ -246,6 +248,7 @@ test("first activation claims its registering page only after the pinned shell i
       claim: async () => {
         assert.equal(installed, true);
         assert.ok(files.includes("/app.js?v=" + BUILD_ID));
+        assert.ok(files.includes("/locale-policy.js?v=" + BUILD_ID));
         assert.ok(files.includes("/transport.mjs?v=" + BUILD_ID));
         claimed = true;
       },

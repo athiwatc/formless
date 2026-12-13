@@ -10,6 +10,7 @@ import { webAssetsRevision } from "./dev.mjs";
 const sourceAssets = new Map([
   ["/", readFileSync(new URL("./web/index.html", import.meta.url))],
   ["/app.js", readFileSync(new URL("./web/app.js", import.meta.url))],
+  ["/locale-policy.js", readFileSync(new URL("./web/locale-policy.js", import.meta.url))],
   ["/transport.mjs", readFileSync(new URL("./web/transport.mjs", import.meta.url))],
   ["/app.css", readFileSync(new URL("./web/app.css", import.meta.url))],
   ["/vendor/mermaid.min.js", readFileSync(new URL("./web/vendor/mermaid.min.js", import.meta.url))],
@@ -48,9 +49,12 @@ test("relay stamps the page and worker from a content-derived frontend build id"
   assert.match(buildId, /^[a-f0-9]{64}$/);
   const html = await page.text();
   assert.match(html, new RegExp(`name="formless-build" content="${buildId}"`));
-  for (const asset of ["manifest.webmanifest", "icon-192.png", "app.css", "app.js"]) {
+  for (const asset of ["manifest.webmanifest", "icon-192.png", "app.css", "locale-policy.js", "app.js"]) {
     assert.ok(html.includes(`${asset}?v=${buildId}`), `${asset} is pinned to the page build`);
   }
+  const policy = html.indexOf('<script src="locale-policy.js?v=' + buildId + '" defer></script>');
+  const app = html.indexOf('<script src="app.js?v=' + buildId + '" defer></script>');
+  assert.ok(policy >= 0 && policy < app, "the money policy loads before the app");
   assert.equal(page.headers.get("cache-control"), "no-cache");
 
   const serviceWorker = await worker.fetch(request("/sw.js"), env);
@@ -61,7 +65,7 @@ test("relay stamps the page and worker from a content-derived frontend build id"
   assert.equal(serviceWorker.headers.get("x-formless-build-id"), buildId);
   assert.equal(serviceWorker.headers.get("cache-control"), "no-cache");
 
-  for (const path of ["/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png"]) {
+  for (const path of ["/app.js", "/locale-policy.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png"]) {
     const asset = await worker.fetch(request(`${path}?v=${buildId}`), env);
     assert.equal(asset.status, 200, path);
     assert.equal(asset.headers.get("x-formless-build-id"), buildId);
@@ -88,7 +92,7 @@ test("relay stamps the page and worker from a content-derived frontend build id"
   assert.equal(mermaid.status, 200);
   assert.equal(mermaid.headers.get("cache-control"), "public, max-age=31536000, immutable");
   assert.equal(mermaid.headers.get("x-formless-build-id"), buildId);
-  for (const path of ["/app.js?v=stale", "/vendor/mermaid.min.js?v=stale"]) {
+  for (const path of ["/app.js?v=stale", "/locale-policy.js?v=stale", "/vendor/mermaid.min.js?v=stale"]) {
     const stale = await worker.fetch(request(path), env);
     assert.equal(stale.status, 404, path);
     assert.equal(stale.headers.get("cache-control"), "no-cache", path);
@@ -100,6 +104,8 @@ test("frontend build identity changes when deployed asset contents change", asyn
   const firstBuild = first.headers.get("x-formless-build-id");
   const next = await worker.fetch(request("/"), { ASSETS: assets({ "/app.js": "new local fixture build" }) });
   assert.notEqual(next.headers.get("x-formless-build-id"), firstBuild);
+  const policyOnly = await worker.fetch(request("/"), { ASSETS: assets({ "/locale-policy.js": "new policy" }) });
+  assert.notEqual(policyOnly.headers.get("x-formless-build-id"), firstBuild);
   assert.match(await next.text(), new RegExp(`content="${next.headers.get("x-formless-build-id")}"`));
 });
 

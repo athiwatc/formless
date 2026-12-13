@@ -4,7 +4,16 @@
 //! English. `tui.language` picks the language: `auto` follows the
 //! system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`).
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use icu_collator::{Collator, CollatorBorrowed};
+use icu_decimal::{
+    input::{Decimal, FloatPrecision},
+    DecimalFormatter,
+};
+use icu_locale_core::{locale, Locale};
+use std::cmp::Ordering;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -12,68 +21,141 @@ pub enum Lang {
     Th = 1,
 }
 
-/// Languages with a catalog, as `tui.language` values.
-pub const LANGUAGES: &[&str] = &["auto", "en", "th"];
+#[derive(Clone, Copy, Default)]
+enum UiLocale {
+    #[default]
+    En = 0,
+    Th = 1,
+    De = 2,
+}
 
-static CURRENT: AtomicU8 = AtomicU8::new(0);
+impl UiLocale {
+    const fn tag(self) -> Locale {
+        match self {
+            Self::En => locale!("en-US-u-nu-latn"),
+            Self::Th => locale!("th-TH-u-nu-latn"),
+            Self::De => locale!("de-DE-u-nu-latn"),
+        }
+    }
 
-/// The language a `tui.language` value means here.
-pub fn resolve(setting: &str) -> Lang {
-    let locale = setting
-        .trim()
-        .split(|c| c == '.' || c == '@')
-        .next()
-        .unwrap_or_default()
-        .split(|c| c == '-' || c == '_')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match locale.as_str() {
-        "th" => Lang::Th,
-        "en" => Lang::En,
-        _ => {
-            let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
-                .iter()
-                .filter_map(|k| std::env::var(k).ok())
-                .find(|v| !v.is_empty())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if locale.starts_with("th") {
-                Lang::Th
-            } else {
-                Lang::En
-            }
+    const fn language(self) -> Lang {
+        match self {
+            Self::Th => Lang::Th,
+            Self::En | Self::De => Lang::En,
         }
     }
 }
 
+/// Languages with a catalog, as `tui.language` values.
+pub const LANGUAGES: &[&str] = &["auto", "en", "th"];
+
+#[cfg(not(test))]
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+fn resolve_locale(setting: &str) -> UiLocale {
+    let system = || {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.trim().is_empty())
+            .unwrap_or_default()
+    };
+    select_locale(setting, system)
+}
+
+fn select_locale(setting: &str, system: impl FnOnce() -> String) -> UiLocale {
+    let setting = setting.trim();
+    let automatic = setting.is_empty() || setting.eq_ignore_ascii_case("auto");
+    let locale = if automatic {
+        system()
+    } else {
+        setting.to_owned()
+    };
+    match locale
+        .trim()
+        .split(['-', '_', '.', '@'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "th" => UiLocale::Th,
+        "de" if automatic => UiLocale::De,
+        _ => UiLocale::En,
+    }
+}
+
 pub fn set(setting: &str) {
-    CURRENT.store(resolve(setting) as u8, Ordering::Relaxed);
+    let locale = resolve_locale(setting);
+    #[cfg(test)]
+    CURRENT.set(locale);
+    #[cfg(not(test))]
+    CURRENT.store(locale as u8, AtomicOrdering::Relaxed);
 }
 
 thread_local! {
-    /// Tests pick a language per thread, so parallel tests don't see it.
-    static OVERRIDE: std::cell::Cell<Option<Lang>> = const { std::cell::Cell::new(None) };
+    static FORMATTERS: [Formatters; 3] = [UiLocale::En, UiLocale::Th, UiLocale::De].map(Formatters::new);
+    #[cfg(test)]
+    static CURRENT: std::cell::Cell<UiLocale> = const { std::cell::Cell::new(UiLocale::En) };
 }
 
 /// Run `f` with `lang` on this thread only (tests).
 #[cfg(test)]
 pub fn with_lang<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
-    OVERRIDE.with(|o| o.set(Some(lang)));
-    let out = f();
-    OVERRIDE.with(|o| o.set(None));
-    out
+    with_locale(
+        match lang {
+            Lang::En => UiLocale::En,
+            Lang::Th => UiLocale::Th,
+        },
+        f,
+    )
+}
+
+#[cfg(test)]
+fn with_locale<T>(locale: UiLocale, f: impl FnOnce() -> T) -> T {
+    CURRENT.with(|current| {
+        let old = current.replace(locale);
+        let out = f();
+        current.set(old);
+        out
+    })
 }
 
 pub fn current() -> Lang {
-    if let Some(l) = OVERRIDE.with(|o| o.get()) {
-        return l;
+    current_locale().language()
+}
+
+fn current_locale() -> UiLocale {
+    #[cfg(test)]
+    {
+        CURRENT.get()
     }
-    if CURRENT.load(Ordering::Relaxed) == 1 {
-        Lang::Th
-    } else {
-        Lang::En
+    #[cfg(not(test))]
+    match CURRENT.load(AtomicOrdering::Relaxed) {
+        1 => UiLocale::Th,
+        2 => UiLocale::De,
+        _ => UiLocale::En,
     }
+}
+
+struct Formatters {
+    number: DecimalFormatter,
+    names: CollatorBorrowed<'static>,
+}
+
+impl Formatters {
+    fn new(locale: UiLocale) -> Self {
+        Self {
+            number: DecimalFormatter::try_new(locale.tag().into(), Default::default())
+                .expect("bundled UI decimal data"),
+            names: Collator::try_new(locale.tag().into(), Default::default())
+                .expect("bundled UI collation data"),
+        }
+    }
+}
+
+pub fn compare_names(left: &str, right: &str) -> Ordering {
+    FORMATTERS.with(|f| f[current_locale() as usize].names.compare(left, right))
 }
 
 /// `s` in the current language (English when there is no translation).
@@ -430,20 +512,61 @@ pub enum Stamp {
     Date,
 }
 
-/// A whole number with the locale's digit grouping (`12,345`).
-pub fn number(n: i64) -> String {
-    let digits = n.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
+/// A whole number with the locale's digit grouping.
+pub fn number(n: impl Into<Decimal>) -> String {
+    FORMATTERS.with(|f| {
+        f[current_locale() as usize]
+            .number
+            .format_to_string(&n.into())
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum Money {
+    Usage,
+    Estimate,
+    Report,
+}
+
+#[derive(serde::Deserialize)]
+struct MoneyPolicy {
+    usage: [i16; 2],
+    estimate: [i16; 2],
+    report: [i16; 2],
+}
+
+static MONEY_POLICY: LazyLock<MoneyPolicy> = LazyLock::new(|| {
+    let source = include_str!("../../../relay/web/locale-policy.js").trim();
+    let json = source
+        .strip_prefix("globalThis.formlessMoney = ")
+        .and_then(|s| s.strip_suffix(';'))
+        .expect("shared money policy");
+    serde_json::from_str(json).expect("shared money precision")
+});
+
+pub fn money(value: f64, context: Money) -> String {
+    let [min, max] = match context {
+        Money::Usage => MONEY_POLICY.usage,
+        Money::Estimate => MONEY_POLICY.estimate,
+        Money::Report => MONEY_POLICY.report,
+    };
+    let Ok(mut amount) = Decimal::try_from_f64(value.abs(), FloatPrecision::RoundTrip) else {
+        return "—".into();
+    };
+    // Intl.NumberFormat rounds decimal ties away from zero, unlike
+    // Decimal::round's half-even default. Apply the sign after rounding.
+    amount
+        .absolute
+        .round_with_mode(-max, fixed_decimal::UnsignedRoundingMode::HalfExpand);
+    amount.absolute.trim_end();
+    amount.absolute.pad_end(-min);
+    let locale = current_locale();
+    let magnitude = FORMATTERS.with(|f| f[locale as usize].number.format_to_string(&amount));
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    match locale {
+        UiLocale::En => format!("{sign}${magnitude}"),
+        UiLocale::Th => format!("{sign}US${magnitude}"),
+        UiLocale::De => format!("{sign}{magnitude}\u{a0}$"),
     }
 }
 
@@ -462,19 +585,20 @@ mod tests {
             assert_eq!(tr_str("thinking"), "กำลังคิด");
             assert_eq!(tr("not in the catalog"), "not in the catalog");
             assert_eq!(stamp(Stamp::Date, at), "3 มี.ค. 14:02");
+            assert_eq!(stamp(Stamp::Weekday, at), "อ. 14:02");
             assert_eq!(stamp(Stamp::Minutes(5), at), "5 นาที");
         });
         with_lang(Lang::En, || {
             assert_eq!(tr("ready"), "ready");
             assert_eq!(stamp(Stamp::Date, at), "3 Mar 14:02");
         });
-        assert_eq!(resolve("th"), Lang::Th);
-        assert_eq!(resolve("en"), Lang::En);
-        assert_eq!(resolve("th-TH"), Lang::Th);
-        assert_eq!(resolve(" th-TH "), Lang::Th);
-        assert_eq!(resolve("th_TH.UTF-8"), Lang::Th);
-        assert_eq!(resolve("en-US"), Lang::En);
-        assert_eq!(resolve("en_US.UTF-8"), Lang::En);
+        assert_eq!(resolve_locale("th").language(), Lang::Th);
+        assert_eq!(resolve_locale("en").language(), Lang::En);
+        assert_eq!(resolve_locale("th-TH").language(), Lang::Th);
+        assert_eq!(resolve_locale(" th-TH ").language(), Lang::Th);
+        assert_eq!(resolve_locale("th_TH.UTF-8").language(), Lang::Th);
+        assert_eq!(resolve_locale("en-US").language(), Lang::En);
+        assert_eq!(resolve_locale("en_US.UTF-8").language(), Lang::En);
         assert_eq!(number(1234567), "1,234,567");
         assert_eq!(number(-12), "-12");
         // Every Thai row translates a distinct English string.
@@ -529,6 +653,68 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn locale_selection_keeps_catalog_and_auto_formats_separate() {
+        assert_eq!(
+            select_locale("auto", || "de_DE.UTF-8".into()).language(),
+            Lang::En
+        );
+        assert_eq!(
+            select_locale("auto", || "th_TH.UTF-8".into()).language(),
+            Lang::Th
+        );
+        assert_eq!(
+            select_locale("auto", || "C.UTF-8".into()).language(),
+            Lang::En
+        );
+        assert_eq!(select_locale("en", || unreachable!()).language(), Lang::En);
+    }
+
+    #[test]
+    fn shared_locale_fixture_formats_whole_tokens_and_usd() {
+        let fixture = locale_fixture();
+        for (tag, entry) in fixture["locales"].as_object().unwrap() {
+            with_system_locale(tag, || {
+                let tokens = fixture["tokens"].as_i64().unwrap();
+                assert_eq!(number(tokens), entry["number"].as_str().unwrap(), "{tag}");
+                assert_eq!(
+                    fixture["amounts"].as_array().unwrap().len(),
+                    entry["money"].as_array().unwrap().len(),
+                    "{tag}"
+                );
+                for (example, expected) in fixture["amounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(entry["money"].as_array().unwrap())
+                {
+                    let context = match example[0].as_str().unwrap() {
+                        "usage" => Money::Usage,
+                        "estimate" => Money::Estimate,
+                        "report" => Money::Report,
+                        other => panic!("unknown money context: {other}"),
+                    };
+                    assert_eq!(
+                        money(example[1].as_f64().unwrap(), context),
+                        expected.as_str().unwrap(),
+                        "{tag}"
+                    );
+                }
+                assert_eq!(money(f64::INFINITY, Money::Usage), "—");
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn locale_fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../../relay/locale-fixture.json")).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn with_system_locale<T>(system: &str, f: impl FnOnce() -> T) -> T {
+    with_locale(select_locale("auto", || system.to_owned()), f)
 }
 
 #[cfg(test)]
