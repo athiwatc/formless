@@ -1,11 +1,15 @@
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use formless_protocol::{
     MessageInfo, ModuleInfo, PromptProposalInfo, RegistryVersions, SearchHit, SessionInfo,
-    SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
-    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
+    SessionListPage, SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary,
+    ToolVersionInfo, TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
-use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
+use rusqlite::{
+    functions::FunctionFlags, params, params_from_iter, types::ValueRef, Connection,
+    OptionalExtension,
+};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -1069,6 +1073,53 @@ fn multi_term_snippet(
 /// Name of a Session nobody has named yet; auto-naming replaces it.
 pub const DEFAULT_SESSION_NAME: &str = "Untitled";
 
+const SESSION_LIST_PAGE_DEFAULT: usize = 200;
+const SESSION_LIST_PAGE_MAX: usize = 200;
+const SESSION_LIST_CURSOR_PREFIX: &str = "sessions:v1:";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SessionListCursor {
+    archived: i64,
+    pinned: i64,
+    updated_at: String,
+    id: String,
+}
+
+impl SessionListCursor {
+    fn encode(session: &SessionInfo) -> String {
+        let cursor = Self {
+            archived: session.archived as i64,
+            pinned: session.pinned as i64,
+            updated_at: session.updated_at.clone(),
+            id: session.id.clone(),
+        };
+        let payload = serde_json::to_vec(&cursor).expect("session list cursor serializes");
+        format!(
+            "{SESSION_LIST_CURSOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(payload)
+        )
+    }
+
+    fn decode(cursor: &str) -> Result<Self> {
+        let payload = cursor
+            .strip_prefix(SESSION_LIST_CURSOR_PREFIX)
+            .ok_or_else(|| anyhow!("invalid session list cursor"))?;
+        let payload = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| anyhow!("invalid session list cursor"))?;
+        let cursor: Self =
+            serde_json::from_slice(&payload).map_err(|_| anyhow!("invalid session list cursor"))?;
+        if !matches!(cursor.archived, 0 | 1)
+            || !matches!(cursor.pinned, 0 | 1)
+            || cursor.updated_at.is_empty()
+            || cursor.id.is_empty()
+        {
+            return Err(anyhow!("invalid session list cursor"));
+        }
+        Ok(cursor)
+    }
+}
+
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, name TEXT NOT NULL,
@@ -1377,6 +1428,9 @@ const SESSION_SUMMARY: &str = "s.*";
 // These indexes are rebuilt from existing rows and change no record layout.
 // Install them on writable opens without accepting a new schema stamp.
 const DERIVED_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_sessions_catalog_order
+    ON sessions(archived, pinned DESC, updated_at DESC, id)
+    WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
     CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, up_to_seq);
     CREATE INDEX IF NOT EXISTS idx_run_usage_created ON run_usage(created_at);
@@ -3092,6 +3146,112 @@ impl Store {
             .query_map([], Self::row_session)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn list_sessions_page(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        query: Option<&str>,
+        archived: Option<bool>,
+    ) -> Result<SessionListPage> {
+        let limit = limit
+            .unwrap_or(SESSION_LIST_PAGE_DEFAULT)
+            .clamp(1, SESSION_LIST_PAGE_MAX);
+        let mut conditions = vec!["s.deleted_at IS NULL".to_string()];
+        let mut filter_params = Vec::new();
+        if let Some(archived) = archived {
+            filter_params.push(rusqlite::types::Value::Integer(archived as i64));
+            conditions.push(format!("s.archived = ?{}", filter_params.len()));
+        }
+        let query = query.map(str::trim).filter(|query| !query.is_empty());
+        if let Some(query) = query {
+            filter_params.push(rusqlite::types::Value::Text(query.to_lowercase()));
+            let parameter = filter_params.len();
+            conditions.push(format!(
+                "(instr(lower(s.name), ?{parameter}) > 0 OR instr(lower(COALESCE(s.preview, '')), ?{parameter}) > 0)"
+            ));
+        }
+        let filters = conditions.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*) FROM sessions s WHERE {filters}");
+        let total =
+            self.conn
+                .query_row(&count_sql, params_from_iter(filter_params.iter()), |row| {
+                    row.get(0)
+                })?;
+
+        let mut conditions = vec![filters];
+        let mut page_params = filter_params;
+        if let Some(cursor) = cursor {
+            let cursor = SessionListCursor::decode(cursor)?;
+            let archived_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Integer(cursor.archived));
+            let pinned_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Integer(cursor.pinned));
+            let updated_at_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Text(cursor.updated_at));
+            let id_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Text(cursor.id));
+            conditions.push(format!(
+                "(s.archived > ?{archived_param} OR \
+                 (s.archived = ?{archived_param} AND s.pinned < ?{pinned_param}) OR \
+                 (s.archived = ?{archived_param} AND s.pinned = ?{pinned_param} AND s.updated_at < ?{updated_at_param}) OR \
+                 (s.archived = ?{archived_param} AND s.pinned = ?{pinned_param} AND s.updated_at = ?{updated_at_param} AND s.id > ?{id_param}))"
+            ));
+        }
+        let limit_param = page_params.len() + 1;
+        page_params.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+        let sql = format!(
+            "SELECT {SESSION_SUMMARY} FROM sessions s WHERE {} \
+             ORDER BY s.archived, s.pinned DESC, s.updated_at DESC, s.id LIMIT ?{limit_param}",
+            conditions.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut sessions = stmt
+            .query_map(params_from_iter(page_params.iter()), Self::row_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_cursor = if sessions.len() > limit {
+            sessions.pop();
+            sessions.last().map(SessionListCursor::encode)
+        } else {
+            None
+        };
+        let resume_id =
+            if cursor.is_none() && query.is_none() && archived.is_none() && next_cursor.is_some() {
+                self.session_list_resume_id()?
+            } else {
+                None
+            };
+        Ok(SessionListPage {
+            sessions,
+            total,
+            next_cursor,
+            resume_id,
+        })
+    }
+
+    /// A pinned prefix can fill the page. Seek just the newest row in each
+    /// pin group, preferring the last equal timestamp in full catalog order
+    /// (greatest id within a group, unpinned across groups), as TUI max_by does.
+    fn session_list_resume_id(&self) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, updated_at FROM sessions
+             WHERE archived=0 AND pinned=?1 AND deleted_at IS NULL
+               AND updated_at=(SELECT MAX(updated_at) FROM sessions
+                               WHERE archived=0 AND pinned=?1 AND deleted_at IS NULL)
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut latest = |pinned: bool| {
+            stmt.query_row([pinned], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()
+        };
+        Ok([latest(true)?, latest(false)?]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.1.cmp(&b.1))
+            .map(|(id, _)| id))
     }
 
     pub(crate) fn count_sessions(&self) -> Result<usize> {

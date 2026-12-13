@@ -73,7 +73,10 @@ fn rename_another_session_keeps_the_complete_composer_and_draft_store() {
     let path = drafts_file(&app.paths);
     let old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     app.open_view(View::Sessions);
-    assert!(matches!(request(&sent).request, Request::ListSessions));
+    assert!(matches!(
+        request(&sent).request,
+        Request::ListSessionsPage { .. }
+    ));
     app.key(key(KeyCode::Char('r')));
     assert_eq!(app.view, View::Chat);
     assert_eq!(name(&app), "Other name");
@@ -200,7 +203,10 @@ fn switching_views_and_sessions_discards_only_the_rename_editor() {
     assert_eq!(app.view, View::Sessions);
     assert!(app.renaming.is_none());
     assert_eq!(&*app.input, "original draft");
-    assert!(matches!(request(&sent).request, Request::ListSessions));
+    assert!(matches!(
+        request(&sent).request,
+        Request::ListSessionsPage { .. }
+    ));
 
     app.start_rename("s1", "One");
     app.key(ctrl('k'));

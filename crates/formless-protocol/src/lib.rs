@@ -869,6 +869,16 @@ pub struct SessionInfo {
     pub instructions: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionListPage {
+    pub sessions: Vec<SessionInfo>,
+    pub total: i64,
+    pub next_cursor: Option<String>,
+    /// Most recently active unarchived Session, even beyond a pinned first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
+}
+
 /// Stored transcript comparison. This never creates a Run or calls a model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionComparison {
@@ -3176,6 +3186,16 @@ pub enum Request {
     GetSettings,
     Shutdown,
     ListSessions,
+    ListSessionsPage {
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
     CreateSession {
         name: Option<String>,
     },
@@ -6500,6 +6520,51 @@ mod tests {
         }
         assert_eq!(sensitive_read_warning("fs:read:/private/project"), None);
         assert_eq!(sensitive_read_warning("fs:write:/private/project"), None);
+    }
+}
+
+#[cfg(test)]
+mod session_list_wire_compatibility_tests {
+    use super::Request;
+
+    #[test]
+    fn paged_listing_is_additive_and_legacy_list_wire_is_unchanged() {
+        let legacy = serde_json::to_value(Request::ListSessions).unwrap();
+        assert_eq!(legacy, serde_json::json!({"type": "list_sessions"}));
+        let decoded: Request = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+        let minimal: Request = serde_json::from_value(serde_json::json!({
+            "type": "list_sessions_page"
+        }))
+        .unwrap();
+        assert!(matches!(
+            minimal,
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: None
+            }
+        ));
+
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "type": "list_sessions_page",
+            "limit": 25,
+            "cursor": "opaque",
+            "query": "draft",
+            "archived": false
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            Request::ListSessionsPage {
+                limit: Some(25),
+                cursor: Some(ref cursor),
+                query: Some(ref query),
+                archived: Some(false)
+            } if cursor == "opaque" && query == "draft"
+        ));
     }
 }
 

@@ -4267,7 +4267,12 @@ such as `read_file`, `read_text_file` and `file_read`.
    query plans asked for: `runs(session_id, created_at)`,
    `invocations(run_id)`, `invocations(session_id, tool_id)`,
    `invocations(tool_id) WHERE status='running'`, `artifacts(session_id)`
-   and `audit(created_at)`.
+   and `audit(created_at)`. `ListSessionsPage` reads a bounded keyset page
+   using `(archived, pinned DESC, updated_at DESC, id)` and its partial index
+   over nondeleted Sessions; its `total` is a filtered `COUNT(*)`, not a
+   materialized list length. `Status.sessions` is also a direct count. Writable
+   opens install the catalog index as a derived index without a new schema
+   version. Read-only opens work without the index and leave it absent.
 
 Schema upgrades snapshot the database before any step, then commit each step
 and its version bump together. Before a fresh snapshot, the daemon estimates
@@ -5551,6 +5556,16 @@ daemon security report.
   (`sessions.archived`, migration v34) tidies the list without losing
   history. `ListSessions` still returns archived Sessions, last and
   flagged; clients hide them by default, and search still finds them.
+  The legacy no-argument request still returns the full array.
+  `ListSessionsPage {limit, cursor, query, archived}` is additive: it returns
+  up to 200 `SessionInfo` rows, the filtered `total`, and an opaque next cursor.
+  Omitted page limits default to 200; query is a case-insensitive substring
+  over the name and preview, and an omitted archived filter includes both
+  groups. Cursors seek after the last row in the existing archive, pin,
+  activity and id order. A truncated, unfiltered first page may also
+  return `resume_id` for the latest unarchived Session, so pinned rows do
+  not change what `tui.on_start = "last"` resumes. This is an id, not an
+  extra catalog row.
   - TUI: `a` archives or restores the selected Session, and the `v`
     quick filter cycles all → running → archived.
   - Web: a collapsible "Archived (N)" group and Archive/Unarchive in the

@@ -22,6 +22,10 @@ use crate::tools as toolreg;
 use crate::Paths;
 use correction_loop::{CorrectionBatch, CorrectionClass, CorrectionStreak};
 
+#[cfg(test)]
+#[path = "session_list_tests.rs"]
+mod session_list_tests;
+
 #[path = "topic_orchestrator.rs"]
 mod topic_orchestrator;
 
@@ -2288,6 +2292,7 @@ fn needs_restart_notes(req: &Request) -> bool {
     matches!(
         req,
         Request::ListSessions
+            | Request::ListSessionsPage { .. }
             | Request::GetTranscriptBarrier { .. }
             | Request::GetSession { .. }
             | Request::DeleteSession { .. }
@@ -4136,6 +4141,14 @@ impl Daemon {
             Request::ListSessions => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_sessions())?,
             )?),
+            Request::ListSessionsPage {
+                limit,
+                cursor,
+                query,
+                archived,
+            } => Ok(serde_json::to_value(self.with_reader(|store| {
+                store.list_sessions_page(limit, cursor.as_deref(), query.as_deref(), archived)
+            })?)?),
             Request::CreateSession { name } => {
                 let s = self.with_store(|st| st.create_session(name))?;
                 Ok(serde_json::to_value(s)?)
