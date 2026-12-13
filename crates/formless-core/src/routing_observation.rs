@@ -114,6 +114,11 @@ impl Call {
     }
     fn new_kind(sink: Sink, responsible: bool, resource_only: bool) -> Arc<Self> {
         let task = crate::routing_task_observation::current();
+        let (task, sink): (_, Sink) = if task.as_ref().is_some_and(|task| task.comparison) {
+            (None, Arc::new(|_| {}))
+        } else {
+            (task, sink)
+        };
         if let Some(task) = &task {
             task.register_call();
         }

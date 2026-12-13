@@ -1,6 +1,6 @@
 {
   "audit": "Pinned source collection only; no claim of complete licensing obligations, asset/stdlib audit or distribution acceptance.",
-  "cargo_lock_sha256": "77fbe1bd87f93a97a777cd748301cf88d03d9849b45abe4d1312c19d9fa0deb7",
+  "cargo_lock_sha256": "5cbb37b03655e99c06b269e7ce8900c315f213eeadb6efa429403c85b9d181c6",
   "packages": [
     {
       "files": [

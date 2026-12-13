@@ -8,8 +8,8 @@
 //!   optional field (with `#[serde(default)]`), a new `Request` or `Event`
 //!   variant. Peers ignore fields they don't know; a daemon answers a
 //!   request type it doesn't know with an `unsupported` error (see
-//!   [`unsupported`]); clients skip events they can't parse. Name the new
-//!   capability in [`FEATURES`] so peers can check for it.
+//!   [`unsupported`]); clients can skip well-formed events with an unknown
+//!   type. Name the new capability in [`FEATURES`] so peers can check for it.
 //! - Removing or renaming a field or variant, or changing a field's type
 //!   or meaning, is major: bump [`PROTOCOL_VERSION`], and raise
 //!   [`MIN_PROTOCOL_VERSION`] only when the old shape is no longer served.
@@ -43,6 +43,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
 pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +619,7 @@ pub const FEATURES: &[&str] = &[
     "unsupported_error",
     "dropped_event_kinds",
     "future_transcript_attempts_v1",
+    "comparison_ack_v1",
     "pending_attachment_inventory_v1",
     "attachment_budget_v1",
     DURABLE_OUTBOX_FEATURE,
@@ -628,6 +630,7 @@ pub const FEATURES: &[&str] = &[
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
+    JOB_OPTIONS_PATCH_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
 ];
@@ -1238,6 +1241,42 @@ mod comparison_model_wire_tests {
     use super::*;
 
     #[test]
+    fn comparison_delivery_is_opt_in_and_old_payloads_round_trip() {
+        let request = serde_json::json!({
+            "type":"compare_models", "session_id":"s", "models":["a","b"],"prompt":null
+        });
+        let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::CompareModels {
+                ack_notice: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        let event = serde_json::json!({
+            "type":"comparison_ready", "session_id":"s", "comparison_id":"id","results":[]
+        });
+        let decoded: Event = serde_json::from_value(event.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::ComparisonReady {
+                ack_required: false,
+                error: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+        for request in [
+            serde_json::json!({"type":"watch_comparison_notices","session_id":"s"}),
+            serde_json::json!({"type":"ack_comparison_notice","comparison_id":"id"}),
+        ] {
+            let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+    }
+
+    #[test]
     fn comparison_result_adds_served_model_without_breaking_old_events() {
         let old = serde_json::json!({
             "model": "requested", "session_id": "s", "status": "completed",
@@ -1401,6 +1440,69 @@ pub struct ErrorExplained {
     pub action: Option<String>,
     /// The raw error.
     pub details: String,
+}
+
+/// Version projection for registry detail requests. New clients always send
+/// a selector. A missing wire field identifies a pre-selector client.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryVersions {
+    /// Current source and its metrics only.
+    #[default]
+    Current,
+    /// Current source plus lightweight history for an interactive view.
+    History,
+    /// History without any code bodies.
+    Summaries,
+    /// Exactly this version, never a fallback to the current version.
+    Version(i64),
+    /// Explicit full export, also used for old clients.
+    All,
+}
+
+impl RegistryVersions {
+    fn legacy() -> Self {
+        Self::All
+    }
+}
+
+/// Code-free history. The optional Tool counts are aggregated in one query;
+/// full percentiles and other metrics are only returned for selected bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegistryVersionSummary {
+    pub version: i64,
+    pub author: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+}
+
+// An older daemon ignores the selector and returns the full history. Keep
+// that response usable without copying any source, even on the TUI path.
+fn version_history<'a>(
+    summaries: &'a [RegistryVersionSummary],
+    bodies: impl Iterator<Item = (i64, &'a str, &'a str, usize)>,
+) -> std::borrow::Cow<'a, [RegistryVersionSummary]> {
+    if !summaries.is_empty() {
+        return std::borrow::Cow::Borrowed(summaries);
+    }
+    std::borrow::Cow::Owned(
+        bodies
+            .map(
+                |(version, author, created_at, size)| RegistryVersionSummary {
+                    version,
+                    author: author.to_owned(),
+                    created_at: created_at.to_owned(),
+                    size_bytes: size as u64,
+                    calls: None,
+                    success_rate: None,
+                },
+            )
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1900,10 +2002,111 @@ pub struct ModuleDetail {
     #[serde(default)]
     pub description_reviews: Vec<DescriptionReview>,
     pub module: ModuleInfo,
+    /// The current version is absent from the registry, not just omitted by a projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_source_missing: bool,
     /// Oldest first.
     pub versions: Vec<ModuleVersionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_summaries: Vec<RegistryVersionSummary>,
     /// Active Tools whose current code loads it, sorted.
     pub used_by: Vec<String>,
+}
+
+impl ModuleDetail {
+    /// Use the server projection when present and adapt legacy full responses.
+    pub fn history(&self) -> std::borrow::Cow<'_, [RegistryVersionSummary]> {
+        version_history(
+            &self.version_summaries,
+            self.versions.iter().map(|v| {
+                (
+                    v.version,
+                    v.author.as_str(),
+                    v.created_at.as_str(),
+                    v.code.len(),
+                )
+            }),
+        )
+    }
+}
+
+/// A read-only view of the state a registry lifecycle operation can affect.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryImpactTarget {
+    Tool,
+    Module,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryImpactAction {
+    Retire,
+    Purge,
+    Rollback,
+    Disable,
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactDependency {
+    pub id: String,
+    pub name: String,
+    /// Versions that reference the target. For Tool dependencies this is the
+    /// current version; module previews include every requiring version.
+    pub versions: Vec<i64>,
+    /// Caller-to-target paths, including both endpoint names.
+    pub paths: Vec<Vec<String>>,
+    /// Per-path, per-edge provenance aligned with `paths` in caller-to-target order.
+    #[serde(default)]
+    pub path_provenance: Vec<Vec<Vec<String>>>,
+    /// `code_reference` and/or `recorded_invocation`.
+    pub derived_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactSession {
+    pub id: String,
+    pub name: String,
+    pub listed_tools: Vec<String>,
+    pub pinned_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactInvocationCount {
+    pub tool: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactStoreNamespace {
+    /// Namespace name only; values and key names are never included.
+    pub name: String,
+    pub key_count: i64,
+    pub bytes: i64,
+    pub deleted: bool,
+    pub used_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryImpactPreview {
+    pub target: RegistryImpactTarget,
+    pub action: RegistryImpactAction,
+    pub id: String,
+    pub name: String,
+    /// Known dependencies remain useful for inspection, not confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_sources_incomplete: bool,
+    pub dependents: Vec<RegistryImpactDependency>,
+    pub sessions: Vec<RegistryImpactSession>,
+    /// Retained Invocation records from the last 30 days; excludes pruned records.
+    pub recent_invocations: Vec<RegistryImpactInvocationCount>,
+    pub store_namespaces: Vec<RegistryImpactStoreNamespace>,
+}
+
+impl RegistryImpactPreview {
+    pub const INCOMPLETE_WARNING: &'static str =
+        "Impact preview incomplete: current module source unavailable. No change made.";
 }
 
 /// One audit-log entry (SPEC §14).
@@ -2183,9 +2386,10 @@ pub struct RunSummary {
     pub paused: f64,
     pub edited: f64,
     pub corrected: f64,
-    /// Shares of finished Runs the user rated 👍 / 👎.
+    /// Non-additive share of finished Runs the user rated 👍.
     #[serde(default)]
     pub rated_good: f64,
+    /// Share of finished Runs whose outcome is `rated_bad` (👎).
     #[serde(default)]
     pub rated_bad: f64,
     pub avg_steps: f64,
@@ -2202,7 +2406,7 @@ pub struct ComparisonResult {
     pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
-    /// completed, paused or interrupted.
+    /// The admitted Run’s terminal status, or unavailable if the fork was removed.
     pub status: String,
     pub answer: String,
     pub duration_ms: i64,
@@ -2430,10 +2634,25 @@ pub struct ApprovalSource {
     pub kind: String,
     pub origin: String,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalEnvironment {
+    #[serde(default)]
+    pub declared_keys: Vec<String>,
+    #[serde(default)]
+    pub invocation_keys: Vec<String>,
+    #[serde(default)]
+    pub invocation_keys_incomplete: bool,
+    #[serde(default)]
+    pub runtime_unknown: bool,
+    #[serde(default)]
+    pub missing_grants: Vec<String>,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApprovalContext {
     pub run_id: Option<String>,
     pub call: Option<ApprovalCallPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Box<ApprovalEnvironment>>,
     #[serde(default)]
     pub sources: Vec<ApprovalSource>,
     #[serde(default)]
@@ -2455,6 +2674,9 @@ pub fn approval_context_lines(context: &ApprovalContext) -> Vec<String> {
                 source.tool, source.kind, source.origin
             ));
         }
+    }
+    if let Some(environment) = &context.environment {
+        lines.extend(approval_environment_lines(environment));
     }
     if let Some(call) = &context.call {
         lines.push("Resolved call arguments (redacted):".into());
@@ -2485,6 +2707,38 @@ pub fn approval_context_lines(context: &ApprovalContext) -> Vec<String> {
             lines.push("Preview truncated; omitted values remain unresolved here.".into());
         }
         lines.push(call.note.clone());
+    }
+    lines
+}
+
+pub fn approval_environment_lines(environment: &ApprovalEnvironment) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !environment.declared_keys.is_empty() {
+        lines.push(format!(
+            "Environment names declared for this Tool (values hidden): {}",
+            environment.declared_keys.join(", ")
+        ));
+    }
+    if !environment.invocation_keys.is_empty() {
+        lines.push(format!(
+            "Environment names in this invocation preview (values hidden): {}",
+            environment.invocation_keys.join(", ")
+        ));
+    }
+    if environment.invocation_keys_incomplete {
+        lines.push("⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.".into());
+    }
+    for key in &environment.missing_grants {
+        lines.push(format!(
+            "⚠ If passed to a child process, {key} requires env:{key}; otherwise that process call is denied."
+        ));
+    }
+    if environment.runtime_unknown {
+        lines.push("This Tool may set child environment variables at run time.".into());
+        lines.push("Names computed by its code are not known before execution.".into());
+        lines.push(
+            "When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.".into(),
+        );
     }
     lines
 }
@@ -2530,7 +2784,7 @@ pub struct SkillInfo {
     pub enabled: bool,
     /// Where it was installed from (folder, git URL, zip).
     pub source: String,
-    /// "user", "import" or "auto".
+    /// "user", "agent", "import" or "auto".
     pub author: String,
     /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
@@ -2569,15 +2823,28 @@ pub struct McpServerInfo {
     /// Active registry tools from this server.
     pub tool_count: usize,
     pub last_error: Option<String>,
-    /// http: whether OAuth tokens are stored.
+    /// Unix timestamp (seconds) of `last_error`, when present.
+    #[serde(default)]
+    pub last_error_at: Option<u64>,
+    /// HTTP response status captured when the last failure was recorded.
+    #[serde(default)]
+    pub last_error_http_status: Option<u16>,
+    /// The last failure was marked as requiring authentication.
+    #[serde(default)]
+    pub last_error_requires_auth: bool,
+    /// http: whether OAuth tokens are stored, independent of server state.
     pub logged_in: bool,
-    /// "disabled", "ready" (running), "idle" (starts on first use),
-    /// "failed" or "auth needed".
+    /// "disabled", "ready" (running without a recorded error), "idle",
+    /// "failed" or "auth needed" (an HTTP structured auth-required failure;
+    /// absence of a stored login alone does not require auth).
     #[serde(default)]
     pub state: String,
     /// The server's own tool names left out (`disabled_tools`).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// Disabled names absent from the last complete listing on the current connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_disabled_tools: Vec<String>,
 }
 
 /// A sub-agent started by `agents.run` (its transcript is stored apart
@@ -2647,6 +2914,8 @@ pub struct ToolDetail {
     pub description_reviews: Vec<DescriptionReview>,
     pub tool: ToolInfo,
     pub versions: Vec<ToolVersionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_summaries: Vec<RegistryVersionSummary>,
     pub metrics: ToolMetricsInfo,
     #[serde(default)]
     pub optimiser_attempts: Vec<OptimiserAttemptInfo>,
@@ -2679,6 +2948,23 @@ pub struct ToolDetail {
     /// Active Tools whose current code calls this one, sorted.
     #[serde(default)]
     pub used_by: Vec<String>,
+}
+
+impl ToolDetail {
+    /// Use the server projection when present and adapt legacy full responses.
+    pub fn history(&self) -> std::borrow::Cow<'_, [RegistryVersionSummary]> {
+        version_history(
+            &self.version_summaries,
+            self.versions.iter().map(|v| {
+                (
+                    v.version,
+                    v.author.as_str(),
+                    v.created_at.as_str(),
+                    v.code.len(),
+                )
+            }),
+        )
+    }
 }
 
 /// One concrete call of a Tool: its (redacted) input and output, as
@@ -3236,7 +3522,8 @@ pub enum Request {
     },
     /// The user's verdict on a Run's answer (👍/👎, SPEC §8.7): `rating`
     /// "good", "bad" or "" to clear; `run_id` defaults to the Session's
-    /// latest finished Run.
+    /// latest finished Run, except a newer unfinished Run with an existing
+    /// legacy rating is selected rather than targeting an older finished Run.
     RateRun {
         session_id: String,
         #[serde(default)]
@@ -3318,16 +3605,38 @@ pub enum Request {
         model: String,
     },
     /// Run the same prompt on two or more models, each in a fork of the
-    /// Session (`/compare A B [prompt]`, SPEC §5.10): `prompt`, or the
+    /// Session (`/compare-models A B [prompt]`, SPEC §5.10): `prompt`, or the
     /// Session's last message re-asked. `ComparisonReady` reports back.
     CompareModels {
         session_id: String,
         models: Vec<String>,
         #[serde(default)]
         prompt: Option<String>,
+        /// Retain the notice until an opted-in client acknowledges presentation.
+        /// Omitted by legacy callers, which retain queue-handoff semantics.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_notice: bool,
     },
-    /// Step mode (`/step`): pause before each Tool call of this Session's
-    /// Runs until the user decides (SPEC §5.9).
+    /// Opt in after Subscribe advertises comparison_ack_v1. Valid only for
+    /// this connection's single active Session. A new Subscribe resets it.
+    WatchComparisonNotices {
+        session_id: String,
+    },
+    /// Acknowledge a ComparisonReady that this connection presented.
+    AckComparisonNotice {
+        comparison_id: String,
+    },
+    /// Retrieve an accepted model comparison by its opaque group ID.
+    GetComparison {
+        comparison_id: String,
+    },
+    /// Read a comparison member by its original Run, including sibling Run IDs,
+    /// current Run status and the frozen result when completion was recorded.
+    GetComparisonFork {
+        run_id: String,
+    },
+    /// Step mode (`/step`): pause before each Tool call from the main Run;
+    /// calls made within a Tool are not separately paused (SPEC §5.9).
     SetStepMode {
         session_id: String,
         on: bool,
@@ -3420,7 +3729,9 @@ pub enum Request {
         params: serde_json::Map<String, serde_json::Value>,
     },
     /// Servers configured in Claude Desktop, Cursor or VS Code (`cwd` adds
-    /// that project's `.cursor` / `.vscode`), to review and add.
+    /// that project's `.cursor` / `.vscode`), to review and add. With
+    /// `include_errors`, the response includes candidates, per-source errors,
+    /// and searched source/file pairs; otherwise it returns the legacy array.
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,
@@ -3824,13 +4135,20 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// Change a job's overlap policy or delivery (`deliver: null` clears).
+    /// Change overlap or replace delivery targets; omitted fields are unchanged, and `{}` clears all.
     SetJobOptions {
         id: String,
         #[serde(default)]
         overlap: Option<String>,
         #[serde(default)]
         deliver: Option<serde_json::Value>,
+    },
+    /// Atomically patch named delivery targets; `{}` clears all and null target values remove them.
+    PatchJobOptions {
+        id: String,
+        #[serde(default)]
+        overlap: Option<String>,
+        deliver: serde_json::Value,
     },
     /// Enabling also approves an agent-created recurring job.
     SetJobEnabled {
@@ -3890,7 +4208,13 @@ pub enum Request {
     ImportSkill {
         bundle: serde_json::Value,
     },
-    /// One MCP prompt rendered to text (for the composer).
+    /// Review a server-authored prompt in the composer before sending it.
+    PrepareMcpPrompt {
+        server: String,
+        name: String,
+        raw_arguments: String,
+    },
+    /// One MCP prompt rendered to text for legacy and programmatic callers.
     GetMcpPrompt {
         server: String,
         name: String,
@@ -3929,14 +4253,29 @@ pub enum Request {
     },
     ListTools,
     ListModules,
+    /// Read-only impact summary before a registry lifecycle operation.
+    PreviewRegistryImpact {
+        id: String,
+        target: RegistryImpactTarget,
+        action: RegistryImpactAction,
+    },
     /// A module by id or name, with versions and the Tools using it.
     GetModule {
         id: String,
+        #[serde(default = "RegistryVersions::legacy")]
+        versions: RegistryVersions,
     },
     /// Save new module code as a new version (author `user`), through the
     /// same syntax and load check as `create_module`.
     UpdateModuleCode {
         id: String,
+        code: String,
+    },
+    /// User-supplied replacement for an exact missing current version. Keep
+    /// separate from ordinary edits so older daemons reject it, not ignore a precondition.
+    RecoverMissingModuleSource {
+        id: String,
+        expected_current_version: i64,
         code: String,
     },
     /// Make an earlier version's code current again, as a new version.
@@ -3950,6 +4289,8 @@ pub enum Request {
     },
     GetTool {
         id: String,
+        #[serde(default = "RegistryVersions::legacy")]
+        versions: RegistryVersions,
     },
     /// Run a Tool by hand with `input` (SPEC §10.4), through the usual
     /// approval path, as part of `session_id` (approvals and the
@@ -4144,6 +4485,22 @@ pub enum ApprovalScope {
     Always,
 }
 
+impl Request {
+    pub fn get_tool(id: String) -> Self {
+        Self::GetTool {
+            id,
+            versions: RegistryVersions::default(),
+        }
+    }
+
+    pub fn get_module(id: String) -> Self {
+        Self::GetModule {
+            id,
+            versions: RegistryVersions::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestEnvelope {
     pub id: u64,
@@ -4165,6 +4522,57 @@ pub enum ServerMessage {
         error: Option<String>,
     },
     Event(#[serde(serialize_with = "serialize_server_event")] Event),
+}
+
+/// Classify a failed decode without treating malformed known events or replies as optional.
+pub fn is_unknown_event_frame(frame: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Envelope {
+        Event {
+            #[serde(rename = "type")]
+            tag: String,
+        },
+    }
+
+    #[derive(Debug)]
+    enum TagError {
+        Unknown,
+        Invalid,
+    }
+
+    impl std::fmt::Display for TagError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+
+    impl std::error::Error for TagError {}
+
+    impl serde::de::Error for TagError {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Self::Invalid
+        }
+
+        fn unknown_variant(_: &str, _: &'static [&'static str]) -> Self {
+            Self::Unknown
+        }
+    }
+
+    if frame.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return false;
+    }
+    let Ok(Envelope::Event { tag }) = serde_json::from_slice(frame) else {
+        return false;
+    };
+    if tag.is_empty() {
+        return false;
+    }
+
+    // Probe only the discriminator using Event's own tags, never its payload.
+    let fields = std::iter::once(("type", tag.as_str()));
+    let probe = serde::de::value::MapDeserializer::<_, TagError>::new(fields);
+    matches!(Event::deserialize(probe), Err(TagError::Unknown))
 }
 
 fn serialize_server_event<S>(event: &Event, serializer: S) -> Result<S::Ok, S::Error>
@@ -4305,6 +4713,12 @@ pub enum Event {
         session_id: String,
         comparison_id: String,
         results: Vec<ComparisonResult>,
+        /// Present once per comparison_id, then acknowledge even on replay.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_required: bool,
+        /// A group too large to display is still an acknowledgeable notice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Step mode: the Run is about to call `tool_name` with `arguments`
     /// (call `index` of `count` in this step) and waits for StepDecision.
@@ -4321,6 +4735,9 @@ pub enum Event {
     StepResolved {
         session_id: String,
         step_id: String,
+        /// The accepted action, or "interrupted" if no decision was received.
+        #[serde(default)]
+        outcome: String,
     },
     /// A Session's queue of messages waiting for the current Run changed
     /// (queued, sent, edited, removed or reordered).
@@ -4837,6 +5254,42 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registry_versions_use_a_bounded_default_but_keep_old_wire_clients_working() {
+        use super::{RegistryVersions, Request};
+        use serde_json::{from_value, json, to_value};
+        for (kind, request) in [
+            ("get_tool", Request::get_tool("x".into())),
+            ("get_module", Request::get_module("x".into())),
+        ] {
+            assert_eq!(
+                to_value(request).unwrap(),
+                json!({"type":kind,"id":"x","versions":"current"})
+            );
+            for (selector, expected) in [
+                (None, RegistryVersions::All),
+                (Some(json!("all")), RegistryVersions::All),
+                (Some(json!("history")), RegistryVersions::History),
+                (Some(json!("summaries")), RegistryVersions::Summaries),
+                (Some(json!({"version":7})), RegistryVersions::Version(7)),
+            ] {
+                let mut wire = json!({"type":kind,"id":"x"});
+                if let Some(s) = selector {
+                    wire["versions"] = s;
+                }
+                match from_value::<Request>(wire).unwrap() {
+                    Request::GetTool { versions, .. } | Request::GetModule { versions, .. } => {
+                        assert_eq!(versions, expected)
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+            assert!(
+                from_value::<Request>(json!({"type":kind,"id":"x","versions":"bogus"})).is_err()
+            );
+        }
+    }
+
     #[test]
     fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
         let legacy = serde_json::json!({
@@ -5688,6 +6141,25 @@ mod tests {
     }
 
     #[test]
+    fn job_options_patch_is_a_distinct_advertised_request() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum PreviousRequest {
+            SetJobOptions,
+        }
+
+        let request = serde_json::to_value(Request::PatchJobOptions {
+            id: "job".into(),
+            overlap: None,
+            deliver: serde_json::json!({"notify": null}),
+        })
+        .unwrap();
+        assert_eq!(request["type"], "patch_job_options");
+        assert!(serde_json::from_value::<PreviousRequest>(request).is_err());
+        assert!(FEATURES.contains(&JOB_OPTIONS_PATCH_FEATURE));
+    }
+
+    #[test]
     fn unknown_request_types_are_named_and_keep_their_id() {
         let line = r#"{"id":9,"protocol":1,"request":{"type":"teleport","to":"mars"}}"#;
         assert_eq!(lenient_id(line), 9);
@@ -5728,6 +6200,38 @@ mod tests {
         assert_eq!(note.session_id(), None);
         let global = Event::ToolDeleted { id: "t".into() };
         assert_eq!(global.session_id(), None);
+    }
+
+    #[test]
+    fn approval_context_names_environment_keys_without_values_and_explains_runtime_grants() {
+        let context = ApprovalContext {
+            environment: Some(Box::new(ApprovalEnvironment {
+                declared_keys: vec!["HOME".into()],
+                invocation_keys: vec!["FOO".into(), "PATH".into()],
+                invocation_keys_incomplete: true,
+                runtime_unknown: true,
+                missing_grants: vec!["PATH".into()],
+            })),
+            ..Default::default()
+        };
+        let lines = approval_context_lines(&context).join("\n");
+        assert!(lines.contains("HOME") && lines.contains("FOO") && lines.contains("PATH"));
+        assert!(lines.contains("Invocation environment-name preview is incomplete"));
+        assert!(lines.contains("additional keys may be omitted"));
+        assert!(lines.contains("If passed to a child process, PATH requires env:PATH"));
+        assert!(lines.contains("otherwise that process call is denied"));
+        assert!(lines.contains(
+            "When passed to a child process, steering keys need matching env:<KEY> grants"
+        ));
+        assert!(lines.contains("not known before execution"));
+        assert!(lines.contains("values hidden"));
+        assert!(!lines.contains("private-value"));
+
+        let old_payload: ApprovalEnvironment = serde_json::from_value(serde_json::json!({
+            "invocation_keys": ["PATH"]
+        }))
+        .unwrap();
+        assert!(!old_payload.invocation_keys_incomplete);
     }
 
     #[test]
@@ -5971,6 +6475,7 @@ mod future_attempt_wire_tests {
         assert!(FEATURES.contains(&"future_transcript_attempts_v1"));
         assert!(FEATURES.contains(&DURABLE_OUTBOX_FEATURE));
     }
+
     #[test]
     fn scoped_search_round_trips_without_changing_the_legacy_request() {
         for (wire, expected) in [

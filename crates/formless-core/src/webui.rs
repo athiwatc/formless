@@ -564,7 +564,7 @@ mod tests {
             assert!(response.headers()[header::SEC_WEBSOCKET_PROTOCOL] == LOCAL_PROTOCOL);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
             socket
-                .send(ClientMessage::Text("{\"fixture\":\"request\"}".to_owned()))
+                .send(ClientMessage::text("{\"fixture\":\"request\"}"))
                 .await
                 .unwrap();
             let reply = socket.next().await.unwrap().unwrap();

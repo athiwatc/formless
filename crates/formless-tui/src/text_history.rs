@@ -139,20 +139,37 @@ impl<T: Snapshot> History<T> {
     }
 }
 
+/// A recalled literal is not necessarily server-authored. Only the
+/// private editing surface carries this metadata, never the clipboard.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CutIntent {
+    pub(crate) literal: bool,
+    pub(crate) mcp_preview: bool,
+}
+
+impl CutIntent {
+    pub(crate) fn joined(self, other: Self) -> Self {
+        Self {
+            literal: self.literal || other.literal,
+            mcp_preview: self.mcp_preview || other.mcp_preview,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct KillRing {
-    entries: VecDeque<(String, bool)>,
+    entries: VecDeque<(String, CutIntent)>,
     bytes: usize,
 }
 
 impl KillRing {
     #[cfg(test)]
     pub(crate) fn push(&mut self, text: String) {
-        self.push_with_intent(text, false);
+        self.push_with_intent(text, CutIntent::default());
     }
     /// The existing bounded entry also retains whether its bytes are message
     /// data. Identical bytes with different origins remain distinct entries.
-    fn push_with_intent(&mut self, text: String, literal: bool) -> bool {
+    fn push_with_intent(&mut self, text: String, intent: CutIntent) -> bool {
         if text.is_empty() {
             return true;
         }
@@ -162,12 +179,12 @@ impl KillRing {
         if self
             .entries
             .front()
-            .is_some_and(|(previous, intent)| previous == &text && *intent == literal)
+            .is_some_and(|(previous, origin)| previous == &text && *origin == intent)
         {
             return true;
         }
         self.bytes += text.len();
-        self.entries.push_front((text, literal));
+        self.entries.push_front((text, intent));
         while self.bytes > RING_BYTES || self.entries.len() > RING_ENTRIES {
             self.bytes -= self
                 .entries
@@ -185,10 +202,10 @@ impl KillRing {
         text: String,
         prepend: bool,
         consecutive: bool,
-        literal: bool,
+        intent: CutIntent,
     ) -> bool {
         if !consecutive || self.entries.is_empty() {
-            return self.push_with_intent(text, literal);
+            return self.push_with_intent(text, intent);
         }
         if self
             .entries
@@ -201,7 +218,7 @@ impl KillRing {
         {
             return false;
         }
-        let (previous, previous_literal) = self.entries.pop_front().expect("nonempty ring");
+        let (previous, previous_intent) = self.entries.pop_front().expect("nonempty ring");
         self.bytes -= previous.len();
         self.push_with_intent(
             if prepend {
@@ -209,7 +226,7 @@ impl KillRing {
             } else {
                 previous + &text
             },
-            literal || previous_literal,
+            intent.joined(previous_intent),
         )
     }
     pub(crate) fn get(&self, index: usize) -> Option<&str> {
@@ -219,8 +236,12 @@ impl KillRing {
             Some(&self.entries[index % self.entries.len()].0)
         }
     }
-    pub(crate) fn literal(&self, index: usize) -> bool {
-        !self.entries.is_empty() && self.entries[index % self.entries.len()].1
+    pub(crate) fn intent(&self, index: usize) -> CutIntent {
+        if self.entries.is_empty() {
+            CutIntent::default()
+        } else {
+            self.entries[index % self.entries.len()].1
+        }
     }
 }
 
@@ -323,26 +344,61 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_ring_retains_distinct_origins_and_joins_in_both_orders() {
+        let ordinary = CutIntent {
+            literal: true,
+            mcp_preview: false,
+        };
+        let preview = CutIntent {
+            mcp_preview: true,
+            ..ordinary
+        };
+        let mut ring = KillRing::default();
+        for intent in [ordinary, preview, preview] {
+            assert!(ring.kill("Notes".into(), false, false, intent));
+        }
+        assert_eq!(ring.entries.len(), 2);
+        assert_eq!(ring.intent(0), preview);
+        assert_eq!(ring.intent(1), ordinary);
+        assert_eq!(ring.intent(2), preview);
+        assert!(ring.kill(" today".into(), false, true, ordinary));
+        assert_eq!(ring.get(0), Some("Notes today"));
+        assert_eq!(ring.intent(0), preview);
+        assert!(ring.kill("week".into(), false, false, ordinary));
+        assert!(ring.kill("This ".into(), true, true, preview));
+        assert_eq!(ring.get(0), Some("This week"));
+        assert_eq!(ring.intent(0), preview);
+        let before = ring.entries.clone();
+        assert!(!ring.kill("x".repeat(RING_BYTES), false, true, ordinary));
+        assert_eq!(ring.entries, before);
+    }
+
+    #[test]
     fn failed_cuts_preserve_entries_and_normal_coalescing_keeps_text_and_intent() {
         let mut ring = KillRing::default();
-        assert!(ring.kill("older ไทย".into(), false, false, true));
-        assert!(ring.kill("new 🦀".into(), false, false, false));
+        let typed = CutIntent::default();
+        let literal = CutIntent {
+            literal: true,
+            ..typed
+        };
+        assert!(ring.kill("older ไทย".into(), false, false, literal));
+        assert!(ring.kill("new 🦀".into(), false, false, typed));
         let before = ring.entries.clone();
         let bytes = ring.bytes;
         for consecutive in [false, true] {
-            assert!(!ring.kill("x".repeat(RING_BYTES + 1), false, consecutive, true));
+            assert!(!ring.kill("x".repeat(RING_BYTES + 1), false, consecutive, literal));
             assert_eq!(ring.entries, before);
             assert_eq!(ring.bytes, bytes);
         }
-        assert!(ring.kill(" tail".into(), false, true, true));
+        assert!(ring.kill(" tail".into(), false, true, literal));
         assert_eq!(ring.get(0), Some("new 🦀 tail"));
-        assert!(ring.literal(0));
-        assert!(ring.kill("head ".into(), true, true, false));
+        assert_eq!(ring.intent(0), literal);
+        assert!(ring.kill("head ".into(), true, true, typed));
         assert_eq!(ring.get(0), Some("head new 🦀 tail"));
         assert_eq!(ring.get(1), Some("older ไทย"));
         let before = ring.entries.clone();
         let bytes = ring.bytes;
-        assert!(!ring.kill("y".repeat(RING_BYTES - 5), true, true, false));
+        assert!(!ring.kill("y".repeat(RING_BYTES - 5), true, true, typed));
         assert_eq!(ring.entries, before);
         assert_eq!(ring.bytes, bytes);
         assert!(ring.entries.len() <= RING_ENTRIES && ring.bytes <= RING_BYTES);

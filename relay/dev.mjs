@@ -1,12 +1,12 @@
-// Local stand-in for the Cloudflare Worker, for developing the Web frontend
-// without deploying. It runs the Worker's own code (#836): every relay room
-// is worker.js's RelayRoom over a small in-memory stand-in for the Durable
-// Object, and every HTTP request goes through worker.js's fetch handler
+// Local Node adapter and container runtime for the Cloudflare Worker. It runs
+// the Worker's own code (#836): every relay room is worker.js's RelayRoom over
+// SQLite-backed storage, and every HTTP request goes through worker.js's fetch handler
 // (/health, /push/key, the static web/ assets with their security
 // headers). Only the Node shell lives here: the WebSocket framing, the
 // static file reader and the mock provider. No dependencies.
 //
-//   node relay/dev.mjs [--port 8787] [--mock-provider]
+//   node relay/dev.mjs [--host 127.0.0.1] [--port 8787] [--database :memory:]
+//     [--mock-provider] [--allow-local-push]
 //
 // --mock-provider also serves a scripted OpenAI-compatible endpoint at
 // /mock/v1 that streams reasoning, creates and calls a Tool (so the
@@ -17,11 +17,12 @@
 // relay.url = "ws://127.0.0.1:8787".
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { extname, join, normalize, resolve } from "node:path";
+import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { DevStorage } from "./dev-storage.mjs";
+import { checkPersistentDatabase, PersistentStorage, reclaimRoomDatabase } from "./persistent-storage.mjs";
 import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
@@ -38,18 +39,45 @@ try {
   ({ values: options } = parseArgs({
     args: main ? process.argv.slice(2) : [],
     strict: true,
-    options: { port: { type: "string", default: "8787" }, "mock-provider": { type: "boolean", default: false } },
+    options: {
+      host: { type: "string", default: "127.0.0.1" },
+      port: { type: "string", default: "8787" },
+      database: { type: "string", default: ":memory:" },
+      "max-persistent-rooms": { type: "string", default: "1024" },
+      "mock-provider": { type: "boolean", default: false },
+      "allow-local-push": { type: "boolean", default: false },
+    },
   }));
   if (!/^\d+$/.test(options.port) || Number(options.port) > 65535) {
     throw new Error("port must be an integer between 0 and 65535");
   }
+  if (!options.host.trim()) throw new Error("host must not be empty");
+  if (!options.database) throw new Error("database path must not be empty");
+  if (!/^\d+$/.test(options["max-persistent-rooms"]) || !Number.isSafeInteger(Number(options["max-persistent-rooms"])) || Number(options["max-persistent-rooms"]) < 1) {
+    throw new Error("max-persistent-rooms must be a positive integer");
+  }
+  const host = options.host.replace(/^\[|\]$/g, "");
+  if (options["allow-local-push"] && host !== "127.0.0.1") {
+    throw new Error("--allow-local-push requires --host 127.0.0.1");
+  }
 } catch (error) {
   console.error("formless dev relay: " + error.message);
-  console.error("Usage: node relay/dev.mjs [--port 8787] [--mock-provider]");
+  console.error("Usage: node relay/dev.mjs [--host 127.0.0.1] [--port 8787] [--database :memory:] [--max-persistent-rooms 1024] [--mock-provider] [--allow-local-push]");
   process.exit(2);
 }
 const port = Number(options.port);
+const host = options.host.replace(/^\[|\]$/g, "");
+let database = options.database;
+const maxPersistentRooms = Number(options["max-persistent-rooms"]);
 const mock = options["mock-provider"];
+const allowLocalPush = options["allow-local-push"];
+function roomDatabase(room) {
+  if (database === ":memory:") return database;
+  const extension = extname(database);
+  const stem = database.slice(0, database.length - extension.length);
+  const suffix = createHash("sha256").update(room).digest("hex");
+  return `${stem}-${suffix}${extension || ".sqlite"}`;
+}
 const webRoot = fileURLToPath(new URL("./web/", import.meta.url));
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
@@ -62,11 +90,11 @@ export async function webAssetsRevision(root = webRoot) {
   return stats.join("\0");
 }
 
-// The Worker's environment: the process's (VAPID keys, PUSH_HOSTS), a
-// push service on 127.0.0.1 allowed for the tests, and the static assets.
+// The Worker's environment: the process's VAPID keys and PUSH_HOSTS, an
+// explicitly enabled loopback-only push fixture, and the static assets.
 const env = {
   ...process.env,
-  ALLOW_LOCAL_PUSH: "1",
+  ALLOW_LOCAL_PUSH: allowLocalPush ? "1" : "0",
   WEB_ASSETS_REVISION: webAssetsRevision,
   ASSETS: {
     async fetch(request) {
@@ -155,7 +183,7 @@ function close(conn){if(!conn.open)return;conn.open=false;try{conn.socket.end();
 // ----------------------------------------------------------------- rooms
 /** The Durable Object state RelayRoom uses: tagged sockets and storage. */
 class DevState {
- constructor(){this.webSockets=[];this.storage=new DevStorage(()=>this.room?.alarm());this.data=this.storage.data;}
+ constructor(database){this.webSockets=[];this.room=null;this.onEmpty=null;this.storage=new PersistentStorage(async()=>{await this.room?.alarm();this.onEmpty?.();},database);this.storage.onMutation=()=>this.onEmpty?.();this.data=this.storage.data;}
  acceptWebSocket(ws,tags){ws.tags=tags;this.webSockets.push(ws);}
  getWebSockets(tag){return this.webSockets.filter(ws=>ws.readyState!==3&&(!tag||ws.tags.includes(tag)));}
  waitUntil(promise){promise.catch(()=>console.error("relay: background storage failed"));}
@@ -175,16 +203,116 @@ function roomSocket(conn) {
 }
 
 const rooms = new Map(); // room id -> { state, room }
+let draining = false;
+function persistentRoomPaths() {
+  if (database === ":memory:") return [];
+  const extension = extname(database) || ".sqlite";
+  const stem = database.slice(0, database.length - extname(database).length);
+  const prefix = basename(stem) + "-";
+  let names;
+  try {
+    names = readdirSync(dirname(database));
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  return names.filter(name => {
+    if (!name.startsWith(prefix) || !name.endsWith(extension)) return false;
+    return /^[a-f0-9]{64}$/.test(name.slice(prefix.length, -extension.length));
+  }).map(name => join(dirname(database), name));
+}
+function persistentRoomCount() {
+  return persistentRoomPaths().length;
+}
+function reclaimOrphanRoomDatabases() {
+  const active = new Set([...rooms.keys()].map(id => resolve(roomDatabase(id))));
+  const now = Date.now();
+  for (const path of persistentRoomPaths()) {
+    if (active.has(resolve(path))) continue;
+    reclaimRoomDatabase(path, now);
+  }
+}
+const ORPHAN_DATABASE_CLEANUP_COOLDOWN_MS = 1000;
+let nextOrphanDatabaseCleanupAt = 0;
+function maybeReclaimOrphanRoomDatabases() {
+  if (Date.now() < nextOrphanDatabaseCleanupAt) return;
+  try {
+    reclaimOrphanRoomDatabases();
+  } finally {
+    nextOrphanDatabaseCleanupAt = Date.now() + ORPHAN_DATABASE_CLEANUP_COOLDOWN_MS;
+  }
+}
+function roomHasState(room) {
+  if (room.state.data.size) return true;
+  try {
+    const ledger = room.room.budget.describe();
+    return ledger.natives.length > 0 || ledger.peers.length > 0;
+  } catch (_) {
+    return true;
+  }
+}
+function newRoom(id) {
+  const state = new DevState(roomDatabase(id));
+  try {
+    const room = new RelayRoom(state, env);
+    const record = { state, room, closing: false };
+    state.room = room;
+    state.onEmpty = () => releaseEmptyRoom(id, record);
+    return record;
+  } catch (error) {
+    // Cancel an inherited timer now, even if the transport ledger failed
+    // to load. Closing the handle does not consume the on-disk alarm.
+    state.storage.close().catch(() => console.error("relay: failed room close"));
+    throw error;
+  }
+}
+function releaseEmptyRoom(id, room) {
+  if (draining || room.closing || room.state.webSockets.length || roomHasState(room)) return;
+  room.closing = true;
+  // With no sockets, ledger entries or subscriptions the transport alarm is
+  // obsolete. Clear it through SQLite before closing this owned room.
+  const storage = room.state.storage;
+  storage.deleteAlarm().finally(() => storage.close()).then(() => {
+    if (draining || rooms.get(id) !== room) return;
+    if (room.state.webSockets.length || roomHasState(room)) {
+      rooms.set(id, newRoom(id));
+      return;
+    }
+    rooms.delete(id);
+    if (database !== ":memory:") reclaimRoomDatabase(roomDatabase(id), Date.now(), storage.file);
+  }).catch(() => {
+    if (rooms.get(id) === room) rooms.delete(id);
+    console.error("relay: empty room cleanup failed");
+  });
+}
+function rejectUpgrade(socket, status) {
+  const timer=setTimeout(()=>socket.destroy(),NATIVE_CLOSE_GRACE_MS);timer.unref();socket.once("close",()=>clearTimeout(timer));
+  const label = status === 429 ? "Too Many Requests" : "Service Unavailable";
+  socket.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,()=>socket.destroy());
+}
 function joinRoom(id, role, mux, ua, req, socket) {
+  if (draining) return rejectUpgrade(socket, 503);
   let r = rooms.get(id);
   if (!r) {
-    const state = new DevState();
-    r = { state, room: new RelayRoom(state, env) };state.room=r.room;
-    rooms.set(id, r);
+    const path = roomDatabase(id);
+    try {
+      if (database !== ":memory:" && !existsSync(path) && persistentRoomCount() >= maxPersistentRooms) {
+        maybeReclaimOrphanRoomDatabases();
+        if (persistentRoomCount() >= maxPersistentRooms) {
+          rejectUpgrade(socket, 429);
+          return;
+        }
+      }
+      r = newRoom(id);
+      rooms.set(id, r);
+    } catch (_) {
+      rejectUpgrade(socket, 503);
+      return;
+    }
   }
+  if (r.closing) { rejectUpgrade(socket, 429); return; }
   if(!r.room.canAdmit(role)){
-    const timer=setTimeout(()=>socket.destroy(),NATIVE_CLOSE_GRACE_MS);timer.unref();socket.once("close",()=>clearTimeout(timer));
-    socket.end("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",()=>socket.destroy());return;
+    rejectUpgrade(socket, 429);return;
   }
   const conn = wsAccept(req, socket);
   const ws = roomSocket(conn);
@@ -196,8 +324,7 @@ function joinRoom(id, role, mux, ua, req, socket) {
   conn.onClose = () => {
     r.state.webSockets = r.state.webSockets.filter((w) => w !== ws);
     r.room.webSocketClose(ws);
-    // An empty room with nothing stored is forgotten.
-    if (!r.state.webSockets.length && !r.state.data.size) { r.state.storage.close();rooms.delete(id); }
+    releaseEmptyRoom(id, r);
   };
   console.log("relay: " + role + " joined " + id.slice(0, 8) + "… (" + r.state.getWebSockets("client").length + " client(s))");
 }
@@ -293,7 +420,9 @@ async function handleHttp(req, res) {
   // Everything else is the Worker's: /health, /push/key and the assets.
   const response = await worker.fetch(new Request("http://localhost" + req.url, { method: req.method, headers: req.headers }), env);
   const headers = Object.fromEntries(response.headers);
-  if (headers["content-security-policy"]) headers["content-security-policy"] = DEV_CSP;
+  if (host === "127.0.0.1" && process.env.NODE_ENV !== "production" && headers["content-security-policy"]) {
+    headers["content-security-policy"] = DEV_CSP;
+  }
   res.writeHead(response.status, headers);
   res.end(Buffer.from(await response.arrayBuffer()));
 }
@@ -317,13 +446,37 @@ async function handleUpgrade(req, socket) {
 export const server = createServer((req, res) => { void httpBoundary(req, res, handleHttp); });
 server.on("upgrade", (req, socket) => { void upgradeBoundary(req, socket, handleUpgrade); });
 if (main) {
+  try {
+    database = checkPersistentDatabase(database);
+  } catch (error) {
+    console.error("formless dev relay: persistent storage unavailable: " + error.message);
+    process.exit(1);
+  }
   server.on("error", (error) => {
     console.error("formless dev relay: " + (error.code === "EADDRINUSE"
       ? `port ${port} is already in use; pass --port <other>`
       : `could not listen on port ${port}: ${error.message}`));
     process.exit(1);
   });
-  server.listen(port, "127.0.0.1", () => {
-    console.log("formless dev relay on http://127.0.0.1:" + server.address().port + (mock ? " (mock provider at /mock/v1)" : ""));
+  if (database !== ":memory:") {
+    // Run between JS turns, not in the middle of a synchronous SQLite commit.
+    // Stop admitting work and wait for queued mutations before disconnecting
+    // upgraded sockets. A force kill or a power loss is not an orderly stop.
+    const shutdown = async () => {
+      if (draining) return;
+      draining = true;
+      server.close();
+      const closed = await Promise.allSettled([...rooms.values()].map(({ state }) => state.storage.close()));
+      const failed = closed.some(result => result.status === "rejected");
+      if (failed) console.error("relay: failed to close a persistent room");
+      process.exit(failed ? 1 : 0);
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  }
+  server.listen(port, host, () => {
+    const address = server.address().address;
+    const formatted = address.includes(":") ? `[${address}]` : address;
+    console.log("formless dev relay on http://" + formatted + ":" + server.address().port + (mock ? " (mock provider at /mock/v1)" : ""));
   });
 }

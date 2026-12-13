@@ -1078,7 +1078,7 @@
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
-      "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
+      "step mode: pause before top-level Tool calls only": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น",
       "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
@@ -1147,7 +1147,7 @@
     const t = typeof ts === "number" ? ts : Date.parse(ts);
     return Number.isFinite(t) ? uiFormat(new Date(t), { hour: "2-digit", minute: "2-digit" }) : "";
   }
-  function turnTimestamp(ts, today) {
+  function turnTimestamp(ts, today, format = uiFormat) {
     if (typeof ts !== "number") {
       // Stored times use RFC 3339. Guard against Date treating incomplete
       // strings as dates or rolling an impossible day into the next month.
@@ -1163,9 +1163,9 @@
     const year = date.getUTCFullYear();
     if (!Number.isFinite(year) || year < 1 || year > 9999) return null;
     const clockOptions = { hour: "2-digit", minute: "2-digit" };
-    const visible = uiFormat(date, date.toDateString() === today
+    const visible = format(date, date.toDateString() === today
       ? clockOptions : { ...clockOptions, year: "numeric", month: "short", day: "numeric" });
-    const full = tr("Turn started") + " " + uiFormat(date, {
+    const full = tr("Turn started") + " " + format(date, {
       ...clockOptions, year: "numeric", month: "long", day: "numeric", second: "2-digit", timeZoneName: "shortOffset",
     });
     return h("time", { datetime: date.toISOString() },
@@ -1710,6 +1710,7 @@
   let eventPaint = null, eventPaintEpoch = 0;
   function cancelEventRender() {
     eventPaintEpoch++;
+    S.liveReplyBodies = null;
     if (eventPaint) cancelAnimationFrame(eventPaint.frame);
     eventPaint = null;
   }
@@ -1876,12 +1877,13 @@
       cancelEventRender();
     }
     S.view = view;
+    S.navigation?.changed();
     renderWakeLock();
     prefs.set("view", view);
     if (view === "tools") { refreshTools(); refreshModules(); }
     if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
     if (view === "proposals") refreshProposals();
-    if (view === "approvals") refreshApprovals();
+    if (view === "approvals") { refreshApprovals(); refreshDenialOverview(); }
     if (view === "settings") refreshSettings();
     renderChrome();
     renderView();
@@ -2144,9 +2146,14 @@
         if (chrome) revealViewportControl(focused, chrome, safeViewportBounds(), { partial: true });
       }
     }, { newContent: false, geometryChanged });
+    if (geometryChanged) S.navigation?.layoutChanged();
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
+    // Session layout can settle before a resumed stream has a live block
+    // or before a reopened Tool has mounted its payload on toggle. Preserve
+    // that bookmark rather than adopting the temporary summary in its place.
+    const waiting = reading.anchor?.candidates.some(c => ((c.live && c.stream) || c.disclosure) && !c.node?.isConnected);
+    if (!S.follow && !waiting && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
     if (!viewportFrame) viewportFrame = requestAnimationFrame(syncViewport);
@@ -2162,8 +2169,25 @@
   document.addEventListener("focusin", scheduleViewportSync);
   document.addEventListener("focusout", scheduleViewportSync);
   document.addEventListener("visibilitychange", scheduleViewportSync);
-  window.addEventListener("beforeprint", () => { viewportPrinting = true; });
-  window.addEventListener("afterprint", () => { viewportPrinting = false; scheduleViewportSync(); });
+  // Print snapshots synchronously: neither a spacer nor an observer callback
+  // can supply an unvisited message once the browser starts paginating.
+  window.addEventListener("beforeprint", () => {
+    viewportPrinting = true;
+    if (historyRender.window) {
+      historyRender.window.printTop = $("transcript").scrollTop;
+      renderHistory();
+    }
+  });
+  window.addEventListener("afterprint", () => {
+    viewportPrinting = false;
+    const view = historyRender.window;
+    if (view && view.printTop != null) {
+      renderHistory();
+      if (!S.follow) writeReadingTop(view.printTop);
+      view.printTop = null;
+    }
+    scheduleViewportSync();
+  });
   $("view-chat").addEventListener("scroll", scheduleViewportSync, { passive: true });
   const viewportResize = new ResizeObserver(scheduleViewportSync);
   for (const node of [$("composer"), $("input"), $("app"), document.querySelector(".topbar"), document.querySelector(".statusbar")]) viewportResize.observe(node);
@@ -2195,6 +2219,286 @@
     return secret ? base + "#k=" + encodeURIComponent(secret) + "&s=" + encodeURIComponent(s.id)
       : base + "#s=" + encodeURIComponent(s.id);
   }
+  function messageDestination(fragment) {
+    if (!fragment.s || !/^\d+$/.test(fragment.m || "")) return null;
+    const seq = Number(fragment.m);
+    return Number.isSafeInteger(seq) ? { session: fragment.s, seq, id: fragment.i } : null;
+  }
+
+  function clearMessageHighlight() {
+    $("transcript").querySelector(".message-target")?.classList.remove("message-target");
+    for (const mark of document.querySelectorAll("mark.message-find-match")) {
+      const parent = mark.parentNode;
+      mark.replaceWith(mark.textContent);
+      parent.normalize();
+    }
+  }
+
+  // Count and mark exactly the same fields. Include rendered inline text,
+  // not Markdown delimiters, generated Tool labels, summaries or controls.
+  // The DOM-only renderer never loads Mermaid or mounts offscreen rows.
+  let findMarkdown;
+  function messageFindText(m, node, chunks) {
+    let text = "";
+    function field(raw, root) {
+      if (!root && (!raw || node)) return;
+      if (text) text += "\n";
+      if (!root) { text += raw; return; }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      while (walker.nextNode()) {
+        const chunk = walker.currentNode;
+        if (chunk.nodeType !== Node.TEXT_NODE) {
+          if (chunk.tagName === "BR") text += "\n";
+          continue;
+        }
+        if (chunk.parentElement.closest("[aria-hidden=true]")) continue;
+        chunks?.push({ chunk, start: text.length });
+        text += chunk.data;
+      }
+    }
+    const body = m.content || "";
+    if (m.role === "tool") field(body, node?.querySelector("details.result > pre"));
+    else if (m.role === "user" || m.role === "system-note")
+      field(body, node?.querySelector(".bubble, .generated-details > pre"));
+    else {
+      let meta;
+      try { meta = JSON.parse(m.meta || "{}"); } catch (_) {}
+      if (meta?.placeholder === true) field(body, node?.querySelector(".stop-note"));
+      else if (body) {
+        // The common plain line and over-limit text need no detached DOM.
+        if (!node && (body.length > MD_FORMAT_CHARS ||
+            (!/[\r\n*_~\x60\[$\\<]/.test(body) && !startsBlock([body], 0)))) field(body);
+        else {
+          const bubble = node ? node.querySelector(".bubble")
+            : (findMarkdown ||= createClient({ document, Node }).markdown)(body);
+          for (const block of bubble.querySelectorAll("p, pre, .md-heading, .callout-title, th, td"))
+            field(null, block);
+        }
+      }
+      if (Array.isArray(meta?.tool_calls)) {
+        const chips = node?.querySelectorAll("details.tool-call");
+        for (const [i, call] of meta.tool_calls.entries()) {
+          field(call?.function?.name || "tool", chips?.[i]?.querySelector(".tname"));
+          field(call?.function?.arguments, chips?.[i]?.querySelector("pre"));
+        }
+      }
+    }
+    return text;
+  }
+
+  function markMessageMatch(node, query, occurrence, terms) {
+    const chunks = [];
+    const text = messageFindText(node.currentMessage, node, chunks);
+    const haystack = foldMap(text, foldSearchCharacter),
+      needle = foldMap(query, foldSearchCharacter).folded;
+    if (!needle) return;
+    let range;
+    for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length) {
+      range = [haystack.from[at], haystack.from[at + needle.length]];
+      if (!occurrence) break;
+      occurrence--;
+    }
+    const matches = range ? [range] : searchHighlightRanges(text, query, terms);
+    let first;
+    for (const [start, end] of matches.reverse())
+      for (const { chunk, start: base } of chunks) {
+        const lo = Math.max(0, start - base),
+          hi = Math.min(chunk.length, end - base);
+        if (hi <= lo) continue;
+        const selected = chunk.splitText(lo);
+        selected.splitText(hi - lo);
+        const mark = h("mark", { class: "message-find-match" }, selected.data);
+        selected.replaceWith(mark);
+        first ||= mark;
+      }
+    return first;
+  }
+
+  async function focusMessage(target, query = "", occurrence = 0, terms = null) {
+    const ticket = Symbol();
+    S.messageFocusTicket = ticket;
+    if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session, false, ticket);
+    if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
+    // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
+    if ($("sidebar").classList.contains("open")) closeSidebar();
+    if (S.view !== "chat") setView("chat");
+    const index = target.index != null && S.messages[target.index]?.seq === target.seq
+      ? target.index : S.messages.findIndex(m => m.seq === target.seq);
+    // Edit & re-run can reuse an old sequence. Never silently retarget a
+    // copied link to another answer. Legacy links have only the sequence.
+    if (index < 0 || (target.id != null && S.messages[index].id !== target.id)) {
+      clearMessageHighlight();
+      note("This message is unavailable in the Session.", true);
+      return;
+    }
+    S.follow = false;
+    reading.anchor = null;
+    const view = historyRender.window;
+    if (view?.session === target.session) {
+      view.jump = ticket;
+      view.start = Math.max(0, index - 8);
+    }
+    renderHistory();
+    const message = S.messages[index],
+      node = rendered.get(message.id);
+    if (!node) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    node.showBody?.();
+    const box = $("transcript");
+    writeReadingTop(
+      box.scrollTop + node.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    const pending = [];
+    for (const chip of node.querySelectorAll("details.chip")) {
+      if (!chip.open) {
+        pending.push(new Promise(resolve => chip.addEventListener("toggle", resolve, { once: true })));
+        chip.open = true;
+      }
+    }
+    await Promise.all(pending);
+    if (ticket !== S.messageFocusTicket || !node.isConnected) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    clearMessageHighlight();
+    const match = query && markMessageMatch(node, query, occurrence, terms);
+    if (match) {
+      // Generated instructions live in their own disclosure, and long Tool
+      // payloads scroll inside the message. Reveal the specific hit there
+      // before anchoring the outer transcript, not merely its parent row.
+      const details = match.closest("details");
+      if (details && !details.open) details.open = true;
+      match.closest(".diagram:not(.show-src)")?.querySelector(".lang > button")?.click();
+      match.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    }
+    node.classList.add("message-target");
+    const destination = match || node;
+    writeReadingTop(
+      box.scrollTop +
+        destination.getBoundingClientRect().top -
+        box.getBoundingClientRect().top -
+        box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (view?.jump === ticket) view.jump = null;
+      })
+    );
+    setTimeout(() => node.classList.remove("message-target"), 1800);
+  }
+
+  function messageMatches(query) {
+    // Keep only one query and its row offsets, not message text or parsed arguments.
+    // A replay replaces the array and appends change its length. The event
+    // reducer and metadata refresh also invalidate in-place replacements.
+    const cached = S.messageMatches?.get(S.messages);
+    if (cached && cached.session === S.current && cached.query === query && cached.count === S.messages.length)
+      return cached;
+    const hits = [], needle = foldMap(query, foldSearchCharacter).folded;
+    let total = 0;
+    if (needle)
+      for (const [index, m] of S.messages.entries()) {
+        // Only the selected row needs an offset map. Count repeated matches
+        // without making an object for every character in a large payload.
+        const text = messageFindText(m).replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
+        const start = total;
+        for (let offset = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length) total++;
+        if (total > start) hits.push({ index, seq: m.seq, start, end: total });
+      }
+    const result = { session: S.current, query, count: S.messages.length, hits, total };
+    S.messageMatches = new WeakMap([[S.messages, result]]);
+    return result;
+  }
+
+  function findInSession(step = 0) {
+    const box = $("message-find"),
+      query = $("message-query").value.trim(),
+      { hits, total } = messageMatches(query);
+    const current = box.findQuery === query && box.findSession === S.current ? box.findIndex : 0;
+    box.findIndex = total ? (current + step + total) % total : 0;
+    box.findQuery = query;
+    box.findSession = S.current;
+    $("message-find-count").textContent = !query
+      ? ""
+      : total
+        ? box.findIndex + 1 + " of " + total
+        : "No matches";
+    $("message-prev").disabled = $("message-next").disabled = !total;
+    if (total) {
+      // Locate the selected occurrence even when every row matched.
+      let lo = 0, hi = hits.length - 1;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (hits[mid].end > box.findIndex) hi = mid;
+        else lo = mid + 1;
+      }
+      const hit = hits[lo];
+      void focusMessage({ session: S.current, seq: hit.seq, index: hit.index }, query, box.findIndex - hit.start);
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+    }
+  }
+  function toggleMessageFind(open, { reset = false } = {}) {
+    const box = $("message-find");
+    box.hidden = !open;
+    $("find-session").setAttribute("aria-expanded", String(open));
+    if (reset) {
+      // A different Session has its own results. Do not cancel an incoming
+      // link/search jump or steal focus from the new route.
+      S.messageMatches = null;
+      box.findSession = null;
+      box.findIndex = 0;
+      box.findQuery = $("message-query").value = "";
+      $("message-find-count").textContent = "";
+      $("message-prev").disabled = $("message-next").disabled = true;
+      clearMessageHighlight();
+      return;
+    }
+    if (open) {
+      $("message-query").focus();
+      $("message-query").select();
+      findInSession();
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+      $("find-session").focus();
+    }
+  }
+  $("find-session").onclick = () => toggleMessageFind($("message-find").hidden);
+  $("message-query").oninput = () => findInSession();
+  $("message-prev").onclick = () => findInSession(-1);
+  $("message-next").onclick = () => findInSession(1);
+  $("message-find-close").onclick = () => toggleMessageFind(false);
+  $("message-query").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      findInSession(e.shiftKey ? -1 : 1);
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMessageFind(false);
+    }
+  });
+  window.addEventListener("keydown", e => {
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      e.key.toLowerCase() === "f" &&
+      S.view === "chat" &&
+      S.current &&
+      !activeDialog()
+    ) {
+      e.preventDefault();
+      toggleMessageFind(true);
+    }
+  });
+
   function copySessionLink(s) {
     const withKey = !S.local && !!rememberedSecret();
     navigator.clipboard.writeText(sessionLink(s)).then(
@@ -2420,8 +2724,12 @@
       ok: "Run comparison",
     }))) return;
     if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
-    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null, ack_notice: true });
+    if (r) {
+      note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish");
+      if (r.comparison_id) note("Read these results with: formless sessions comparison " + r.comparison_id);
+      refreshSessions();
+    }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -2625,7 +2933,8 @@
         const s = row.session;
         const running = S.running.has(s.id);
         const paused = !running && s.last_run_status === "paused";
-        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused"].filter(Boolean).join(", ");
+        const comparison = s.forked_from && (s.tags || []).find(t => t.startsWith("comparison:cmp1:"));
+        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused", comparison && "Comparison"].filter(Boolean).join(", ");
         const stateId = "session-state-" + s.id;
         const menu = h("button", {
           class: "icon-btn menu", type: "button", "aria-label": "Session actions", "aria-haspopup": "menu",
@@ -2644,6 +2953,7 @@
           running ? h("span", { class: "running", title: "running", "aria-hidden": "true" })
             : paused ? h("span", { class: "state", title: "paused", "aria-hidden": "true" }, "⏸") : null,
           h("span", { class: "name", title: s.name, style: "padding-inline-start:" + (row.depth * 0.75) + "rem" }, s.pinned ? "★ " : null, row.depth ? "↳ " : null, s.name,
+            comparison ? h("span", { class: "muted", title: "formless sessions comparison " + comparison.slice("comparison:".length) }, " · Comparison") : null,
             row.note ? h("span", { class: "muted lineage", title: row.note }, " · " + row.note) : null,
             s.preview ? h("span", { class: "preview", title: s.preview }, s.preview) : null),
           h("span", { class: "when", "data-updated-at": s.updated_at,
@@ -3275,8 +3585,11 @@
       if (cursor < text.length) snippet.append(text.slice(cursor));
       box.append(h("div", {
         class: "hit", tabindex: 0,
-        onclick: () => openSession(hit.session_id),
-        onkeydown: (e) => { if (e.key === "Enter") openSession(hit.session_id); },
+        role: "button",
+        onclick: () => focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms),
+        onkeydown: e => { if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault(); void focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms);
+        } },
       }, h("div", { class: "meta" }, hit.session_name + " · #" + hit.seq + " " + hit.role), snippet));
     }
   }
@@ -4045,6 +4358,7 @@
   const MERMAID_FONT = "ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"; // = .mermaid-measure
   const mermaidCache = new Map();
   let mermaidReady = null;
+  let mermaidLoaded = false;
   let mermaidQueue = Promise.resolve();
   let mermaidSeq = 0;
   const diagramStates = new WeakMap();
@@ -4115,8 +4429,10 @@
       const job = new Promise((resolve, reject) => {
         script.onload = () => {
           const mermaid = window.mermaid;
-          if (mermaid && ["initialize", "parse", "render"].every((key) => typeof mermaid[key] === "function")) resolve(mermaid);
-          else reject(mermaidLoadError("mermaid missing"));
+          if (mermaid && ["initialize", "parse", "render"].every((key) => typeof mermaid[key] === "function")) {
+            mermaidLoaded = true;
+            resolve(mermaid);
+          } else reject(mermaidLoadError("mermaid missing"));
         };
         script.onerror = () => reject(mermaidLoadError("could not load " + MERMAID_SRC));
       });
@@ -4176,17 +4492,27 @@
     }
     return mermaidCache.get(key);
   }
-  function diagramBlock(src, closed) {
+  function diagramBlock(src, closed, { deferColdDiagrams = false } = {}) {
     // Mermaid requires live layout. Keep the source readable in a DOM-only renderer.
     if (dom) return codeBlock(src, "mermaid");
     const code = h("pre", { class: "diagram-src" }, h("code", null, src));
     const view = h("div", { class: "diagram-view" }, h("span", { class: "muted" }, closed ? "Rendering diagram…" : "Waiting for the diagram to finish…"));
     const box = h("div", { class: "codeblock diagram" });
     const errorMessage = h("div", { class: "diagram-error error", role: "status", hidden: true });
-    let wantedSource = !closed;
+    const connection = globalThis.navigator?.connection;
+    // Even a precached script blocks input while it is first evaluated. In
+    // long histories, leave that work to an explicit request, not an idle timer.
+    let deferred = closed && ((deferColdDiagrams && !mermaidLoaded) ||
+      connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType));
+    let wantedSource = !closed || deferred;
     let generation = 0, theme = null, pending = false;
-    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? "Diagram" : "Source"; };
-    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src"); setSource(wantedSource); } }, "Source");
+    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? (deferred ? "Render diagram" : "Diagram") : "Source"; };
+    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src");
+      if (deferred) {
+        deferred = false;
+        render();
+      }
+      setSource(wantedSource); } }, "Source");
     const save = h("button", { class: "btn ghost small", type: "button", hidden: true }, "SVG");
     const retry = h("button", { class: "btn ghost small", type: "button", hidden: true, onclick: () => { if (!pending) render(true); } }, "Retry");
     const update = (change) => {
@@ -4201,7 +4527,7 @@
     };
     const render = (force = false) => {
       const nextTheme = mermaidTheme();
-      if (!closed || (!force && theme === nextTheme)) return;
+      if (!closed || deferred || (!force && theme === nextTheme)) return;
       theme = nextTheme;
       const attempt = ++generation;
       const current = () => attempt === generation && theme === nextTheme && mermaidTheme() === nextTheme;
@@ -4246,13 +4572,13 @@
     };
     box.append(h("div", { class: "lang" }, h("span", null, "mermaid"), h("span", { class: "spacer" }), toggle, save, retry, copyButton(src)), errorMessage, view, code);
     diagramStates.set(box, { refresh: () => render() });
-    if (!closed) setSource(true);
+    if (!closed || deferred) setSource(true);
     else render();
     return box;
   }
 
   /** Append blocks and return the next line index (lazy Setext tails remain outside). */
-  function blocks(lines, root, depth = 0, lazy = [], start = 0) {
+  function blocks(lines, root, options, depth = 0, lazy = [], start = 0) {
     if (depth >= MD_DEPTH) { root.append(h("pre", { class: "md-plain" }, lines.slice(start).join("\n"))); return lines.length; }
     let i = start;
     while (i < lines.length) {
@@ -4271,7 +4597,7 @@
         const closed = i < lines.length;
         i++;
         const lang = fence[3];
-        root.append(lang.toLowerCase() === "mermaid" ? diagramBlock(buf.join("\n"), closed) : codeBlock(buf.join("\n"), lang));
+        root.append(lang.toLowerCase() === "mermaid" ? diagramBlock(buf.join("\n"), closed, options) : codeBlock(buf.join("\n"), lang));
         continue;
       }
       if (MATH_BLOCK.test(line)) {
@@ -4318,14 +4644,14 @@
         const alert = quote.lines[from].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
         const q = h("blockquote", { class: alert ? "callout " + alert[1].toLowerCase() : null });
         if (alert) q.append(h("div", { class: "callout-title" }, ALERTS[alert[1].toUpperCase()]));
-        const consumed = blocks(quote.lines, q, depth + 1, quote.lazy, from + (alert ? 1 : 0));
+        const consumed = blocks(quote.lines, q, options, depth + 1, quote.lazy, from + (alert ? 1 : 0));
         root.append(q);
         i = quote.start + consumed;
         if (i < quote.end && lazy[i]) return i;
         continue;
       }
       if (ITEM.test(line)) {
-        const result = list(lines, i, root, depth, lazy);
+        const result = list(lines, i, root, options, depth, lazy);
         i = result.next;
         if (result.stopped && lazy[i]) return i;
         continue;
@@ -4348,7 +4674,7 @@
   }
 
   /** A list plus its next index and whether a Setext heading ended lazy collection. */
-  function list(lines, i, root, depth = 0, lazy = []) {
+  function list(lines, i, root, options, depth = 0, lazy = []) {
     const first = lines[i].match(ITEM);
     const base = indentOf(first[1]);
     const ordered = /\d/.test(first[2]);
@@ -4402,7 +4728,7 @@
         li.className = "task";
         li.append(h("input", { type: "checkbox", disabled: true, checked: task[1] !== " ", "aria-label": task[1] !== " " ? "done" : "not done" }));
       }
-      const consumed = blocks(body, li, depth + 1, bodyLazy);
+      const consumed = blocks(body, li, options, depth + 1, bodyLazy);
       // Ignore blank separators collected beyond a heading's rejected lazy tail.
       if (looseAfter <= consumed) loose = true;
       el.append(li);
@@ -4413,11 +4739,11 @@
     return { next: i, stopped };
   }
 
-  function markdown(text) {
+  function markdown(text, options) {
     text = String(text || "");
     const root = h("div", { class: "md bubble" });
     if (text.length > MD_FORMAT_CHARS) { root.append(h("pre", { class: "md-plain" }, text)); return root; }
-    blocks(text.replace(/\r\n?/g, "\n").split("\n"), root);
+    blocks(text.replace(/\r\n?/g, "\n").split("\n"), root, options);
     return root;
   }
 
@@ -4428,37 +4754,55 @@
   function toolCallChip(call) {
     const f = call.function || {};
     const name = f.name || "tool";
-    return h("details", { class: "chip tool-call" },
-      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))),
-      payload(f.arguments || ""));
+    return h("details", { class: "chip tool-call", ontoggle: event => {
+      const chip = event.currentTarget;
+      if (chip.open && chip.childElementCount === 1) chip.append(payload(f.arguments || ""));
+    } },
+      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))));
   }
   function toolResultChip(content, meta) {
-    // The daemon stores the error outcome separately from arbitrary output.
-    // Older or incomplete transcripts may not carry a recorded failure.
-    let failed = false;
+    // The daemon records non-execution outcomes separately from output.
+    // Older or incomplete transcripts may only carry is_error.
     let resultMeta = {};
     try {
       const parsed = JSON.parse(meta || "{}");
       if (parsed && typeof parsed === "object") resultMeta = parsed;
-      failed = resultMeta.is_error === true;
     } catch (_) {}
+    const legacyStatus = !resultMeta.result_status && resultMeta.is_error === true
+      ? ({
+        "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.": "skipped",
+        "not run (interrupted): the Run was interrupted before this decided call started.": "not_run_interrupted",
+        "not run (interrupted before a decision): the Run stopped before this call was decided.": "interrupted_before_decision",
+      })[content]
+      : undefined;
+    const resultStatus = ({
+      completed: "done",
+      failed: "failed",
+      skipped: "skipped",
+      not_run_interrupted: "not run (interrupted)",
+      interrupted_before_decision: "not decided (interrupted)",
+      not_run_truncated: "not run (truncated arguments)",
+    })[resultMeta.result_status || legacyStatus];
+    const failed = resultStatus === "failed" || (!resultStatus && resultMeta.is_error === true);
     const name = typeof resultMeta.name === "string" ? resultMeta.name : "";
     const duration = Number.isFinite(resultMeta.elapsed_ms) && resultMeta.elapsed_ms >= 0
       ? recordedDuration(resultMeta.elapsed_ms) : "";
-    const status = failed ? "failed" : "done";
+    const status = resultStatus || (failed ? "failed" : "done");
     const label = [name || "Tool", status, duration && "duration " + duration].filter(Boolean).join(" · ");
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
     const canvas = canvasRef(content);
-    const chip = h("details", { class: "chip result" + (failed ? " failed" : "") },
+    const chip = h("details", { class: "chip result" + (failed ? " failed" : ""), ontoggle: event => {
+      const details = event.currentTarget;
+      if (details.open && details.childElementCount === 1) details.append(payload(content));
+    } },
       h("summary", null,
         h("span", { class: "tname" },
           h("span", { "aria-hidden": "true" }, "↳ "), label),
         content ? h("span", { class: "sr-only" }, ", output: ") : null,
         h("span", { class: "targs" }, truncate(content, 160)),
         lines > 1 ? h("span", { class: "sr-only" }, ", ") : null,
-        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null),
-      payload(content));
+        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null));
     if (!refs.length && !canvas) return chip;
     return h("div", null, chip,
       ...refs.map((id) => h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")),
@@ -5440,6 +5784,39 @@
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
     if (node.data !== text) node.data = text;
   }
+  let messageObserver = null;
+  const pendingBodies = new Set();
+  let bodyFrame = 0;
+  function drawNearMessages() {
+    bodyFrame = 0;
+    const until = performance.now() + 8;
+    for (const node of pendingBodies) {
+      pendingBodies.delete(node);
+      if (node.isConnected && node.nearViewport) node.showBody();
+      if (performance.now() >= until) break;
+    }
+    if (pendingBodies.size) bodyFrame = requestAnimationFrame(drawNearMessages);
+  }
+  function clearRenderedMessages() {
+    historyRender.window?.dispose();
+    messageObserver?.disconnect();
+    pendingBodies.clear();
+    if (bodyFrame) cancelAnimationFrame(bodyFrame);
+    bodyFrame = 0;
+    rendered.clear();
+  }
+  function observeMessage(node) {
+    if (!messageObserver) messageObserver = new IntersectionObserver((entries) => {
+      for (const {target, isIntersecting} of entries) {
+        if (!target.isConnected || rendered.get(target.currentMessage.id) !== target) continue;
+        target.nearViewport = isIntersecting;
+        if (isIntersecting) pendingBodies.add(target);
+        else pendingBodies.delete(target);
+      }
+      if (pendingBodies.size && !bodyFrame) bodyFrame = requestAnimationFrame(drawNearMessages);
+    }, { root: $("transcript"), rootMargin: "400px 0px" });
+    messageObserver.observe(node);
+  }
   function messageBody(m, build) {
     let node = rendered.get(m.id);
     if (!node) {
@@ -5447,23 +5824,46 @@
       rendered.set(m.id, node);
     }
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
-    const changed = !node.messageSignature || signature.some((part, i) => part !== node.messageSignature[i]);
     node.currentMessage = m;
-    if (changed) {
-      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+    if (Number.isSafeInteger(m.seq)) node.setAttribute("data-seq", String(m.seq));
+    const longHistory = S.messages.length >= 64;
+    node.showBody = () => {
+      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
+        // A detached cached body missed the document-wide theme change.
+        if (!node.isConnected) refreshDiagrams(node);
+        return;
+      }
+      const revealFocus = node.observedMessage && !node.messageSignature && node.firstElementChild === document.activeElement;
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
-      build(node);
+      if (node.observedMessage) node.style.minHeight = "";
+      build(node, longHistory);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
-      if (m.role !== "system-note") {
+      if (m.role !== "system-note" || Number.isSafeInteger(m.seq)) {
         node.append(h("button", { class: "msg-menu", type: "button", title: "Message actions", "aria-label": "Message actions", "aria-haspopup": "menu",
           onkeydown: (e) => menuTriggerKey(e, (last) => messageMenu(e.currentTarget, node.currentMessage, node, last)),
           onclick: (e) => { e.stopPropagation(); messageMenu(e.currentTarget, node.currentMessage, node); } }, "⋯"));
       }
       node.messageSignature = signature;
+      refreshDiagrams(node);
+      // Both Enter and the observer can replace the focused Show message button.
+      if (revealFocus && node.isConnected) {
+        node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+      }
+    };
+    const lazy = longHistory && !viewportPrinting && typeof IntersectionObserver === "function";
+    if (lazy && !node.observedMessage) {
+      node.observedMessage = true;
+      if (!node.messageSignature) {
+        node.style.minHeight = "48px";
+        node.append(h("button", { type: "button", class: "btn ghost small", onclick: () => node.showBody() }, "Show message"));
+      }
+      observeMessage(node);
     }
-    refreshDiagrams(node);
+    if (!lazy || node.nearViewport || node.messageSignature) node.showBody();
     return node;
   }
   function copy(text, what) {
@@ -5500,6 +5900,9 @@
       items.push(item("Copy", () => copy(text, "the message")));
       items.push(item("Copy as Markdown", () => copy(m.content, "as Markdown")));
     }
+    if (Number.isSafeInteger(m.seq) && m.id) items.push(item("Copy link", () =>
+      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) +
+        "&m=" + m.seq + "&i=" + encodeURIComponent(m.id), "message link")));
     for (const c of calls) {
       const f = c.function || {};
       items.push(item("Copy " + (f.name || "tool") + " input", () => copy(f.arguments || "", "the input")));
@@ -5511,7 +5914,7 @@
       const last = S.messages[S.messages.length - 1]?.id === m.id;
       items.push(item(last ? "Edit & re-run" : "Edit & re-run (drops the later turns)", () => beginEdit(m)));
     }
-    if (!currentTopicAttempt()) items.push(item("Fork from here", async () => {
+    if (m.role !== "system-note" && !currentTopicAttempt()) items.push(item("Fork from here", async () => {
       const s = await act({ type: "fork_session", id: S.current, name: null, up_to_seq: m.seq }, "Forked from this message");
       if (s && s.id) { S.sessions = [s, ...S.sessions.filter((x) => x.id !== s.id)]; await openSession(s.id); }
     }));
@@ -5557,6 +5960,131 @@
     }
     return historyRender.loadNotice.node;
   }
+  // Spacer heights let a scrollbar drag land inside either omitted range.
+  // Retain an overlapping portion so the reading anchor survives a shift.
+  function historyWindow(box) {
+    const count = S.messages.length, size = 16;
+    if (count < 64) {
+      // Edit and re-run can shorten a Session without changing its ID.
+      historyRender.window?.dispose();
+      return { rows: S.messages };
+    }
+    if (viewportPrinting) return { rows: S.messages };
+    let view = historyRender.window;
+    if (!view || view.session !== S.current) {
+      // A streamed step can finish while we are away, without a completion
+      // event. Resolve its saved signature before choosing which rows to mount.
+      let anchor = -1;
+      for (const candidate of reading.anchor?.candidates || []) {
+        if (candidate.live && candidate.stream) anchor = S.messages.findIndex(message => remapReadingStream(candidate, message));
+        else if (candidate.id) anchor = S.messages.findIndex(message => message.id === candidate.id);
+        if (anchor < 0) continue;
+        // The saved stream itself is not new output, but subsequent steps
+        // may have arrived without events. Respect earlier unread bookmarks.
+        if (candidate.stream && !reading.pendingLive) {
+          reading.afterSeq = Math.max(reading.afterSeq, S.messages[anchor].seq);
+          reading.pendingLive = S.messages[count - 1].seq > reading.afterSeq;
+        }
+        break;
+      }
+      view = { session: S.current, start: anchor < 0 ? count - size : Math.max(0, anchor - size / 2) };
+      historyRender.window = view;
+      const changeWindow = (start) => {
+        start = Math.max(0, Math.min(S.messages.length - size, start));
+        if (view !== historyRender.window || start === view.start) return;
+        view.start = start;
+        renderHistory();
+      };
+      const spacer = (earlier) => {
+        const button = h("button", { type: "button", class: "btn ghost small", onclick: (event) => {
+          // Replacing rows without moving the viewport can strand the reader
+          // inside a spacer. Anchor the nearest newly revealed message instead.
+          const moveFocus = document.activeElement === event.currentTarget;
+          const next = S.messages[view.start + (earlier ? -1 : size)];
+          if (view !== historyRender.window || !next) return;
+          S.follow = false;
+          reading.anchor = null;
+          changeWindow(view.start + (earlier ? -1 : 1) * size / 2);
+          const row = rendered.get(next.id);
+          if (!row?.isConnected) return;
+          row.showBody();
+          writeReadingTop(box.scrollTop + row.getBoundingClientRect().top -
+            box.getBoundingClientRect().top - box.clientHeight / 3);
+          reading.anchor = captureReadingAnchor();
+          if (moveFocus) {
+            row.tabIndex = -1;
+            row.focus({ preventScroll: true });
+          }
+        } }, earlier ? "Show earlier messages" : "Show later messages");
+        const el = h("div", { class: earlier ? "history-spacer earlier" : "history-spacer later" }, button);
+        if (earlier) el.style.alignContent = "end";
+        return el;
+      };
+      view.before = spacer(true);
+      view.after = spacer(false);
+      view.onScroll = () => {
+        if (view !== historyRender.window || view.frame) return;
+        view.frame = requestAnimationFrame(() => {
+          view.frame = 0;
+          if (view !== historyRender.window || S.follow || viewportPrinting || view.jump) return;
+          // Tab can scroll a spacer's button into view. Do not skip another
+          // window before Enter or Space has activated that control.
+          if (performance.now() >= reading.intentUntil &&
+              (view.before.contains(document.activeElement) || view.after.contains(document.activeElement))) return;
+          if (reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && performance.now() < reading.writeUntil) return;
+          const viewport = box.getBoundingClientRect();
+          const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();
+          if (view.before.isConnected && before.bottom > viewport.top - 40) {
+            changeWindow(view.start - Math.max(size / 2, Math.ceil((before.bottom - viewport.top) / 96)));
+          } else if (view.after.isConnected && after.top < viewport.bottom + 40) {
+            changeWindow(view.start + Math.max(size / 2, Math.ceil((viewport.bottom - after.top) / 96)));
+          }
+        });
+      };
+      view.dispose = () => {
+        box.removeEventListener("scroll", view.onScroll);
+        if (view.frame) cancelAnimationFrame(view.frame);
+        view.below.clear();
+        view.source = view.cache = null;
+        historyRender.window = null;
+      };
+      box.addEventListener("scroll", view.onScroll, { passive: true });
+    }
+    if (S.follow) view.start = count - size;
+    view.start = Math.min(view.start, count - size);
+    // Off-window completions and corrections produce no DOM mutation. Keep
+    // only references to the omitted records below the reader, never nodes.
+    const end = view.start + size, oldEnd = view.end ?? count;
+    const previous = view.below;
+    const changedData = view.source !== S.messages || view.count !== count || reading.changed;
+    const rebuild = changedData || (reading.pendingLive && !view.pendingLive);
+    view.pendingLive = reading.pendingLive;
+    if (changedData) view.cache = {};
+    view.source = S.messages;
+    view.count = count;
+    view.end = end;
+    // A geometry-only repaint does not need to walk the history. Moving
+    // the window changes just the records that cross its lower boundary.
+    if (rebuild) view.below = new Map();
+    else if (end === count) view.below.clear();
+    else for (let i = oldEnd; i < end; i++) view.below.delete(S.messages[i].id);
+    if (!S.follow && end < count) {
+      const pending = [...reading.unseen.keys(), ...reading.deferred.keys()];
+      const until = rebuild ? count : oldEnd;
+      for (let i = end; i < until; i++) {
+        const message = S.messages[i], row = rendered.get(message.id);
+        const old = previous?.get(message.id) || row?.currentMessage;
+        const changed = reading.changed && (!old || old.content !== message.content || old.meta !== message.meta);
+        const evicted = row && pending.some(node => row.contains(node));
+        if (changed || evicted || (reading.pendingLive && message.seq > reading.afterSeq)) reading.unseenIds.add(message.id);
+        view.below.set(message.id, message);
+      }
+    }
+    view.before.style.height = (view.start * 96) + "px";
+    view.after.style.height = ((count - view.start - size) * 96) + "px";
+    return { rows: S.messages.slice(view.start, end), start: view.start, cache: view.cache, before: view.start ? view.before : null,
+      after: view.start + size < count ? view.after : null };
+  }
   function renderHistory({ newContent = false } = {}) {
     if (S.canvas && S.canvas.sessionId !== S.current) closeCanvas();
     const box = $("transcript");
@@ -5567,14 +6095,14 @@
         historyRender.live = null;
         historyRender.welcome = null;
         historyRender.banner = null;
-        rendered.clear();
+        clearRenderedMessages();
       }
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
-        rendered.clear();
+        clearRenderedMessages();
         if (!historyRender.welcome) historyRender.welcome = welcome();
         if (S.current && !S.daemonOnline) {
           if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
@@ -5592,33 +6120,63 @@
         if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
         wanted.push(historyRender.banner);
       }
-      const lastUser = [...S.messages].reverse().find((m) => m.role === "user" && m.generated_by == null);
-      const lastAnswer = [...S.messages].reverse().find((m) => m.role === "assistant" && m.content);
+      const window = historyWindow(box), cache = window.cache || {};
+      if (!("lastUser" in cache)) {
+        const newest = [...S.messages].reverse();
+        cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
+        cache.lastAnswer = newest.find((m) => m.role === "assistant" && m.content);
+      }
+      const { lastUser, lastAnswer } = cache;
       const active = new Set(), messageIds = new Set();
       // Recompute the display context on normal renders, including local
       // midnight and timezone changes, without touching stable turn nodes.
       const today = new Date().toDateString();
       const timeContext = [uiLocale(), today, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");
+      // Intl.DateTimeFormat setup dominates a mobile frame when repeated per row.
+      if (historyRender.formatContext !== timeContext) {
+        const formatters = new Map();
+        historyRender.formatContext = timeContext;
+        historyRender.formatStamp = (value, options) => {
+          const key = JSON.stringify(options);
+          if (!formatters.has(key)) formatters.set(key, new Intl.DateTimeFormat(uiLocale(), options));
+          return formatters.get(key).format(value);
+        };
+      }
       let turn = null, group = null;
       const open = (role, when, msg) => {
         const g = speaker(role);
         if (g === group && turn) return turn.items;
         group = g;
-        // A turn's first message is its stable key. Users always start a turn.
-        const key = g + ":" + currentMessage.id;
+        // A window can start inside one long assistant/Tool turn. Preserve
+        // its real key so moving the window never detaches the focused row.
+        let first = currentMessage;
+        if (window.before && currentMessage === window.rows[0] && g !== "user") {
+          let start = window.start;
+          const known = cache.leadingTurn;
+          while (start > 0) {
+            if (known && start >= known.start && start <= known.end) { start = known.start; break; }
+            const prior = S.messages[start - 1];
+            if (speaker(prior.role === "user" && prior.generated_by != null ? "assistant" : prior.role) !== g) break;
+            start--;
+          }
+          cache.leadingTurn = { start, end: window.start };
+          first = S.messages[start];
+          when = first.created_at;
+        }
+        const key = g + ":" + first.id;
         turn = historyRender.turns.get(key);
         if (!turn) {
           const who = h("div", { class: "who " + g }, WHO[g]);
           const time = h("span");
           who.append(time);
           const body = h("div");
-          turn = { el: h("div", { class: "turn " + g, "data-turn-id": currentMessage.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
+          turn = { el: h("div", { class: "turn " + g, "data-turn-id": first.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
           historyRender.turns.set(key, turn);
         }
         turn.items = [];
         turn.message = currentMessage;
         if (turn.when !== when || turn.timeContext !== timeContext) {
-          const stamp = turnTimestamp(when, today);
+          const stamp = turnTimestamp(when, today, historyRender.formatStamp);
           turn.time.replaceChildren(...(stamp ? [stamp] : []));
           turn.time.hidden = !stamp;
           turn.when = when;
@@ -5635,7 +6193,8 @@
         return turn.items;
       };
       let currentMessage;
-      for (const m of S.messages) {
+      if (window.before) wanted.push(window.before);
+      for (const m of window.rows) {
         currentMessage = m;
         messageIds.add(m.id);
         if (m.role === "user" && m.generated_by == null) {
@@ -5664,7 +6223,8 @@
         } else if (m.role === "system-note") {
           open("system-note", m.created_at).push(messageBody(m, (n) => n.append(h("div", { class: "bubble" }, m.content))));
         } else {
-          open("assistant", m.created_at).push(messageBody(m, (n) => {
+          open("assistant", m.created_at).push(messageBody(m, (n, longHistory) => {
+            const justCompleted = S.liveReplyBodies?.delete(m);
             let served = null;
             try { served = JSON.parse(m.meta || "{}").model; } catch (_) {}
             if (served && served.name) n.append(h("div", { class: "muted sent-from", title: "The Session asked for " + (served.requested || "another model") }, "via " + served.name + " (" + (served.via || "fallback") + ")"));
@@ -5672,7 +6232,7 @@
             try { placeholder = JSON.parse(m.meta || "{}").placeholder === true; } catch (_) {}
             // An empty refusal/filter stop: the daemon's note, not the model's words.
             if (placeholder) n.append(h("div", { class: "muted stop-note" }, m.content));
-            else if (m.content) n.append(markdown(m.content));
+            else if (m.content) n.append(markdown(m.content, { deferColdDiagrams: longHistory && !justCompleted }));
             const stopNote = assistantStopNote(m);
             if (stopNote) n.append(h("div", { class: "muted stop-note" }, stopNote));
             let calls = [];
@@ -5681,6 +6241,7 @@
           }));
         }
       }
+      if (window.after) wanted.push(window.after);
       for (const [key, entry] of historyRender.turns) {
         if (!active.has(key)) {
           releaseAttachmentObjectUrls(entry.el);
@@ -5701,7 +6262,11 @@
         }
         reconcileChildren(entry.body, entry.items);
       }
-      for (const id of rendered.keys()) if (!messageIds.has(id)) rendered.delete(id);
+      for (const [id, node] of rendered) if (!messageIds.has(id)) {
+        messageObserver?.unobserve(node);
+        pendingBodies.delete(node);
+        rendered.delete(id);
+      }
       if (!historyRender.live) historyRender.live = h("div", { id: "live", class: "turn", "data-live-root": S.current });
       wanted.push(historyRender.live);
       reconcileChildren(box, wanted);
@@ -5961,8 +6526,12 @@
     }
     return liveText;
   }
-  function appendLiveText(kind, delta) {
+  function appendLiveText(kind, delta, runId) {
     const state = currentLiveText(), key = kind === "streaming" ? "answer" : "thinking";
+    if (kind === "streaming") {
+      if (!S.streaming) S.streamingRun = S.sessionSnapshot ? null : runId;
+      else if (S.streamingRun !== runId) S.streamingRun = null;
+    }
     const source = key + "Source";
     // Only our append reducer supplies this proof. A snapshot/direct source
     // replacement invalidates it, without comparing growing prefixes per RAF.
@@ -5978,6 +6547,7 @@
   }
   function clearLiveText() {
     S.streaming = "";
+    S.streamingRun = null;
     S.thinking = "";
     Object.assign(liveText, { session: undefined, run: undefined, answer: {}, thinking: {}, answerSource: undefined, thinkingSource: undefined, expanded: false });
   }
@@ -6419,11 +6989,43 @@
     // A Session may have finished while it was not selected. Resolve a saved
     // live bookmark against the matching persisted step, not an empty #live.
     if (candidate.live && candidate.stream) {
-      const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
-      if (committed) remapReadingStream(candidate, committed);
+      // Replayed arrays can replace old content; ordinary live fragments
+      // should not rescan the same history while waiting for the saved block.
+      // In-place completions already remap through commitReadingStream().
+      const checked = candidate.checked ||= new WeakMap();
+      if (checked.get(S.messages) !== S.messages.length) {
+        const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
+        if (committed) remapReadingStream(candidate, committed);
+        else checked.set(S.messages, S.messages.length);
+      }
+      if (candidate.live) {
+        // Tool rows before the live text may have disappeared while away.
+        const live = box.querySelector("[data-live-root] .streaming");
+        const block = live?.querySelectorAll(anchorBlocks)[candidate.stream.block];
+        if (block) candidate.node = block;
+        return block;
+      }
     }
     const message = candidate.live ? box.querySelector("[data-live-root]")
       : [...box.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === candidate.id);
+    // A saved block can be deep inside a tall message. Its short placeholder
+    // may never intersect if we restore the old scrollTop before building it.
+    if (candidate.block >= 0 && message?.observedMessage && !message.messageSignature) message.showBody();
+    if (message && candidate.disclosure) {
+      const { index, payload, top, left } = candidate.disclosure;
+      const detail = message.querySelectorAll("details.chip, details.generated-details")[index];
+      if (detail) {
+        if (!detail.open) detail.open = true;
+        const pre = detail.querySelector("pre");
+        // Tool payloads are created on toggle. The transcript observer will
+        // restore this anchor again when the payload has been mounted.
+        if (!pre) return null;
+        pre.scrollTop = top;
+        pre.scrollLeft = left;
+        candidate.node = payload ? pre : detail.querySelector("summary");
+        return candidate.node;
+      }
+    }
     const node = message && (candidate.block < 0 ? message : message.querySelectorAll(anchorBlocks)[candidate.block]);
     if (node) candidate.node = node;
     return node;
@@ -6477,7 +7079,21 @@
         (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest("[data-live-root]"));
       reading.saved.delete(reading.session);
       reading.saved.set(reading.session, { follow: S.follow,
-        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => ({ ...candidate, node: null })) }, unseenIds,
+        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => {
+          const saved = { ...candidate, node: null };
+          // Only a disclosure containing the saved passage, never other
+          // messages, its text, or a detached DOM node, follows Back.
+          const detail = candidate.id && candidate.node?.closest?.("details.chip[open], details.generated-details[open]");
+          if (detail) {
+            const row = detail.closest("[data-message-id]");
+            const pre = detail.querySelector("pre");
+            saved.disclosure = {
+              index: [...row.querySelectorAll("details.chip, details.generated-details")].indexOf(detail),
+              payload: pre === candidate.node, top: pre?.scrollTop || 0, left: pre?.scrollLeft || 0
+            };
+          } else if (candidate.node) delete saved.disclosure;
+          return saved;
+        }) }, unseenIds,
         pendingContent: reading.pendingContent, unseenLive,
         afterSeq: reading.pendingLive ? reading.afterSeq : S.messages.reduce((seq, message) => Math.max(seq, message.seq || 0), -1) });
       // Reading bookmarks retain IDs/offsets rather than detached transcript DOM.
@@ -6561,7 +7177,9 @@
     for (const [node, start] of reading.unseen) {
       if (!node.isConnected || !box.contains(node) || outputBottom(node, start) <= bottom + 1) reading.unseen.delete(node);
     }
-    $("jump").classList.toggle("hidden", S.follow || !reading.unseen.size);
+    const omitted = historyRender.window?.after.isConnected &&
+      [...reading.unseenIds].some(id => historyRender.window.below.has(id));
+    $("jump").classList.toggle("hidden", S.follow || !(reading.unseen.size || omitted));
   }
   function observeReadingNodes(records) {
     const changed = readingGeometryChanged(records);
@@ -6630,6 +7248,7 @@
   watchReadingDetails($("transcript"));
   function resumeReadingFollow() {
     S.follow = true;
+    if ($("transcript").querySelector(".history-spacer.later")) renderHistory();
     reading.unseen.clear(); reading.unseenIds.clear(); reading.deferred.clear();
     reading.pendingContent = false; reading.pendingLive = false;
     setReadingAdjustment(0);
@@ -7098,11 +7717,18 @@
     if (activityToggle.getAttribute("aria-label") !== activityLabel) activityToggle.setAttribute("aria-label", activityLabel);
   }
 
-  function setActivityDrawer(open) {
-    $("notes-panel").classList.toggle("hidden", !open);
-    $("notes-btn").setAttribute("aria-expanded", String(open));
+  function setActivityDrawer(open, { layout = false } = {}) {
+    const panel = $("notes-panel"), button = $("notes-btn");
+    const returnFocus = !open && panel.contains(document.activeElement);
+    panel.classList.toggle("hidden", !open);
+    button.setAttribute("aria-expanded", String(open));
+    if (layout) {
+      if (returnFocus) button.focus({ preventScroll: true });
+      return;
+    }
+    S.navigation?.activityChanged();
     if (open) { S.unread = 0; renderStatus(); }
-    (open ? $("notes-close") : $("notes-btn")).focus({ preventScroll: true });
+    (open ? $("notes-close") : button).focus({ preventScroll: true });
   }
 
   function renderNotes() {
@@ -7207,8 +7833,28 @@
   function approvalContextCard(context) {
     if (!context) return null;
     const call = context.call;
+    const environment = context.environment;
     return h("div", { class: "approval-context" },
       (context.scope_warnings || []).map(warning => h("p", { class: "error scope-warning" }, "⚠ " + approvalText(warning))),
+      environment ? h("section", { class: "environment-preview" },
+        (environment.declared_keys || []).length ? h("p", null,
+          "Environment names declared for this Tool (values hidden): ",
+          environment.declared_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        (environment.invocation_keys || []).length ? h("p", null,
+          "Environment names in this invocation preview (values hidden): ",
+          environment.invocation_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        environment.invocation_keys_incomplete ? h("p", { class: "muted" },
+          "⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.") : null,
+        (environment.missing_grants || []).map(key => h("p", { class: "error scope-warning" },
+          "⚠ If passed to a child process, " + approvalText(key) + " requires env:" + approvalText(key) + "; otherwise that process call is denied.")),
+        environment.runtime_unknown ? h("p", { class: "muted" },
+          "This Tool may set child environment variables at run time. Names computed by its code are not known before execution. When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.") : null) : null,
       (context.sources || []).length ? h("section", { class: "attention source-taint" },
         h("strong", null, "This Run read external content:"),
         h("ul", null, context.sources.map(source => h("li", null, approvalText(source.tool + " (" + source.kind + "): " + source.origin))))) : null,
@@ -7302,6 +7948,7 @@
               scopePicker(req, c))),
         req.detail && !req.tool_id ? null : h("li", null, h("span", { class: "tag" }, "memory " + req.memory_mb + " MB"))),
       req.code ? h("details", { class: "chip" }, h("summary", null, "Code (first lines)"), h("pre", { class: "diff" }, approvalText(req.code))) : null,
+      req.tool_id && Number.isSafeInteger(req.version) && req.version > 0 ? approvalSource(req) : null,
       h("p", { class: "muted" }, tr(promo
         ? "The new version replaces the current one; rollback stays available."
         : "Approve lasts for this Tool until its capabilities widen. Allow once covers this call only."))));
@@ -7525,6 +8172,7 @@
     // nested prompt/viewer instead becomes the active layer.
     if (options.background && dialogStack.length) dialogStack.unshift(entry);
     else dialogStack.push(entry);
+    S.navigation?.changed();
     let pointerStartedOutside = false, pointerEndedOutside = false;
     entry.pointerdown = (e) => {
       pointerStartedOutside = e.target === node;
@@ -7569,6 +8217,7 @@
     if (entry) {
       if (popover && node.contains(popover)) closePopover({ restore: false });
       dialogStack.splice(index, 1);
+      S.navigation?.changed();
       releaseDialog(entry);
     }
     if (remove) node.remove();
@@ -7682,7 +8331,9 @@
       try { await rememberApprovalHelp(); }
       catch (error) { note("Could not save the approval help preference (" + error.message + ")", true); }
     }
-    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : ""));
+    const denialHint = !approved && rememberDenial && req.tool_id && req.kind !== "promotion"
+      ? ". To undo, open Approvals → Remembered denials and choose Forget." : "";
+    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : "") + denialHint);
     if (!S.approvals.length && isRunning()) setActivity("waiting for model");
     renderApproval();
     renderStatus();
@@ -7834,6 +8485,47 @@
     renderApprovals();
     return true;
   }
+  let denialOverviewSeq = 0;
+  async function refreshDenialOverview() {
+    const seq = ++denialOverviewSeq;
+    if (!$("denial-overview").open || S.view !== "approvals") return;
+    const scope = S.storageScope, socket = S.ws;
+    const current = () => seq === denialOverviewSeq && S.ws === socket && S.storageScope === scope
+      && S.view === "approvals" && $("denial-overview").open;
+    const list = $("remembered-denials"), overview = $("security-overview");
+    list.textContent = "Loading…";
+    overview.textContent = "Loading…";
+    const [denials, security] = await Promise.allSettled([request({ type: "list_denials" }), request({ type: "security_status" })]);
+    if (!current()) return;
+    if (security.status === "fulfilled") {
+      overview.textContent = security.value.report || JSON.stringify(security.value, null, 2);
+    } else {
+      overview.textContent = "Security overview unavailable.";
+    }
+    if (denials.status !== "fulfilled" || !Array.isArray(denials.value)) {
+      list.textContent = "Remembered denials unavailable.";
+      return;
+    }
+    list.replaceChildren();
+    if (!denials.value.length) list.textContent = "No remembered denials.";
+    for (const row of denials.value) {
+      list.append(h("div", { class: "actions" },
+        h("code", {}, row.capability),
+        h("span", { class: "muted" }, row.tool_name),
+        h("button", { type: "button", class: "btn small", onclick: async () => {
+          if (!current()) return;
+          if (!await ask({ title: "Forget remembered denial?", body: h("p", {}, row.capability), ok: "Forget" })) return;
+          if (!current()) return;
+          try {
+            await request({ type: "forget_denial", capability: row.capability });
+          } catch (error) {
+            if (current()) toast("Could not confirm removal: " + error.message, true);
+          }
+          if (current()) await refreshDenialOverview();
+        } }, "Forget")));
+    }
+  }
+  $("denial-overview").addEventListener("toggle", refreshDenialOverview);
   const grantKey = (g) => [g.tool_id, g.capability, g.scope, g.session_id || ""].join("|");
   function shownGrants() {
     const fam = $("approvals-family").value;
@@ -7936,39 +8628,113 @@
   $("revoke-selected").onclick = () => revokeGrants(shownGrants().filter((g) => S.grantsSelected.has(grantKey(g))));
   $("revoke-all").onclick = () => revokeGrants(shownGrants());
 
+  // Older daemons ignore the selector. Never present their latest source as
+  // the requested historical version, especially in a pending approval.
+  async function loadRegistrySource(kind, id, version, pre, active) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const valid = () => S.channel === channel && S.ws === ws && S.conn === conn && pre.isConnected && active();
+    if (!valid()) return false;
+    pre.textContent = "Loading v" + version + "…";
+    try {
+      const result = await request({ type: "get_" + kind, id, versions: { version } });
+      if (!valid()) return false;
+      const selected = result?.[kind]?.id === id && Array.isArray(result.versions) &&
+        result.versions.find((v) => v.version === version);
+      if (typeof selected?.code !== "string") throw new Error("No source returned for v" + version + ".");
+      pre.textContent = approvalText(selected.code);
+      return true;
+    } catch (e) {
+      if (valid()) pre.textContent = approvalText(e.message || e);
+      return false;
+    }
+  }
+  function approvalSource(req) {
+    const pre = h("pre", { class: "diff" });
+    let pending = false;
+    const details = h("details", { class: "chip", ontoggle: async () => {
+      if (!details.open || pending) return;
+      pending = true;
+      pending = await loadRegistrySource("tool", req.tool_id, req.version, pre, () => S.approvals[0] === req);
+    } }, h("summary", null, "Full code v" + req.version), pre);
+    return details;
+  }
+  function registryHistory(kind, d, rollback) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const owner = d[kind];
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
+    const select = h("select", { "aria-label": owner.name + " source version" },
+      kind === "module" && d.current_source_missing
+        ? h("option", { value: "", selected: true, disabled: true }, "v" + owner.current_version + " (missing)") : [],
+      history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
+        "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
+        (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
+        (v.size_bytes == null ? "" : " · " + uiFormat(v.size_bytes) + " B"))));
+    const action = h("div", { class: "detail-actions" });
+    let sequence = 0;
+    select.addEventListener("change", async () => {
+      const step = ++sequence, version = Number(select.value);
+      const active = () => step === sequence && select.isConnected &&
+        S.channel === channel && S.ws === ws && S.conn === conn &&
+        (kind === "module" ? S.moduleDetail === d : S.toolDetail === d && S.selectedTool === owner.id);
+      action.replaceChildren();
+      pre.textContent = "";
+      pre.hidden = version === owner.current_version;
+      if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
+      const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
+      if (loaded && active() && !d.current_source_missing) action.replaceChildren(h("button", {
+        type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
+      }, "Roll back to v" + version));
+    });
+    return h("div", { class: "versions" }, select, pre, action);
+  }
+
   // ----------------------------------------------------- modules (§7.7)
+  let moduleSeq = 0;
   async function openModule(id) {
+    const seq = ++moduleSeq, channel = S.channel, ws = S.ws, conn = S.conn;
     S.moduleEditing = false;
-    S.moduleDetail = id ? await act({ type: "get_module", id }) : null;
+    const detail = id ? await act({ type: "get_module", id, versions: "history" }) : null;
+    if (seq !== moduleSeq || channel !== S.channel || ws !== S.ws || conn !== S.conn) return;
+    S.moduleDetail = detail;
     renderTools();
   }
   function moduleDetail(d) {
     const m = d.module;
-    const cur = d.versions.find((v) => v.version === m.current_version) || d.versions[d.versions.length - 1] || { code: "" };
+    const cur = d.versions.find((v) => v.version === m.current_version);
+    const missing = !cur && d.current_source_missing === true;
+    const recovery = missing && !m.retired && Number.isSafeInteger(m.current_version) && m.current_version > 0;
+    const editable = cur || recovery;
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-          v.version === m.current_version
-            ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-            : h("button", { class: "version", type: "button", title: "Make v" + v.version + "'s code current again (as a new version)", onclick: async () => {
-              if (await act({ type: "rollback_module", id: m.id, version: v.version }, "Rolled " + m.name + " back to v" + v.version + "'s code")) openModule(m.id);
-            } }, "v" + v.version + " " + v.author)))),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, (version) => rollbackModule(m, version))),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
-    if (S.moduleEditing) {
+    if (!cur) box.append(h("p", { role: "alert" }, missing
+      ? "Current v" + m.current_version + " source is missing. Earlier versions are for reference only."
+      : "Current source not loaded. Reopen this module to edit."));
+    if (S.moduleEditing && editable) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
-      area.value = cur.code;
+      area.value = cur ? cur.code : "";
       box.append(area, h("div", { class: "detail-actions" },
         h("button", { class: "btn small primary", type: "button", onclick: async () => {
-          const r = await act({ type: "update_module_code", id: m.id, code: area.value });
+          if (S.moduleDetail !== d || !S.moduleEditing) return;
+          if (recovery && !area.value.trim()) return toast("Replacement source is required.", true);
+          const r = await act(recovery
+            ? { type: "recover_missing_module_source", id: m.id, expected_current_version: m.current_version, code: area.value }
+            : { type: "update_module_code", id: m.id, code: area.value });
           if (r) { toast("Saved " + m.name + " v" + r.version); openModule(m.id); }
-        } }, "Save as new version"),
+        } }, recovery ? "Save replacement as new version" : "Save as new version"),
         h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = false; renderTools(); } }, "Cancel")));
     } else {
-      box.append(h("pre", { class: "code" }, cur.code), h("div", { class: "detail-actions" },
-        h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } }, "Edit code"),
+      if (cur) box.append(h("pre", { class: "code" }, cur.code));
+      box.append(h("div", { class: "detail-actions" },
+        editable ? h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } },
+          recovery ? "Replace missing source" : "Edit code") : null,
         h("button", { class: "btn small danger", type: "button", onclick: async () => {
-          const ok = await ask({ title: "Delete module " + m.name + "?", text: (d.used_by.length ? "It is loaded by " + d.used_by.join(", ") + "; they will fail. " : "") + "All its versions are deleted.", ok: "Delete", danger: true });
+          const impact = await registryImpact(m.id, "module", "delete");
+          if (!impact) return;
+          const ok = await ask({ title: "Delete module " + m.name + "?", text: impactText(impact) + "\nAll its versions are deleted.", ok: "Delete", danger: true });
           if (ok && (await act({ type: "delete_module", id: m.id }, "Deleted module " + m.name))) { S.moduleDetail = null; renderTools(); }
         } }, "Delete")));
     }
@@ -8099,10 +8865,11 @@
     const channel = S.channel, ws = S.ws, conn = S.conn;
     const valid = () => {
       const d = S.toolDetail;
-      const idx = d && d.versions.findIndex((v) => v.version === to);
+      const history = d?.version_summaries?.length ? d.version_summaries : d?.versions;
+      const idx = history?.findIndex((v) => v.version === to);
       return S.channel === channel && S.ws === ws && S.conn === conn &&
         S.selectedTool === id && d && d.tool.id === id && d.tool.current_version === to &&
-        idx > 0 && d.versions[idx - 1].version === from;
+        idx > 0 && history[idx - 1].version === from;
     };
     const pre = h("pre", { class: "diff" }, "Open to load changes.");
     const details = h("details", { class: "chip" }, h("summary", null, "Changes v" + from + " → v" + to), pre);
@@ -8142,10 +8909,7 @@
     box.append(h("h3", null, toolLabel(t)), h("p", { class: "muted", style: "margin:0" }, t.description), descriptionReviewCard(d.description_review, d.description_reviews));
     box.append(h("dl", { class: "kv" },
       h("dt", null, "Status"), h("dd", null, h("span", { class: "status-pill " + (t.disabled ? "mid" : t.needs_attention ? "bad" : t.retired ? "" : "good") }, t.disabled ? "switched off" : t.needs_attention ? "needs attention" : t.retired ? "retired" : "active")),
-      h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-        v.version === t.current_version
-          ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-          : h("button", { class: "version", type: "button", title: "Roll back to v" + v.version, onclick: () => rollbackTool(t, v.version) }, "v" + v.version + " " + v.author)))),
+      h("dt", null, "Versions"), h("dd", null, registryHistory("tool", d, (version) => rollbackTool(t, version))),
       h("dt", null, "Tags"), h("dd", null, h("input", { class: "tags-input", type: "text", value: (t.tags || []).join(" "), placeholder: "git web …", "aria-label": "Tags, separated by spaces", title: "Enter saves",
         onkeydown: (e) => { if (e.key === "Enter") act({ type: "set_tool_tags", id: t.id, tags: e.target.value.split(/[\s,]+/).filter(Boolean) }, "Tags saved"); } })),
       h("dt", null, "Uses"), h("dd", null, dependencyLinks(d.uses), (d.modules || []).length ? h("span", { class: "muted" }, (d.uses || []).length ? " · modules " : "modules ", d.modules.join(", ")) : null, !(d.uses || []).length && !(d.modules || []).length ? h("span", { class: "muted" }, "nothing") : null),
@@ -8179,10 +8943,11 @@
         h("div", { class: "muted" }, "input"), h("pre", null, pretty(d.example.input)),
         h("div", { class: "muted" }, "output"), h("pre", null, pretty(d.example.output))));
     }
-    const idx = d.versions.findIndex((v) => v.version === t.current_version);
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const idx = history.findIndex((v) => v.version === t.current_version);
     if (idx > 0) {
       // What the current version changed (optimiser promotion or agent edit).
-      const from = d.versions[idx - 1].version;
+      const from = history[idx - 1].version;
       box.append(toolVersionChanges(t.id, from, t.current_version));
     }
     const editing = S.editingCode && S.editingCode.toolId === t.id;
@@ -8190,9 +8955,9 @@
       editing ? null : h("button", { class: "btn small", type: "button", onclick: () => { S.editingCode = { toolId: t.id, code: current ? current.code : "", focusPending: true }; renderTools(); } }, "Edit code"),
       t.retired ? null : h("button", { class: "btn small", type: "button", onclick: () => tryTool(t, current) }, "Try it"),
       h("button", { class: "btn small", type: "button", onclick: () => act({ type: "run_optimiser", tool_id: t.id }, "Optimiser started for " + t.name) }, "Optimise"),
-      h("button", { class: "btn small", type: "button", onclick: () => retireTool(t, d) }, t.retired ? "Restore" : "Retire"),
+      h("button", { class: "btn small", type: "button", onclick: () => retireTool(t) }, t.retired ? "Restore" : "Retire"),
       t.current_version > 1 ? h("button", { class: "btn small", type: "button", onclick: () => rollbackTool(t, t.current_version - 1) }, "Roll back") : null,
-      t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => act({ type: "set_tool_disabled", id: t.id, disabled: !t.disabled }, (t.disabled ? "Switched on " : "Switched off ") + t.name) }, t.disabled ? "Switch on" : "Switch off"),
+      t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => setToolDisabled(t, !t.disabled) }, t.disabled ? "Switch on" : "Switch off"),
       h("button", { class: "btn small", type: "button", title: "Pinned Tools are listed to the agent in every Session (from its next listing)", onclick: () => act({ type: "set_tool_pinned", id: t.id, pinned: !t.pinned }, (t.pinned ? "Unpinned " : "Pinned ") + t.name) },
         t.pinned ? "Unpin" : "Pin (~" + (d.listing_tokens || 0) + " tokens/request)"),
       h("button", { class: "btn small", type: "button", onclick: () => exportTool(t) }, "Export"),
@@ -8489,6 +9254,10 @@
     return value;
   }
 
+  function mcpLoginVisible(server) {
+    return server.transport === "http" && server.state === "auth needed";
+  }
+
   function renderSettings() {
     const box = $("settings");
     const focused = document.activeElement;
@@ -8565,7 +9334,7 @@
           h("td", { class: "num" }, m.tool_count + " tools" + (m.disabled_tools && m.disabled_tools.length ? " (" + m.disabled_tools.length + " off)" : "")),
           h("td", null,
             h("button", { class: "btn small", type: "button", onclick: () => act({ type: "restart_mcp_server", name: m.name }, "Restarted " + m.name).then(refreshSettings) }, "Restart"),
-            m.state === "auth needed" ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
+            mcpLoginVisible(m) ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
             m.transport === "stdio" ? h("button", { class: "btn small", type: "button", onclick: () => showMcpLog(m.name) }, "Log") : null,
             m.disabled ? null : h("button", { class: "btn small", type: "button", onclick: () => showMcpTools(m.name) }, "Tools"),
             h("button", { class: "btn small danger", type: "button", onclick: async () => {
@@ -9475,10 +10244,12 @@
     const v = await act({ type: "status" });
     if (!v) return;
     const r = v.resources || {};
+    const cpuSemantics = r.cpu_percent_semantics === "lifetime_average" ? "lifetime average" :
+      r.cpu_percent_semantics === "decaying_average" ? "decaying average" : "best-effort";
     const rows = [
       ["daemon", "pid " + v.pid + " · " + v.version],
       ["uptime", r.uptime_secs != null ? daemonUptime(r.uptime_secs) : "?"],
-      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · cpu " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
+      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · CPU " + cpuSemantics + " " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
       ["database", humanBytes(r.db_bytes) + " · artifacts " + humanBytes(r.artifacts_bytes)],
       ["work", v.sessions + " Sessions · " + (v.running_sessions || []).length + " running Runs · " + r.running_invocations + " pending Invocations"],
     ];
@@ -9500,9 +10271,14 @@
   async function showMcpLog(name) {
     const trigger = document.activeElement;
     const r = await act({ type: "mcp_server_log", name, lines: 200 });
-    if (r) modal("MCP " + name + " log", h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : "(no output yet)"), { trigger });
+    if (!r) return;
+    const metadata = r.file ? r.file + (Number.isFinite(r.bytes) ? " (" + r.bytes + " bytes)" : "") : "";
+    modal("MCP " + name + " log", h("div", null,
+      metadata ? h("p", { class: "muted" }, metadata) : null,
+      h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
+    if (tool.off_no_longer_offered === true) return "off, no longer offered (turn on to forget)";
     if (typeof tool.enabled !== "boolean") return "unknown";
     if (typeof tool.listed_in_new_session_prefix !== "boolean"
       || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
@@ -9583,6 +10359,7 @@
             }
             enabled = desired;
             if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            if (enabled && updated.sync_pending) note("Tool preference saved; server sync is pending.");
             refreshSettings();
             if (!body.isConnected) return;
             const fresh = await list();
@@ -9654,8 +10431,14 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const response = await act({ type: "mcp_import_candidates", cwd: null, include_errors: true });
-    if (!response) return;
+    const channel = S.channel, sessionId = S.current;
+    // Main Chat may not be in the sessions page after a refresh.
+    const projectCwd = () => (S.sessions.find((s) => s.id === sessionId)
+      || (S.mainChat?.id === sessionId ? S.mainChat : null))?.cwd || null;
+    const cwd = projectCwd();
+    const current = () => channel === S.channel && sessionId === S.current && cwd === projectCwd();
+    const response = await act({ type: "mcp_import_candidates", cwd, include_errors: true });
+    if (!response || !current()) return;
     const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
     const safeImport = list.safe_import === true;
     const candidates = (list.candidates || []).map(candidate => ({
@@ -9663,28 +10446,39 @@
       unresolved: candidate.unresolved || candidate.missing_env || [],
     }));
     const errors = list.errors || [];
-    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const searched = (Array.isArray(list.searched) ? list.searched : [])
+      .filter((location) => location && typeof location.source === "string")
+      .map((location) => location.file ? location.source + ": " + location.file : location.source)
+      .join(", ");
+    const emptyText = searched
+      ? "no MCP servers found. Searched: " + searched
+      : "no MCP servers found in Claude Desktop, Cursor or VS Code configs";
+    if (!candidates.length && !errors.length && !searched) return note(emptyText);
     const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
         c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
       h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
         ? h("span", { class: "error" }, "update the daemon for safe imports")
         : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
+          c.file ? h("p", null, "From ", h("code", null, c.file)) : null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
           h("label", null, skip, " Skip secrets; I'll set env/header values myself"));
         const warning = c.unresolved.length
           ? "\nUnresolved placeholders: " + c.unresolved.join(", ") + ". Confirm explicitly; this server may not work until they're resolved."
           : "";
         if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling." + warning, body, ok: "Import disabled" }))) return;
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked, allow_unresolved: c.unresolved.length > 0, replace: false }, null, 120000);
         if (!r) return;
         ev.target.replaceWith(h("span", { class: "muted" }, "imported disabled and untrusted"));
         refreshSettings();
       } }, "Add"))));
     modal("Import MCP servers", h("div", null,
-      h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      h("p", { class: "muted" }, rows.length
+        ? "Check each command before adding it: it runs on the daemon's machine." : emptyText),
       ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
       !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
       rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
@@ -10056,7 +10850,7 @@
     S.toolDetailError = null;
     renderView();
     if (!quiet && S.editingCode && S.editingCode.toolId !== id) S.editingCode = null;
-    const d = await act({ type: "get_tool", id }, null, undefined, () => selectTool(id, true));
+    const d = await act({ type: "get_tool", id, versions: "history" }, null, undefined, () => selectTool(id, true));
     if (seq !== toolSeq || S.selectedTool !== id) return;
     if (d) S.toolDetail = d;
     else S.toolDetailError = id;
@@ -10088,6 +10882,7 @@
     invalidateBranchSummary();
     ++sessionSeq; // invalidate a snapshot requested on the old connection
     S.sessionSnapshot = null;
+    S.liveReplyBodies = null;
     if (S.sessionLoad?.status === "pending" && S.sessionLoad.id === S.current) {
       S.sessionLoad = { id: S.current, status: "failed" };
     }
@@ -10176,11 +10971,13 @@
     for (const updated of result.messages || []) {
       const message = current.get(updated.id);
       if (!message || message.content !== updated.content || message.seq !== updated.seq) continue;
+      if (message.meta !== updated.meta) S.messageMatches = null;
       message.meta = updated.meta;
     }
     if (S.view === "chat") renderHistory();
   }
-  async function openSession(id, stay) {
+  async function openSession(id, stay, messageTicket = null) {
+    S.messageFocusTicket = messageTicket;
     const sameSession = S.current === id;
     const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
     const editingMessageId = sameSession ? S.editMessageId : null;
@@ -10189,9 +10986,11 @@
     if (S.current !== id) invalidateBranchSummary();
     cancelEventRender();
     resetReadingSession(id);
+    if (!sameSession && $("message-find")?.findSession != null) toggleMessageFind(false, { reset: true });
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
+    S.navigation?.changed();
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
@@ -10214,7 +11013,6 @@
       if (r.last_run && r.last_run.steps) (S.usage = S.usage || {})[id] = r.last_run;
       renderStatus();
     }).catch(() => {});
-    if (!sameSession) rendered.clear(); // a reload may carry edited messages
     renderChips();
     const draftKey = sessionCacheKey(S.storageScope, id);
     const draft = Object.prototype.hasOwnProperty.call(attachmentDrafts, draftKey) ? attachmentDrafts[draftKey] : loadDraft(S.storageScope, id);
@@ -10229,10 +11027,12 @@
     S.others = [];
     request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
       .then((r) => {
+        if (seq !== sessionSeq || S.current !== id) return;
         // The client list can arrive before this reply: drop ourselves now.
         S.conn = r && r.conn;
         S.others = (S.others || []).filter((c) => c.conn !== S.conn);
         renderStatus();
+        if (r?.comparison_ack_v1) return request({ type: "watch_comparison_notices", session_id: id });
       }).catch(() => {});
     prefs.set(sessionStorageKey(S.storageScope), id);
     S.editMessageId = editingMessageId || null;
@@ -10549,9 +11349,56 @@
     renderComposer();
   }
 
-  function rollbackTool(t, version) {
-    ask({ title: "Roll back " + t.name + " to v" + version + "?", text: "Later Invocations use v" + version + "; every version is kept.", ok: "Roll back" })
-      .then((ok) => { if (ok) act({ type: "rollback_tool", id: t.id, version }, t.name + " rolled back to v" + version).then(() => selectTool(t.id, true)); });
+  async function registryImpact(id, target, action) {
+    const impact = await act({ type: "preview_registry_impact", id, target, action });
+    if (impact && impact.module_sources_incomplete) {
+      toast("Impact preview incomplete: current module source unavailable. No change made.", true);
+      return null;
+    }
+    return impact;
+  }
+  function impactText(impact) {
+    const lines = [impact.dependents.length ? impact.dependents.length + " Tools call this" : "Dependent Tools: none"];
+    for (const dependent of impact.dependents || []) {
+      const path = (dependent.paths || []).map((entry, pathIndex) => {
+        const edgeSources = ((dependent.path_provenance || [])[pathIndex] || []).map((sources, edgeIndex) =>
+          entry[edgeIndex] && entry[edgeIndex + 1] ? entry[edgeIndex] + "→" + entry[edgeIndex + 1] + ": " + sources.join("+") : "");
+        const provenance = edgeSources.filter(Boolean).join("; ");
+        return entry.join(" → ") + (provenance ? " [" + provenance + "]" : "");
+      }).join("; ");
+      const versions = (dependent.versions || []).map((version) => "v" + version).join(", ");
+      const provenance = (dependent.path_provenance || []).some((edges) => edges.length)
+        ? ""
+        : " · " + (dependent.derived_from || []).join(", ");
+      lines.push("• " + dependent.name + (versions ? " (" + versions + ")" : "") + (path ? " · " + path : "") + provenance);
+    }
+    lines.push("Affected Sessions: " + (impact.sessions || []).length);
+    for (const session of impact.sessions || []) {
+      lines.push("• " + session.name + " · listed: " + (session.listed_tools || []).join(", ") + " · pinned: " + (session.pinned_tools || []).join(", "));
+    }
+    const calls = impact.recent_invocations || [];
+    if (calls.length) lines.push("Retained Invocations (last 30 days): " + calls.map((entry) => entry.count + " " + entry.tool).join(", "));
+    for (const namespace of impact.store_namespaces || []) {
+      lines.push("Store " + namespace.name + ": " + namespace.key_count + " keys, " + namespace.bytes + " bytes" + (namespace.deleted ? " · deleted" : " · retained") + ((namespace.used_by || []).length ? " · used by " + namespace.used_by.join(", ") : ""));
+    }
+    return lines.join("\n");
+  }
+  async function rollbackModule(m, version) {
+    const impact = await registryImpact(m.id, "module", "rollback");
+    if (!impact) return;
+    if (impact.dependents.length) {
+      const ok = await ask({ title: "Roll back " + m.name + " to v" + version + "?", text: impactText(impact), ok: "Roll back" });
+      if (!ok) return;
+    } else {
+      toast(impactText(impact), false);
+    }
+    if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+  }
+  async function rollbackTool(t, version) {
+    const impact = await registryImpact(t.id, "tool", "rollback");
+    if (!impact) return;
+    const ok = await ask({ title: "Roll back " + t.name + " to v" + version + "?", text: impactText(impact) + "\nLater Invocations use v" + version + "; every version is kept.", ok: "Roll back" });
+    if (ok) act({ type: "rollback_tool", id: t.id, version }, t.name + " rolled back to v" + version).then(() => selectTool(t.id, true));
   }
   /** Names of Tools, each opening its detail. */
   function dependencyLinks(names) {
@@ -10560,17 +11407,39 @@
       if (t) selectTool(t.id);
     } }, n)]);
   }
-  /** Retire (warning first when other Tools call it) or restore. */
-  async function retireTool(t, d) {
-    if (!t.retired && d && d.used_by && d.used_by.length) {
-      const ok = await ask({ title: "Retire " + t.name + "?", text: "It is used by " + d.used_by.join(", ") + "; their calls to it will fail until it is restored.", ok: "Retire", danger: true });
-      if (!ok) return;
+  /** Retire (preview first) or restore. */
+  async function retireTool(t) {
+    if (!t.retired) {
+      const impact = await registryImpact(t.id, "tool", "retire");
+      if (!impact) return;
+      if (impact.dependents.length) {
+        const ok = await ask({ title: "Retire " + t.name + "?", text: impactText(impact), ok: "Retire", danger: true });
+        if (!ok) return;
+      } else {
+        toast(impactText(impact), false);
+      }
     }
     act({ type: t.retired ? "restore_tool" : "retire_tool", id: t.id }, (t.retired ? "Restored " : "Retired ") + t.name);
   }
+  async function setToolDisabled(t, disabled) {
+    if (!disabled) {
+      act({ type: "set_tool_disabled", id: t.id, disabled: false }, "Switched on " + t.name);
+      return;
+    }
+    const impact = await registryImpact(t.id, "tool", "disable");
+    if (!impact) return;
+    if (impact.dependents.length) {
+      const ok = await ask({ title: "Switch off " + t.name + "?", text: impactText(impact), ok: "Switch off", danger: true });
+      if (!ok) return;
+    } else {
+      toast(impactText(impact), false);
+    }
+    act({ type: "set_tool_disabled", id: t.id, disabled: true }, "Switched off " + t.name);
+  }
   async function purgeTool(t) {
-    const users = S.toolDetail && S.toolDetail.tool.id === t.id ? S.toolDetail.used_by || [] : [];
-    const typed = await ask({ title: "Purge " + t.name + " permanently?", inputKind: "machine", text: (users.length ? "It is used by " + users.join(", ") + "; their calls to it will fail. " : "") + "All versions, metrics, and history are deleted. Type the Tool name to confirm.", input: true, placeholder: t.name, ok: "Purge", danger: true });
+    const impact = await registryImpact(t.id, "tool", "purge");
+    if (!impact) return;
+    const typed = await ask({ title: "Purge " + t.name + " permanently?", inputKind: "machine", text: impactText(impact) + "\nAll versions, metrics, and history are deleted. Type the Tool name to confirm.", input: true, placeholder: t.name, ok: "Purge", danger: true });
     if (typed == null) return;
     if (typed.trim() !== t.name) { toast("Name did not match; nothing was purged.", true); return; }
     const r = await act({ type: "purge_tool", id: t.id }, "Purged " + t.name);
@@ -10710,9 +11579,9 @@
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
     { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
-    { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
+    { name: "step", group: "Run control", desc: "step mode: pause before top-level Tool calls only", run: async () => {
       S.stepMode = !S.stepMode;
-      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
+      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused" : "step mode off");
     } },
     { name: "files", group: "Run control", desc: "the files the last Run changed, with diffs", run: () => showRunFiles() },
     { name: "rewind", args: "[PATH]", group: "Run control", desc: "put the last Run's file changes back (one file, or all)", run: async (arg) => {
@@ -10764,14 +11633,8 @@
       if (!list.length) return note("no MCP prompts available");
       for (const p of list) note("/mcp:" + p.server + ":" + p.name + " " + (p.arguments || []).map((a) => a.name.toUpperCase()).join(" ") + " — " + (p.description || ""));
     } },
-    { name: "mcp:", args: "SERVER:PROMPT [ARGS]", group: "Integrations", desc: "send an MCP prompt as your message (/prompts lists them)", run: () => note("usage: /mcp:SERVER:PROMPT [ARGS] — /prompts lists them") },
-    { name: "prompt", args: "SERVER:NAME [KEY=VALUE …]", group: "Integrations", desc: "load an MCP prompt into the composer", run: async (arg) => {
-      const [target, ...pairs] = arg.split(/\s+/);
-      const [server, name] = (target || "").split(":");
-      if (!server || !name) return note("usage: /prompt SERVER:NAME [key=value …] (see /prompts)", true);
-      const r = await act({ type: "get_mcp_prompt", server, name, arguments: Object.fromEntries(pairs.filter((p) => p.includes("=")).map((p) => p.split(/=(.*)/s).slice(0, 2))) });
-      if (r) { $("input").value = r.text; saveDraft(S.current, r.text); autosize(); $("input").focus(); note("prompt loaded into the composer; edit it, then send"); }
-    } },
+    { name: "mcp:", args: "SERVER:PROMPT [ARGS]", group: "Integrations", desc: "review an MCP prompt before sending (/prompts lists them)", run: () => note("usage: /mcp:SERVER:PROMPT [ARGS] — /prompts lists them") },
+    { name: "prompt", args: "SERVER:NAME [ARGS]", group: "Integrations", desc: "load an MCP prompt into the composer", run: stageMcpPrompt },
     { name: "help", group: "App", desc: "all commands and keys (also ? on an empty input)", run: () => showHelp() },
     { name: "quit", group: "App", desc: "disconnect from the daemon", run: () => forget() },
   ];
@@ -10913,21 +11776,30 @@
     note("context: " + r.used_tokens + " of " + r.context_tokens + " tokens (" + pct + "%" + (r.measured ? "" : ", estimated") + ") on " + r.model + " · window " + source);
     note("≈ system prompt " + b.system_prompt + " · Tool schemas " + b.tool_schemas + " · history " + b.history + " tokens · " + b.attachments + " attachment(s)");
   }
-  async function slash(cmd) {
-    // `/mcp:SERVER:PROMPT [ARGS]`: send the rendered MCP prompt (SPEC §7.9).
-    const mp = /^mcp:([^:\s]+):(\S+)\s*(.*)$/s.exec(cmd);
-    if (mp) {
-      const words = mp[3].match(/"[^"]*"|'[^']*'|\S+/g) || [];
-      const args = {}, positional = [];
-      for (let w of words) {
-        w = w.replace(/^["']|["']$/g, "");
-        const eq = /^([A-Za-z_][\w-]*)=(.*)$/s.exec(w);
-        if (eq) args[eq[1]] = eq[2]; else positional.push(w);
-      }
-      const r = await act({ type: "get_mcp_prompt", server: mp[1], name: mp[2], arguments: args, positional }, null, 60000);
-      if (r && r.text && r.text.trim()) { $("input").value = r.text; saveDraft(S.current, r.text); autosize(); return submit(false); }
-      return;
+  async function stageMcpPrompt(arg) {
+    const match = /^([^:\s]+):(\S+)(?:\s+([\s\S]*))?$/.exec(arg.trimStart());
+    if (!match) return note("usage: /mcp:SERVER:PROMPT [ARGS] (see /prompts)", true);
+    const session = S.current, scope = S.storageScope, channel = S.channel, load = S.sessionLoad;
+    const input = $("input");
+    const attempt = S.mcpPromptAttempt = {};
+    const r = await act({
+      type: "prepare_mcp_prompt", server: match[1], name: match[2], raw_arguments: match[3] || "",
+    }, null, 60000);
+    if (S.mcpPromptAttempt !== attempt || typeof r?.text !== "string" || !r.text.trim()) return;
+    if (S.current !== session || S.storageScope !== scope || S.channel !== channel || S.sessionLoad !== load
+        || currentTopicAttempt() || S.editMessageId || input.value || loadDraft(scope, session)) {
+      return note("MCP prompt was not inserted because the active chat or draft changed.", true);
     }
+    input.value = r.text;
+    if (input.value.trimStart().startsWith("/")) rememberSharedSlashDraft(scope, session, input.value);
+    saveDraft(session, input.value, scope);
+    autosize();
+    note("Review the server-authored MCP draft before sending it from the composer.");
+  }
+
+  async function slash(cmd, raw = cmd) {
+    if (cmd.startsWith("mcp:")) return stageMcpPrompt(raw.slice(4));
+    if (/^prompt\s/.test(cmd)) return stageMcpPrompt(raw.slice(6));
     const [first, ...rest] = cmd.split(/\s+/);
     const name = ALIASES[first] !== undefined ? ALIASES[first] : first;
     const c = COMMANDS.find((x) => x.name === name);
@@ -10965,7 +11837,8 @@
       input.value = "";
       saveDraft(S.current, "");
       autosize();
-      return slash(text.slice(1).trim());
+      // Retain escaped trailing spaces for MCP; all other commands use the trimmed text.
+      return slash(text.slice(1).trim(), draftSnapshot.trimStart().slice(1).trimStart());
     }
     const submitKey = [S.storageScope || "", text].join("\u0000");
     if (S.submitting.has(submitKey)) return;
@@ -11256,6 +12129,7 @@
   }
   function setSidebar(open, { focus = false } = {}) {
     $("sidebar").classList.toggle("open", open);
+    S.navigation?.changed();
     syncSidebar();
     if (open && focus && getComputedStyle($("sidebar")).position === "absolute" && focusVisible($("new-session"))) {
       $("new-session").focus({ preventScroll: true });
@@ -11604,16 +12478,34 @@
         if (here) { S.runTools = ev.changes; renderRunTools(); }
         break;
       case "message_appended":
-      case "message_complete":
+      case "message_complete": {
+        // A final fence may still be plain streaming text until this event.
+        // Appends have no run ID, so only match an actual streamed prefix.
+        const liveReply = here && S.view === "chat" && !S.sessionSnapshot && ev.message.role === "assistant" &&
+          S.liveRun?.id && !S.liveRun.ended && (ev.type === "message_complete"
+            ? ev.run_id === S.liveRun.id
+            : S.streamingRun === S.liveRun.id && S.streaming && ev.message.content?.startsWith(S.streaming));
+        const previous = liveReply && S.messages.at(-1);
         // A persisted assistant step (e.g. text before a Tool call) replaces
         // the live stream, so the next step starts fresh.
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
-        if (here && reduceMessage(S.messages, ev)) scheduleEventRender({ history: true, newContent: true });
+        if (here && reduceMessage(S.messages, ev)) {
+          // One first paint, tied to the actual new record, not its ID or
+          // the whole run. Carry it over a provisional replacement before paint.
+          if (liveReply && S.messages.at(-1) === ev.message && (previous?.id === ev.message.id
+            ? previous.seq === ev.message.seq && previous.content === ev.message.content && S.liveReplyBodies?.delete(previous)
+            : ev.message.seq > (previous?.seq ?? -1))) {
+            (S.liveReplyBodies ||= new WeakSet()).add(ev.message);
+          }
+          S.messageMatches = null;
+          scheduleEventRender({ history: true, newContent: true });
+        }
         break;
+      }
       case "message_delta":
-        if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
+        if (here) { appendLiveText("streaming", ev.delta, ev.run_id); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
         break;
       case "provider_stalled":
         if (here) { if (!S.activity?.retryAt) setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
@@ -11624,21 +12516,56 @@
         return;
       case "comparison_ready":
         if (here) {
+          // Remember only recently presented IDs across connection changes.
+          // A lost ACK must trigger a new receipt, not a second dialog.
+          const id = ev.ack_required && ev.comparison_id;
+          const seen = S.presentedComparisons ||= new Set();
+          const acknowledge = () => {
+            if (!id) return;
+            seen.add(id);
+            if (seen.size > 128) seen.delete(seen.values().next().value);
+            request({ type: "ack_comparison_notice", comparison_id: id }).catch(() => {});
+          };
+          if (id && seen.has(id)) { acknowledge(); break; }
+          if (ev.error) { note(ev.error, true); acknowledge(); break; }
           const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
+          const channel = S.channel, conn = S.conn;
+          const stillHere = () => S.current === ev.session_id && S.channel === channel && S.conn === conn;
+          // An adopted report can be displayed on one of its own forks.
+          // Never offer to delete the active Session or keep a missing fork.
+          const canClean = ev.results.length > 1 && ev.results.every(r => r.session_id && r.session_id !== ev.session_id && r.status !== "unavailable");
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
-            h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
+            r.status !== "unavailable" && r.session_id ? h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session") : null,
+            canClean ? h("button", { class: "btn small", type: "button", onclick: async (e) => {
+              const dialog = e.currentTarget.closest(".backdrop");
+              if (!stillHere()) return;
+              const others = ev.results.filter(other => other.session_id !== r.session_id && other.session_id !== ev.session_id);
+              const ok = await ask({title: "Keep " + modelLabel(r) + " and delete other forks?", text: others.map(modelLabel).join(", "), ok:"Delete other forks", danger:true});
+              if (!ok || !stillHere()) return;
+              closeDialog(dialog);
+              for (const other of others) {
+                if (!stillHere()) return;
+                if (!await act({type:"delete_session", id:other.session_id})) return;
+              }
+              await refreshSessions();
+            } }, "Keep this fork and delete the others") : null));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
+          acknowledge();
         }
         break;
       case "step_pending":
         if (here) { S.step = ev; renderStep(); }
         break;
       case "step_resolved":
-        if (here && S.step && S.step.step_id === ev.step_id) { S.step = null; renderStep(); }
+        if (here && S.step && S.step.step_id === ev.step_id) {
+          S.step = null;
+          if (ev.outcome === "interrupted") note("Run interrupted before this step was decided");
+          renderStep();
+        }
         break;
       case "plan_updated":
         if (here) {
@@ -12276,7 +13203,14 @@
     if (S.linkedSession && !linked) note("That Session link points to a Session that no longer exists.", true);
     S.linkedSession = null;
     const target = linked || S.sessions.find((s) => s.id === S.current) || S.sessions.find((s) => s.id === saved) || S.mainChat || S.sessions[0];
-    if (target) await openSession(target.id, true);
+    if (target) {
+      await openSession(target.id, true);
+      if (linked && S.linkedMessage?.session === linked.id && S.current === linked.id) {
+        const destination = S.linkedMessage;
+        S.linkedMessage = null;
+        await focusMessage(destination);
+      }
+    }
     else renderAll();
     if (S.view !== "chat") setView(S.view);
     refreshTools();
@@ -13788,7 +14722,7 @@
     { keys: ["k", "ArrowUp"], help: "previous Session or Tool", run: () => moveSelection(-1) },
     { keys: ["n"], help: "new Session", run: () => newSession() },
     { keys: ["a"], help: "show the pending approval or question", run: () => focusPending() },
-    { keys: ["x"], view: "tools", help: "retire / restore the selected Tool", run: () => { const t = selectedTool(); if (t) retireTool(t, S.toolDetail && S.toolDetail.tool.id === t.id ? S.toolDetail : null); } },
+    { keys: ["x"], view: "tools", help: "retire / restore the selected Tool", run: () => { const t = selectedTool(); if (t) retireTool(t); } },
     { keys: ["b"], view: "tools", help: "roll the selected Tool back one version", run: () => { const t = selectedTool(); if (t && t.current_version > 1) rollbackTool(t, t.current_version - 1); } },
     { keys: ["e"], view: "tools", help: "export the selected Tool", run: () => { const t = selectedTool(); if (t) exportTool(t); } },
     { keys: ["o"], view: "tools", help: "optimise the selected Tool", run: () => { const t = selectedTool(); if (t) act({ type: "run_optimiser", tool_id: t.id }, "Optimiser started for " + t.name); } },
@@ -13873,7 +14807,10 @@
           roomFor(bytes).then((room) => {
             bytes.fill(0);
             if (room !== S.room) return note("That link is for another daemon: open it in a new tab.", true);
-            if (S.sessions.some((x) => x.id === frag.s)) openSession(frag.s);
+            if (S.sessions.some((x) => x.id === frag.s)) {
+              const destination = frag.m ? messageDestination(frag) : null;
+              if (destination) void focusMessage(destination); else openSession(frag.s);
+            }
             else note("That Session link points to a Session that no longer exists.", true);
           });
         }
@@ -13882,14 +14819,17 @@
     }
     const local = document.querySelector('meta[name="formless-local"]');
     if (frag.s && !frag.local && (S.channel || local)) {
-      history.replaceState(null, "", location.pathname);
-      if (!S.channel) S.linkedSession = frag.s;
-      else if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
+      history.replaceState(S.navigation?.fragment() || null, "", location.pathname);
+      const destination = frag.m ? messageDestination(frag) : null;
+      if (!S.channel) { S.linkedSession = frag.s; S.linkedMessage = destination; }
+      else if (S.sessions.some(s => s.id === frag.s)) {
+        if (destination) void focusMessage(destination); else openSession(frag.s);
+      }
       else note("That Session link points to a Session that no longer exists.", true);
       return;
     }
     if (!local || !frag.local) return;
-    if (frag.s) S.linkedSession = frag.s;
+    if (frag.s) { S.linkedSession = frag.s; S.linkedMessage = frag.m ? messageDestination(frag) : null; }
     const token = frag.local;
     const old = S.ws;
     S.ws = null;
@@ -13897,6 +14837,188 @@
     if (old) old.close();
     connectLocal(token);
   });
+
+  function installAppHistory() {
+    let trail = [],
+      position = -1,
+      scope = null,
+      tag,
+      scheduled = false,
+      restoring = false;
+    let returningTo = null, fragmentEntry = false, dockedOnly = false;
+    const mobileActivity = () => getComputedStyle($("notes-panel")).position === "absolute";
+    const activityOpen = () => !$("notes-panel").classList.contains("hidden");
+    const snapshot = () => ({
+      session: S.current,
+      view: S.view,
+      drawer: $("sidebar").classList.contains("open") && getComputedStyle($("sidebar")).position === "absolute",
+      activity: activityOpen() && mobileActivity(),
+      dialogs: dialogStack.filter(entry => entry.node.isConnected).length
+    });
+    const equal = (a, b) =>
+      a && a.session === b.session && a.view === b.view && a.drawer === b.drawer && a.activity === b.activity && a.dialogs === b.dialogs;
+    const state = i => ({ formlessNavigation: tag, position: i });
+    const record = () => {
+      scheduled = false;
+      let replace = fragmentEntry;
+      fragmentEntry = false;
+      if (!S.storageScope || !S.current || restoring || returningTo !== null) return;
+      const next = snapshot();
+      if (scope !== S.storageScope || position < 0) {
+        scope = S.storageScope;
+        dockedOnly = false;
+        tag = crypto.getRandomValues(new Uint32Array(2)).join("-");
+        position = 0;
+        trail = [next];
+        history.replaceState(state(0), "", location.pathname + location.search);
+        return;
+      }
+      const previous = trail[position];
+      if (equal(previous, next)) return;
+      // Closing an overlay with its Close button consumes the same entry
+      // as Back, so a second Back immediately reaches the previous route.
+      if (
+        previous.session === next.session &&
+        previous.view === next.view &&
+        (previous.dialogs > next.dialogs || (previous.drawer && !next.drawer) || (previous.activity && !next.activity))
+      ) {
+        let index = position - 1;
+        while (
+          index >= 0 &&
+          !equal(trail[index], next) &&
+          trail[index].session === next.session &&
+          trail[index].view === next.view &&
+          (trail[index].dialogs || trail[index].drawer || trail[index].activity)
+        )
+          index--;
+        if (index >= 0 && equal(trail[index], next)) {
+          for (let i = index + 1; i <= position; i++) trail[i].dismissed = true;
+          returningTo = index;
+          history.go(index - position);
+          return;
+        }
+      }
+      // A pasted fragment already pushed an entry. Reuse it instead of
+      // making Back stop twice on the same Session.
+      const push = route => {
+        trail.splice(++position, Infinity, route);
+        if (replace) history.replaceState(state(position), "", location.pathname + location.search);
+        else history.pushState(state(position), "", location.pathname + location.search);
+        replace = false;
+      };
+      if (next.activity && (previous.view !== next.view || previous.session !== next.session)) {
+        // Activity can float above more than one route layer (Sessions,
+        // dialog). Retire that stack down to the actual bare route.
+        const bare = route => ({ ...route, drawer: false, activity: false, dialogs: 0 });
+        const layered = route => route.drawer || route.activity || route.dialogs;
+        let index = position;
+        while (index > 0 && layered(trail[index]) &&
+               trail[index].session === previous.session && trail[index].view === previous.view) index--;
+        if (index < position && !trail[index].dismissed && equal(trail[index], bare(previous))) {
+          for (let i = index + 1; i < position; i++) trail[i].dismissed = true;
+          trail[position] = bare(next);
+        } else {
+          // A docked panel may have become a drawer just before navigation.
+          if (layered(previous)) trail[position] = bare(previous);
+          push(bare(next));
+        }
+      }
+      // Two dialogs can open within the same microtask. Keep one step per layer.
+      for (let count = previous.dialogs + 1; count < next.dialogs; count++) push({ ...next, dialogs: count });
+      push(next);
+    };
+    const changed = () => {
+      if (!scheduled && !restoring) {
+        scheduled = true;
+        queueMicrotask(record);
+      }
+    };
+    window.addEventListener("popstate", event => {
+      if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
+      const next = trail[event.state.position];
+      if (!next) return;
+      const from = position;
+      position = event.state.position;
+      const direction = Math.sign(position - from);
+      // A deleted Session or an already dismissed dialog cannot be restored.
+      // Traverse in the user's direction, without recording a replacement
+      // route that would send Back (or Forward) into the same entry again.
+      const stale = route => route.dismissed || route.dialogs > dialogStack.length ||
+        !S.sessions.some(s => s.id === route.session);
+      if (direction && stale(next)) {
+        returningTo = null;
+        let cursor = position + direction;
+        while (trail[cursor] && stale(trail[cursor])) cursor += direction;
+        if (trail[cursor]) history.go(cursor - position);
+        else if (direction > 0) {
+          // No live Forward destination. Leave the last real route selected.
+          returningTo = from;
+          history.go(from - position);
+        } else {
+          // Even the original Session is gone. This becomes the app root.
+          trail[0] = snapshot();
+          if (position) history.go(-position);
+        }
+        return;
+      }
+      if (returningTo === position) {
+        returningTo = null;
+        changed();
+        return;
+      }
+      returningTo = null;
+      restoring = true;
+      try {
+        while (dialogStack.length > next.dialogs) {
+          const before = activeDialog();
+          dismissDialog(before);
+          if (activeDialog() === before) return; // A required decision still owns focus.
+        }
+        // openSession selects synchronously and guards its delayed response
+        // with sessionSeq. Apply this entry's view and drawer now too: an
+        // older response must never replay its route over a later Back.
+        if (next.session === S.current && next.view === S.view && direction < 0) {
+          for (let i = position + 1; i <= from; i++) {
+            const layer = trail[i];
+            if (layer.session === next.session && layer.view === next.view &&
+                (layer.dialogs > next.dialogs || (layer.drawer && !next.drawer) || (layer.activity && !next.activity)))
+              layer.dismissed = true;
+          }
+        }
+        if (S.current !== next.session) void openSession(next.session, true);
+        if (next.view !== S.view) setView(next.view);
+        setSidebar(next.drawer);
+        if (mobileActivity() && next.activity !== activityOpen()) setActivityDrawer(next.activity);
+      } finally {
+        restoring = false;
+        changed();
+      }
+    });
+    return { changed, activityChanged() { dockedOnly = false; changed(); }, layoutChanged() {
+      // pushState would discard Forward. If the user has gone Back, keep
+      // a docked panel desktop-only rather than opening an unsolicited
+      // mobile drawer. An explicit toggle supersedes that preference.
+      const route = trail[position];
+      if (!route || (!dockedOnly && !activityOpen())) return;
+      const mobile = mobileActivity();
+      if (dockedOnly && !mobile) {
+        dockedOnly = false;
+        setActivityDrawer(true, { layout: true });
+      } else if (mobile && activityOpen() && !route.activity &&
+                 trail.slice(position + 1).some(entry => !entry.dismissed)) {
+        dockedOnly = true;
+        setActivityDrawer(false, { layout: true });
+      } else if (!dialogStack.length && activityOpen() && route.activity !== mobile) {
+        // Required dialogs keep their own entries until explicitly closed.
+        changed();
+      }
+    }, fragment() {
+      fragmentEntry = true;
+      changed();
+      return position >= 0 ? state(position) : null;
+    } };
+  }
+  S.navigation = installAppHistory();
 
   (function init() {
     if (history.state?.forgetWarning) {
@@ -13912,6 +15034,7 @@
     }
     // A Session link (#s=…) opens that Session once connected.
     S.linkedSession = frag.s || null;
+    if (frag.s && frag.m) S.linkedMessage = messageDestination(frag);
     if (document.querySelector('meta[name="formless-local"]')) {
       if (!frag.local && location.hash) history.replaceState(null, "", location.pathname);
       connectLocal(frag.local || null);

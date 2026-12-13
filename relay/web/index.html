@@ -91,11 +91,19 @@
           <h2 id="session-title" class="session-title">No session</h2>
           <div class="chat-head-actions">
             <button class="btn small" id="propose-topic" type="button" hidden>Move to topic…</button>
+            <button class="btn ghost small" id="find-session" type="button" aria-expanded="false" aria-controls="message-find">Find</button>
             <button class="btn ghost small" id="canvas-list" type="button">Canvas</button>
             <label class="toggle"><input type="checkbox" id="show-thinking" checked> thinking</label>
             <button class="btn ghost small" id="keep-awake" type="button" aria-pressed="false" title="Keep the screen awake while watching this Run" hidden>Keep awake</button>
             <button class="btn ghost small" id="fork-btn" type="button" title="Fork this session (/fork)">Fork</button>
             <button class="btn ghost small" id="export-session" type="button" title="Download session bundle">Export</button>
+          </div>
+          <div id="message-find" role="search" aria-label="Find in Session" hidden>
+            <input id="message-query" type="search" aria-label="Find in Session" placeholder="Find in Session">
+            <button class="btn ghost small" id="message-prev" type="button">Previous</button>
+            <button class="btn ghost small" id="message-next" type="button">Next</button>
+            <span id="message-find-count" role="status"></span>
+            <button class="btn ghost small" id="message-find-close" type="button" aria-label="Close find">Close</button>
           </div>
         </div>
         <div id="topic-context" class="topic-context hidden" aria-label="Topic workflow"></div>
@@ -192,6 +200,13 @@
         <p class="muted">Everything a Tool has been allowed to do. Revoking makes its next call ask again.</p>
         <div id="revocation-feedback"></div>
         <div class="table-wrap"><table class="table" id="approvals-table"></table></div>
+        <details id="denial-overview">
+          <summary>Remembered denials and security overview</summary>
+          <h3>Remembered denials</h3>
+          <div id="remembered-denials"></div>
+          <h3>Security overview</h3>
+          <pre id="security-overview"></pre>
+        </details>
       </section>
 
       <!-- Settings -->
@@ -233,7 +248,7 @@
       <span class="spacer"></span>
       <button class="btn ghost" id="modal-later" type="button" title="Esc · bring it back with a or the status bar">Later</button>
       <button class="btn danger" id="modal-deny" type="button" aria-keyshortcuts="n"><kbd aria-hidden="true">n</kbd> Deny</button>
-      <button class="btn danger" id="modal-deny-always" type="button" aria-keyshortcuts="N" title="Deny this access for every Tool until you forget it (formless approvals denials)"><kbd aria-hidden="true">N</kbd> Always deny</button>
+      <button class="btn danger" id="modal-deny-always" type="button" aria-keyshortcuts="N" title="Deny this access for every Tool. To undo, open Approvals → Remembered denials and choose Forget."><kbd aria-hidden="true">N</kbd> Always deny</button>
       <button class="btn" id="modal-once" type="button" aria-keyshortcuts="o"><kbd aria-hidden="true">o</kbd> Allow once</button>
       <button class="btn" id="modal-session" type="button" aria-keyshortcuts="s"><kbd aria-hidden="true">s</kbd> This Session</button>
       <button class="btn" id="modal-hour" type="button" aria-keyshortcuts="1"><kbd aria-hidden="true">1</kbd> For 1 hour</button>
