@@ -41,6 +41,10 @@ fn webhook_url(raw: &str) -> Result<reqwest::Url> {
 /// Older receipts embedded the full URL and repeated it in HTTP errors. Preserve
 /// earlier target results, and rebuild the webhook suffix from its host only.
 pub(crate) fn receipt_detail(detail: String, audit: bool) -> String {
+    const OMITTED: &str = "[redacted delivery detail]";
+    if !detail.contains("://") {
+        return detail;
+    }
     // Only job.deliver audit records prepend "<job id>: ". Earlier outcomes
     // contain free text (including filenames), not fixed-length fields.
     let mut receipt = detail
@@ -52,8 +56,15 @@ pub(crate) fn receipt_detail(detail: String, audit: bool) -> String {
         .strip_prefix("ran late, ")
         .and_then(|s| s.strip_suffix(" firing(s) coalesced"))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let has_earlier_outcome = coalesced
-        || (first.starts_with("writing ") && first.contains(" failed: "))
+    // File labels are free text. The failure marker can be later than
+    // the first separator; an audit action already identifies the record.
+    let file_failure = receipt
+        .strip_prefix("writing ")
+        .and_then(|text| text.split_once(" failed: "))
+        .is_some_and(|(_, reason)| reason.contains("; "));
+    let delivery_record = audit
+        || coalesced
+        || file_failure
         || [
             "notified; ",
             "notify failed: ",
@@ -84,37 +95,81 @@ pub(crate) fn receipt_detail(detail: String, audit: bool) -> String {
                 .and_then(|url| url.host_str().map(str::to_owned))
                 .unwrap_or_else(|| "[redacted]".into());
             let prefix = &detail[..detail.len() - receipt.len()];
+            if prefix.contains("://") {
+                return OMITTED.into();
+            }
             return format!("{prefix}{marker}{host}");
         }
-        if !has_earlier_outcome || next.is_empty() {
+        if !delivery_record || next.is_empty() {
             break;
         }
         receipt = next;
     }
+    // Unrecognized legacy delivery text is not a reliable way to
+    // distinguish a destination from a repeated diagnostic.
+    if delivery_record {
+        return OMITTED.into();
+    }
     detail
 }
 
-pub(crate) fn validate_delivery(target: &Value) -> Result<()> {
-    if target.is_null() {
-        return Ok(());
-    }
-    for (key, value) in target
-        .as_object()
-        .context("job delivery must be an object")?
-    {
-        match key.as_str() {
-            "notify" => ensure!(value.is_boolean(), "job notify target must be a boolean"),
-            "file" => ensure!(
-                value
-                    .as_str()
-                    .is_some_and(|s| !s.contains('\0') && Path::new(s).is_absolute()),
-                "job file target must be an absolute path"
-            ),
-            "webhook" => {
-                webhook_url(value.as_str().context("job webhook must be a URL")?)?;
-            }
-            _ => bail!("unknown job delivery field"),
+/// New writes reject the entire edit on any error. Existing Jobs may
+/// predate these rules, so keep each independently validated destination.
+#[derive(Default)]
+struct DeliveryPlan<'a> {
+    notify: bool,
+    file: Option<&'a str>,
+    webhook: Option<reqwest::Url>,
+    errors: Vec<String>,
+}
+
+fn delivery_plan(target: &Value) -> DeliveryPlan<'_> {
+    let mut plan = DeliveryPlan::default();
+    let Some(fields) = target.as_object() else {
+        if !target.is_null() {
+            plan.errors.push("job delivery must be an object".into());
         }
+        return plan;
+    };
+    if let Some(notify) = fields.get("notify") {
+        match notify.as_bool() {
+            Some(enabled) => plan.notify = enabled,
+            None => plan
+                .errors
+                .push("job notify target must be a boolean".into()),
+        }
+    }
+    if let Some(file) = fields.get("file") {
+        plan.file = file
+            .as_str()
+            .filter(|path| !path.contains('\0') && Path::new(path).is_absolute());
+        if plan.file.is_none() {
+            plan.errors
+                .push("job file target must be an absolute path".into());
+        }
+    }
+    if let Some(webhook) = fields.get("webhook") {
+        match webhook
+            .as_str()
+            .context("job webhook must be a URL")
+            .and_then(webhook_url)
+        {
+            Ok(url) => plan.webhook = Some(url),
+            Err(error) => plan.errors.push(error.to_string()),
+        }
+    }
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "notify" | "file" | "webhook"))
+    {
+        plan.errors.push("unknown job delivery field".into());
+    }
+    plan
+}
+
+pub(crate) fn validate_delivery(target: &Value) -> Result<()> {
+    if let Some(error) = delivery_plan(target).errors.into_iter().next() {
+        bail!(error);
     }
     Ok(())
 }
@@ -212,11 +267,13 @@ pub(crate) async fn deliver_for_session(
     status: &str,
     answer: &str,
 ) -> Vec<String> {
-    if let Err(error) = validate_delivery(target) {
-        return vec![format!("invalid job delivery: {error}")];
-    }
-    let mut out = Vec::new();
-    if target["notify"] == true {
+    let plan = delivery_plan(target);
+    let mut out: Vec<_> = plan
+        .errors
+        .into_iter()
+        .map(|error| format!("invalid job delivery: {error}"))
+        .collect();
+    if plan.notify {
         let title = format!("Job {}: {status}", job.id);
         let body: String = answer.chars().take(200).collect();
         let result = blocking(move || {
@@ -228,7 +285,7 @@ pub(crate) async fn deliver_for_session(
             Err(e) => format!("notify failed: {e}"),
         });
     }
-    if let Some(path) = target["file"].as_str() {
+    if let Some(path) = plan.file {
         let entry = format!(
             "\n## {} — {} ({status})\n\n{}\n",
             Local::now().format("%Y-%m-%d %H:%M"),
@@ -242,21 +299,16 @@ pub(crate) async fn deliver_for_session(
             Err(e) => format!("writing {path} failed: {e}"),
         });
     }
-    if let Some(raw) = target["webhook"].as_str() {
-        match webhook_url(raw) {
-            Ok(url) => {
-                let host = url.host_str().unwrap_or_default();
-                let result = match webhook_body(job, sid, status, answer) {
-                    Ok(body) => post(&url, body).await,
-                    Err(error) => Err(error),
-                };
-                out.push(match result {
-                    Ok(()) => format!("posted to {host}"),
-                    Err(error) => format!("webhook {host} failed: {error}"),
-                });
-            }
-            Err(error) => out.push(format!("invalid job webhook: {error}")),
-        }
+    if let Some(url) = plan.webhook {
+        let host = url.host_str().unwrap_or_default();
+        let result = match webhook_body(job, sid, status, answer) {
+            Ok(body) => post(&url, body).await,
+            Err(error) => Err(error),
+        };
+        out.push(match result {
+            Ok(()) => format!("posted to {host}"),
+            Err(error) => format!("webhook {host} failed: {error}"),
+        });
     }
     out
 }
@@ -298,6 +350,49 @@ mod tests {
     }
 
     #[test]
+    fn legacy_outputs_are_planned_independently_but_new_settings_stay_atomic() {
+        let file = std::env::temp_dir().join("scheduled-report.md");
+        let mixed = json!({"notify": true, "file": file, "webhook": "http://reports.example.invalid/daily"});
+        let plan = delivery_plan(&mixed);
+        assert!(plan.notify);
+        assert_eq!(plan.file, file.to_str());
+        assert!(plan.webhook.is_none());
+        assert_eq!(plan.errors, ["job webhook requires HTTPS"]);
+
+        let store = Store::open_in_memory().unwrap();
+        let job = store
+            .create_job("fixture", None, None, "", true, "user")
+            .unwrap();
+        let prior = json!({"notify": true});
+        store.set_job_options(&job.id, None, Some(&prior)).unwrap();
+        assert!(store
+            .set_job_options(&job.id, Some("queue"), Some(&mixed))
+            .is_err());
+        let saved = store.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(saved.overlap, job.overlap);
+        assert_eq!(saved.deliver, Some(prior));
+    }
+
+    #[test]
+    fn invalid_siblings_do_not_replace_or_enable_a_destination() {
+        let mixed = json!({"notify": "yes", "file": "relative.md", "other": true, "webhook": "https://reports.example.invalid/daily"});
+        let plan = delivery_plan(&mixed);
+        assert!(!plan.notify);
+        assert!(plan.file.is_none());
+        assert_eq!(
+            plan.webhook.unwrap().host_str(),
+            Some("reports.example.invalid")
+        );
+        assert_eq!(plan.errors.len(), 3);
+        assert!(validate_delivery(&mixed).is_err());
+        for disabled in [Value::Null, json!({}), json!({"notify":false})] {
+            let plan = delivery_plan(&disabled);
+            assert!(!plan.notify && plan.file.is_none() && plan.webhook.is_none());
+            assert!(plan.errors.is_empty());
+        }
+    }
+
+    #[test]
     fn historic_receipts_discard_url_secrets_and_repeated_error_details() {
         let src = "job1: notified; webhook https://example.org/private?key=secret failed: request to https://example.org/private?key=secret";
         assert_eq!(
@@ -331,6 +426,29 @@ mod tests {
         ] {
             assert_eq!(receipt_detail(note.into(), false), note);
         }
+    }
+
+    #[test]
+    fn ordinary_file_receipts_keep_their_label_and_ambiguous_audits_use_a_placeholder() {
+        let record = "writing /reports/week; summary.md failed: offline; posted to https://reports.example.invalid/daily";
+        let expected =
+            "writing /reports/week; summary.md failed: offline; posted to reports.example.invalid";
+        assert_eq!(receipt_detail(record.into(), false), expected);
+        assert_eq!(
+            receipt_detail(format!("job1: {record}"), true),
+            format!("job1: {expected}")
+        );
+
+        let note = "see team notes at https://docs.example.invalid/guide";
+        assert_eq!(receipt_detail(note.into(), false), note);
+        assert_eq!(
+            receipt_detail(format!("job1: {note}"), true),
+            "[redacted delivery detail]"
+        );
+        assert_eq!(
+            receipt_detail("job1: notified".into(), true),
+            "job1: notified"
+        );
     }
 
     #[test]
