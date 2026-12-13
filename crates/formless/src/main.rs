@@ -1701,7 +1701,11 @@ fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
                     .collect()
             } else {
                 let tool = tool.ok_or_else(|| usage("name a Tool, or pass --all"))?;
-                let id = find_tool(paths, &tool)?.id;
+                let id = if tool.starts_with("hook:") {
+                    tool
+                } else {
+                    find_tool(paths, &tool)?.id
+                };
                 vec![(id, capability, scope_of(&scope)?, session)]
             };
             let mut seen = std::collections::HashSet::new();
@@ -9119,9 +9123,6 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
         McpAction::Remove { name } => {
             let r = daemon(Request::RemoveMcpServer { name: name.clone() })?;
             println!("removed: {name} ({} tool(s) retired)", r["retired_tools"]);
-            if let Some(warning) = r["logout_warning"].as_str() {
-                eprintln!("warning: {warning}");
-            }
         }
         McpAction::Prompts { json } => {
             cli_mcp_prompts::list(json, daemon, &mut std::io::stdout().lock())?;
@@ -9375,8 +9376,15 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 lines: Some(lines),
             })?;
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
-            if tail.is_empty() {
-                println!("(no output in {})", r["file"].as_str().unwrap_or_default());
+            if let Some(message) = r["message"].as_str() {
+                println!("{message}");
+            } else if let Some(file) = r["file"].as_str() {
+                if let Some(bytes) = r["bytes"].as_u64() {
+                    println!("{file} ({bytes} bytes)");
+                }
+                if tail.is_empty() {
+                    println!("(no output in {file})");
+                }
             }
             for l in tail {
                 println!("{}", l.as_str().unwrap_or_default());

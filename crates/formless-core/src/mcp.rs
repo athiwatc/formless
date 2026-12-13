@@ -4,9 +4,11 @@
 //! Tools; executed by the server, never by the sandbox).
 
 use anyhow::{anyhow, Context, Result};
+use formless_runtime::process_group::SupervisedChild;
 use formless_runtime::LockExt as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -18,6 +20,7 @@ use crate::{Paths, Store};
 
 pub const PREFIX: &str = "mcp__";
 const PROTOCOL_VERSION: &str = "2025-06-18";
+const MCP_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Registry name of a server's tool: `mcp__<server>__<tool>`, restricted
 /// to the characters provider function names allow (max 64).
@@ -237,8 +240,8 @@ impl Drop for SessionRecoveryGuard<'_> {
 enum Io {
     /// A child process: newline-delimited JSON-RPC on stdin/stdout.
     Stdio {
-        stdin: Mutex<tokio::process::ChildStdin>,
-        child: StdMutex<Option<tokio::process::Child>>,
+        stdin: Mutex<Option<tokio::process::ChildStdin>>,
+        child: StdMutex<Option<SupervisedChild>>,
     },
     /// Streamable HTTP: every message is a POST; an answer comes back as
     /// the JSON body or on an SSE body. The session id rides on a header.
@@ -486,7 +489,7 @@ impl Connection {
         if cfg.command.is_empty() {
             return Err(anyhow!("MCP server '{name}' has no command"));
         }
-        let log_path = crate::mcp_log::path(paths, name);
+        let log_path = crate::mcp_log::path(paths, name)?;
         std::fs::create_dir_all(paths.data_dir.join("mcp"))?;
         let log = crate::mcp_log::open(&log_path)?;
         let mut cmd = tokio::process::Command::new(&cfg.command);
@@ -495,19 +498,31 @@ impl Connection {
             .envs(server_env(cfg))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
         if let Some(dir) = &cfg.cwd {
             cmd.current_dir(dir);
         }
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            cmd.as_std_mut().pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+        let mut child = SupervisedChild::spawn(cmd)
+            .map_err(anyhow::Error::msg)
             .with_context(|| format!("start MCP server '{name}' ({})", cfg.command))?;
-        let stdin = child.stdin.take().context("server stdin")?;
-        let stdout = child.stdout.take().context("server stdout")?;
-        let stderr = child.stderr.take().context("server stderr")?;
+        let (stdin, stdout, stderr) = child.take_pipes();
+        let stdin = stdin.context("server stdin")?;
+        let stdout = stdout.context("server stdout")?;
+        let stderr = stderr.context("server stderr")?;
         tokio::spawn(async move {
             if let Err(error) = crate::mcp_log::capture(stderr, log).await {
                 tracing::warn!(path = %log_path.display(), %error, "capture MCP stderr");
@@ -520,7 +535,7 @@ impl Connection {
         );
         let conn = Self::new(
             Io::Stdio {
-                stdin: Mutex::new(stdin),
+                stdin: Mutex::new(Some(stdin)),
                 child: StdMutex::new(Some(child)),
             },
             pending.clone(),
@@ -709,26 +724,42 @@ impl Connection {
     /// Send a message whose answer (if any) arrives through `route`.
     async fn write(&self, msg: &Value) -> Result<()> {
         match &self.io {
-            Io::Stdio { stdin, .. } => {
+            Io::Stdio { stdin, child } => {
                 let mut stdin = stdin.lock().await;
+                let Some(stdin) = stdin.as_mut() else {
+                    return Err(anyhow!("MCP server is stopping"));
+                };
                 if !self.is_alive() {
                     return Err(anyhow!("MCP server is not running"));
                 }
                 // A dropped write_all can leave part of a JSON line in the pipe.
                 // Retire the stream before another writer acquires the lock.
                 struct StdioFrame<'a> {
-                    connection: &'a Connection,
+                    alive: &'a AtomicBool,
+                    child: &'a StdMutex<Option<SupervisedChild>>,
                     complete: bool,
                 }
                 impl Drop for StdioFrame<'_> {
                     fn drop(&mut self) {
-                        if !self.complete {
-                            self.connection.stop();
+                        if self.complete {
+                            return;
+                        }
+                        // Drop runs with the stdin lock held. Retire the stream
+                        // synchronously before letting a queued writer proceed.
+                        self.alive.store(false, Ordering::SeqCst);
+                        let Some(child) = self.child.locked().take() else {
+                            return; // A concurrent stop already owns cleanup.
+                        };
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            runtime.spawn(async move {
+                                let _ = child.finish().await;
+                            });
                         }
                     }
                 }
                 let mut frame = StdioFrame {
-                    connection: self,
+                    alive: &self.alive,
+                    child,
                     complete: false,
                 };
                 stdin.write_all(format!("{msg}\n").as_bytes()).await?;
@@ -1279,35 +1310,58 @@ impl Connection {
         }
     }
 
-    /// Stop the server: kill a stdio process group, close an event stream,
-    /// or terminate an HTTP session best-effort.
-    pub fn stop(&self) {
+    /// Close stdio and stop the server's process tree.
+    pub async fn stop(&self) -> Option<ExitStatus> {
         self.alive.store(false, Ordering::SeqCst);
         match &self.io {
-            Io::Stdio { child, .. } => {
-                if let Some(mut child) = child.locked().take() {
-                    #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        extern "C" {
-                            fn kill(pid: i32, sig: i32) -> i32;
-                        }
-                        // SAFETY: plain syscall; the server leads its own group.
-                        unsafe {
-                            kill(-(pid as i32), 9);
-                        }
+            Io::Stdio { stdin, child } => {
+                let child = child.locked().take()?;
+                let stdin_closed = match tokio::time::timeout(MCP_STOP_GRACE, stdin.lock()).await {
+                    Ok(mut stdin) => {
+                        drop(stdin.take());
+                        true
                     }
-                    let _ = child.start_kill();
+                    Err(_) => false,
+                };
+                if stdin_closed {
+                    child.terminate_gracefully(MCP_STOP_GRACE).await.ok()
+                } else {
+                    child.finish().await.ok()
                 }
             }
-            Io::LegacySse { reader, .. } => reader.abort(),
-            Io::Http { .. } => self.stop_http_session(),
+            Io::LegacySse { reader, .. } => {
+                reader.abort();
+                None
+            }
+            Io::Http { .. } => {
+                self.stop_http_session();
+                None
+            }
         }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.stop();
+        self.alive.store(false, Ordering::SeqCst);
+        match &mut self.io {
+            Io::Stdio { stdin, child } => {
+                drop(stdin.get_mut().take());
+                if let Some(child) = child
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            let _ = child.terminate_gracefully(MCP_STOP_GRACE).await;
+                        });
+                    }
+                }
+            }
+            Io::LegacySse { reader, .. } => reader.abort(),
+            Io::Http { .. } => self.stop_http_session(),
+        }
     }
 }
 
@@ -1538,18 +1592,18 @@ impl Manager {
             .get(server)
             .filter(|s| !s.disabled)
             .with_context(|| format!("no enabled MCP server '{server}'"))?;
+        let request_timeout = Duration::from_secs(cfg.request_timeout_secs);
         let mut conns = self.conns.lock().await;
-        if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
+        // HTTP connect/read/total deadlines are baked into the client. Swap
+        // the cached connection on reload, letting existing requests retain
+        // their Arc and finish under the original timeout.
+        if let Some(c) = conns
+            .get(server)
+            .filter(|c| c.is_alive() && c.request_timeout == request_timeout)
+        {
             return Ok(c.clone());
         }
-        match Connection::start(
-            paths,
-            server,
-            scfg,
-            Duration::from_secs(cfg.request_timeout_secs),
-        )
-        .await
-        {
+        match Connection::start(paths, server, scfg, request_timeout).await {
             Ok(conn) => {
                 self.errors.locked().remove(server);
                 conns.insert(server.to_string(), conn.clone());
@@ -1579,15 +1633,25 @@ impl Manager {
     }
 
     /// Stop servers idle for `idle_secs` (they restart on the next call).
-    pub async fn reap_idle(&self, idle_secs: u64) {
-        let now = now_secs();
-        self.conns.lock().await.retain(|_, c| {
-            let keep = !c.should_reap_idle(now, idle_secs);
-            if !keep {
-                c.stop();
-            }
-            keep
-        });
+    pub async fn reap_idle(&self, idle_secs: u64) -> Vec<Option<ExitStatus>> {
+        let stopped = {
+            let now = now_secs();
+            let mut stopped = Vec::new();
+            self.conns.lock().await.retain(|_, c| {
+                let keep = !c.should_reap_idle(now, idle_secs);
+                if !keep {
+                    stopped.push(c.clone());
+                }
+                keep
+            });
+            stopped
+        };
+        futures_util::future::join_all(
+            stopped
+                .into_iter()
+                .map(|connection| async move { connection.stop().await }),
+        )
+        .await
     }
 
     pub async fn is_running(&self, server: &str) -> bool {
@@ -1612,8 +1676,9 @@ impl Manager {
 
     /// Stop one server (it starts again on its next use).
     pub async fn stop(&self, server: &str) {
-        if let Some(c) = self.conns.lock().await.remove(server) {
-            c.stop();
+        let connection = self.conns.lock().await.remove(server);
+        if let Some(connection) = connection {
+            let _ = connection.stop().await;
         }
     }
 
@@ -1628,18 +1693,14 @@ impl Manager {
             .collect()
     }
 
-    pub async fn stop_all(&self) {
-        let connections = {
-            let mut conns = self.conns.lock().await;
-            let connections: Vec<_> = conns.drain().map(|(_, c)| c).collect();
-            for c in &connections {
-                c.stop();
-            }
-            connections
-        };
-        for c in connections {
-            c.await_http_session_cleanup().await;
-        }
+    pub async fn stop_all(&self) -> Vec<Option<ExitStatus>> {
+        let connections: Vec<_> = self.conns.lock().await.drain().map(|(_, c)| c).collect();
+        futures_util::future::join_all(connections.into_iter().map(|connection| async move {
+            let status = connection.stop().await;
+            connection.await_http_session_cleanup().await;
+            status
+        }))
+        .await
     }
 }
 

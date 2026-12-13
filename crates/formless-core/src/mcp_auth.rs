@@ -17,9 +17,12 @@ use crate::Paths;
 use std::time::Duration;
 
 const MCP_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(30);
-const MCP_LOGOUT_LOCK_WAIT: Duration = Duration::from_secs(35);
+const MCP_LOGIN_CHANGE_LOCK_WAIT: Duration = Duration::from_secs(35);
 
 async fn acquire_server_lock(paths: &Paths, server: &str, wait: Duration) -> Result<std::fs::File> {
+    if !server_name_is_safe(server) {
+        bail!("invalid MCP server name");
+    }
     tokio::time::timeout(
         wait,
         crate::auth::refresh_file_lock(paths, &format!("mcp-{server}")),
@@ -123,8 +126,25 @@ pub async fn logout_async(paths: &Paths, server: &str) -> Result<Vec<String>> {
     logout_inner(paths, server, false).await
 }
 
+/// Wait for token rotation outside the daemon's synchronous config edit.
+pub(crate) async fn lock_for_login_change(paths: &Paths, server: &str) -> Result<std::fs::File> {
+    acquire_server_lock(paths, server, MCP_LOGIN_CHANGE_LOCK_WAIT).await
+}
+
+/// Local deletion must complete before a server's name can be released.
+pub(crate) fn clear_login_locked(paths: &Paths, server: &str, _lock: &std::fs::File) -> Result<()> {
+    let left = delete_login_record(paths, server);
+    if !left.is_empty() {
+        bail!(
+            "could not delete MCP OAuth credentials for '{server}': {}",
+            left.join(", ")
+        );
+    }
+    Ok(())
+}
+
 async fn logout_inner(paths: &Paths, server: &str, revoke: bool) -> Result<Vec<String>> {
-    let lock = acquire_server_lock(paths, server, MCP_LOGOUT_LOCK_WAIT).await?;
+    let lock = lock_for_login_change(paths, server).await?;
     let paths = paths.clone();
     let server = server.to_string();
     let delete_server = server.clone();
@@ -157,7 +177,7 @@ async fn logout_inner(paths: &Paths, server: &str, revoke: bool) -> Result<Vec<S
 fn delete_login_under_lock(
     paths: &Paths,
     server: &str,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 ) -> Result<(Vec<String>, Option<(String, String, String, &'static str)>)> {
     let mut out = Vec::new();
     let mut revocation = None;
@@ -178,13 +198,7 @@ fn delete_login_under_lock(
             )),
         }
     }
-    let left = delete_named_secret(paths, &secret_name(server));
-    if !left.is_empty() {
-        bail!(
-            "could not delete MCP OAuth credentials for '{server}': {}",
-            left.join(", ")
-        );
-    }
+    clear_login_locked(paths, server, &lock)?;
     Ok((out, revocation))
 }
 
@@ -312,6 +326,21 @@ where
         return Err(anyhow!(
             "MCP server '{server}' has no url; OAuth applies to http servers"
         ));
+    }
+    // Serialize the browser flow with removal, logout and refresh for this
+    // server only. A pending login must not save a new record after removal.
+    let _lock = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(lock_for_login_change(paths, server))?;
+    if paths.config_file().try_exists()?
+        && crate::Config::load_file_only(paths)?
+            .mcp
+            .servers
+            .get(server)
+            != Some(cfg)
+    {
+        bail!("MCP server '{server}' changed before login; reload the configuration");
     }
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

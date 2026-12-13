@@ -5430,13 +5430,24 @@ impl App {
                                 .filter_map(|l| l.as_str().map(str::to_string))
                                 .collect();
                             self.pager = Some(Pager {
-                                title: format!(
-                                    "MCP {} · {}",
-                                    result["name"].as_str().unwrap_or_default(),
-                                    result["file"].as_str().unwrap_or_default()
-                                ),
+                                title: {
+                                    let mut title = format!(
+                                        "MCP {}",
+                                        result["name"].as_str().unwrap_or_default()
+                                    );
+                                    if let Some(file) = result["file"].as_str() {
+                                        title.push_str(&format!(" · {file}"));
+                                        if let Some(bytes) = result["bytes"].as_u64() {
+                                            title.push_str(&format!(" ({bytes} bytes)"));
+                                        }
+                                    }
+                                    title
+                                },
                                 lines: if lines.is_empty() {
-                                    vec!["(no output yet)".into()]
+                                    vec![result["message"]
+                                        .as_str()
+                                        .unwrap_or("(no output yet)")
+                                        .into()]
                                 } else {
                                     lines
                                 },
@@ -9550,6 +9561,11 @@ impl App {
                 let mut words = cmd.split_whitespace().skip(1);
                 let name = words.next().unwrap_or_default();
                 let capability = words.next().map(str::to_string);
+                if name.starts_with("hook:") {
+                    self.revoking = format!("hook grant {name}");
+                    self.request(Pending::Revoked, Request::RevokeApproval { tool_id: name.to_owned(), capability });
+                    return;
+                }
                 match self.tools.iter().find(|t| t.name == name).map(|t| t.id.clone()) {
                     Some(tool_id) => {
                         self.revoking = format!(
@@ -9968,7 +9984,7 @@ impl App {
                         on: self.step_mode,
                     });
                     self.notes.push(if self.step_mode {
-                        "step mode on: the agent stops before each Tool call (Enter runs it, e edits, s skips, a runs the rest)".into()
+                        "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused (Enter runs it, e edits, s skips, a runs the rest)".into()
                     } else {
                         "step mode off".into()
                     });

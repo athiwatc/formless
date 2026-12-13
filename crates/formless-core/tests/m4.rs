@@ -3858,6 +3858,23 @@ async fn a_panicking_run_frees_its_session() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    // Hold the failed Run's end hook open while its queued message runs.
+    let release = paths.data_dir.join("release-hook");
+    let mut config = formless_core::Config::load(&paths).unwrap();
+    config.hooks.push(formless_core::config::HookCfg {
+        event: "run_end".into(),
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            r#"while [ ! -f "$1" ]; do sleep 0.05; done"#.into(),
+            "fixture".into(),
+            release.to_string_lossy().into_owned(),
+        ],
+        trusted: true,
+        timeout_secs: Some(30),
+        ..Default::default()
+    });
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c.rpc(Request::CreateSession { name: None }).await["id"]
@@ -3894,7 +3911,9 @@ async fn a_panicking_run_frees_its_session() {
         }
     }
     assert!(paused.unwrap().contains("internal error"));
-    assert_eq!(c.run_to_finish().await, "fine", "the queued message ran");
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), c.run_to_finish()).await;
+    std::fs::write(release, b"done").unwrap();
+    assert_eq!(queued.expect("run_end hook held the queue"), "fine");
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "hello again".into(),

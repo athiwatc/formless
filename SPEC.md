@@ -1971,7 +1971,9 @@ pasting paths.
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
-  the Session's Runs stop before each Tool call. The daemon broadcasts
+  each Run stop before dispatching each Tool call returned by the main model
+  loop. Calls made within a Tool's execution are not separately paused. The
+  daemon broadcasts
   `StepPending {step_id, tool_name, arguments, index, count}` and waits
   for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
   `edit` runs it with new arguments (a JSON object, also stored on the
@@ -2771,9 +2773,21 @@ None ship by default (principle 1).
   `cwd`, `env` (literal values), `env_keys` (daemon variables passed
   through; never `FORMLESS_*`), `disabled`, `disabled_tools` (the
   server's own names of tools to leave out); `mcp.idle_secs` (300) and
-  `mcp.request_timeout_secs` (60).
-- **stdio transport:** the daemon spawns the server in its own process
-  group with a minimal environment (as `process.run`, §7.4), speaks
+  `mcp.request_timeout_secs` (60). Changing the request timeout creates a
+  fresh connection on next use; existing calls keep their original deadline.
+- **stdio transport:** the daemon spawns the server in its own supervised
+  process group with a minimal environment (as `process.run`, §7.4); Linux
+  sets `PR_SET_PDEATHSIG` on the direct child, and Windows assigns the child
+  to a kill-on-close Job Object. Normal stop and idle reaping close stdin,
+  allow a short grace period, send `SIGTERM` to a Unix process group, then
+  kill the remaining group and reap the direct child; Windows terminates the
+  Job Object after the stdin grace period. Linux's parent-death signal applies
+  only to the direct child, so descendants may survive a daemon crash; crash
+  cleanup on non-Linux Unix platforms is best effort, and descendants that
+  detach from their process group or Job Object cannot be guaranteed to stop.
+  If the stdin writer remains held past the stop timeout, shutdown skips the
+  grace period and force-terminates the tree.
+  The daemon speaks
   newline-delimited JSON-RPC (`initialize`, `tools/list`, `tools/call`),
   answers the server's `ping`, and writes its stderr to
   `<data>/mcp/<name>.log`. Before a write would exceed 2 MB, the daemon
@@ -2839,8 +2853,9 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed. Normal login requests a browser open without printing the
-  authorization URL. If no browser appears, press Ctrl+C to cancel the
+  removed. If the daemon cannot lock or clear that local login, removal fails
+  and the server stays configured. Normal login requests a browser open
+  without printing the authorization URL. If no browser appears, press Ctrl+C to cancel the
   waiting login before rerunning `formless mcp login <server> --no-browser`.
   This explicit manual mode prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
@@ -2855,8 +2870,11 @@ None ship by default (principle 1).
   (running), `idle` (starts on first use), `failed` (the last start or
   call failed) or `auth needed` (the error is a 401 / missing login).
   `McpServerLog {name, lines?}` returns the end of the server's stderr
-  log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
+  log with its path and byte size for stdio servers. Returned lines are
+  redacted before display. A remote HTTP server reports that it has no
+  stderr log. Removing or replacing a server clears its old log.
+  Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
+  in the pager, and the web Log button for stdio. The web shows Login (the `formless mcp login` command) for
   `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
@@ -4353,16 +4371,27 @@ run_tool = "network_policy"     # a registry Tool, or…
     non-zero (its output is the reason), denies the call. The model sees
     `error: denied by a pre_tool hook: <reason>`.
   - Hooks run in order, and the first denial wins.
-- **post_tool and run_end:** automation only. Their results are logged
-  and never change the call.
+- A nonzero exit, timeout, spawn error, refused approval or failed hook Tool
+  records a `hook.failed` audit entry with the config index, event, Session,
+  Run and, for Tool calls, the Tool name.
+
+  | Hook point | Effect of failure |
+  | --- | --- |
+  | `pre_tool` | Deny the call and return the reason. |
+  | `post_tool` | Preserve the call outcome and continue with later hooks. |
+  | `run_end` | Preserve the Run status and continue with later hooks. The Session can start its next queued message while these hooks run. |
+
 - **Trust:**
   - Hook Tools run through the normal approval rules.
   - With approvals off (`security.secure = false`, the default) a hook
     command runs without asking like any Tool, logged as
     `hook.run_unasked`. With them on, a command runs without asking only
     when `trusted = true`. Otherwise
-    the user approves it once per daemon lifetime, and an unapproved
-    pre_tool command fails closed by denying its call.
+    the user chooses one firing, the current Session, one hour, or the
+    remaining daemon lifetime (Always). Grants identify the full configured
+    hook, including event, filters and exact argument boundaries. The
+    Approvals list shows live hook grants; revoke them by their hook ID.
+    An unapproved pre_tool command denies its call.
   - Hooks run outside model turns, so they never trigger themselves, and
     every denial is audit-logged.
 
@@ -6984,7 +7013,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `compaction.trigger_fraction` | 0.8 | Fraction of the context window at which compaction starts (§11) |
 | `memory.confirm_writes` | `never` | Ask before keeping a note the agent writes: `never`, `sensitive` (personal details) or `always` (§7.11) |
 | `mcp.idle_secs` | 300 | Stop an MCP server process after this long without calls; it restarts on the next one (§7.9) |
-| `mcp.request_timeout_secs` | 60 | Maximum wait for one MCP request, including initialization; expiry cancels the request (§7.9) |
+| `mcp.request_timeout_secs` | 60 | Maximum wait in seconds (minimum 1) for one MCP request, including initialization; expiry cancels the request (§7.9) |
 | `tui.queue_key` | Ctrl+Enter | Kept for compatibility; queueing is Ctrl+Enter (kitty protocol), Ctrl+J or Alt+Enter (§10.5) |
 | `tui.vim_mode` | false | Normal/Insert editing in composer and internal Tool editor; /vim toggles it persistently, Insert Esc enters Normal, Normal Esc stops a Run and editor Ctrl+Q explicitly cancels (§10.2) |
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |

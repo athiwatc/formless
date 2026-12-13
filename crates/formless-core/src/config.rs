@@ -702,6 +702,9 @@ impl Config {
                 bail!("hooks[{index}] (run_end): tool and capability filters apply only to pre_tool and post_tool");
             }
         }
+        if self.mcp.request_timeout_secs == 0 {
+            bail!("mcp.request_timeout_secs must be at least 1");
+        }
         for (name, server) in &mut self.mcp.servers {
             if server.transport.is_empty() {
                 server.transport = "stdio".into();
@@ -831,7 +834,7 @@ pub struct HookCfg {
     /// Command (no shell) run with the event as JSON on stdin.
     pub command: Vec<String>,
     /// Run `command` without asking: you wrote it. Unset, it is approved
-    /// once per daemon lifetime by the user.
+    /// for the scope selected by the user (at most this daemon lifetime).
     pub trusted: bool,
     pub timeout_secs: Option<u64>,
 }
@@ -1338,6 +1341,7 @@ pub const SETTABLE: &[&str] = &[
     "daemon.keep_alive_for_jobs",
     "daemon.backup_restore_drill",
     "daemon.delete_undo_secs",
+    "mcp.request_timeout_secs",
     "tui.",
     "tools.",
     "scripts.",
