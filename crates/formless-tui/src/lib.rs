@@ -58,6 +58,7 @@ mod session_marks;
 mod session_rename;
 mod session_ui;
 mod settings;
+mod step_notice;
 mod switcher;
 mod tab_view;
 mod text;
@@ -2590,6 +2591,7 @@ struct App {
     /// for a decision, and whether the input holds its edited arguments.
     step_mode: bool,
     step: Option<PendingStep>,
+    step_notice: step_notice::State,
     editing_step: bool,
     should_quit: bool,
     /// Rendered Markdown of settled messages, keyed by content and width.
@@ -3051,6 +3053,7 @@ impl App {
             pulls: PullTracker::default(),
             step_mode: false,
             step: None,
+            step_notice: Default::default(),
             editing_step: false,
             should_quit: false,
             md_cache: Default::default(),
@@ -3112,6 +3115,9 @@ impl App {
         self.daemon_secure = None;
         self.shares_approval_help = false;
         self.sends.disconnected();
+        // Request IDs restart at 1 on a new transport. Retire the old read and cue
+        // with its inbox, even if the Session and Run are unchanged.
+        self.step_notice = Default::default();
         self.client = Some(client);
         self.inbox = Some(inbox);
         self.send_request(Pending::DaemonMode, Request::Status);
@@ -3187,6 +3193,7 @@ impl App {
         self.interrupt_attachment_send("Attachment upload was interrupted before sending; its text/files are kept for review, never sent automatically.");
         self.sends.disconnected();
         self.clear_attention();
+        self.step_notice = Default::default();
         self.client = None;
         self.inbox = None;
         self.daemon_secure = None;
@@ -3308,6 +3315,7 @@ impl App {
         });
         self.pending.insert(id, Pending::ReconnectSession);
         self.pending_since.insert(id, Instant::now());
+        self.step_notice.read = Some(id);
         self.reconnect_request = Some((id, session_id));
     }
 
@@ -3317,6 +3325,7 @@ impl App {
             .as_ref()
             .is_some_and(|(request, _)| *request == id)
         {
+            self.step_notice = Default::default();
             self.reconnect_request = None;
             self.reconnect_events.clear();
             if let Some((since, _)) = self.offline {
@@ -3597,6 +3606,7 @@ impl App {
         self.run_banner = if running { None } else { run_banner };
         self.clear_attention();
         self.finish_reconnect();
+        self.restore_step_notice(id, &result);
         if running && restore_retry {
             self.restore_retry_snapshot(&result, &session_id, &completed_compaction_runs);
         }
@@ -3873,6 +3883,9 @@ impl App {
                 target.request = Some(id);
             }
             if let Some(read) = state_read {
+                if self.is_current(&read.0) && self.offline.is_none() {
+                    self.step_notice.read = Some(id);
+                }
                 self.run_state_reads.insert(id, read);
             }
             if let Some(read) = retry_activity_read {
@@ -6923,6 +6936,7 @@ impl App {
                                     .unwrap_or_default();
                             }
                             self.step_mode = result["step_mode"] == true;
+                            self.restore_step_notice(id, &result);
                         }
                     }
                 }
@@ -7645,6 +7659,7 @@ impl App {
             self.attachments = draft.attachments;
             self.target_flash = Some(Instant::now() + Duration::from_millis(700));
         }
+        self.step_notice = Default::default();
         self.current = Some(id);
         if !already_current || next_session.is_some() {
             self.current_session_info = next_session;
@@ -7695,6 +7710,7 @@ impl App {
                 .push("Session catalog changed; retry the command.".into());
         }
         if ev.session_id().is_some_and(|id| self.is_current(id)) {
+            self.step_notice.observe(&ev);
             self.voice.observe(&ev);
         }
         if let Event::CompactionNotice {
@@ -9011,6 +9027,7 @@ impl App {
                     self.stash_current_draft(&id);
                     self.invalidate_forget();
                     self.voice.reset();
+                    self.step_notice = Default::default();
                     self.current = None;
                     self.current_session_info = None;
                     self.input.invalidate_history();
@@ -11121,6 +11138,7 @@ impl App {
             }
             "step" => {
                 if let Some(session_id) = self.current.clone() {
+                    self.step_notice = Default::default();
                     self.step_mode = !self.step_mode;
                     self.fire(Request::SetStepMode {
                         session_id,
@@ -21791,6 +21809,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
             ));
         }
     }
+    lines.extend(app.step_notice_line());
     ChatRender {
         lines,
         markdown_links,
@@ -22099,6 +22118,7 @@ fn append_chat_tail(
             ));
         }
     }
+    lines.extend(app.step_notice_line());
 }
 
 fn wrapped_line_rows(lines: &[Line<'static>], width: u16) -> (Vec<usize>, usize) {
@@ -26776,6 +26796,7 @@ mod tests {
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
     include!("run_state_tests.rs");
+    include!("step_notice_tests.rs");
     include!("approval_resolution_tests.rs");
     include!("provider_retry_ui_tests.rs");
     include!("motion_tests.rs");
@@ -27039,6 +27060,7 @@ mod tests {
             pulls: PullTracker::default(),
             step_mode: false,
             step: None,
+            step_notice: Default::default(),
             editing_step: false,
             should_quit: false,
             md_cache: Default::default(),
