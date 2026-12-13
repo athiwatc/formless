@@ -26,6 +26,7 @@ mod cli_price_import;
 mod cli_prices;
 mod cli_proposal_diff;
 mod cli_provider_test;
+mod cli_pull;
 mod cli_routing;
 mod cli_run_identity;
 mod cli_run_memories;
@@ -40,6 +41,7 @@ mod cli_session_templates;
 mod cli_session_usage;
 mod cli_setup;
 mod cli_subagents;
+mod cli_tool_data;
 mod cli_tool_detail;
 mod cli_tool_diff;
 mod cli_tool_filters;
@@ -64,10 +66,11 @@ use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
 use formless_protocol::{
     ApprovalScope, Event, Question, QuestionAnswer, RegistryImpactAction, RegistryImpactPreview,
-    RegistryImpactTarget, Request, SendMode, ServerMessage, SessionInfo,
+    RegistryImpactTarget, Request, SendMode, ServerMessage, SessionInfo, SessionListPage,
 };
 use formless_tui::local_timestamp;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
 use table::{c, t, Table, Tone};
@@ -376,6 +379,18 @@ enum Cmd {
     Providers {
         #[command(subcommand)]
         action: ProvidersAction,
+    },
+    /// Download an Ollama model and print line-oriented progress
+    #[command(
+        after_help = "Examples:\n  formless pull llama3.2\n  formless pull llama3.2 --provider local"
+    )]
+    Pull {
+        /// Ollama model name to download (for example, `llama3.2`)
+        #[arg(value_name = "MODEL")]
+        model: String,
+        /// Use a named provider (default: the default provider)
+        #[arg(long)]
+        provider: Option<String>,
     },
     /// Hosted relay + web frontend (SPEC §12, v2)
     #[command(
@@ -781,6 +796,14 @@ enum PromptsAction {
 
 #[derive(Subcommand)]
 enum ToolsAction {
+    /// Inspect stored Tool keys and sizes without reading their values
+    #[command(
+        after_help = "Examples:\n  formless tools data list TOOL_NAME\n  formless tools data list TOOL_NAME --shared team --json"
+    )]
+    Data {
+        #[command(subcommand)]
+        action: cli_tool_data::Action,
+    },
     /// Retained description warnings and exact before/after changes
     Reviews {
         /// Tool name to inspect; omit to list retained reviews
@@ -3058,6 +3081,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Cmd::Providers { action }) => providers_cmd(paths, action),
+        Some(Cmd::Pull { model, provider }) => cli_pull::run(&paths, &model, provider.as_deref()),
         Some(Cmd::Setup) => cli_setup::run(&paths),
         Some(Cmd::Prices { action }) => match action {
             PricesAction::Import {
@@ -7442,6 +7466,46 @@ enum SessionsAction {
     },
 }
 
+fn list_all_sessions(daemon: &impl Fn(Request) -> Result<Value>) -> Result<Vec<SessionInfo>> {
+    let mut sessions = Vec::new();
+    let mut cursor = None;
+    let mut seen_cursors = HashSet::new();
+    loop {
+        let response = match daemon(Request::ListSessionsPage {
+            limit: None,
+            cursor: cursor.clone(),
+            query: None,
+            archived: None,
+        }) {
+            Ok(response) => response,
+            Err(error)
+                if sessions.is_empty()
+                    && cursor.is_none()
+                    && formless_tui::client::has_code(
+                        &error,
+                        formless_protocol::codes::UNSUPPORTED,
+                        "unsupported:",
+                    ) =>
+            {
+                return serde_json::from_value(daemon(Request::ListSessions)?)
+                    .context("invalid legacy Session list response");
+            }
+            Err(error) => return Err(error),
+        };
+        let page: SessionListPage =
+            serde_json::from_value(response).context("invalid paginated Session list response")?;
+        sessions.extend(page.sessions);
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        if !seen_cursors.insert(next_cursor.clone()) {
+            bail!("Session list returned a repeated pagination cursor");
+        }
+        cursor = Some(next_cursor);
+    }
+    Ok(sessions)
+}
+
 fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
     if let SessionsAction::Export { format, output, .. } = &action {
         session_export_format(*format, output.as_deref())?;
@@ -7532,7 +7596,7 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
             tag,
             json,
         } => {
-            let list: Vec<SessionInfo> = serde_json::from_value(daemon(Request::ListSessions)?)?;
+            let list = list_all_sessions(&daemon)?;
             let normalized_tag = tag.as_ref().map(|tag| tag.to_lowercase());
             let shown: Vec<&SessionInfo> = list
                 .iter()
@@ -10319,6 +10383,7 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
     use formless_tui::client::request_once;
     formless_core::daemon::ensure_daemon(&paths)?;
     match action {
+        ToolsAction::Data { action } => cli_tool_data::run(&paths, action),
         ToolsAction::Diff {
             name,
             from,

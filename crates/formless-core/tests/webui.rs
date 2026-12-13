@@ -46,7 +46,13 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
     let page_text = page.text().await.unwrap();
     assert!(page_text.contains("formless-local"));
     assert!(page_text.contains(&format!("name=\"formless-build\" content=\"{build_id}\"")));
-    for asset in ["manifest.webmanifest", "icon-192.png", "app.css", "app.js"] {
+    for asset in [
+        "manifest.webmanifest",
+        "icon-192.png",
+        "app.css",
+        "locale-policy.js",
+        "app.js",
+    ] {
         assert!(page_text.contains(&format!("{asset}?v={build_id}")));
     }
     // The installable shell: manifest, service worker and icons.
@@ -54,6 +60,7 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "text/javascript"),
         ("/app.js", "text/javascript"),
+        ("/locale-policy.js", "text/javascript"),
         ("/transport.mjs", "text/javascript"),
         ("/icon-192.png", "image/png"),
         ("/icon-maskable-192.png", "image/png"),
@@ -80,6 +87,7 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
     }
     for path in [
         "/app.js",
+        "/locale-policy.js",
         "/transport.mjs",
         "/app.css",
         "/manifest.webmanifest",
@@ -99,7 +107,12 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
             "{path}"
         );
     }
-    for path in ["/app.js", "/manifest.webmanifest", "/icon-192.png"] {
+    for path in [
+        "/app.js",
+        "/locale-policy.js",
+        "/manifest.webmanifest",
+        "/icon-192.png",
+    ] {
         let stale = http
             .get(format!("{origin}{path}?v=older-build"))
             .send()

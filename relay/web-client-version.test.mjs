@@ -31,7 +31,7 @@ function localConnectionHarness(fetch) {
     $(id) { assert.equal(id, "pair-error"); return pairError; },
     fetch,
   });
-  vm.runInContext(fn("connectLocal"), context);
+  vm.runInContext(["pullTracking", "clearPullTracking", "connectLocal"].map(fn).join("\n"), context);
   return { context, pairError, get socket() { return socket; }, get shown() { return shown; } };
 }
 

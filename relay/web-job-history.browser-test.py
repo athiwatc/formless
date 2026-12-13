@@ -35,7 +35,7 @@ def expose(route):
     end = source.rfind('\n})();')
     assert end > 0
     hooks = r'''
-    const fixture1621={S,renderChrome,showJobHistory,ask,uiFormat,uiMoney,
+    const fixture1621={S,renderChrome,showJobHistory,ask,uiFormat,
       calls:[],replies:[],pending:[],rows:[
         {started_at:'2026-11-01T12:00:00Z',finished_at:'2026-11-01T12:00:02.600Z',
          trigger:'manual',status:'completed',cost:0,session_id:'history-session',detail:'first 日本語'},
@@ -111,9 +111,8 @@ def run():
             open_history(page, rows)
             check(page.locator('#ask-body th[scope=col]').all_text_contents()==['Started','Trigger','Status','Duration','Cost','Session','Detail'], 'seven semantic headers')
             expected_date = page.evaluate('__history1621.uiFormat(new Date(__history1621.rows[0].started_at))')
-            expected_cost = page.evaluate('__history1621.uiMoney(0,3)')
             cells = page.locator('#ask-body tbody tr').evaluate_all('(rows)=>rows.map(r=>[...r.cells].map(c=>c.textContent))')
-            check(cells[0]==[expected_date,'manual','completed','3s',expected_cost,'Open','first 日本語'], 'first row retains full data and localized formatting')
+            check(cells[0]==[expected_date,'manual','completed','3s','$0.000','Open','first 日本語'], 'first row retains full data and localized formatting')
             check(cells[1][1:]==['scheduled','running','…','—','','x'*500], 'second row retains order, absent fields and untruncated detail')
             for root in [16,32]:
                 page.evaluate('(size)=>document.documentElement.style.fontSize=size+"px"', root)

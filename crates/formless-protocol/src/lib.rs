@@ -44,6 +44,7 @@ pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
 pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
+pub const TOOL_DATA_METADATA_FEATURE: &str = "tool_data_metadata_v1";
 pub const JOB_RUN_STORAGE_FULL_CODE_FEATURE: &str = "job_run_storage_full_code_v1";
 pub const ASK_USER_FEATURE: &str = "ask_user";
 
@@ -609,6 +610,8 @@ pub fn valid_reviewed_run_id(id: &str) -> bool {
 }
 
 /// Named optional capabilities, advertised by `Ping` and `Status`.
+pub const OLLAMA_PULL_JOBS_FEATURE: &str = "ollama_pull_jobs_v1";
+
 pub const FEATURES: &[&str] = &[
     "setting_env_override",
     "setting_map_merge",
@@ -632,9 +635,11 @@ pub const FEATURES: &[&str] = &[
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     JOB_OPTIONS_PATCH_FEATURE,
+    TOOL_DATA_METADATA_FEATURE,
     JOB_RUN_STORAGE_FULL_CODE_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
+    OLLAMA_PULL_JOBS_FEATURE,
 ];
 
 /// Explicit nullable pair; both keys must be present even when inheriting.
@@ -864,6 +869,16 @@ pub struct SessionInfo {
     /// Standing instructions for this Session's agent (SPEC §5.1).
     #[serde(default)]
     pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionListPage {
+    pub sessions: Vec<SessionInfo>,
+    pub total: i64,
+    pub next_cursor: Option<String>,
+    /// Most recently active unarchived Session, even beyond a pinned first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
 }
 
 /// Stored transcript comparison. This never creates a Run or calls a model.
@@ -1338,6 +1353,25 @@ pub struct ToolInfo {
     /// Who wrote the current version: agent, user, optimiser, import.
     #[serde(default)]
     pub author: String,
+}
+
+/// One stored key. Sizes are UTF-8 bytes, not SQLite allocation sizes.
+/// Intentionally no value, preview or other Tool state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDataEntry {
+    pub key: String,
+    pub key_bytes: usize,
+    pub value_bytes: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDataPage {
+    pub tool_id: String,
+    pub namespace: String,
+    pub entries: Vec<ToolDataEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3154,6 +3188,16 @@ pub enum Request {
     GetSettings,
     Shutdown,
     ListSessions,
+    ListSessionsPage {
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
     CreateSession {
         name: Option<String>,
     },
@@ -3605,6 +3649,12 @@ pub enum Request {
     /// `ModelPullProgress`.
     OllamaPull {
         model: String,
+        #[serde(default)]
+        provider: Option<String>,
+    },
+    /// Cancel an active or attached Ollama model pull.
+    CancelOllamaPull {
+        pull_id: String,
     },
     /// Run the same prompt on two or more models, each in a fork of the
     /// Session (`/compare-models A B [prompt]`, SPEC §5.10): `prompt`, or the
@@ -4259,6 +4309,15 @@ pub enum Request {
         session_id: String,
     },
     ListTools,
+    /// Explicit owner-side metadata lookup by full Tool ID. Omit shared
+    /// for private data, or name one current store:<name> declaration.
+    ListToolData {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     ListModules,
     /// Read-only impact summary before a registry lifecycle operation.
     PreviewRegistryImpact {
@@ -4705,6 +4764,8 @@ pub enum Event {
     /// and in total when known); `done` ends it.
     ModelPullProgress {
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
         status: String,
         #[serde(default)]
         completed: Option<u64>,
@@ -4714,6 +4775,14 @@ pub enum Event {
         done: bool,
         #[serde(default)]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     /// Every Run of a `CompareModels` finished: the answers side by side.
     ComparisonReady {
@@ -6478,6 +6547,51 @@ mod tests {
 }
 
 #[cfg(test)]
+mod session_list_wire_compatibility_tests {
+    use super::Request;
+
+    #[test]
+    fn paged_listing_is_additive_and_legacy_list_wire_is_unchanged() {
+        let legacy = serde_json::to_value(Request::ListSessions).unwrap();
+        assert_eq!(legacy, serde_json::json!({"type": "list_sessions"}));
+        let decoded: Request = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+        let minimal: Request = serde_json::from_value(serde_json::json!({
+            "type": "list_sessions_page"
+        }))
+        .unwrap();
+        assert!(matches!(
+            minimal,
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: None
+            }
+        ));
+
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "type": "list_sessions_page",
+            "limit": 25,
+            "cursor": "opaque",
+            "query": "draft",
+            "archived": false
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            Request::ListSessionsPage {
+                limit: Some(25),
+                cursor: Some(ref cursor),
+                query: Some(ref query),
+                archived: Some(false)
+            } if cursor == "opaque" && query == "draft"
+        ));
+    }
+}
+
+#[cfg(test)]
 mod future_attempt_wire_tests {
     use super::*;
     use serde_json::json;
@@ -6964,5 +7078,81 @@ mod harness_permission_event_wire_tests {
         object.insert("permission_kind".into(), kind);
         let decoded: Vec<Event> = serde_json::from_value(permission_kind_nested).unwrap();
         assert_permission_event(decoded.into_iter().next().unwrap(), "write");
+    }
+}
+
+#[cfg(test)]
+mod ollama_pull_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tracked_pull_protocol_is_additive_and_advertised() {
+        let legacy: Request = serde_json::from_value(json!({
+            "type": "ollama_pull",
+            "model": "llama3"
+        }))
+        .unwrap();
+        assert!(matches!(legacy, Request::OllamaPull { provider: None, .. }));
+
+        let cancel = Request::CancelOllamaPull {
+            pull_id: "pull-1".into(),
+        };
+        let encoded_cancel = serde_json::to_value(cancel).unwrap();
+        assert_eq!(
+            encoded_cancel,
+            json!({"type":"cancel_ollama_pull","pull_id":"pull-1"})
+        );
+        assert!(matches!(
+            serde_json::from_value::<Request>(encoded_cancel).unwrap(),
+            Request::CancelOllamaPull { pull_id } if pull_id == "pull-1"
+        ));
+
+        let legacy_event: Event = serde_json::from_value(json!({
+            "type": "model_pull_progress",
+            "model": "llama3",
+            "status": "pulling",
+            "completed": 1,
+            "total": 2,
+            "done": false,
+            "error": null
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_event,
+            Event::ModelPullProgress {
+                pull_id: None,
+                requested_model: None,
+                provider: None,
+                expected_size: None,
+                warning: None,
+                ..
+            }
+        ));
+        let requested_event = Event::ModelPullProgress {
+            model: "B".into(),
+            requested_model: Some("A".into()),
+            status: "pulling".into(),
+            completed: None,
+            total: None,
+            done: false,
+            error: None,
+            pull_id: Some("pull-1".into()),
+            provider: Some("remote".into()),
+            expected_size: None,
+            warning: None,
+        };
+        let encoded = serde_json::to_value(&requested_event).unwrap();
+        assert_eq!(encoded["requested_model"], "A");
+        assert!(matches!(
+            serde_json::from_value::<Event>(encoded).unwrap(),
+            Event::ModelPullProgress {
+                model,
+                requested_model: Some(requested_model),
+                ..
+            } if model == "B" && requested_model == "A"
+        ));
+        assert!(FEATURES.contains(&"ollama_pull_jobs_v1"));
+        assert_eq!(PROTOCOL_VERSION, 1);
     }
 }

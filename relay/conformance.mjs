@@ -27,6 +27,7 @@ try{
  else{assert.equal(key.status,404);assert.ok(['off','misconfigured'].includes(health.push));assert.match(key.headers.get('content-type')||'',/^text\/plain/);}
  const missing=await fetch(base+'/no-such-file.js');assert.equal(missing.status,404);assert.ok(missing.headers.get('content-security-policy'));assert.equal(missing.headers.get('x-content-type-options'),'nosniff');
  const module=await fetch(base+'/transport.mjs');assert.equal(module.status,200);assert.match(module.headers.get('content-type')||'',/^text\/javascript/);
+ const localePolicy=await fetch(base+'/locale-policy.js');assert.equal(localePolicy.status,200);assert.match(localePolicy.headers.get('content-type')||'',/javascript/);assert.match(await localePolicy.text(),/globalThis\.formlessLocale\s*=/);
  const received=[],{daemon,browser}=await endpoints(s,frame=>received.push(frame));const replies=[];browser.consume=frame=>replies.push(frame);
  // The callback captured by WireEndpoint calls the current wrapper consumer.
  daemon.peer.send('{"relay": "push"}');await deadline(daemon.channels.get(browser.cid).start('hello'),'routed reply');assert.deepEqual(replies,['hello'],'spaced push controls cannot be broadcast as transcript data');

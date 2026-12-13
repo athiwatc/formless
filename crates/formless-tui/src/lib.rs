@@ -331,6 +331,14 @@ enum Pending {
     },
     /// Refresh the approvals mode of this connection without opening a pager.
     DaemonMode,
+    OllamaPullFeatureCheck {
+        model: String,
+        provider: Option<String>,
+        ticket: PullTicket,
+    },
+    OllamaPullStarted {
+        ticket: PullTicket,
+    },
     SendMessage,
     TourSession,
     TourRun {
@@ -427,6 +435,10 @@ enum Pending {
         instruction: String,
     },
     ListSessions,
+    SessionListPage {
+        generation: u64,
+        append: bool,
+    },
     GetSession,
     GetSessionMetadataOnly,
     TopicCapability {
@@ -2214,6 +2226,11 @@ struct App {
     clipboard_write: clipboard_write::ClipboardWrite,
     voice: voice::Voice,
     sessions: Vec<SessionInfo>,
+    session_page_cursor: Option<String>,
+    session_page_total: i64,
+    session_page_generation: u64,
+    session_page_archived: Option<bool>,
+    session_page_loading: bool,
     topic: topic::State,
     topic_main_generation: u64,
     topic_list_generation: u64,
@@ -2228,6 +2245,7 @@ struct App {
     hunk_review: hunk_ui::State,
     editor_generation: u64,
     current: Option<String>,
+    current_session_info: Option<SessionInfo>,
     messages: Vec<MessageInfo>,
     canvas_version: Option<formless_protocol::CanvasVersionInfo>,
     streaming: String,
@@ -2528,6 +2546,8 @@ struct App {
     mcp_import_pick: Option<McpImportPick>,
     /// An Ollama download in progress (`/pull`), for the status bar.
     pull_status: Option<String>,
+    pull_status_id: Option<String>,
+    pulls: PullTracker,
     /// One-time onboarding moments, persisted.
     seen: Seen,
     tour: Option<tour::Tour>,
@@ -2556,6 +2576,114 @@ struct App {
     last_click: Option<(Click, Instant)>,
     /// The streaming answer's settled prefix: (key, rendered lines).
     stream_cache: std::cell::RefCell<Option<(StreamKey, markdown::Rendered)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PullTicket {
+    generation: u64,
+    order: u64,
+}
+
+#[derive(Default)]
+struct PullTracker {
+    generation: u64,
+    next_order: u64,
+    active: Vec<(u64, String)>,
+    terminal: Vec<String>,
+}
+
+impl PullTracker {
+    fn begin(&mut self) -> PullTicket {
+        self.next_order = self.next_order.saturating_add(1);
+        PullTicket {
+            generation: self.generation,
+            order: self.next_order,
+        }
+    }
+
+    fn acknowledge(&mut self, ticket: PullTicket, pull_id: String) {
+        if ticket.generation != self.generation || self.terminal.iter().any(|id| id == &pull_id) {
+            return;
+        }
+        if let Some((order, _)) = self.active.iter_mut().find(|(_, id)| id == &pull_id) {
+            *order = (*order).max(ticket.order);
+        } else {
+            self.active.push((ticket.order, pull_id));
+        }
+        self.active.sort_by_key(|(order, _)| *order);
+    }
+
+    fn complete(&mut self, pull_id: &str) {
+        self.active.retain(|(_, id)| id != pull_id);
+        if !self.terminal.iter().any(|id| id == pull_id) {
+            self.terminal.push(pull_id.to_string());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active.clear();
+        self.terminal.clear();
+    }
+
+    fn current_id(&self) -> Option<&str> {
+        self.active.last().map(|(_, id)| id.as_str())
+    }
+}
+
+#[cfg(test)]
+mod pull_tracker_tests {
+    use super::PullTracker;
+
+    #[test]
+    fn active_pull_order_uses_initiation_and_falls_back_after_completion() {
+        let mut pulls = PullTracker::default();
+        let first = pulls.begin();
+        let second = pulls.begin();
+        pulls.acknowledge(second, "pull-2".into());
+        pulls.acknowledge(first, "pull-1".into());
+        assert_eq!(pulls.current_id(), Some("pull-2"));
+
+        pulls.complete("pull-2");
+        assert_eq!(pulls.current_id(), Some("pull-1"));
+    }
+
+    #[test]
+    fn terminal_event_before_acknowledgement_does_not_restore_pull() {
+        let mut pulls = PullTracker::default();
+        let ticket = pulls.begin();
+        pulls.complete("pull-1");
+        pulls.acknowledge(ticket, "pull-1".into());
+        assert_eq!(pulls.current_id(), None);
+    }
+
+    #[test]
+    fn acknowledgement_before_terminal_event_removes_pull() {
+        let mut pulls = PullTracker::default();
+        let ticket = pulls.begin();
+        pulls.acknowledge(ticket, "pull-1".into());
+        assert_eq!(pulls.current_id(), Some("pull-1"));
+        pulls.complete("pull-1");
+        assert_eq!(pulls.current_id(), None);
+    }
+
+    #[test]
+    fn reset_invalidates_acknowledgements_from_old_connection() {
+        let mut pulls = PullTracker::default();
+        let ticket = pulls.begin();
+        pulls.acknowledge(ticket, "pull-1".into());
+        pulls.reset();
+        pulls.acknowledge(ticket, "pull-2".into());
+        assert_eq!(pulls.current_id(), None);
+    }
+}
+
+fn daemon_supports_ollama_pull_jobs(result: &serde_json::Value) -> bool {
+    result["features"].as_array().is_some_and(|features| {
+        features
+            .iter()
+            .any(|feature| feature.as_str() == Some(formless_protocol::OLLAMA_PULL_JOBS_FEATURE))
+    })
 }
 
 impl Drop for App {
@@ -2682,6 +2810,11 @@ impl App {
             clipboard_write: Default::default(),
             voice: voice::Voice::new(cfg.voice.clone(), &cfg.security.secret_patterns),
             sessions: Vec::new(),
+            session_page_cursor: None,
+            session_page_total: 0,
+            session_page_generation: 0,
+            session_page_archived: None,
+            session_page_loading: false,
             topic: topic::State::default(),
             topic_main_generation: 0,
             topic_list_generation: 0,
@@ -2695,6 +2828,7 @@ impl App {
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
             current: None,
+            current_session_info: None,
             messages: Vec::new(),
             canvas_version: None,
             streaming: String::new(),
@@ -2883,6 +3017,8 @@ impl App {
             seen: Seen::default(),
             tour: None,
             pull_status: None,
+            pull_status_id: None,
+            pulls: PullTracker::default(),
             step_mode: false,
             step: None,
             editing_step: false,
@@ -2946,7 +3082,7 @@ impl App {
         self.client = Some(client);
         self.inbox = Some(inbox);
         self.send_request(Pending::DaemonMode, Request::Status);
-        self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.refresh_session_list();
         self.topic_connected();
         self.refresh_description_reviews(false);
         if self.offline.is_some() {
@@ -3022,6 +3158,9 @@ impl App {
         self.pending.clear();
         self.pending_since.clear();
         self.activity = None;
+        self.pull_status = None;
+        self.pull_status_id = None;
+        self.pulls.reset();
         self.running_sessions.clear();
         self.streaming.clear();
         self.thinking.clear();
@@ -3058,7 +3197,7 @@ impl App {
                 if self.current.is_some() {
                     self.begin_reconnect_snapshot();
                 } else {
-                    self.send_request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                 }
             }
             return;
@@ -3165,6 +3304,7 @@ impl App {
             self.stash_current_draft(&session_id);
             self.voice.reset();
             self.current = None;
+            self.current_session_info = None;
             self.input.invalidate_history();
             self.messages.clear();
             self.invalidate_chat_index();
@@ -3172,12 +3312,16 @@ impl App {
         }
         // A list requested before the missing-Session reply can still contain
         // that Session. Only a fresh list may choose the replacement target.
-        self.pending
-            .retain(|_, kind| !matches!(kind, Pending::ListSessions));
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                Pending::ListSessions | Pending::SessionListPage { .. }
+            )
+        });
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
-        self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.refresh_session_list();
     }
 
     fn finish_reconnect(&mut self) {
@@ -3225,6 +3369,15 @@ impl App {
             self.reconnect_read_failed(id);
             self.begin_reconnect_snapshot();
             return;
+        }
+        if let Some(session) = result
+            .get("session")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<SessionInfo>(value).ok())
+        {
+            if session.id == session_id {
+                self.current_session_info = Some(session);
+            }
         }
         // A socket alone is not recovery: all authoritative state must arrive.
         let state = (|| -> Option<_> {
@@ -3491,6 +3644,7 @@ impl App {
             && !matches!(
                 &req,
                 Request::ListSessions
+                    | Request::ListSessionsPage { .. }
                     | Request::Status
                     | Request::ListTools
                     | Request::ListModules
@@ -3676,6 +3830,49 @@ impl App {
         }
     }
 
+    fn refresh_session_list(&mut self) {
+        self.session_page_generation = self.session_page_generation.wrapping_add(1);
+        self.session_page_cursor = None;
+        self.session_page_total = 0;
+        self.session_page_archived =
+            (self.session_filter.quick % lists::SESSION_QUICK.len() == 2).then_some(true);
+        self.session_page_loading = true;
+        self.request(
+            Pending::SessionListPage {
+                generation: self.session_page_generation,
+                append: false,
+            },
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: self.session_page_archived,
+            },
+        );
+    }
+
+    fn request_more_session_pages(&mut self) {
+        if self.session_page_loading {
+            return;
+        }
+        let Some(cursor) = self.session_page_cursor.clone() else {
+            return;
+        };
+        self.session_page_loading = true;
+        self.request(
+            Pending::SessionListPage {
+                generation: self.session_page_generation,
+                append: true,
+            },
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: Some(cursor),
+                query: None,
+                archived: self.session_page_archived,
+            },
+        );
+    }
+
     fn stale_search(&self, pending: &Pending) -> bool {
         matches!(pending, Pending::SearchSessions { serial, view, session, .. }
             if *serial != self.search_serial || *view != self.view || *session != self.current)
@@ -3697,6 +3894,12 @@ impl App {
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
+            if let Pending::SessionListPage { generation, .. } = &kind {
+                if *generation != self.session_page_generation {
+                    continue;
+                }
+                self.session_page_loading = false;
+            }
             if let Pending::QueuedSave {
                 session_id,
                 edit,
@@ -4086,6 +4289,17 @@ impl App {
                         continue;
                     }
                     if !ok {
+                        if let Pending::SessionListPage { generation, .. } = &kind {
+                            if *generation == self.session_page_generation {
+                                self.session_page_loading = false;
+                                if result.as_ref().and_then(|result| result["code"].as_str())
+                                    == Some(codes::UNSUPPORTED)
+                                {
+                                    self.request(Pending::ListSessions, Request::ListSessions);
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -4133,6 +4347,11 @@ impl App {
                         continue;
                     }
                     let Some(result) = result else {
+                        if let Pending::SessionListPage { generation, .. } = &kind {
+                            if *generation == self.session_page_generation {
+                                self.session_page_loading = false;
+                            }
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -4310,39 +4529,66 @@ impl App {
                                 self.seen.approval_help |= seen;
                             }
                         }
+                        Pending::OllamaPullFeatureCheck {
+                            model,
+                            provider,
+                            ticket,
+                        } => {
+                            if daemon_supports_ollama_pull_jobs(&result) {
+                                self.request(
+                                    Pending::OllamaPullStarted { ticket },
+                                    Request::OllamaPull {
+                                        model: model.clone(),
+                                        provider: provider.clone(),
+                                    },
+                                );
+                                self.notes.push(match provider {
+                                    Some(provider) => {
+                                        format!("checking Ollama provider {provider} for {model}…")
+                                    }
+                                    None => format!(
+                                        "checking the default provider for Ollama model {model}…"
+                                    ),
+                                });
+                            } else {
+                                self.notes.push("the running daemon does not support tracked Ollama pulls; restart it with this version".into());
+                            }
+                        }
+                        Pending::OllamaPullStarted { ticket } => {
+                            if let Some(pull_id) = result["pull_id"].as_str() {
+                                self.pulls.acknowledge(ticket, pull_id.to_string());
+                            }
+                        }
                         Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
-                        Pending::ListSessions => {
-                            if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
-                                let selected = self.selected_session().map(|s| s.id.clone());
-                                self.sessions = v;
-                                self.restore_session_selection(selected.as_deref());
-                                if self.current.is_none() {
-                                    if self.offline.is_some() {
-                                        if let Some(first) = self.start_session() {
-                                            self.switch_session(first.id);
-                                            self.begin_reconnect_snapshot();
-                                        } else {
-                                            self.finish_reconnect();
-                                        }
-                                        continue;
-                                    }
-                                    if self.on_start == "picker" {
-                                        self.cancel_rename();
-                                        self.view = View::Sessions;
-                                    }
-                                    if let Some(first) = self.start_session() {
-                                        self.switch_session(first.id.clone());
-                                        self.request(
-                                            Pending::GetSession,
-                                            Request::GetSession { id: first.id },
+                        Pending::SessionListPage { generation, append } => {
+                            if generation == self.session_page_generation {
+                                match serde_json::from_value::<SessionListPage>(result) {
+                                    Ok(page) => {
+                                        self.session_page_loading = false;
+                                        self.session_page_total = page.total;
+                                        self.session_page_cursor = page.next_cursor;
+                                        self.apply_session_list(
+                                            page.sessions,
+                                            append,
+                                            page.resume_id,
                                         );
-                                    } else {
-                                        self.request(
-                                            Pending::CreateSession,
-                                            Request::CreateSession { name: None },
-                                        );
+                                    }
+                                    Err(error) => {
+                                        self.session_page_loading = false;
+                                        self.notes.push(format!(
+                                            "daemon returned an invalid Session list page: {error}"
+                                        ));
                                     }
                                 }
+                            }
+                        }
+                        Pending::ListSessions => {
+                            if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
+                                self.session_page_loading = false;
+                                self.session_page_cursor = None;
+                                self.session_page_total = v.len() as i64;
+                                self.session_page_archived = None;
+                                self.apply_session_list(v, false, None);
                             }
                         }
                         Pending::CreateSession => {
@@ -4903,12 +5149,11 @@ impl App {
                             }
                         }
                         Pending::ListModels => {
+                            let current_model = self
+                                .current_session()
+                                .and_then(|session| session.model.clone());
                             if let Some(o) = &mut self.model_overlay {
-                                let current = self
-                                    .current
-                                    .as_ref()
-                                    .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-                                    .and_then(|s| s.model.clone())
+                                let current = current_model
                                     .or_else(|| {
                                         result["current"]["model"].as_str().map(str::to_string)
                                     })
@@ -5082,6 +5327,13 @@ impl App {
                             if matches!(kind, Pending::ContextReport) {
                                 let b = &result["breakdown"];
                                 let pct = (used * 100).checked_div(size).unwrap_or(0);
+                                let (used, size) = (i18n::number(used), i18n::number(size));
+                                let tokens = |key: &str| {
+                                    b[key]
+                                        .as_i64()
+                                        .map(i18n::number)
+                                        .unwrap_or_else(|| "—".into())
+                                };
                                 self.notes.push(format!(
                                     "context: {used} of {size} tokens ({pct}%{}) on {}",
                                     if result["measured"] == true {
@@ -5093,7 +5345,7 @@ impl App {
                                 ));
                                 self.notes.push(format!(
                                     "  ≈ system prompt {} · Tool schemas {} · history {} tokens · {} attachment(s)",
-                                    b["system_prompt"], b["tool_schemas"], b["history"], b["attachments"]
+                                    tokens("system_prompt"), tokens("tool_schemas"), tokens("history"), b["attachments"]
                                 ));
                                 // Where the window size came from (#770).
                                 if let Some(source) = result["context_source"].as_str() {
@@ -5651,7 +5903,12 @@ impl App {
                                     truncate_chars(&r.started_at.replace('T', " "), 16),
                                     r.trigger,
                                     r.status,
-                                    r.cost.map(|c| format!(" · ${c:.3}")).unwrap_or_default(),
+                                    r.cost
+                                        .map(|c| format!(
+                                            " · {}",
+                                            i18n::money(c, i18n::Money::Usage)
+                                        ))
+                                        .unwrap_or_default(),
                                     r.session_id
                                         .map(|s| format!(" · session {s}"))
                                         .unwrap_or_default(),
@@ -5824,7 +6081,10 @@ impl App {
                                         if t["enabled"] == true { "●" } else { "○" },
                                         t["name"].as_str().unwrap_or_default(),
                                         mcp_tool_access_label(t),
-                                        t["tokens"],
+                                        t["tokens"]
+                                            .as_u64()
+                                            .map(i18n::number)
+                                            .unwrap_or_else(|| "—".into()),
                                         t["description"]
                                             .as_str()
                                             .unwrap_or_default()
@@ -6304,7 +6564,7 @@ impl App {
                                     "Read these results with `formless sessions comparison {id}`"
                                 ));
                             }
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         }
                         Pending::RunFiles => {
                             let files: Vec<formless_protocol::RunFileInfo> =
@@ -6362,7 +6622,7 @@ impl App {
                                 ),
                                 None => format!("retrying{on}"),
                             });
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         }
                         Pending::StepLimit => {
                             let which = if result["active_run"].as_bool() == Some(true) {
@@ -6414,6 +6674,15 @@ impl App {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
                                 continue;
+                            }
+                            if let Some(session) = result
+                                .get("session")
+                                .cloned()
+                                .and_then(|value| serde_json::from_value::<SessionInfo>(value).ok())
+                            {
+                                if self.is_current(&session.id) {
+                                    self.current_session_info = Some(session);
+                                }
                             }
                             let restore_state = state_read
                                 .as_ref()
@@ -7082,6 +7351,14 @@ impl App {
         self.current.as_deref() == Some(session_id)
     }
 
+    fn current_session(&self) -> Option<&SessionInfo> {
+        let id = self.current.as_deref()?;
+        self.current_session_info
+            .as_ref()
+            .filter(|session| session.id == id)
+            .or_else(|| self.sessions.iter().find(|session| session.id == id))
+    }
+
     /// Whether the session on screen has a Run in flight.
     fn running(&self) -> bool {
         self.current
@@ -7093,6 +7370,12 @@ impl App {
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
         self.voice.reset();
+        let next_session = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .cloned();
+        let already_current = self.current.as_deref() == Some(id.as_str());
         self.search_serial = self.search_serial.wrapping_add(1);
         self.cancel_rename();
         self.vim_input.reset();
@@ -7156,6 +7439,9 @@ impl App {
             self.target_flash = Some(Instant::now() + Duration::from_millis(700));
         }
         self.current = Some(id);
+        if !already_current || next_session.is_some() {
+            self.current_session_info = next_session;
+        }
         self.streaming.clear();
         self.thinking.clear();
         self.live_tools.clear();
@@ -7418,24 +7704,64 @@ impl App {
             }
             Event::ModelPullProgress {
                 model,
+                requested_model,
                 status,
                 completed,
                 total,
                 done,
                 error,
+                pull_id,
+                provider,
+                expected_size,
+                warning,
+                ..
             } => {
                 if done {
-                    self.pull_status = None;
+                    if let Some(pull_id) = pull_id.as_deref() {
+                        self.pulls.complete(pull_id);
+                    }
+                    if self.pull_status_id.as_deref() == pull_id.as_deref() {
+                        self.pull_status = None;
+                        self.pull_status_id = None;
+                    }
                     self.notes.push(match error {
+                        Some(e) if status == "incomplete" => {
+                            let provider = provider
+                                .as_deref()
+                                .filter(|name| *name != formless_core::config::DEFAULT_PROVIDER)
+                                .map(|name| format!(" --provider {name}"))
+                                .unwrap_or_default();
+                            let resume_model = requested_model.as_deref().unwrap_or(&model);
+                            let resume = format!("/pull {resume_model}{provider}");
+                            let guidance = if e.contains("partial download can resume with") {
+                                String::new()
+                            } else {
+                                format!("; rerun `{resume}` to resume")
+                            };
+                            format!("pull for {model} is incomplete: {e}{guidance}")
+                        }
                         Some(e) => format!("could not pull {model}: {e}"),
-                        None => format!("pulled {model}; pick it with /model"),
+                        None if status == "success" => {
+                            format!("pulled {model}; pick it with /model")
+                        }
+                        None => {
+                            format!("pull for {model} ended without confirmed success ({status})")
+                        }
                     });
                 } else {
                     let pct = match (completed, total) {
                         (Some(c), Some(t)) if t > 0 => format!(" {}%", c * 100 / t),
                         _ => String::new(),
                     };
-                    self.pull_status = Some(format!("pulling {model}: {status}{pct}"));
+                    let expected = expected_size
+                        .map(|size| format!("; expected size {size} bytes"))
+                        .unwrap_or_default();
+                    let warning = warning
+                        .map(|warning| format!("; {warning}"))
+                        .unwrap_or_default();
+                    self.pull_status =
+                        Some(format!("pulling {model}: {status}{pct}{expected}{warning}"));
+                    self.pull_status_id = pull_id;
                 }
             }
             Event::ComparisonReady {
@@ -7741,7 +8067,7 @@ impl App {
                     self.request_session_runs(&session_id);
                 }
                 // Refresh names/order even when the Run was elsewhere.
-                self.request(Pending::ListSessions, Request::ListSessions);
+                self.refresh_session_list();
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -7827,7 +8153,11 @@ impl App {
                     self.vim_mode = cfg.tui.vim_mode;
                     self.show_timestamps = cfg.tui.timestamps;
                     self.animations = animations_enabled(cfg.tui.animations);
+                    let tool_id = self.selected_tool().map(|tool| tool.id.clone());
+                    let session_id = self.selected_session().map(|session| session.id.clone());
                     i18n::set(&cfg.tui.language);
+                    self.restore_tool_selection(tool_id.as_deref());
+                    self.restore_session_selection(session_id.as_deref());
                     self.hyperlinks = links::enabled(&cfg.tui.hyperlinks);
                     self.pane_widths = pane_widths(&cfg.tui.pane_widths);
                     // Rendered answers carry the old colours and options.
@@ -8411,6 +8741,9 @@ impl App {
             }
             Event::SessionUpdated { session } => {
                 let selected = self.selected_session().map(|s| s.id.clone());
+                if self.is_current(&session.id) {
+                    self.current_session_info = Some(session.clone());
+                }
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                     *s = session;
                 } else {
@@ -8449,6 +8782,7 @@ impl App {
                     self.invalidate_forget();
                     self.voice.reset();
                     self.current = None;
+                    self.current_session_info = None;
                     self.input.invalidate_history();
                     self.messages.clear();
                     self.invalidate_chat_index();
@@ -8565,10 +8899,7 @@ impl App {
         input
     }
     fn forecast_generation(&self) -> String {
-        let session = self
-            .current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id));
+        let session = self.current_session();
         formless_core::forecast::hash(&(
             self.forecast_input(),
             session,
@@ -8818,7 +9149,7 @@ impl App {
                     });
                     self.notes.push("import sent".into());
                     self.request(Pending::ListTools, Request::ListTools);
-                    self.request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                 }
                 Err(e) => self.notes.push(format!("import failed: {e}")),
             }
@@ -9147,9 +9478,7 @@ impl App {
             return true;
         };
         let model = self
-            .current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+            .current_session()
             .and_then(|s| s.model.clone())
             .unwrap_or_else(|| cfg.provider.model.clone());
         formless_core::provider::model_sends_images(&cfg.provider, &model)
@@ -9224,9 +9553,9 @@ impl App {
     }
 
     fn session_name(&self, id: &str) -> String {
-        self.sessions
-            .iter()
-            .find(|s| s.id == id)
+        self.current_session()
+            .filter(|session| session.id == id)
+            .or_else(|| self.sessions.iter().find(|session| session.id == id))
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Session".into())
     }
@@ -9539,7 +9868,7 @@ impl App {
         }
         self.view = view;
         match view {
-            View::Sessions => self.request(Pending::ListSessions, Request::ListSessions),
+            View::Sessions => self.refresh_session_list(),
             View::Tools => {
                 self.request(Pending::ListTools, Request::ListTools);
                 self.request(Pending::ListModules, Request::ListModules);
@@ -9787,7 +10116,7 @@ impl App {
                             .tool_detail
                             .as_ref()
                             .filter(|d| d.tool.id == id)
-                            .map(|d| format!(", ~{} tokens per request", d.listing_tokens))
+                            .map(|d| format!(", ~{} tokens per request", i18n::number(d.listing_tokens)))
                             .unwrap_or_default();
                         self.notes.push(if pinned {
                             format!("Pinned {name}: listed to the agent from each Session's next listing{cost}.")
@@ -10032,7 +10361,7 @@ impl App {
             "undo" => match self.last_deleted.take() {
                 Some((id, name)) => {
                     self.fire(Request::RestoreSession { id });
-                    self.request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                     self.notes.push(format!("restoring session {name}"));
                 }
                 None => self.notes.push("nothing to undo".into()),
@@ -10169,9 +10498,7 @@ impl App {
             cmd if cmd.starts_with("tag ") => self.tag_cmd(cmd[4..].trim(), true),
             cmd if cmd.starts_with("untag ") => self.tag_cmd(cmd[6..].trim(), false),
             "pin" => match self
-                .current
-                .as_ref()
-                .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                .current_session()
                 .cloned()
             {
                 Some(s) => self.toggle_pin(&s),
@@ -10429,9 +10756,7 @@ impl App {
             cmd if cmd == "test" || cmd.starts_with("test ") => {
                 let model = cmd["test".len()..].trim().to_string();
                 let model = if model.is_empty() {
-                    self.current
-                        .as_ref()
-                        .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                    self.current_session()
                         .and_then(|s| s.model.clone())
                         .unwrap_or_else(|| self.model_label.clone())
                 } else {
@@ -10441,12 +10766,49 @@ impl App {
                 self.request(Pending::TestModel, Request::TestModel { model, provider: None });
             }
             cmd if cmd == "pull" || cmd.starts_with("pull ") => {
-                let model = cmd["pull".len()..].trim().to_string();
-                if model.is_empty() {
-                    self.notes.push("usage: /pull MODEL (Ollama: download a model)".into());
+                let args = cmd["pull".len()..].split_whitespace().collect::<Vec<_>>();
+                if args.first() == Some(&"cancel") {
+                    let pull_id = args
+                        .get(1)
+                        .map(|id| (*id).to_string())
+                        .or_else(|| self.pulls.current_id().map(str::to_string));
+                    if let Some(pull_id) = pull_id {
+                        self.fire(Request::CancelOllamaPull { pull_id });
+                        self.notes.push("cancelling Ollama pull…".into());
+                    } else {
+                        self.notes.push("usage: /pull cancel [PULL_ID]".into());
+                    }
                 } else {
-                    self.fire(Request::OllamaPull { model: model.clone() });
-                    self.notes.push(format!("pulling {model} with Ollama…"));
+                    let Some(model) = args.first().copied() else {
+                        self.notes.push(
+                            "usage: /pull MODEL [--provider NAME] or /pull cancel [PULL_ID]".into(),
+                        );
+                        return;
+                    };
+                    let ticket = self.pulls.begin();
+                    let mut provider = None;
+                    let mut index = 1;
+                    while index < args.len() {
+                        if args[index] == "--provider" && index + 1 < args.len() {
+                            provider = Some(args[index + 1].to_string());
+                            index += 2;
+                        } else {
+                            self.notes.push(
+                                "usage: /pull MODEL [--provider NAME] or /pull cancel [PULL_ID]"
+                                    .into(),
+                            );
+                            return;
+                        }
+                    }
+                    self.request(
+                        Pending::OllamaPullFeatureCheck {
+                            model: model.to_string(),
+                            provider,
+                            ticket,
+                        },
+                        Request::Ping,
+                    );
+                    self.notes.push("checking daemon support for tracked Ollama pulls…".into());
                 }
             }
             cmd if cmd == "summarise-branch" || cmd.starts_with("summarise-branch ") => {
@@ -10696,9 +11058,7 @@ impl App {
                 .ok()
                 .and_then(|c| c.provider.reasoning_effort)
         } else {
-            self.current
-                .as_ref()
-                .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+            self.current_session()
                 .and_then(|s| s.reasoning_effort.clone())
         };
         self.model_overlay = Some(ModelOverlay {
@@ -11381,6 +11741,9 @@ impl App {
         } else {
             current.saturating_sub(3)
         };
+        if view == View::Sessions && down {
+            self.maybe_load_more_session_pages();
+        }
     }
 
     fn editor_key(&mut self, key: KeyEvent) {
@@ -12375,7 +12738,8 @@ impl App {
                 KeyCode::Up => self.session_idx = self.session_idx.saturating_sub(1),
                 KeyCode::Down => {
                     self.session_idx =
-                        (self.session_idx + 1).min(self.visible_sessions().len().saturating_sub(1))
+                        (self.session_idx + 1).min(self.visible_sessions().len().saturating_sub(1));
+                    self.maybe_load_more_session_pages();
                 }
                 KeyCode::Enter => {
                     if let Some(s) = self.selected_session().cloned() {
@@ -12448,7 +12812,7 @@ impl App {
                             ));
                             self.last_deleted = Some((s.id.clone(), s.name.clone()));
                             self.fire(Request::DeleteSession { id: s.id });
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         } else {
                             self.notes.push(format!(
                                 "press d again to DELETE session {} and its transcript",
@@ -12707,6 +13071,13 @@ impl App {
         lists::tools(&self.tools, &self.tool_filter)
     }
 
+    fn restore_tool_selection(&mut self, selected: Option<&str>) {
+        let visible = self.visible_tools();
+        self.tool_idx = selected
+            .and_then(|id| visible.iter().position(|&i| self.tools[i].id == id))
+            .unwrap_or_else(|| self.tool_idx.min(visible.len().saturating_sub(1)));
+    }
+
     fn session_rows(&self) -> Vec<session_ui::SessionRow> {
         let visible = lists::sessions(&self.sessions, &self.running_sessions, &self.session_filter);
         session_ui::rows(&self.sessions, &visible, self.session_filter.tree)
@@ -12719,11 +13090,91 @@ impl App {
             .collect()
     }
 
+    fn maybe_load_more_session_pages(&mut self) {
+        if self.view != View::Sessions || self.session_page_cursor.is_none() {
+            return;
+        }
+        let visible = self.visible_sessions().len();
+        if visible == 0 || self.session_idx.saturating_add(5) >= visible {
+            self.request_more_session_pages();
+        }
+    }
+
     fn restore_session_selection(&mut self, selected: Option<&str>) {
         let visible = self.visible_sessions();
         self.session_idx = selected
             .and_then(|id| visible.iter().position(|&i| self.sessions[i].id == id))
             .unwrap_or_else(|| self.session_idx.min(visible.len().saturating_sub(1)));
+    }
+
+    fn apply_session_list(
+        &mut self,
+        sessions: Vec<SessionInfo>,
+        append: bool,
+        resume_id: Option<String>,
+    ) {
+        let selected = self.selected_session().map(|session| session.id.clone());
+        if let Some(session) = self
+            .current
+            .as_deref()
+            .and_then(|id| sessions.iter().find(|session| session.id == id))
+            .cloned()
+        {
+            self.current_session_info = Some(session);
+        }
+        if append {
+            let mut known: HashSet<String> = self
+                .sessions
+                .iter()
+                .map(|session| session.id.clone())
+                .collect();
+            self.sessions.extend(
+                sessions
+                    .into_iter()
+                    .filter(|session| known.insert(session.id.clone())),
+            );
+        } else {
+            self.sessions = sessions;
+        }
+        self.restore_session_selection(selected.as_deref());
+
+        if self.current.is_none() {
+            let first = resume_id
+                .filter(|_| {
+                    !append
+                        && self.on_start != "new"
+                        && self.session_page_archived.is_none()
+                        && self.session_page_cursor.is_some()
+                })
+                .or_else(|| self.start_session().map(|s| s.id));
+            if self.offline.is_some() {
+                if let Some(id) = first {
+                    self.switch_session(id);
+                    self.begin_reconnect_snapshot();
+                } else {
+                    self.finish_reconnect();
+                }
+                return;
+            }
+            if self.on_start == "picker" {
+                self.cancel_rename();
+                self.view = View::Sessions;
+            }
+            if let Some(id) = first {
+                self.switch_session(id.clone());
+                self.request(Pending::GetSession, Request::GetSession { id });
+            } else {
+                self.request(
+                    Pending::CreateSession,
+                    Request::CreateSession { name: None },
+                );
+            }
+        } else if self.view == View::Sessions
+            && self.visible_sessions().is_empty()
+            && self.session_page_cursor.is_some()
+        {
+            self.request_more_session_pages();
+        }
     }
 
     fn branch_summary_review_is_visible(&self) -> bool {
@@ -13185,6 +13636,9 @@ impl App {
         if let Some(rows) = metrics {
             self.select_metrics_row(&rows, metrics_index);
         }
+        if self.view == View::Sessions {
+            self.maybe_load_more_session_pages();
+        }
         true
     }
 
@@ -13229,6 +13683,14 @@ impl App {
                 )
         {
             *idx = 0;
+        }
+        let quick_changed = used && before.2 != filter.quick;
+        if self.view == View::Sessions {
+            if quick_changed {
+                self.refresh_session_list();
+            } else if used {
+                self.maybe_load_more_session_pages();
+            }
         }
         used
     }
@@ -14418,6 +14880,9 @@ impl App {
             if filter.editing {
                 filter.query.push_str(&single_line_query_paste(text));
                 *selected = 0;
+                if self.view == View::Sessions {
+                    self.maybe_load_more_session_pages();
+                }
             }
             return;
         }
@@ -14624,7 +15089,11 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         let cwd = req
             .session_id
             .as_deref()
-            .and_then(|id| app.sessions.iter().find(|s| s.id == id))
+            .and_then(|id| {
+                app.current_session()
+                    .filter(|session| session.id == id)
+                    .or_else(|| app.sessions.iter().find(|session| session.id == id))
+            })
             .and_then(|s| s.cwd.as_deref());
         let scopes = app
             .approval_scopes
@@ -15632,10 +16101,8 @@ fn draw_input(
     }
     // Which Session gets this message (SPEC §10.2).
     let target = app
-        .current
-        .as_ref()
-        .and_then(|id| app.sessions.iter().find(|s| &s.id == id))
-        .map(|s| truncate_chars(&s.name, 32));
+        .current_session()
+        .map(|session| truncate_chars(&session.name, 32));
     let mut title = match &target {
         Some(name) => format!(" Message › to: {name} "),
         None => String::from(" Message "),
@@ -15932,10 +16399,7 @@ fn status_left(app: &App, width: usize) -> Vec<Span<'static>> {
     }
     left.push(activity);
 
-    let session = app
-        .sessions
-        .iter()
-        .find(|s| Some(&s.id) == app.current.as_ref());
+    let session = app.current_session();
     let name = Span::styled(
         session.map_or_else(|| i18n::tr("no session").into(), |s| s.name.clone()),
         bold_fg(app.color, Color::Cyan),
@@ -16921,7 +17385,8 @@ fn mcp_tool_cost_summary(listing: &serde_json::Value, server: &str) -> String {
     }
     format!(
         "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool {server} TOOL on|off",
-        listing["enabled_tokens"], listing["find_tools_tokens"]
+        i18n::number(listing["enabled_tokens"].as_u64().unwrap_or_default()),
+        i18n::number(listing["find_tools_tokens"].as_u64().unwrap_or_default())
     )
 }
 
@@ -16945,7 +17410,7 @@ fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
         .map(|session| {
             let name = session["name"].as_str().unwrap_or("unnamed");
             let id = session["id"].as_str().unwrap_or("unknown");
-            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            let tokens = i18n::number(session["tokens"].as_u64().unwrap_or(0));
             if sync_pending {
                 format!(
                     "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
@@ -17157,7 +17622,9 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
             r.duration_ms as f64 / 1000.0,
             i18n::number(r.tokens),
             r.steps,
-            r.cost.map(|c| format!(" · ${c:.4}")).unwrap_or_default()
+            r.cost
+                .map(|c| format!(" · {}", i18n::money(c, i18n::Money::Estimate)))
+                .unwrap_or_default()
         )
     };
     let mut out: Vec<String> = results
@@ -17854,12 +18321,7 @@ impl App {
     /// `/tag NAME…` adds tags to the current Session, `/untag NAME…`
     /// removes them, and `/tag` alone lists them (SPEC §10.4).
     fn tag_cmd(&mut self, args: &str, add: bool) {
-        let Some(s) = self
-            .current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-            .cloned()
-        else {
+        let Some(s) = self.current_session().cloned() else {
             self.notes.push("no current session".into());
             return;
         };
@@ -17986,7 +18448,7 @@ impl App {
                     self.fire(Request::DeleteSession { id: id.clone() });
                 }
                 self.notes.push(format!("deleted {} Sessions", ids.len()));
-                self.request(Pending::ListSessions, Request::ListSessions);
+                self.refresh_session_list();
             }
             BulkAction::Delete => self
                 .notes
@@ -18098,7 +18560,8 @@ impl App {
             }
         }
         self.switch_session(s.id.clone());
-        self.sessions.insert(0, s);
+        self.sessions.insert(0, s.clone());
+        self.current_session_info = Some(s);
         self.input.invalidate_history();
         self.messages.clear();
         self.invalidate_chat_index();
@@ -18375,7 +18838,7 @@ impl App {
                 pct(p.candidate_score),
                 pct(p.baseline_score),
                 p.eval_total,
-                p.est_tokens
+                i18n::number(p.est_tokens)
             )),
             Line::raw(""),
             Line::styled(
@@ -18599,10 +19062,8 @@ impl App {
     /// The current Session's working directory, else the TUI's own
     /// (SPEC §5.1).
     fn work_dir(&self) -> std::path::PathBuf {
-        self.current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-            .and_then(|s| s.cwd.clone())
+        self.current_session()
+            .and_then(|session| session.cwd.clone())
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default()
@@ -19316,7 +19777,7 @@ fn run_footers(app: &App) -> HashMap<usize, String> {
             .and_then(|u| u.cost)
             .filter(|_| latest.as_deref() == Some(run.run_id.as_str()));
         if let Some(c) = cost {
-            text.push_str(&format!(" · ${c:.2}"));
+            text.push_str(&format!(" · {}", i18n::money(c, i18n::Money::Usage)));
         }
         out.insert(i, text);
     }
@@ -21938,10 +22399,17 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                     let mut t = app.session_filter.title(
                         "Sessions",
                         visible.len(),
-                        app.sessions.len(),
+                        usize::try_from(app.session_page_total.max(0))
+                            .unwrap_or(app.sessions.len())
+                            .max(app.sessions.len()),
                         lists::SESSION_SORTS,
                         lists::SESSION_QUICK,
                     );
+                    if app.session_page_loading {
+                        t.push_str(" · loading");
+                    } else if app.session_page_cursor.is_some() {
+                        t.push_str(" · ↓ more");
+                    }
                     if let Some(hidden) =
                         session_ui::archived_hidden_segment(filter_active, archived)
                     {
@@ -22369,7 +22837,9 @@ fn usage_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 Span::raw(" ".repeat(bar_w.saturating_sub(cached + fresh + out) + 1)),
                 Span::raw(format!("{:>7} tok", short_count(total))),
                 Span::styled(
-                    r.cost.map(|c| format!("  ${c:.2}")).unwrap_or_default(),
+                    r.cost
+                        .map(|c| format!("  {}", i18n::money(c, i18n::Money::Usage)))
+                        .unwrap_or_default(),
                     fg(app.color, Color::Yellow),
                 ),
             ])];
@@ -22577,7 +23047,8 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         let title = format!(
             " Tokens by {by} (b) · {} tok{} · ░cached / ▒fresh / █completion ",
             short_count(total),
-            cost.map(|c| format!(" · ${c:.2}")).unwrap_or_default()
+            cost.map(|c| format!(" · {}", i18n::money(c, i18n::Money::Usage)))
+                .unwrap_or_default()
         );
         // Days: the latest ones that fit; keys: the biggest.
         let mut lines = usage_lines(app, parts[2].width.saturating_sub(2));
@@ -22997,9 +23468,9 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                             ),
                             Span::styled(
                                 if d.tool.pinned {
-                                    format!("  ⚲ pinned (~{} tokens/request; /toolpin {} unpins)", d.listing_tokens, d.tool.name)
+                                    format!("  ⚲ pinned (~{} tokens/request; /toolpin {} unpins)", i18n::number(d.listing_tokens), d.tool.name)
                                 } else {
-                                    format!("  /toolpin {} always lists it (~{} tokens/request)", d.tool.name, d.listing_tokens)
+                                    format!("  /toolpin {} always lists it (~{} tokens/request)", d.tool.name, i18n::number(d.listing_tokens))
                                 },
                                 ui::dim(app.color),
                             ),
@@ -24879,7 +25350,7 @@ fn usage_text(u: &formless_protocol::UsageInfo) -> String {
         ));
     }
     match u.cost {
-        Some(c) => s.push_str(&format!(" · ${c:.3}")),
+        Some(c) => s.push_str(&format!(" · {}", i18n::money(c, i18n::Money::Usage))),
         // Said, so a dollar limit that can't count it isn't a surprise (#809).
         None if !u.unpriced.is_empty() => {
             s.push_str(&format!(" · no price for {}", u.unpriced.join(", ")))
@@ -24896,27 +25367,30 @@ fn usage_text(u: &formless_protocol::UsageInfo) -> String {
     s
 }
 
-/// Cost per Success (SPEC §8.1): "1.2s, 3400 tok", or "-".
-/// A Tool's own model use per call: "1.2k tok, $0.0031 per call", or
+/// A Tool's own model use per call: "1,200 tok, $0.0031 per call", or
 /// "" when it uses no model (SPEC §10.4).
 pub fn model_use_text(m: &formless_protocol::ToolMetricsInfo) -> String {
     let Some(tokens) = m.model_tokens_per_call else {
         return String::new();
     };
-    let tokens = if tokens >= 1000.0 {
-        format!("{:.1}k", tokens / 1000.0)
-    } else {
-        format!("{tokens:.0}")
-    };
+    let tokens = i18n::number(tokens.round() as i64);
     match m.model_cost_per_call {
-        Some(cost) => format!("{tokens} tok, ${cost:.4} per call"),
+        Some(cost) => format!(
+            "{tokens} tok, {} per call",
+            i18n::money(cost, i18n::Money::Estimate)
+        ),
         None => format!("{tokens} tok per call (unpriced)"),
     }
 }
 
+/// Cost per Success (SPEC §8.1): "1.2s, 3,400 tok", or "-".
 fn cost_per_success(m: &formless_protocol::ToolMetricsInfo) -> String {
     match (m.ms_per_success, m.tokens_per_success) {
-        (Some(ms), Some(tok)) => format!("{:.1}s, {tok:.0} tok", ms / 1000.0),
+        (Some(ms), Some(tok)) => format!(
+            "{:.1}s, {} tok",
+            ms / 1000.0,
+            i18n::number(tok.round() as i64)
+        ),
         _ => "-".into(),
     }
 }
@@ -25774,6 +26248,11 @@ mod tests {
             clipboard_write: Default::default(),
             voice: Default::default(),
             sessions: Vec::new(),
+            session_page_cursor: None,
+            session_page_total: 0,
+            session_page_generation: 0,
+            session_page_archived: None,
+            session_page_loading: false,
             topic: topic::State::default(),
             topic_main_generation: 0,
             topic_list_generation: 0,
@@ -25787,6 +26266,7 @@ mod tests {
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
             current: Some("s1".into()),
+            current_session_info: None,
             messages: Vec::new(),
             canvas_version: None,
             streaming: String::new(),
@@ -25974,6 +26454,8 @@ mod tests {
             seen: Seen::default(),
             tour: None,
             pull_status: None,
+            pull_status_id: None,
+            pulls: PullTracker::default(),
             step_mode: false,
             step: None,
             editing_step: false,
@@ -25986,6 +26468,171 @@ mod tests {
             last_click: None,
             stream_cache: Default::default(),
         }
+    }
+
+    #[test]
+    fn pull_checks_daemon_feature_before_sending_pull_request() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("pull llama3 --provider remote");
+        let ping: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(ping.request, Request::Ping));
+        tx.send(ServerMessage::Response {
+            id: ping.id,
+            ok: true,
+            result: Some(serde_json::json!({"features": []})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("does not support tracked Ollama pulls")));
+
+        app.slash("pull llama3 --provider remote");
+        let ping: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        tx.send(ServerMessage::Response {
+            id: ping.id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "features": [formless_protocol::OLLAMA_PULL_JOBS_FEATURE]
+            })),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        let pull: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let pull_request_id = pull.id;
+        assert!(matches!(
+            pull.request,
+            Request::OllamaPull { model, provider: Some(provider) }
+                if model == "llama3" && provider == "remote"
+        ));
+        tx.send(ServerMessage::Response {
+            id: pull_request_id,
+            ok: true,
+            result: Some(serde_json::json!({"pull_id":"pull-1"})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), Some("pull-1"));
+
+        let pull_event = |pull_id: &str, done: bool| Event::ModelPullProgress {
+            model: "B".into(),
+            requested_model: Some("A".into()),
+            status: if done { "incomplete" } else { "pulling" }.into(),
+            completed: None,
+            total: None,
+            done,
+            error: done.then(|| "stream ended".into()),
+            pull_id: Some(pull_id.into()),
+            provider: Some("remote".into()),
+            expected_size: None,
+            warning: None,
+        };
+        tx.send(ServerMessage::Event(pull_event("pull-other", false)))
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), Some("pull-1"));
+        tx.send(ServerMessage::Event(pull_event("pull-other", true)))
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), Some("pull-1"));
+        tx.send(ServerMessage::Event(pull_event("pull-1", true)))
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), None);
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("/pull A --provider remote")));
+    }
+
+    #[test]
+    fn terminal_pull_requires_explicit_success_without_an_error() {
+        let mut app = test_app();
+        for (status, error, expected) in [
+            ("ended", None, "pull for A ended without confirmed success"),
+            (
+                "incomplete",
+                Some("stream ended"),
+                "pull for A is incomplete",
+            ),
+            ("success", Some("stream error"), "could not pull A"),
+            ("success", None, "pulled A; pick it with /model"),
+        ] {
+            app.on_event(Event::ModelPullProgress {
+                model: "A".into(),
+                requested_model: None,
+                status: status.into(),
+                completed: None,
+                total: None,
+                done: true,
+                error: error.map(str::to_owned),
+                pull_id: None,
+                provider: None,
+                expected_size: None,
+                warning: None,
+            });
+            assert!(app.notes.last().unwrap().starts_with(expected));
+        }
+    }
+
+    #[test]
+    fn terminal_pull_event_before_start_ack_does_not_restore_cancel_target() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("pull A");
+        let ping: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        tx.send(ServerMessage::Response {
+            id: ping.id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "features": [formless_protocol::OLLAMA_PULL_JOBS_FEATURE]
+            })),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        let pull: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+
+        tx.send(ServerMessage::Event(Event::ModelPullProgress {
+            model: "A".into(),
+            requested_model: Some("A".into()),
+            status: "success".into(),
+            completed: None,
+            total: None,
+            done: true,
+            error: None,
+            pull_id: Some("pull-1".into()),
+            provider: None,
+            expected_size: None,
+            warning: None,
+        }))
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), None);
+
+        tx.send(ServerMessage::Response {
+            id: pull.id,
+            ok: true,
+            result: Some(serde_json::json!({"pull_id":"pull-1"})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), None);
     }
 
     #[test]
@@ -27279,11 +27926,13 @@ mod tests {
         assert!(app.input.is_empty());
         assert_eq!(app.drafts["s1"].input.expanded(), "/backup");
         let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(list.request, Request::ListSessions));
+        assert!(matches!(list.request, Request::ListSessionsPage { .. }));
         tx.send(ServerMessage::Response {
             id: list.id,
             ok: true,
-            result: Some(serde_json::json!([])),
+            result: Some(serde_json::json!({
+                "sessions": [], "total": 0, "next_cursor": null
+            })),
             error: None,
         })
         .unwrap();
@@ -27396,7 +28045,7 @@ mod tests {
                 .collect();
             let old_list = initial
                 .iter()
-                .find(|request| matches!(request.request, Request::ListSessions))
+                .find(|request| matches!(request.request, Request::ListSessionsPage { .. }))
                 .unwrap()
                 .id;
             let (old_snapshot, _) = app.reconnect_request.clone().unwrap();
@@ -27416,9 +28065,13 @@ mod tests {
             tx.send(ServerMessage::Response {
                 id: old_list,
                 ok: true,
-                result: Some(serde_json::json!([{
-                    "id":"s1", "name":"stale", "created_at":"", "updated_at":""
-                }])),
+                result: Some(serde_json::json!({
+                    "sessions": [{
+                        "id":"s1", "name":"stale", "created_at":"", "updated_at":""
+                    }],
+                    "total": 1,
+                    "next_cursor": null
+                })),
                 error: None,
             })
             .unwrap();
@@ -27431,13 +28084,17 @@ mod tests {
             );
             assert_eq!(app.drafts["s1"].attachments, old_files);
             let fresh: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-            assert!(matches!(fresh.request, Request::ListSessions));
+            assert!(matches!(fresh.request, Request::ListSessionsPage { .. }));
             tx.send(ServerMessage::Response {
                 id: fresh.id,
                 ok: true,
-                result: Some(serde_json::json!([{
-                    "id":"s2", "name":"replacement", "created_at":"", "updated_at":""
-                }])),
+                result: Some(serde_json::json!({
+                    "sessions": [{
+                        "id":"s2", "name":"replacement", "created_at":"", "updated_at":""
+                    }],
+                    "total": 1,
+                    "next_cursor": null
+                })),
                 error: None,
             })
             .unwrap();
@@ -28147,6 +28804,13 @@ mod tests {
                 .any(|l| l.contains("short") && l.contains("│ a longer answer here")),
             "{wide:?}"
         );
+        i18n::with_system_locale("de_DE.UTF-8", || {
+            let mut comparison = results[0].clone();
+            comparison.tokens = 1_234_567;
+            let rows = compare_lines(&[comparison], 100);
+            assert!(rows[0].contains("1.234.567 tokens"), "{rows:?}");
+            assert!(rows[0].contains("0,0012\u{a0}$"), "{rows:?}");
+        });
         let narrow = compare_lines(&results, 40);
         assert!(narrow.iter().any(|l| l == "── beta ──"));
         assert!(narrow
@@ -28216,7 +28880,7 @@ mod tests {
             serde_json::json!({"comparison_id":"cmp1:g", "forks":[{"model":"alpha"},{"model":"beta"}]}),
         )).unwrap();
         app.drain_daemon();
-        assert!(matches!(request(), Request::ListSessions));
+        assert!(matches!(request(), Request::ListSessionsPage { .. }));
         assert!(app
             .notes
             .iter()
@@ -33538,9 +34202,9 @@ mod tests {
         assert_eq!(model_use_text(&m), "");
         m.model_tokens_per_call = Some(1234.0);
         m.model_cost_per_call = Some(0.00315);
-        assert_eq!(model_use_text(&m), "1.2k tok, $0.0032 per call");
+        assert_eq!(model_use_text(&m), "1,234 tok, $0.0032 per call");
         m.model_cost_per_call = None;
-        assert_eq!(model_use_text(&m), "1.2k tok per call (unpriced)");
+        assert_eq!(model_use_text(&m), "1,234 tok per call (unpriced)");
         m.model_tokens_per_call = Some(400.0);
         assert_eq!(model_use_text(&m), "400 tok per call (unpriced)");
     }
@@ -33621,6 +34285,43 @@ mod tests {
         assert_eq!(app.view, View::Tools);
         app.slash("tool nope");
         assert!(app.notes.last().unwrap().starts_with("No Tool named nope"));
+    }
+
+    #[test]
+    fn context_report_groups_tokens_without_rewriting_context_fill() {
+        let mut app = test_app();
+        app.current = Some("s".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        i18n::with_system_locale("de_DE.UTF-8", || {
+            app.slash("context");
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(matches!(request.request, Request::ContextUsage { .. }));
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "used_tokens": 1234567, "context_tokens": 2000000, "model": "test",
+                    "measured": true, "breakdown": {"system_prompt":1234, "tool_schemas":2222, "history":1231111, "attachments":1}
+                })),
+                error: None,
+            }).unwrap();
+            app.drain_daemon();
+            let notes = app.notes.join("\n");
+            assert!(
+                notes.contains("context: 1.234.567 of 2.000.000 tokens"),
+                "{notes}"
+            );
+            assert!(
+                notes.contains(
+                    "system prompt 1.234 · Tool schemas 2.222 · history 1.231.111 tokens"
+                ),
+                "{notes}"
+            );
+            assert_eq!(app.context_fill.get("s"), Some(&(1_234_567, 2_000_000)));
+        });
     }
 
     #[test]
@@ -35041,6 +35742,72 @@ mod tests {
         assert!(app.target_flash.is_some_and(|t| t > Instant::now()));
         app.switch_session("docs".into());
         assert!(render(&mut app, 100, 20).contains("to: docs"));
+    }
+
+    #[test]
+    fn archived_page_refresh_keeps_current_session_identity_off_page() {
+        let make_session = |i: usize| SessionInfo {
+            forked_from: None,
+            fork_point_seq: None,
+            id: format!("fixture-{i:05}"),
+            name: if i == 650 {
+                "Deepneedle 00650".into()
+            } else if i > 9_900 {
+                format!("Archived {i:05}")
+            } else {
+                format!("Fixture {i:05}")
+            },
+            model: None,
+            reasoning_effort: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            cwd: None,
+            message_count: 1,
+            preview: Some(format!("Persisted fixture marker {i:05}")),
+            last_run_status: None,
+            archived: i > 9_900,
+            tags: Vec::new(),
+            pinned: false,
+            instructions: None,
+        };
+        let catalog: Vec<SessionInfo> = (1..=10_000).map(make_session).collect();
+        let mut app = test_app();
+        app.sessions = catalog[..800].to_vec();
+        app.switch_session("fixture-00650".into());
+        app.messages = vec![MessageInfo {
+            generated_by: None,
+            id: "fixture-message-00650".into(),
+            session_id: "fixture-00650".into(),
+            seq: 1,
+            role: "user".into(),
+            content: "Persisted fixture marker 00650".into(),
+            created_at: String::new(),
+            meta: None,
+        }];
+
+        app.view = View::Sessions;
+        app.session_filter.quick = 2;
+        app.session_page_archived = Some(true);
+        app.apply_session_list(catalog[9_900..].to_vec(), false, None);
+        app.view = View::Chat;
+
+        assert_eq!(app.current.as_deref(), Some("fixture-00650"));
+        assert!(!app
+            .sessions
+            .iter()
+            .any(|session| session.id == "fixture-00650"));
+        assert_eq!(
+            app.current_session().map(|session| session.name.as_str()),
+            Some("Deepneedle 00650")
+        );
+        assert_eq!(app.messages[0].content, "Persisted fixture marker 00650");
+        let screen = render(&mut app, 100, 20);
+        assert!(
+            screen.contains("Message › to: Deepneedle 00650"),
+            "{screen}"
+        );
+        assert!(screen.contains("Deepneedle 00650"), "{screen}");
+        assert!(!screen.contains("no session"), "{screen}");
     }
 
     #[test]
@@ -37035,7 +37802,7 @@ mod tests {
         assert_eq!(footers[&1], "✓ 2m14s · 7 steps · 3 tools");
         assert_eq!(
             footers[&3],
-            "■ interrupted after 12s · 1 step · 0 tools · $0.04"
+            "■ interrupted after 12s · 1 step · 0 tools · $0.040"
         );
         let screen = render(&mut app, 100, 30);
         assert!(screen.contains("✓ 2m14s · 7 steps · 3 tools"), "{screen}");
@@ -37510,8 +38277,12 @@ mod tests {
             .collect();
         app.open_view(View::Sessions);
         let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(list.request, Request::ListSessions));
-        branch_summary_reply(&tx, list.id, serde_json::json!([]));
+        assert!(matches!(list.request, Request::ListSessionsPage { .. }));
+        branch_summary_reply(
+            &tx,
+            list.id,
+            serde_json::json!({"sessions": [], "total": 0, "next_cursor": null}),
+        );
         app.open_view(View::Chat);
         app.pending_since.insert(
             requests[2],
@@ -37788,6 +38559,69 @@ mod tests {
             app.drain_daemon();
             assert!(app.pager.is_none() && app.branch_summary.review.is_none());
             assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn live_language_change_preserves_selected_tool_and_session_action_targets() {
+        for view in [View::Tools, View::Sessions] {
+            i18n::with_lang(i18n::Lang::En, || {
+                let mut app = test_app();
+                app.view = view;
+                app.session_filter.sort = lists::SESSION_SORTS
+                    .iter()
+                    .position(|&sort| sort == "name")
+                    .unwrap();
+                for (id, name) in [("apple", "apple"), ("thai", "กขค")] {
+                    let mut tool = description_fixture_detail().tool;
+                    tool.id = format!("tool-{id}");
+                    tool.name = name.into();
+                    app.tools.push(tool);
+                    app.sessions.push(
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("session-{id}"), "name": name,
+                            "created_at": "", "updated_at": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                let (client, sent) = DaemonClient::recording();
+                app.client = Some(client);
+                assert_eq!(app.visible_tools(), [0, 1]);
+                assert_eq!(app.visible_sessions(), [0, 1]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+
+                let mut cfg = Config::default();
+                cfg.set_key("tui.language", serde_json::json!("th"))
+                    .unwrap();
+                cfg.save(&app.paths).unwrap();
+                app.on_event(Event::SettingsChanged);
+
+                assert_eq!(app.visible_tools(), [1, 0]);
+                assert_eq!(app.visible_sessions(), [1, 0]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+                app.key(key(KeyCode::Enter));
+                let requests: Vec<_> = sent
+                    .try_iter()
+                    .map(|line| {
+                        serde_json::from_str::<RequestEnvelope>(&line)
+                            .unwrap()
+                            .request
+                    })
+                    .collect();
+                if view == View::Tools {
+                    assert!(
+                        matches!(requests.as_slice(), [Request::GetTool { id, .. }] if id == "tool-apple")
+                    );
+                } else {
+                    assert_eq!(app.current.as_deref(), Some("session-apple"));
+                    assert!(
+                        matches!(requests.last(), Some(Request::GetSession { id }) if id == "session-apple")
+                    );
+                }
+            });
         }
     }
 
@@ -39326,7 +40160,7 @@ mod tests {
         ];
         let screen = render(&mut app, 120, 40);
         assert!(
-            screen.contains("Tokens by day (b) · 2.0M tok · $1.75"),
+            screen.contains("Tokens by day (b) · 2.0M tok · $1.750"),
             "{screen}"
         );
         let day = screen
@@ -39351,7 +40185,7 @@ mod tests {
             screen.contains("░cached / ▒fresh / █completion"),
             "{screen}"
         );
-        assert!(screen.contains("1.5M tok  $1.25"), "{screen}");
+        assert!(screen.contains("1.5M tok  $1.250"), "{screen}");
         app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         app.usage_rows = vec![row("deepseek-flash", 10, 5, None)];
         let screen = render(&mut app, 120, 40);

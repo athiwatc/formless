@@ -3,6 +3,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
+import { localePolicy } from './test-web-render.mjs';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 function fn(name, prefix = '') {
@@ -11,9 +12,10 @@ function fn(name, prefix = '') {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
 
-const context = vm.createContext({});
+const context = vm.createContext({ uiLocaleTag: () => 'en' });
+vm.runInContext(localePolicy, context);
 vm.runInContext(
-  ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n'),
+  ['uiLocale', 'uiFormat', 'mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n'),
   context,
 );
 
@@ -37,14 +39,14 @@ test('MCP tool view distinguishes the fresh prefix from find_tools reachability'
     reachable_via_find_tools: true,
   }), 'fresh Session', 'a saved off preference does not change access before sync');
   assert.equal(context.mcpToolCostSummary({
-    enabled_tokens: 21,
+    enabled_tokens: 1234567,
     find_tools_tokens: 34,
     tools: [{
       enabled: true,
       listed_in_new_session_prefix: true,
       reachable_via_find_tools: true,
     }],
-  }), 'Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix.');
+  }), 'Fresh Session MCP prefix: ~1,234,567 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix.');
   assert.equal(context.mcpToolCostSummary({
     enabled_tokens: 21,
     find_tools_tokens: 34,
@@ -70,6 +72,7 @@ test('MCP modal serializes toggles and refreshes in place without reopening afte
   const notes = [];
   let open = false;
   const client = vm.createContext({
+    uiLocaleTag: () => 'en',
     document: { activeElement: {} },
     h(tag, props, ...children) {
       return {
@@ -87,8 +90,9 @@ test('MCP modal serializes toggles and refreshes in place without reopening afte
     note(message) { notes.push(message); },
     refreshSettings() {},
   });
+  vm.runInContext(localePolicy, client);
   vm.runInContext(
-    ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n')
+    ['uiLocale', 'uiFormat', 'mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n')
       + '\n' + fn('showMcpTools', 'async '),
     client,
   );

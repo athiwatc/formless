@@ -503,9 +503,31 @@ without redesign.
   relay, fetch) through that proxy, from daemon start; otherwise
   `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` apply as usual. `formless
   doctor` and `Status.proxy` show which.
-- **Ollama.** `/pull MODEL` (`OllamaPull`) downloads a model through the
-  Ollama server behind `provider.base_url`, streaming `ModelPullProgress
-  {status, completed, total, done, error}` to the status bar.
+- **Ollama.** `/pull MODEL [--provider NAME]` rejects cyclic aliases before
+  starting a job and follows the alias chain to its final model, as chat does. It verifies `/api/version` or
+  `/api/tags`, and streams `ModelPullProgress` with a pull ID, resolved model,
+  optional `requested_model` (the original alias for repeatable resume
+  guidance), provider, state, byte counts, expected size when `/api/tags`
+  reports it, and a low-disk warning when possible. That warning is an
+  advisory estimate of the Formless daemon's local filesystem, not the
+  Ollama server's known free space; a different
+  Ollama user or container may use different storage.
+  Concurrent pulls for the same provider/model attach to one job; events are
+  sent only to attached client connections. `/pull cancel [PULL_ID]` cancels
+  the HTTP request and reports an incomplete, resumable pull. A pull is
+  complete only after an explicit `status: "success"`; a stream that ends
+  first reports `pull ended before completing`. `formless pull MODEL` prints
+  line-oriented progress for headless use. Disk space is estimated only for a
+  loopback Ollama endpoint from the daemon user's local model path; this may
+  differ from Ollama's actual storage when it runs as another user or in a
+  container. Ollama's API does not expose the server's free space.
+  The cancellation wire request is
+  `{"type":"cancel_ollama_pull","pull_id":"PULL_ID"}`. A successful
+  response result is `{"cancel_requested":true,"pull_id":"PULL_ID",
+  "provider":"PROVIDER","model":"MODEL","state":"CURRENT_STATE"}`;
+  this acknowledges the cancellation request, while the attached client
+  receives the terminal progress event separately. Unknown, terminal, or
+  unattached pull IDs return a protocol error.
 
 ### 4.3 Endpoint probe (onboarding gate)
 
@@ -1982,6 +2004,10 @@ pasting paths.
   dispatching the edit. `skip` answers the model that the user chose not to
   run it, and `all` runs it and the rest of the Run without stopping (step
   mode off).
+  `StepDecision` is a control request. Explicit `SetStepMode {on:false}`
+  releases that Session's existing waiters as `all`; the guarded
+  `DisableStepModeIfIdle` still rejects active or waiting Sessions. Neither
+  continuing nor disabling Step mode grants Tool permissions.
   `StepResolved` tells every client the step outcome: its action, or
   `interrupted` if no decision was received. If a later call is interrupted
   after earlier calls were decided, the assistant tool-call turn is persisted
@@ -2966,7 +2992,10 @@ None ship by default (principle 1).
   protected-resource metadata (from the 401's `WWW-Authenticate`, else the
   well-known URL) → authorization-server metadata → dynamic client
   registration when offered (else `oauth_client_id`) → authorization code
-  with PKCE on a loopback callback and the `resource` indicator. Tokens are
+  with PKCE on a loopback callback and the `resource` indicator. Discovery
+  requires an explicit HTTP(S) resource matching the configured URL, including
+  path and query. Each recorded URL and resource must match that endpoint;
+  legacy records need at least one of these bindings. Tokens are
   stored per server like the provider's (keychain + `0600` file), sent as
   `Bearer`, refreshed when expired or on a 401 (rotation kept, serialized
   across processes like the provider's), and never shown to the model or
@@ -2997,7 +3026,9 @@ None ship by default (principle 1).
   bound to a different URL, a missing refresh token, or structured
   `invalid_grant`). A missing stored login alone does not make a server
   `auth needed`. The separate `logged_in` flag reports whether OAuth
-  credentials are stored; it does not determine server state.
+  credentials match this HTTP endpoint. A stale stored login calls for a new
+  login unless a configured Authorization header supersedes OAuth. Disabled
+  servers retain their disabled state.
   `last_error_at` is the Unix timestamp in seconds;
   `last_error_http_status` records an HTTP response status when present and
   `last_error_requires_auth` records the structured auth-required
@@ -4236,7 +4267,12 @@ such as `read_file`, `read_text_file` and `file_read`.
    query plans asked for: `runs(session_id, created_at)`,
    `invocations(run_id)`, `invocations(session_id, tool_id)`,
    `invocations(tool_id) WHERE status='running'`, `artifacts(session_id)`
-   and `audit(created_at)`.
+   and `audit(created_at)`. `ListSessionsPage` reads a bounded keyset page
+   using `(archived, pinned DESC, updated_at DESC, id)` and its partial index
+   over nondeleted Sessions; its `total` is a filtered `COUNT(*)`, not a
+   materialized list length. `Status.sessions` is also a direct count. Writable
+   opens install the catalog index as a derived index without a new schema
+   version. Read-only opens work without the index and leave it absent.
 
 Schema upgrades snapshot the database before any step, then commit each step
 and its version bump together. Before a fresh snapshot, the daemon estimates
@@ -5525,6 +5561,16 @@ daemon security report.
   (`sessions.archived`, migration v34) tidies the list without losing
   history. `ListSessions` still returns archived Sessions, last and
   flagged; clients hide them by default, and search still finds them.
+  The legacy no-argument request still returns the full array.
+  `ListSessionsPage {limit, cursor, query, archived}` is additive: it returns
+  up to 200 `SessionInfo` rows, the filtered `total`, and an opaque next cursor.
+  Omitted page limits default to 200; query is a case-insensitive substring
+  over the name and preview, and an omitted archived filter includes both
+  groups. Cursors seek after the last row in the existing archive, pin,
+  activity and id order. A truncated, unfiltered first page may also
+  return `resume_id` for the latest unarchived Session, so pinned rows do
+  not change what `tui.on_start = "last"` resumes. This is an id, not an
+  extra catalog row.
   - TUI: `a` archives or restores the selected Session, and the `v`
     quick filter cycles all → running → archived.
   - Web: a collapsible "Archived (N)" group and Archive/Unarchive in the
@@ -5968,6 +6014,12 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
     plain-language meaning; the next line answers it (y, o or n).
     Questions list numbered options and are answered the same way, one at
     a time.
+  - Step prompts appear live and from `GetSession.pending_steps` when
+    reopening or switching to a Session. Enter or `continue` continues the
+    original call; `edit <JSON object>` replaces its arguments; `skip` skips
+    the call; `all` continues and disables Step mode for this Session. With
+    incomplete arguments only `skip` and `/stop` are offered. While answering
+    a Step, `/stop` interrupts the Run rather than answering the prompt.
   - Commands: `/new`, `/sessions`, `/switch N`, `/stop`, `/files [RUN]`,
     `/rewind [PATH]`, `/recap`, `/docs [topic]`, `/help`, `/quit` (alias
     `/exit`). `/files` shows tracked changes, `/rewind` attempts restoration,
@@ -6125,12 +6177,21 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
 
 ### 10.8 Language
 
-- Web dates and numbers use the active UI language through one formatter:
-  English uses `en-US`, Thai uses `th-TH`, with the Gregorian calendar and
-  Latin digits pinned explicitly to match TUI/ISO years. Currency remains USD
-  and uses that locale's currency conventions. The document's `lang` follows
-  the effective UI language, including Auto and live settings changes. Machine
-  values (JSON, identifiers, form values and CSS coordinates) remain unlocalized.
+- Each client uses the same formatting locales: `en-US` for English,
+  `th-TH` for Thai, and `de-DE` for German in Auto (with English interface
+  strings). Other locales fall back to `en-US`. Dates retain the Gregorian
+  calendar and Latin digits. Full token counts use a shared digit-grouping
+  policy with locale-specific separators; narrow summaries can abbreviate them.
+  Currency remains USD and uses locale-specific symbols and separators with
+  precision shared across clients. Displayed USD amounts round decimal ties
+  away from zero, without changing stored values. Tools and Sessions use
+  locale-aware collation when sorted by name; recent Sessions still come
+  first by default. In the TUI, changing the
+  language preserves the selected Tool and Session as their lists reorder.
+  Web Session shortcuts follow the visible sidebar rows when name sorting
+  is enabled. The web document's `lang` follows the text catalog, including
+  live settings changes. Machine values
+  (JSON, identifiers, form values and CSS coordinates) remain unlocalized.
 
 - UI strings live in catalogs keyed by the English text: the TUI's
   `i18n.rs` (`tr`) and the web's `I18N` table in `app.js` (`tr`). A
@@ -6143,9 +6204,8 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
 - `tui.language` (`auto`, `en`, `th`, or an `en`/`th` locale such as
   `th-TH` or `th_TH.UTF-8`) chooses it; `auto` follows the
   system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`) in the TUI and the
-  browser's language on the web. Message times use the language's day
-  and month names (`3 มี.ค. 14:02`), the web formats dates and numbers
-  with that locale, and token counts are digit-grouped.
+  browser's language on the web. Thai message times use Thai day and
+  month names (`3 มี.ค. 14:02`).
 - Agent answers are not translated; they are in whatever language the
   conversation is in.
 
@@ -6314,6 +6374,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless profiles` | `list [--json]`, `clone SRC DST [--config-only\|--without-sessions]`, `rename OLD NEW`, `rm NAME` | List, clone, rename, or remove isolated profiles. |
 | `formless prompts` | `list`, `diff`, `generate`, `apply`, `reject`, `rollback` | Inspect existing proposal comparisons and manage measured prompt/memory proposals. |
 | `formless providers` | `list`, `add`, `remove`, `test` | Manage named model providers and test a connection. |
+| `formless pull` | `MODEL`; optional `--provider NAME` | Download an Ollama model and print line-oriented progress. |
 | `formless relay` | `enable`, `disable`, `status` | Manage encrypted browser access through the relay. |
 | `formless reset` | `--force` | Wipe configuration, credentials, and the current profile's data. |
 | `formless restore` | `FILE` | Replace the database from a backup, preserving the current database. |
@@ -6740,6 +6801,21 @@ previous headless Run's Session.
   direct runs and transfer.
   - `show NAME [--json]` prints the description, Capabilities, memory,
     stats, attention reasons, versions and schemas.
+  - `data list NAME [--shared NS] [--cursor CURSOR] [--json]` requests
+    one page of key names, key and serialized JSON byte sizes (UTF-8) and
+    last-write times. Use an exact name or full Tool ID. The default is
+    the Tool's private namespace; `--shared NS` selects one current
+    `store:NS` declaration, not evidence of who wrote those keys.
+    `ListToolData` (`tool_data_metadata_v1`) requires owner IPC, not a
+    client label. The authenticated local web bridge also uses this IPC;
+    the hosted relay and agent store API do not provide this operation.
+    Each page returns up to 100 keys in key order. Repeat with the same
+    Tool and namespace and the returned `next_cursor` for later keys.
+    This is a live view, not a snapshot across requests. Key names may
+    be sensitive. A cursor encodes the last key; it is neither encrypted
+    nor a grant of permission. Shell history may retain a supplied cursor.
+    The only write is a required `tool.data.list` audit
+    (Tool ID, shared/private flag and count). No values are returned.
   - `run NAME --input JSON [--yes] [--session ID]` runs the Tool through
     `RunTool`. Approval requests are answered by the command: once with
     `--yes`, otherwise denied (fail closed), and nothing is remembered.

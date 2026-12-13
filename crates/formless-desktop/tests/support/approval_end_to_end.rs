@@ -5,6 +5,7 @@ use formless_desktop::approvals::{Action, Inventory, Outcome, Status};
 use formless_desktop::client::Endpoint;
 use formless_protocol::{Request, SendMode};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -236,6 +237,14 @@ fn until_with_approval_diagnostic(
         ))
     });
 }
+fn record_category(samples: &mut VecDeque<String>, category: String) {
+    if samples.back() != Some(&category) {
+        if samples.len() == 6 {
+            samples.pop_front();
+        }
+        samples.push_back(category);
+    }
+}
 fn until_with_failure_category(
     cx: &mut TestAppContext,
     handle: WindowHandle<Root>,
@@ -245,18 +254,31 @@ fn until_with_failure_category(
     mut failure_category: impl FnMut(&Shell) -> Option<String>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(15);
+    // Keep only changes in the allowlisted categories, never raw notices, IDs or responses.
+    let mut samples = VecDeque::new();
     loop {
         pump(cx, handle, shell);
-        if step(cx, handle, |_, cx| test(shell.read(cx))) {
+        if step(cx, handle, |_, cx| {
+            let s = shell.read(cx);
+            if test(s) {
+                return true;
+            }
+            if let Some(category) = failure_category(s) {
+                record_category(&mut samples, category);
+            }
+            false
+        }) {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "{}",
-            step(cx, handle, |_, cx| match failure_category(shell.read(cx)) {
-                Some(category) => format!("{label}; approval status category: {category}"),
+            match samples.back() {
+                Some(category) => format!(
+                    "{label}; approval status category: {category}; recent samples: {samples:?}"
+                ),
                 None => label.to_owned(),
-            })
+            }
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -358,13 +380,22 @@ fn approval_status_diagnostic_exposes_only_state_categories() {
             "finished-other-allow-accepted-audited",
         ),
     ];
+    let mut samples = VecDeque::new();
     for (status, expected) in statuses {
         let category = approval_status_category(&status, &selected_id);
         assert_eq!(category, expected);
         assert!(!category.contains(selected_id.as_str()));
         assert!(!category.contains(other_id.as_str()));
         assert!(!category.contains("private rejection detail"));
+        record_category(&mut samples, category.clone());
+        record_category(&mut samples, category);
     }
+    assert_eq!(samples.len(), 6);
+    assert_eq!(samples.front().unwrap(), "sent-other-deny");
+    assert_eq!(
+        samples.back().unwrap(),
+        "finished-other-allow-accepted-audited"
+    );
 }
 #[gpui_kit::test]
 fn native_security_approval_once_then_deny_reaches_real_daemon_without_persisting_grants(

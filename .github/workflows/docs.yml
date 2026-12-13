@@ -39,10 +39,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Check documentation links and anchors
+        id: check
         shell: bash
         env:
+          FORMLESS_DOCS_PUSH_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
           FORMLESS_LINK_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -68,3 +71,11 @@ jobs:
           python3 scripts/test-doc-links.py
           python3 scripts/check-doc-links.py "$binary" README.md CONTRIBUTING.md SPEC.md GLOSSARY.md CHANGELOG.md \
             'docs/**/*.md' packaging/README.md 'relay/*.md'
+      - name: Deferred · historical evidence NOT verified
+        if: always() && steps.check.outputs.deferred != ''
+        env:
+          COUNT: ${{ steps.check.outputs.deferred }}
+        run: |
+          note="Deferred: $COUNT historical evidence URLs NOT verified (anonymous GitHub API quota). Scheduled and manual checks require full validation."
+          echo "::warning::$note"
+          echo "**$note**" >> "$GITHUB_STEP_SUMMARY"

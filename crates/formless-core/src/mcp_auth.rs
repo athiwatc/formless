@@ -93,9 +93,64 @@ fn auth_from_record(rec: &Value) -> AuthCfg {
     auth
 }
 
-/// Whether a server has stored OAuth credentials.
+fn resource_url(url: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.fragment().is_none())
+}
+
+/// Compare every recorded audience binding. Older records may have only
+/// the resource or the server URL; an entirely unbound record needs login.
+fn record_matches_server(record: &Value, server_url: &str) -> bool {
+    let Some(expected) = resource_url(server_url) else {
+        return false;
+    };
+    let mut bound = false;
+    for field in ["server_url", "resource"] {
+        match &record[field] {
+            Value::Null => continue,
+            Value::String(url) if url.is_empty() => continue,
+            Value::String(url) if resource_url(url).as_ref() == Some(&expected) => bound = true,
+            _ => return false,
+        }
+    }
+    bound
+}
+
+/// None means no saved login; false means a saved login has a stale audience.
+pub(crate) fn login_binding(paths: &Paths, server: &str, server_url: &str) -> Option<bool> {
+    stored_login_record(paths, server).map(|record| record_matches_server(&record, server_url))
+}
+
+/// The name-only API can resolve a configured endpoint only for on-disk profiles.
+fn configured_endpoint(paths: &Paths, server: &str) -> Result<Option<String>> {
+    if !paths.config_file().try_exists()? {
+        return Ok(None);
+    }
+    let cfg = crate::Config::load_file_only(paths)?;
+    let endpoint = cfg
+        .mcp
+        .servers
+        .get(server)
+        .filter(|cfg| cfg.transport == "http")
+        .context("no configured HTTP server for this MCP login")?;
+    Ok(Some(endpoint.url.clone()))
+}
+
+fn profile_has_login(record: Option<&Value>, endpoint: Option<&str>) -> bool {
+    record.is_some_and(|rec| endpoint.is_none_or(|url| record_matches_server(rec, url)))
+}
+
+/// With no profile file this reports record presence only, not authentication
+/// readiness. The daemon always passes its live URL to login_binding instead.
 pub fn has_login(paths: &Paths, server: &str) -> bool {
-    load_named_secret(paths, &secret_name(server)).is_some()
+    let Ok(endpoint) = configured_endpoint(paths, server) else {
+        return false;
+    };
+    profile_has_login(
+        stored_login_record(paths, server).as_ref(),
+        endpoint.as_deref(),
+    )
 }
 
 pub(crate) fn stored_login_record(paths: &Paths, server: &str) -> Option<Value> {
@@ -211,7 +266,9 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     let Some(rec) = load_named_secret(paths, &secret_name(server)) else {
         return Ok(None);
     };
-    let tokens = tokens_for_server(&rec, server, server_url)?;
+    let Some(tokens) = bound_tokens(&rec, server_url)? else {
+        return Ok(None);
+    };
     if !tokens.is_expired(now_epoch()) {
         return Ok(Some(tokens.access_token));
     }
@@ -220,16 +277,19 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
         .map(Some)
 }
 
-fn tokens_for_server(rec: &Value, server: &str, server_url: &str) -> Result<OAuthTokens> {
-    let about = about_from_record(rec);
-    if !about.server_url.is_empty() && about.server_url != server_url {
-        return Err(McpRequestFailure::authentication(format!(
-            "the stored login for MCP server '{server}' was made for {}, not {server_url}: run `formless mcp login {server}`",
-            about.server_url
-        ))
-        .into());
+fn bound_tokens(rec: &Value, server_url: &str) -> Result<Option<OAuthTokens>> {
+    if !record_matches_server(rec, server_url) {
+        return Ok(None);
     }
-    Ok(serde_json::from_value(rec["tokens"].clone())?)
+    Ok(Some(serde_json::from_value(rec["tokens"].clone())?))
+}
+
+fn tokens_for_server(rec: &Value, server: &str, server_url: &str) -> Result<OAuthTokens> {
+    bound_tokens(rec, server_url)?.ok_or_else(|| {
+        anyhow::Error::new(McpRequestFailure::authentication(format!(
+            "the stored login for MCP server '{server}' was made for another endpoint or resource: run `formless mcp login {server}`"
+        )))
+    })
 }
 
 fn required_login(paths: &Paths, server: &str) -> Result<Value> {
@@ -243,9 +303,10 @@ fn required_login(paths: &Paths, server: &str) -> Result<Value> {
 /// Explicitly refresh the login observed at the start of this call.
 pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
     let rec = required_login(paths, server)?;
-    let about = about_from_record(&rec);
-    let tokens = tokens_for_server(&rec, server, &about.server_url)?;
-    refresh_observed(paths, server, &about.server_url, &tokens.access_token).await
+    let endpoint =
+        configured_endpoint(paths, server)?.unwrap_or_else(|| about_from_record(&rec).server_url);
+    let tokens = tokens_for_server(&rec, server, &endpoint)?;
+    refresh_observed(paths, server, &endpoint, &tokens.access_token).await
 }
 
 /// Carry the token that actually expired or received a 401 into the per-server
@@ -316,18 +377,57 @@ fn resource_metadata_hint(header: &str) -> Option<String> {
     Some(rest.split(['"', ',']).next()?.trim().to_string())
 }
 
-fn get_json(client: &reqwest::blocking::Client, url: &str) -> Result<Value> {
+fn get_json(client: &reqwest::blocking::Client, url: &str) -> reqwest::Result<Value> {
     let resp = client
         .get(url)
         .header("accept", "application/json")
         .send()?
         .error_for_status()?;
-    Ok(resp.json()?)
+    resp.json()
+}
+
+/// Only a missing path document (HTTP 404) permits the MCP root fallback.
+/// A server hint is authoritative. Validate any returned document exactly once.
+fn protected_metadata(
+    endpoint: &reqwest::Url,
+    hint: Option<&str>,
+    mut fetch: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<Value> {
+    const MISSING: &str = "protected-resource metadata not found";
+    if let Some(url) = hint {
+        return fetch(url)?.context(MISSING);
+    }
+    // RFC 9728 §3.1: insert the well-known suffix before the path and query.
+    // Remove one terminating slash for lookup only, not for audience validation.
+    let root = format!(
+        "{}/.well-known/oauth-protected-resource",
+        endpoint.origin().ascii_serialization()
+    );
+    let path = endpoint.path().strip_suffix('/').unwrap_or(endpoint.path());
+    let mut target = format!("{root}{path}");
+    if let Some(query) = endpoint.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    match fetch(&target)? {
+        None if target != root => fetch(&root)?.context(MISSING),
+        document => document.context(MISSING),
+    }
+}
+
+fn discovery_resource(metadata: &Value, endpoint: &reqwest::Url) -> Result<String> {
+    let resource = metadata["resource"]
+        .as_str()
+        .context("protected-resource metadata is missing its resource URL")?;
+    if resource_url(resource).as_ref() != Some(endpoint) {
+        bail!("protected-resource metadata audience differs from the configured MCP endpoint");
+    }
+    Ok(resource.to_string())
 }
 
 /// Discover the server's authorization setup (blocking; run outside Tokio).
 fn discover(client: &reqwest::blocking::Client, server_url: &str) -> Result<(String, Value)> {
-    let url = reqwest::Url::parse(server_url)?;
+    let url = resource_url(server_url).context("invalid MCP OAuth resource URL")?;
     // 1. Ask the server: a 401 names its protected-resource metadata.
     let probe = client
         .post(server_url)
@@ -339,10 +439,14 @@ fn discover(client: &reqwest::blocking::Client, server_url: &str) -> Result<(Str
         .get("www-authenticate")
         .and_then(|v| v.to_str().ok())
         .and_then(resource_metadata_hint);
-    let origin = url.origin().ascii_serialization();
-    let pr_url = hint.unwrap_or_else(|| format!("{origin}/.well-known/oauth-protected-resource"));
-    let pr = get_json(client, &pr_url).context("fetch protected-resource metadata")?;
-    let resource = pr["resource"].as_str().unwrap_or(server_url).to_string();
+    let pr = protected_metadata(&url, hint.as_deref(), |target| {
+        match get_json(client, target) {
+            Err(err) if err.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(None),
+            result => Ok(Some(result?)),
+        }
+    })
+    .context("fetch protected-resource metadata")?;
+    let resource = discovery_resource(&pr, &url)?;
     let issuer = pr["authorization_servers"][0]
         .as_str()
         .context("protected-resource metadata names no authorization server")?;
@@ -414,8 +518,7 @@ where
     // A client registered by an earlier login for this server and token
     // endpoint is reused (same callback port), not registered again (#866).
     let earlier = load_named_secret(paths, &secret_name(server)).filter(|r| {
-        r["token_url"].as_str() == Some(token_url.as_str())
-            && r["server_url"].as_str() == Some(cfg.url.as_str())
+        r["token_url"].as_str() == Some(token_url.as_str()) && record_matches_server(r, &cfg.url)
     });
     let reuse = earlier.as_ref().and_then(|r| {
         Some((
@@ -565,5 +668,150 @@ mod refresh_failure_tests {
         assert!(refresh_requires_login(&invalid_grant));
         assert!(!refresh_requires_login(&transient));
         assert!(!refresh_requires_login(&anyhow::anyhow!("invalid_grant")));
+    }
+}
+
+#[cfg(test)]
+mod resource_binding_tests {
+    use super::*;
+
+    #[test]
+    fn resource_binding_keeps_single_field_profiles_and_requires_consistent_identifiers() {
+        let endpoint = "https://example.invalid/mcp?team=a";
+        let canonical = "https://EXAMPLE.invalid:443/mcp?team=a";
+        for record in [
+            json!({"server_url":endpoint}),
+            json!({"resource":canonical}),
+            json!({"server_url":canonical,"resource":endpoint}),
+        ] {
+            assert!(record_matches_server(&record, endpoint));
+        }
+        for record in [
+            json!({}),
+            json!({"server_url":endpoint,"resource":"https://example.invalid/mcp?team=b"}),
+            json!({"server_url":"https://example.invalid/other","resource":endpoint}),
+            json!({"resource":false}),
+        ] {
+            assert!(!record_matches_server(&record, endpoint));
+        }
+    }
+
+    #[test]
+    fn name_only_login_reports_presence_only_when_no_endpoint_is_available() {
+        let endpoint = "https://example.invalid/mcp";
+        let record = json!({"resource":endpoint});
+        assert!(!profile_has_login(None, None));
+        assert!(profile_has_login(Some(&record), None));
+        assert!(profile_has_login(Some(&record), Some(endpoint)));
+        assert!(!profile_has_login(
+            Some(&record),
+            Some("https://example.invalid/other")
+        ));
+        let legacy = json!({});
+        assert!(profile_has_login(Some(&legacy), None));
+        assert!(!profile_has_login(Some(&legacy), Some(endpoint)));
+    }
+
+    #[test]
+    fn path_metadata_keeps_query_and_original_resource() {
+        let url = "https://example.invalid:8443/team%20one/mcp/?view=read%2Bwrite&lang=en";
+        let endpoint = resource_url(url).unwrap();
+        let mut seen = Vec::new();
+        let doc = protected_metadata(&endpoint, None, |location| {
+            seen.push(location.to_owned());
+            Ok(Some(json!({"resource":url})))
+        })
+        .unwrap();
+        assert_eq!(discovery_resource(&doc, &endpoint).unwrap(), url);
+        assert_eq!(seen, ["https://example.invalid:8443/.well-known/oauth-protected-resource/team%20one/mcp?view=read%2Bwrite&lang=en"]);
+    }
+
+    #[test]
+    fn absent_path_metadata_tries_root_once_and_never_overrides_a_hint() {
+        let url = "https://example.invalid/team/mcp";
+        let endpoint = resource_url(url).unwrap();
+        let root = "https://example.invalid/.well-known/oauth-protected-resource";
+        let mut seen = Vec::new();
+        let doc = protected_metadata(&endpoint, None, |location| {
+            seen.push(location.to_owned());
+            Ok((location == root).then(|| json!({"resource":url})))
+        })
+        .unwrap();
+        assert_eq!(discovery_resource(&doc, &endpoint).unwrap(), url);
+        assert_eq!(seen, [format!("{root}/team/mcp"), root.to_string()]);
+
+        let hint = "https://example.invalid/metadata";
+        for (url, hint, only) in [
+            (url, Some(hint), hint),
+            ("https://example.invalid/", None, root),
+        ] {
+            seen.clear();
+            let endpoint = resource_url(url).unwrap();
+            assert!(protected_metadata(&endpoint, hint, |location| {
+                seen.push(location.to_owned());
+                Ok(None)
+            })
+            .is_err());
+            assert_eq!(seen, [only]);
+        }
+    }
+
+    #[test]
+    fn absent_root_query_metadata_tries_bare_root_without_changing_the_resource() {
+        let url = "https://example.invalid/?lang=en";
+        let endpoint = resource_url(url).unwrap();
+        let root = "https://example.invalid/.well-known/oauth-protected-resource";
+        let mut seen = Vec::new();
+        let doc = protected_metadata(&endpoint, None, |location| {
+            seen.push(location.to_owned());
+            Ok((location == root).then(|| json!({"resource":url})))
+        })
+        .unwrap();
+        assert_eq!(seen, [format!("{root}?lang=en"), root.to_string()]);
+        assert_eq!(discovery_resource(&doc, &endpoint).unwrap(), url);
+        check_existing_or_failed_metadata(url);
+    }
+
+    #[test]
+    fn existing_or_failed_path_metadata_never_falls_back() {
+        check_existing_or_failed_metadata("https://example.invalid/team/mcp");
+    }
+
+    fn check_existing_or_failed_metadata(url: &str) {
+        let endpoint = resource_url(url).unwrap();
+        for result in [
+            Err(anyhow!("access denied")),
+            Err(anyhow!("invalid JSON")),
+            Ok(Some(json!({}))),
+            Ok(Some(json!({"resource":"https://example.invalid/"}))),
+        ] {
+            let mut first = Some(result);
+            let doc = protected_metadata(&endpoint, None, |_| {
+                first
+                    .take()
+                    .expect("only the qualified document is consulted")
+            });
+            assert!(doc
+                .and_then(|doc| discovery_resource(&doc, &endpoint))
+                .is_err());
+            assert!(first.is_none());
+        }
+    }
+
+    #[test]
+    fn discovery_requires_an_explicit_matching_http_resource() {
+        let endpoint = resource_url("https://example.invalid/mcp").unwrap();
+        let resource = "https://EXAMPLE.invalid:443/mcp";
+        assert_eq!(
+            discovery_resource(&json!({"resource":resource}), &endpoint).unwrap(),
+            resource
+        );
+        for metadata in [
+            json!({}),
+            json!({"resource":"https://example.invalid/other"}),
+            json!({"resource":"https://example.invalid/mcp#fragment"}),
+        ] {
+            assert!(discovery_resource(&metadata, &endpoint).is_err());
+        }
     }
 }

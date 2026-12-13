@@ -505,6 +505,91 @@ async fn manual_job_storage_full_code_preserves_legacy_reply() {
     f.shutdown().await;
 }
 
+#[tokio::test]
+async fn manual_job_coded_first_write_refusals_and_accepted_audit_failure() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    for target in ["routing_tasks", "sessions", "messages", "audit"] {
+        let f = Fixture::new(&env).await;
+        let daemon = f.d();
+        let job = daemon
+            .with_store(|st| {
+                let job = st.create_job(
+                    "record only",
+                    (target != "sessions").then_some(f.session.as_str()),
+                    None,
+                    &(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    true,
+                    "user",
+                )?;
+                st.fail_job_insert_for_test(target)?;
+                Ok(job)
+            })
+            .unwrap();
+        if target == "routing_tasks" {
+            let task = crate::routing_task_observation::Task::with_recorder(
+                "fixture",
+                None,
+                daemon.routing_recorder.clone(),
+            )
+            .unwrap();
+            task.finish(crate::routing_task_observation::TaskOutcome::Completed);
+        }
+        if target == "audit" {
+            f.queue(Reply {
+                hold: true,
+                ..Reply::text("recorded")
+            });
+        }
+        assert!(daemon.storage_full.locked().is_none());
+        let result = daemon
+            .handle(Request::RunJobNowWithCode { id: job.id.clone() })
+            .await;
+        assert!(daemon.storage_full.locked().is_some(), "{target}");
+        if target == "audit" {
+            // The prompt was admitted before the best-effort audit failed.
+            assert_eq!(
+                result.unwrap()["status"],
+                format!("started in session {}", f.session)
+            );
+            assert!(daemon
+                .with_reader(|st| st.last_run(&f.session))
+                .unwrap()
+                .is_some());
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error_reply(1, &error).error_code(),
+                Some(codes::STORAGE_FULL),
+                "{target}: {error:#}"
+            );
+            assert_eq!(f.count(), 0);
+            let history = daemon.with_reader(|st| st.job_runs(&job.id, 10)).unwrap();
+            let saved = daemon
+                .with_reader(|st| st.get_job(&job.id))
+                .unwrap()
+                .unwrap();
+            if target == "routing_tasks" {
+                assert!(history.is_empty());
+                assert!(saved.enabled);
+                assert!(!daemon
+                    .routing_recorder
+                    .try_take()
+                    .unwrap()
+                    .receipts
+                    .is_empty());
+            } else {
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].status, "failed");
+                assert!(!saved.enabled);
+                assert_eq!(saved.last_status, error.to_string());
+                assert!(saved.last_status.starts_with("paused: "));
+                assert_eq!(saved.next_run, job.next_run);
+            }
+        }
+        f.shutdown().await;
+    }
+}
+
 fn schema_options() -> RunOptions {
     RunOptions {
         system: Some("one-Run-only ไทย private instructions".into()),

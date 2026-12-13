@@ -5,7 +5,7 @@ const BUILD_ID = "__FORMLESS_BUILD_ID__";
 const CACHE_PREFIX = "formless-shell-";
 const CACHE = CACHE_PREFIX + BUILD_ID;
 const HISTORICAL_CACHES = new Set(["formless-shell-v1", "formless-shell-v2"]);
-const VERSIONED_ASSETS = ["/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png", "/vendor/mermaid.min.js"];
+const VERSIONED_ASSETS = ["/app.js", "/locale-policy.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png", "/vendor/mermaid.min.js"];
 const LEGACY_ASSETS = VERSIONED_ASSETS.filter((path) => path !== "/vendor/mermaid.min.js");
 const MERMAID = "/vendor/mermaid.min.js?v=" + BUILD_ID;
 const SHELL = ["/", ...VERSIONED_ASSETS.map((path) => path + "?v=" + BUILD_ID)];

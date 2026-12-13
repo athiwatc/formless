@@ -2,6 +2,36 @@ use super::*;
 use crate::Paths;
 use std::path::PathBuf;
 
+impl Store {
+    /// Simulate SQLITE_FULL on a single class of inserts using only this
+    /// disposable writer connection. No disk pressure or profile-wide quotas.
+    pub(crate) fn fail_job_insert_for_test(&self, target: &str) -> Result<()> {
+        use rusqlite::{ffi, functions::FunctionFlags};
+        let on = match target {
+            "sessions" | "routing_tasks" => target,
+            "messages" => "messages WHEN NEW.role='user'",
+            "audit" => "audit WHEN NEW.action='job.run_now'",
+            _ => unreachable!(),
+        };
+        self.conn.create_scalar_function(
+            "job_fixture_full",
+            0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+            |_| {
+                Err::<i64, _>(rusqlite::Error::SqliteFailure(
+                    ffi::Error::new(ffi::SQLITE_FULL),
+                    None,
+                ))
+            },
+        )?;
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER job_fixture_insert BEFORE INSERT ON {on}
+             BEGIN SELECT job_fixture_full(); END;"
+        ))?;
+        Ok(())
+    }
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {

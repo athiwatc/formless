@@ -25,6 +25,7 @@ use crate::daemon::Daemon;
 
 const INDEX: &str = include_str!("../../../relay/web/index.html");
 const APP_JS: &str = include_str!("../../../relay/web/app.js");
+const LOCALE_POLICY_JS: &str = include_str!("../../../relay/web/locale-policy.js");
 const TRANSPORT_JS: &str = include_str!("../../../relay/web/transport.mjs");
 const APP_CSS: &str = include_str!("../../../relay/web/app.css");
 const MERMAID: &str = include_str!("../../../relay/web/vendor/mermaid.min.js");
@@ -40,9 +41,10 @@ fn web_build_id() -> &'static str {
     static BUILD_ID: OnceLock<String> = OnceLock::new();
     BUILD_ID
         .get_or_init(|| {
-            let assets: [(&str, &[u8]); 11] = [
+            let assets: [(&str, &[u8]); 12] = [
                 ("/", INDEX.as_bytes()),
                 ("/app.js", APP_JS.as_bytes()),
+                ("/locale-policy.js", LOCALE_POLICY_JS.as_bytes()),
                 ("/transport.mjs", TRANSPORT_JS.as_bytes()),
                 ("/app.css", APP_CSS.as_bytes()),
                 ("/vendor/mermaid.min.js", MERMAID.as_bytes()),
@@ -216,6 +218,10 @@ pub async fn start(daemon: Arc<Daemon>, port: u16) -> Result<Arc<WebUi>> {
         .route(
             "/app.js",
             get(|s, h, u| asset(s, h, u, "text/javascript", APP_JS)),
+        )
+        .route(
+            "/locale-policy.js",
+            get(|s, h, u| asset(s, h, u, "text/javascript", LOCALE_POLICY_JS)),
         )
         .route(
             "/transport.mjs",
