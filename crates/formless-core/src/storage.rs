@@ -52,6 +52,12 @@ pub type GroupedUsage = (
 
 pub(crate) type ImportedChatMessage = (String, String, Option<String>);
 
+#[derive(Default)]
+pub(crate) struct ModuleCodeSnapshot {
+    pub entries: Vec<(String, String)>,
+    pub incomplete: bool,
+}
+
 pub struct ImportedChat {
     pub(crate) name: String,
     pub(crate) messages: Vec<ImportedChatMessage>,
@@ -7494,39 +7500,42 @@ impl Store {
     }
 
     pub fn list_module_code(&self) -> Result<Vec<(String, String)>> {
-        self.module_code_snapshot(false)
+        Ok(self.module_code_snapshot(false)?.entries)
     }
 
-    pub(crate) fn lifecycle_module_code(&self) -> Result<Vec<(String, String)>> {
-        // An interrupted deletion can leave metadata but no loadable source.
+    pub(crate) fn lifecycle_module_code(&self) -> Result<ModuleCodeSnapshot> {
+        // Preserve known dependencies for inspection even after an interrupted deletion.
         self.module_code_snapshot(true)
     }
 
-    fn module_code_snapshot(&self, skip_missing: bool) -> Result<Vec<(String, String)>> {
+    fn module_code_snapshot(&self, allow_incomplete: bool) -> Result<ModuleCodeSnapshot> {
         let mut stmt = self.ps(
             "SELECT m.id,m.name,m.description,m.current_version,m.retired,m.created_at,m.updated_at,v.code
              FROM modules m LEFT JOIN module_versions v ON v.module_id=m.id AND v.version=m.current_version
              ORDER BY m.name_lower",
         )?;
         let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut out = ModuleCodeSnapshot::default();
         while let Some(row) = rows.next()? {
             // The former id-list read propagated id conversion failures, while
             // module_info skipped unreadable metadata. Keep those distinct.
             let _: String = row.get(0)?;
             let Ok(info) = Self::module_row(row) else {
+                // A definitively retired row needs no current-source coverage.
+                out.incomplete |= !matches!(row.get::<_, bool>(4), Ok(true));
                 continue;
             };
             if info.retired {
                 continue;
             }
             if matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null) {
-                if skip_missing {
+                if allow_incomplete {
+                    out.incomplete = true;
                     continue;
                 }
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
-            out.push((info.name, row.get(7)?));
+            out.entries.push((info.name, row.get(7)?));
         }
         Ok(out)
     }

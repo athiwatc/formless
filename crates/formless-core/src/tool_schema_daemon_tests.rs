@@ -439,6 +439,86 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_module_preview_stops_agent_retirement_and_clears_pending_review() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!("fl-impact-{}", uuid::Uuid::new_v4()));
+    let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let session = daemon
+        .with_store(|st| {
+            for (name, code) in [
+                ("target", "function run() { return true; }"),
+                (
+                    "caller",
+                    "function run() { return tools.call('target', {}); }",
+                ),
+            ] {
+                st.create_tool_version(
+                    name,
+                    "fixture",
+                    "{}",
+                    "{}",
+                    code,
+                    &Capabilities::default(),
+                    64,
+                    "fixture",
+                )?;
+            }
+            Ok(st.create_session(None)?.id)
+        })
+        .unwrap();
+    let args = |name: &str| json!({"name":name, "reason":"fixture retirement review"});
+    let (review, ok) = daemon
+        .call_tool_direct_outcome(&session, toolreg::RETIRE_TOOL, args("target"))
+        .await;
+    assert!(ok, "{review}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&review).unwrap()["requires_confirmation"],
+        true
+    );
+    assert_eq!(daemon.retire_preview_confirmations.locked().len(), 1);
+
+    // Model a saved module without a readable current version in this private profile.
+    rusqlite::Connection::open(paths.db_file())
+        .unwrap()
+        .execute(
+            "INSERT INTO modules(id,name,name_lower,created_at,updated_at)
+             VALUES('m','unrelated_fixture','unrelated_fixture','fixture','fixture')",
+            [],
+        )
+        .unwrap();
+    // The target has a known caller, while the caller itself has none.
+    for name in ["target", "caller"] {
+        let (text, ok) = daemon
+            .call_tool_direct_outcome(&session, toolreg::RETIRE_TOOL, args(name))
+            .await;
+        assert!(
+            !ok && text.contains(RegistryImpactPreview::INCOMPLETE_WARNING),
+            "{text}"
+        );
+        assert!(!text.contains("confirmation_token") && !text.contains("unrelated_fixture"));
+        assert!(
+            !daemon
+                .with_store(|st| st.get_tool_by_name(name))
+                .unwrap()
+                .unwrap()
+                .0
+                .retired
+        );
+    }
+    assert!(daemon.retire_preview_confirmations.locked().is_empty());
+    assert!(daemon
+        .with_store(|st| st.recent_audit(Some("tool.retire"), 1))
+        .unwrap()
+        .is_empty());
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn invalid_legacy_schema_does_not_consume_provider_filler_slots() {
     let store = Store::open_in_memory().unwrap();

@@ -80,6 +80,24 @@ test('cancelling the impact acknowledgment leaves the Tool unchanged', async () 
   assert.deepEqual(f.events, ['preview:start', 'preview:ready', 'acknowledgment']);
 });
 
+test('incomplete coverage warns rather than treating zero known callers as none', async () => {
+  const events = [];
+  const context = vm.createContext({
+    act: async request => {
+      events.push(request.type);
+      return { ...impact(), dependents: [], module_sources_incomplete: true };
+    },
+    toast: (text, error) => {
+      assert.equal(error, true);
+      assert.match(text, /Impact preview incomplete/);
+      events.push('warning');
+    },
+  });
+  vm.runInContext([fn('registryImpact', true), fn('retireTool', true)].join('\n'), context);
+  await context.retireTool({ id: 'target', name: 'target', retired: false });
+  assert.deepEqual(events, ['preview_registry_impact', 'warning']);
+});
+
 test('projected module history reviews the selected version before rollback', async () => {
   const detail = {
     module: { id: 'target', name: 'target', current_version: 3 },

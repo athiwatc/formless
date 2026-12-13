@@ -10082,6 +10082,9 @@ fn registry_impact(
 fn print_registry_impact(preview: &RegistryImpactPreview, json: bool) -> Result<()> {
     use std::io::IsTerminal;
 
+    if preview.module_sources_incomplete {
+        return Err(usage(RegistryImpactPreview::INCOMPLETE_WARNING));
+    }
     if json {
         // Keep stdout machine-readable while still showing the impact before
         // an interactive confirmation.

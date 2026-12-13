@@ -218,6 +218,21 @@ fn lifecycle_json_output_is_valid_script_document() {
         "code_reference"
     );
     assert_eq!(parsed["result"]["deleted"], "text_utils");
+    assert!(parsed["impact"].get("module_sources_incomplete").is_none());
+}
+
+#[test]
+fn incomplete_registry_preview_stops_text_and_json_before_confirmation() {
+    let preview: super::RegistryImpactPreview = serde_json::from_value(serde_json::json!({
+        "target":"tool", "action":"retire", "id":"t", "name":"target",
+        "dependents":[], "sessions":[], "recent_invocations":[], "store_namespaces":[],
+        "module_sources_incomplete":true
+    }))
+    .unwrap();
+    for json in [false, true] {
+        let error = super::print_registry_impact(&preview, json).unwrap_err();
+        assert!(error.to_string().contains("Impact preview incomplete"));
+    }
 }
 
 #[test]

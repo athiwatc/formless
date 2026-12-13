@@ -34,6 +34,21 @@ fn tool_references(
     (calls, namespaces)
 }
 
+/// An incomplete scan can inform a reader, but cannot authorize a change.
+pub(crate) fn mutation_preview(
+    store: &Store,
+    id: &str,
+    target: RegistryImpactTarget,
+    action: RegistryImpactAction,
+) -> Result<RegistryImpactPreview> {
+    let impact = preview(store, id, target, action)?;
+    anyhow::ensure!(
+        !impact.module_sources_incomplete,
+        RegistryImpactPreview::INCOMPLETE_WARNING
+    );
+    Ok(impact)
+}
+
 pub(crate) fn preview(
     store: &Store,
     id: &str,
@@ -42,6 +57,7 @@ pub(crate) fn preview(
 ) -> Result<RegistryImpactPreview> {
     let module_code = store.lifecycle_module_code()?;
     let modules = module_code
+        .entries
         .iter()
         .map(|(name, code)| (name.to_ascii_lowercase(), code.as_str()))
         .collect();
@@ -68,7 +84,7 @@ pub(crate) fn preview(
         RegistryImpactTarget::Module => {
             let module = store.find_module(id)?.context("module not found")?;
             let mut reverse_modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (name, code) in &module_code {
+            for (name, code) in &module_code.entries {
                 for required in crate::tools::code_dependencies(code).1 {
                     reverse_modules
                         .entry(required.to_lowercase())
@@ -395,6 +411,7 @@ pub(crate) fn preview(
         action,
         id: id.to_string(),
         name,
+        module_sources_incomplete: module_code.incomplete,
         dependents,
         sessions: sessions.into_values().collect(),
         recent_invocations,

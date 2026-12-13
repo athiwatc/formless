@@ -2368,7 +2368,10 @@ pattern (§4.4).
   Session, Tool and preview, expires after five minutes, and cannot be replaced
   by setting `confirm=true` on the first call. Retirement reasons must contain
   at least eight non-whitespace characters. The preview itself changes no
-  registry, Session or store state.
+  registry, Session or store state. If current module sources are unavailable,
+  the read-only preview marks known results `module_sources_incomplete`.
+  Clients warn instead of confirming, and the daemon refuses these changes.
+  Agent retirement clears pending confirmation and reports no module names.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 

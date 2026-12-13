@@ -64,7 +64,7 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths).unwrap());
     let preview = daemon
         .handle(Request::PreviewRegistryImpact {
-            id: target.id,
+            id: target.id.clone(),
             target: RegistryImpactTarget::Tool,
             action: RegistryImpactAction::Retire,
         })
@@ -73,6 +73,39 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
     let dependents = preview["dependents"].as_array().unwrap();
     assert_eq!(dependents.len(), 1);
     assert_eq!(dependents[0]["id"], caller.id);
+    assert_eq!(preview["module_sources_incomplete"], true);
+    assert!(!preview.to_string().contains("abandoned"));
+    for request in [
+        Request::RetireTool {
+            id: target.id.clone(),
+        },
+        Request::PurgeTool {
+            id: target.id.clone(),
+        },
+        Request::SetToolDisabled {
+            id: target.id.clone(),
+            disabled: true,
+        },
+        Request::RollbackTool {
+            id: target.id.clone(),
+            version: 1,
+        },
+        Request::RollbackModule {
+            id: orphan.id.clone(),
+            version: 1,
+        },
+        Request::DeleteModule {
+            id: orphan.id.clone(),
+        },
+    ] {
+        let error = daemon.handle(request).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            formless_protocol::RegistryImpactPreview::INCOMPLETE_WARNING
+        );
+    }
+    let unchanged = store.get_tool_by_name("target").unwrap().unwrap().0;
+    assert!(!unchanged.retired && !unchanged.disabled);
     assert!(store.find_module(&orphan.id).unwrap().is_some());
     drop(daemon);
     drop(store);
@@ -161,6 +194,7 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
         .unwrap();
 
     let dependents = result["dependents"].as_array().unwrap();
+    assert!(result.get("module_sources_incomplete").is_none());
     let names = dependents
         .iter()
         .map(|item| item["name"].as_str().unwrap())

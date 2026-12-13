@@ -2091,11 +2091,19 @@ pub struct RegistryImpactPreview {
     pub action: RegistryImpactAction,
     pub id: String,
     pub name: String,
+    /// Known dependencies remain useful for inspection, not confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_sources_incomplete: bool,
     pub dependents: Vec<RegistryImpactDependency>,
     pub sessions: Vec<RegistryImpactSession>,
     /// Retained Invocation records from the last 30 days; excludes pruned records.
     pub recent_invocations: Vec<RegistryImpactInvocationCount>,
     pub store_namespaces: Vec<RegistryImpactStoreNamespace>,
+}
+
+impl RegistryImpactPreview {
+    pub const INCOMPLETE_WARNING: &'static str =
+        "Impact preview incomplete: current module source unavailable. No change made.";
 }
 
 /// One audit-log entry (SPEC §14).

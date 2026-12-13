@@ -6680,7 +6680,7 @@ impl Daemon {
             }
             Request::RollbackModule { id, version } => {
                 let impact = self.with_reader(|st| {
-                    crate::registry_impact::preview(
+                    crate::registry_impact::mutation_preview(
                         st,
                         &id,
                         RegistryImpactTarget::Module,
@@ -6725,7 +6725,7 @@ impl Daemon {
                     .with_reader(|st| st.find_module(&id))?
                     .context(RequestFailure::not_found("module not found"))?;
                 let impact = self.with_reader(|st| {
-                    crate::registry_impact::preview(
+                    crate::registry_impact::mutation_preview(
                         st,
                         &id,
                         RegistryImpactTarget::Module,
@@ -6920,7 +6920,7 @@ impl Daemon {
             }
             Request::RetireTool { id } => {
                 let impact = self.with_reader(|st| {
-                    crate::registry_impact::preview(
+                    crate::registry_impact::mutation_preview(
                         st,
                         &id,
                         RegistryImpactTarget::Tool,
@@ -6943,7 +6943,7 @@ impl Daemon {
             Request::SetToolDisabled { id, disabled } => {
                 let impact = if disabled {
                     Some(self.with_reader(|st| {
-                        crate::registry_impact::preview(
+                        crate::registry_impact::mutation_preview(
                             st,
                             &id,
                             RegistryImpactTarget::Tool,
@@ -7015,7 +7015,7 @@ impl Daemon {
             Request::PurgeTool { id } => {
                 let impact = self.with_reader(|st| {
                     if st.tool_info(&id)?.is_some() {
-                        Ok(Some(crate::registry_impact::preview(
+                        Ok(Some(crate::registry_impact::mutation_preview(
                             st,
                             &id,
                             RegistryImpactTarget::Tool,
@@ -7050,7 +7050,7 @@ impl Daemon {
             }
             Request::RollbackTool { id, version } => {
                 let impact = self.with_reader(|st| {
-                    crate::registry_impact::preview(
+                    crate::registry_impact::mutation_preview(
                         st,
                         &id,
                         RegistryImpactTarget::Tool,
@@ -12137,7 +12137,7 @@ impl Daemon {
                 match self.with_store(|st| st.get_tool_by_name(name)) {
                     Ok(Some((info, _))) => {
                         let impact = match self.with_reader(|st| {
-                            crate::registry_impact::preview(
+                            crate::registry_impact::mutation_preview(
                                 st,
                                 &info.id,
                                 RegistryImpactTarget::Tool,
@@ -12146,6 +12146,7 @@ impl Daemon {
                         }) {
                             Ok(impact) => impact,
                             Err(error) => {
+                                self.clear_retire_preview_confirmation(session_id, &info.id);
                                 return call_failed(format!(
                                     "error: could not preview Tool impact: {error}"
                                 ));

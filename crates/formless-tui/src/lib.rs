@@ -4550,6 +4550,20 @@ impl App {
                             always_confirm,
                             instruction,
                         } => match serde_json::from_value::<RegistryImpactPreview>(result) {
+                            Ok(preview) if preview.module_sources_incomplete => {
+                                self.cancel_registry_impact();
+                                self.pager = Some(Pager {
+                                    title: "Registry change cancelled".into(),
+                                    lines: RegistryImpactPreview::INCOMPLETE_WARNING
+                                        .split(": ")
+                                        .map(String::from)
+                                        .collect(),
+                                    top: 0,
+                                    left: 0,
+                                    viewport: Default::default(),
+                                    styled: Vec::new(),
+                                });
+                            }
                             Ok(preview) => {
                                 self.notes.push(registry_impact_summary(&preview));
                                 let confirmed = confirmed
@@ -30382,6 +30396,40 @@ mod tests {
         lifecycle_test_reply(&mut app, &reply, &sent, "tool", "purge");
         let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(mutation.request, Request::PurgeTool { id } if id == "t1"));
+    }
+
+    #[test]
+    fn incomplete_preview_clears_lifecycle_review_without_sending_a_change() {
+        let mut app = rollback_test_app(3);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
+        let retire = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        app.key(retire);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "retire");
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+        app.key(retire);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::PreviewRegistryImpact { .. }
+        ));
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                error: None,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t1", "name":"fixture",
+                    "dependents":[], "sessions":[], "recent_invocations":[], "store_namespaces":[],
+                    "module_sources_incomplete":true
+                })),
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err());
+        assert!(app.lifecycle_review.is_none() && app.retire_arm.is_none());
+        let screen = render(&mut app, 80, 20);
+        assert!(screen.contains("Impact preview incomplete"), "{screen}");
+        assert!(screen.contains("No change made."), "{screen}");
     }
 
     #[test]

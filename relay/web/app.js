@@ -10975,7 +10975,12 @@
   }
 
   async function registryImpact(id, target, action) {
-    return act({ type: "preview_registry_impact", id, target, action });
+    const impact = await act({ type: "preview_registry_impact", id, target, action });
+    if (impact && impact.module_sources_incomplete) {
+      toast("Impact preview incomplete: current module source unavailable. No change made.", true);
+      return null;
+    }
+    return impact;
   }
   function impactText(impact) {
     const lines = [impact.dependents.length ? impact.dependents.length + " Tools call this" : "Dependent Tools: none"];
