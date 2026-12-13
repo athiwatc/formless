@@ -488,6 +488,44 @@ async fn storage_recovery_preserves_abandoned_and_completed_runs() {
 }
 
 #[test]
+fn successful_storage_probe_cannot_clear_a_replacement_outage() {
+    let root = TestDirectory::new();
+    std::fs::create_dir_all(root.0.join("artifacts")).unwrap();
+    let store = Store::open(&root.0.join("formless.db")).unwrap();
+    let mut live = Some(StorageFullState {
+        generation: 1,
+        ..Default::default()
+    });
+    // Two callers probe the same outage successfully. Only one finishes
+    // before a new failure arrives, also at generation 1.
+    let slow = live.clone().unwrap();
+    let fast = live.clone().unwrap();
+    store.probe_write().unwrap();
+    store.probe_write().unwrap();
+    assert!(fast.clear_after_probe(&mut live));
+    assert!(live.is_none());
+    let replacement = StorageFullState {
+        generation: 1,
+        affected_runs: HashMap::from([("run".into(), "session".into())]),
+        terminal_pause_runs: HashSet::from(["run".into()]),
+        ..Default::default()
+    };
+    live = Some(replacement.clone());
+    assert!(!slow.clear_after_probe(&mut live));
+    let state = live.as_mut().unwrap();
+    assert_eq!(state.affected_runs["run"], "session");
+    assert!(state.terminal_pause_runs.contains("run"));
+
+    // A newer generation within the same outage must also be retained.
+    state.generation += 1;
+    assert!(!replacement.clear_after_probe(&mut live));
+    let fresh = live.clone().unwrap();
+    store.probe_write().unwrap();
+    assert!(fresh.clear_after_probe(&mut live));
+    assert!(live.is_none());
+}
+
+#[test]
 fn storage_recovery_waits_for_artifact_filesystem_probe() {
     let root = TestDirectory::new();
     let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();

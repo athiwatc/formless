@@ -2010,13 +2010,28 @@ pub struct Daemon {
     _ownership: crate::profile_lock::ProfileLock,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct StorageFullState {
+    // A recovery snapshot keeps this identity alive even after another caller
+    // clears the latch. A later outage can have the same numeric generation.
+    outage: Arc<()>,
     generation: u64,
     reason: String,
     affected_runs: HashMap<String, String>,
     notified_runs: std::collections::HashSet<String>,
     terminal_pause_runs: HashSet<String>,
+}
+
+impl StorageFullState {
+    fn clear_after_probe(&self, live: &mut Option<Self>) -> bool {
+        if live.as_ref().is_some_and(|current| {
+            !Arc::ptr_eq(&current.outage, &self.outage) || current.generation != self.generation
+        }) {
+            return false;
+        }
+        *live = None;
+        true
+    }
 }
 
 /// Order transcript snapshots, appends, deletion and new Runs against
@@ -3049,13 +3064,7 @@ impl Daemon {
             hook();
         }
         let mut state = self.storage_full.locked();
-        let storage = state.get_or_insert_with(|| StorageFullState {
-            generation: 0,
-            reason: reason.clone(),
-            affected_runs: HashMap::new(),
-            notified_runs: std::collections::HashSet::new(),
-            terminal_pause_runs: HashSet::new(),
-        });
+        let storage = state.get_or_insert_with(StorageFullState::default);
         storage.generation = storage.generation.saturating_add(1);
         storage.reason = reason.clone();
         for (session_id, run) in runs.iter() {
@@ -3183,22 +3192,13 @@ impl Daemon {
             return Err(self.storage_full_error());
         }
         let mut state = self.storage_full.locked();
-        let recovered = match state.as_ref() {
-            None => true,
-            Some(current) if current.generation == snapshot.generation => {
-                *state = None;
-                true
-            }
-            Some(_) => {
-                drop(state);
-                return Err(self.storage_full_error());
-            }
-        };
-        if recovered {
-            self.queued_message_recovery_pending
-                .store(true, Ordering::SeqCst);
+        if !snapshot.clear_after_probe(&mut state) {
+            drop(state);
+            return Err(self.storage_full_error());
         }
-        Ok(recovered)
+        self.queued_message_recovery_pending
+            .store(true, Ordering::SeqCst);
+        Ok(true)
     }
 
     fn ensure_maintenance_idle(&self) -> Result<()> {
