@@ -526,18 +526,19 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .with_store(|st| st.append_message(&session, "user", "compact this fixture session"))
         .unwrap()
         .seq;
-    daemon
-        .compact(
-            &provider,
-            &cfg,
-            &session,
-            "private-fixture",
-            2000,
-            compact_up_to,
-            None,
-        )
-        .await
-        .unwrap();
+    // Tokio pins this long test on the stack. Keep the large compaction future
+    // out of that frame so unrelated request polls have room on debug builds.
+    Box::pin(daemon.compact(
+        &provider,
+        &cfg,
+        &session,
+        "private-fixture",
+        2000,
+        compact_up_to,
+        None,
+    ))
+    .await
+    .unwrap();
     assert_eq!(
         daemon
             .with_store(|st| Ok(st.latest_checkpoint(&session)?.map(|(_, up_to)| up_to)))
