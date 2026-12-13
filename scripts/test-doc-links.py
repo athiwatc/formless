@@ -3,7 +3,8 @@
 import importlib.util
 from decimal import Decimal
 from email.message import Message
-from io import StringIO
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
 import os
 import re
@@ -161,6 +162,8 @@ class LinkChecks(unittest.TestCase):
         self.assertEqual(links.api_http_diagnostic("/releases?per_page=1", False, error),
                          "GitHub API check failed: HTTP 429 (endpoint=/releases, mode=anonymous)")
 
+    primary = b'{"message":"API rate limit exceeded for 192.0.2.10."}'
+
     def test_public_quota_requires_unique_valid_headers_and_live_reset(self):
         def check(code=403, limit="60", remaining="0", reset="1800000500", extra=None):
             headers = Message()
@@ -169,7 +172,8 @@ class LinkChecks(unittest.TestCase):
                     headers["X-RateLimit-" + name] = value
             if extra:
                 headers[extra] = "0"
-            error = links.HTTPError(links.API, code, "unused", headers, None)
+            headers["Content-Type"] = "application/json"
+            error = links.HTTPError(links.API, code, "unused", headers, BytesIO(self.primary))
             with patch.object(links.time, "time", return_value=1800000000):
                 return links.anonymous_quota_exhausted(error)
         self.assertTrue(check())
@@ -188,7 +192,8 @@ class LinkChecks(unittest.TestCase):
             headers["X-RateLimit-Limit"] = "60"
             headers["X-RateLimit-Remaining"] = "0"
             headers["X-RateLimit-Reset"] = "1800000500"
-            error = links.HTTPError(links.API, code, "unused", headers, None)
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            error = links.HTTPError(links.API, code, "unused", headers, BytesIO(self.primary))
             with self.subTest(code=code, token=token), patch.object(links, "build_opener") as opener, \
                  patch.object(links.time, "time", return_value=1800000000):
                 opener.return_value.open.side_effect = error
@@ -196,6 +201,39 @@ class LinkChecks(unittest.TestCase):
                     links.api_get("/actions/runs/1", token)
                 self.assertEqual(isinstance(caught.exception, links.AnonymousQuotaExhausted),
                                  code in (403, 429) and not token)
+                self.assertNotIn("192.0.2.10", str(caught.exception))
+
+    def test_secondary_ambiguous_or_unreadable_errors_are_never_deferred(self):
+        suffix = (" (But here's the good news: Authenticated requests get a higher rate limit. "
+                  "Check out the documentation for more details.)")
+        example = json.dumps({"message": "API rate limit exceeded for 2001:db8::1." + suffix,
+                              "status": "403", "documentation_url":
+                              "https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}).encode()
+        secondary = b'{"message":"You have exceeded a secondary rate limit."}'
+        for payload, media, allowed in [
+            (example, "application/json", True), (secondary, "application/json", False),
+            (self.primary, "text/plain", False), (self.primary, None, False),
+            (b'{"message":"Resource not accessible"}', "application/json", False),
+            (b'{"message":"API rate limit exceeded"}', "application/json", False),
+            (b'{"message":123}', "application/json", False), (b'{}', "application/json", False),
+            (b"\xff", "application/json", False), (b"{", "application/json", False),
+            (secondary[:-1] + b"," + self.primary[1:], "application/json", False),
+            (self.primary.replace(b'192.0.2.10', b'999.0.2.10'), "application/json", False),
+            (example.replace(b'rate-limiting', b'secondary-rate-limits'), "application/json", False),
+            (example.replace(b'403', b'404'), "application/json", False),
+            (example + b" " * 8192, "application/json", False),
+        ]:
+            headers = Message()
+            headers["X-RateLimit-Limit"] = "60"
+            headers["X-RateLimit-Remaining"] = "0"
+            headers["X-RateLimit-Reset"] = "1800000500"
+            if media:
+                headers["Content-Type"] = media
+            stream = BytesIO(payload)
+            error = links.HTTPError(links.API, 403, "unused", headers, stream)
+            with self.subTest(size=len(payload), media=media), patch.object(links.time, "time", return_value=1800000000):
+                self.assertEqual(links.anonymous_quota_exhausted(error), allowed)
+                self.assertLessEqual(stream.tell(), 4097)
 
     push = {"GITHUB_REPOSITORY": "athiwatc/formless", "GITHUB_REF": "refs/heads/main",
             "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "a" * 40, "GITHUB_OUTPUT": "fixture",

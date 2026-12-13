@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Check exact private-repository links and public evidence links without trusting lychee's repo-wide fallback."""
 import base64
+import ipaddress
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
@@ -29,9 +31,42 @@ def anonymous_quota_exhausted(error):
         return False
     reset = h.get_all("x-ratelimit-reset", [])
     now = time.time()
-    return (len(reset) == 1 and isinstance(reset[0], str) and
-            re.fullmatch(r"[1-9][0-9]{9}", reset[0]) is not None and
-            now < int(reset[0]) <= now + 3600)
+    if (len(reset) != 1 or not isinstance(reset[0], str) or
+            not re.fullmatch(r"[1-9][0-9]{9}", reset[0]) or
+            not now < int(reset[0]) <= now + 3600):
+        return False
+    # Secondary throttling can also report zero remaining without Retry-After.
+    # Only accept GitHub's anonymous primary-limit message. Never print the
+    # body (it contains the requester IP); unknown formats remain errors.
+    if len(h.get_all("content-type", [])) != 1 or h.get_content_type() != "application/json":
+        return False
+
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return obj
+
+    try:
+        raw = error.read(4097)
+        if len(raw) > 4096:
+            return False
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        if (not isinstance(data, dict) or set(data) - {"message", "status", "documentation_url"} or
+                not isinstance(data.get("message"), str) or
+                str(data.get("status", error.code)) != str(error.code) or
+                data.get("documentation_url", "") not in (
+                    "", "https://developer.github.com/v3/#rate-limiting",
+                    "https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting",
+                    "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api")):
+            return False
+        match = re.fullmatch(
+            r"API rate limit exceeded for ([0-9a-fA-F:.]{2,45})\."
+            r"(?: \(But here's the good news: Authenticated requests get a higher rate limit\. "
+            r"Check out the documentation for more details\.\))?", data["message"])
+        return bool(match and ipaddress.ip_address(match[1]))
+    except (ValueError, RecursionError, HTTPException, OSError):
+        return False
 
 
 class NoRedirects(HTTPRedirectHandler):
