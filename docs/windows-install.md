@@ -116,9 +116,39 @@ a fresh terminal and verify its resolved path and version. Do not overwrite
 configuration/data as part of replacing the binary. Winget publication is
 separate; templates alone do not establish that `winget install` is available.
 
+If you installed Formless as a Windows logon task with an older executable,
+run `formless daemon install-service` with the updated executable to refresh
+the launcher. Use the same profile and data/config locations as before.
+Replacing the executable alone does not rewrite the existing task launcher.
+
 If Windows rejects a long profile data directory, `formless doctor` reports
 the path length alongside the directory or database error. A shorter
 `FORMLESS_DATA_DIR` can avoid the Windows path limit.
+
+## Recover a pending log rotation
+
+With `daemon.log_keep = 0`, Formless keeps no numbered history. If Windows
+reports that extended deletion is unsupported, Formless tries to move the
+live name to `daemon.log.discard-pending` in the same data directory without
+replacing an existing entry. If the rename fails the live log stays in place.
+If the rename succeeds the daemon can reopen a fresh live log. A successful
+deletion mark removes the pending name when the last old handle closes.
+If marking fails, the pending file remains on disk across restarts.
+
+An occupied or inaccessible slot blocks later fallback rotations, so the live
+log may exceed its size threshold. The pending name is not numbered history
+and is not included in `formless logs` or the live-plus-history log size.
+The Windows regression tests force the unsupported-operation response and
+exercise real file operations on the runner's volume. They do not establish
+compatibility with every filesystem.
+
+Stop the affected profile's daemon and close any viewers or writers still
+holding its old log. If the warning persists on restart, stop the daemon again
+and inspect the pending entry in that profile. If you can identify it as an
+ordinary file from the old rotation, move it to a unique archive name outside
+the profile, keeping its contents, then restart. Do not remove or replace the
+live `daemon.log`, overwrite an existing archive, or follow an unexpected link.
+If the pending entry cannot be identified or moved safely, leave it alone.
 
 PowerShell reference: [Get-FileHash](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-filehash),
 [Expand-Archive](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.archive/expand-archive),

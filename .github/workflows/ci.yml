@@ -113,12 +113,18 @@ jobs:
       - name: Open-handle log retention
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-core --test logs
+      - name: Windows log rotation compatibility fallback
+        if: steps.changes.outputs.run_smoke == 'true'
+        run: cargo test --locked -p formless-core --lib logs::windows_rotation_fallback -- --include-ignored --test-threads=1
       - name: Detached daemon rotation and long profile paths
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-bin --test windows_long_daemon -- --test-threads=1
       - name: Legacy console code pages and TUI frame
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-tui --lib windows_console_smoke -- --test-threads=1
+      - name: Windows daemon file log color policy
+        if: steps.changes.outputs.run_smoke == 'true'
+        run: cargo test --locked -p formless-bin --bin formless tests::owned_daemon_log_disables_ansi_even_with_a_color_terminal -- --exact
       - name: Windows URL opener validation
         if: steps.changes.outputs.run_smoke == 'true'
         run: 'cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1'
