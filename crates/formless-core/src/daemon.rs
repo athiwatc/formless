@@ -11262,6 +11262,9 @@ impl Daemon {
                     },
                 ));
             } else {
+                // The call owns its outcome. A successful Tool can return the
+                // same text as an error, including the "error:" prefix (§4).
+                let ok = !CALL_FAILED.with(std::cell::Cell::get);
                 self.run_tool_hooks(
                     "post_tool",
                     session_id,
@@ -11269,7 +11272,7 @@ impl Daemon {
                     &tc.name,
                     &args,
                     &hook_caps,
-                    Some((!text.starts_with("error:"), &text)),
+                    Some((ok, &text)),
                     cfg,
                     cancel,
                 )

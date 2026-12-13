@@ -1356,7 +1356,7 @@ async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_complet
             Ok(())
         })
         .unwrap();
-    for output in ["worker result", "hook result"] {
+    for output in ["error: worker result", "hook result"] {
         let mut reply = Reply::text(output);
         reply.hold = true;
         f.queue(reply);
@@ -1426,5 +1426,17 @@ async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_complet
         record.expected_calls, 2,
         "both worker and hook belong to the original task"
     );
+    // The task has drained, so there cannot be a second callback racing
+    // the assertion. Inspect the real hook input, not just its call count.
+    let rows = f.d().with_reader(|st| st.run_invocations(&run)).unwrap();
+    let mut callbacks = rows.iter().filter(|(name, _, _)| name == "after_reader");
+    let (_, input, status) = callbacks.next().unwrap();
+    assert!(callbacks.next().is_none());
+    assert_eq!(status, "success");
+    let payload: Value = serde_json::from_str(input).unwrap();
+    assert_eq!(payload["event"], "post_tool");
+    assert_eq!(payload["tool"], "held_reader");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["result"], "error: worker result");
     f.shutdown().await;
 }
