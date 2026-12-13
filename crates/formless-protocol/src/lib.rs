@@ -8,8 +8,8 @@
 //!   optional field (with `#[serde(default)]`), a new `Request` or `Event`
 //!   variant. Peers ignore fields they don't know; a daemon answers a
 //!   request type it doesn't know with an `unsupported` error (see
-//!   [`unsupported`]); clients skip events they can't parse. Name the new
-//!   capability in [`FEATURES`] so peers can check for it.
+//!   [`unsupported`]); clients can skip well-formed events with an unknown
+//!   type. Name the new capability in [`FEATURES`] so peers can check for it.
 //! - Removing or renaming a field or variant, or changing a field's type
 //!   or meaning, is major: bump [`PROTOCOL_VERSION`], and raise
 //!   [`MIN_PROTOCOL_VERSION`] only when the old shape is no longer served.
@@ -4409,6 +4409,57 @@ pub enum ServerMessage {
         error: Option<String>,
     },
     Event(#[serde(serialize_with = "serialize_server_event")] Event),
+}
+
+/// Classify a failed decode without treating malformed known events or replies as optional.
+pub fn is_unknown_event_frame(frame: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Envelope {
+        Event {
+            #[serde(rename = "type")]
+            tag: String,
+        },
+    }
+
+    #[derive(Debug)]
+    enum TagError {
+        Unknown,
+        Invalid,
+    }
+
+    impl std::fmt::Display for TagError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+
+    impl std::error::Error for TagError {}
+
+    impl serde::de::Error for TagError {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Self::Invalid
+        }
+
+        fn unknown_variant(_: &str, _: &'static [&'static str]) -> Self {
+            Self::Unknown
+        }
+    }
+
+    if frame.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return false;
+    }
+    let Ok(Envelope::Event { tag }) = serde_json::from_slice(frame) else {
+        return false;
+    };
+    if tag.is_empty() {
+        return false;
+    }
+
+    // Probe only the discriminator using Event's own tags, never its payload.
+    let fields = std::iter::once(("type", tag.as_str()));
+    let probe = serde::de::value::MapDeserializer::<_, TagError>::new(fields);
+    matches!(Event::deserialize(probe), Err(TagError::Unknown))
 }
 
 fn serialize_server_event<S>(event: &Event, serializer: S) -> Result<S::Ok, S::Error>
