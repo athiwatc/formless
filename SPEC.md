@@ -2794,6 +2794,9 @@ None ship by default (principle 1).
   server's own names of tools to leave out); `mcp.idle_secs` (300) and
   `mcp.request_timeout_secs` (60). Changing the request timeout creates a
   fresh connection on next use; existing calls keep their original deadline.
+  Invocations retain their expected server identity, not authority to restore
+  an earlier configuration. A removed, disabled or replaced server is refused
+  on a stale Run without starting it or displacing a current connection.
 - **stdio transport:** the daemon spawns the server in its own supervised
   process group with a minimal environment (as `process.run`, §7.4); Linux
   sets `PR_SET_PDEATHSIG` on the direct child, and Windows assigns the child
@@ -2820,7 +2823,8 @@ None ship by default (principle 1).
   same bound. Its persistent event-stream GET has connect and discovery bounds,
   but no read/total timeout; POST requests have connect/read/total deadlines.
   Cancelling an Invocation also sends that notification.
-- **Registry:** at daemon start each enabled server's tools are listed into
+- **Registry:** at daemon start, enabled servers initialize independently.
+  A stalled handshake does not block a healthy peer from listing tools into
   the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
   When a name needs sanitizing, truncating, or escaping a reserved separator,
   a stable hash of the original pair distinguishes its registry entry within
@@ -2886,15 +2890,35 @@ None ship by default (principle 1).
   `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
   Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
-  (running), `idle` (starts on first use), `failed` (the last start or
-  call failed) or `auth needed` (the error is a 401 / missing login).
+  (running without a recorded error), `idle` (starts on first use),
+  `failed` (the latest start, sync, or call failed) or `auth needed` (an
+  HTTP request or its local OAuth credential path has a structured
+  auth-required failure, such as a resource-server 401/403, a stored login
+  bound to a different URL, a missing refresh token, or structured
+  `invalid_grant`). A missing stored login alone does not make a server
+  `auth needed`. The separate `logged_in` flag reports whether OAuth
+  credentials are stored; it does not determine server state.
+  `last_error_at` is the Unix timestamp in seconds;
+  `last_error_http_status` records an HTTP response status when present and
+  `last_error_requires_auth` records the structured auth-required
+  classification, which can also come from local OAuth credential checks.
+  Idle eviction, explicit stops and connection-identity changes clear
+  the error.
+  Filter-only `disabled_tools` edits do not change connection identity or,
+  by themselves, clear an error; a successful re-sync clears it. On a
+  connection-identity change, old tool definitions are retired; a server
+  that was running is synced against the new config, while an idle server
+  stays unstarted. A dead connection is
+  reaped immediately, but its fresh error remains visible until the idle
+  interval expires; a successful sync/call also clears it. Error text does
+  not determine the state.
   `McpServerLog {name, lines?}` returns the end of the server's stderr
   log with its path and byte size for stdio servers. Returned lines are
   redacted before display. A remote HTTP server reports that it has no
   stderr log. Removing or replacing a server clears its old log.
   Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
-  in the pager, and the web Log button for stdio. The web shows Login (the `formless mcp login` command) for
-  `auth needed`.
+  in the pager, and the web Log button for stdio. The web shows Login
+  (the `formless mcp login` command) only for HTTP servers in `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
   server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
@@ -2918,8 +2942,9 @@ None ship by default (principle 1).
   next actual compaction, when the cached prefix is rebuilt. Replacement
   filler may occupy freed prefix slots, so disabling a Tool does not guarantee
   a net reduction in prefix tokens. If sync is pending, new Sessions do not
-  reflect the availability change until sync succeeds. CLI, TUI, and web
-  report this timing and the affected Session costs.
+  reflect the availability change until sync succeeds. A successful
+  `ListMcpTools` retries pending filter changes without republishing unrelated
+  Tools. CLI, TUI, and web report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
