@@ -483,14 +483,14 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "mcp:",
         "SERVER:PROMPT [ARGS]",
-        "review an MCP prompt in the composer",
+        "review an MCP prompt; Enter or queue, then F4 to confirm",
         Integrations,
     ),
     cmd("prompts", "", "list MCP prompts", Integrations),
     cmd(
         "prompt",
         "SERVER:NAME [ARGS]",
-        "review an MCP prompt in the composer",
+        "review an MCP prompt; Enter or queue, then F4 to confirm",
         Integrations,
     ),
     cmd(

@@ -3120,7 +3120,10 @@ None ship by default (principle 1).
   These untrusted drafts identify the server and prompt, preserve role
   labels, and mark omitted non-text parts by type. Only the latest preview
   enters the original Session's empty composer. Sending requires a separate
-  user action.
+  user action. In the TUI, Enter or a queue shortcut displays the proposed
+  action at the composer; only a separate F4 confirms it. Esc keeps the
+  draft. Editing (including Vim and external edits) retains the draft's
+  origin, but editing or switching Sessions cancels the confirmation.
   The CLI and existing integrations retain `GetMcpPrompt`.
 - **Approval** (MCP tools are not sandboxed, so approval is the gate):
   each server is approved once on first use (the modal shows its command

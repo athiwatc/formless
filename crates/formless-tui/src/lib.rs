@@ -5783,8 +5783,9 @@ impl App {
                             {
                                 self.input.set(text);
                                 self.input.mark_mcp_preview();
+                                self.forecast.revision = self.forecast.revision.wrapping_add(1);
                                 self.notes.push(
-                                    "Review the server-authored MCP draft before pressing Enter to send.".into(),
+                                    "Review the server-authored MCP draft. Press Enter or queue, then F4 to confirm.".into(),
                                 );
                             }
                         }
@@ -8256,7 +8257,8 @@ impl App {
         match action {
             ForecastAction::Send { queued } => {
                 self.forecast.approved = Some(generation);
-                self.submit_chat(queued);
+                // The original submit already passed any MCP confirmation.
+                self.submit_reviewed_chat(queued);
             }
             ForecastAction::Resume { session_id } => {
                 self.request(Pending::RunControl, Request::ResumeRun { session_id });
@@ -8317,7 +8319,47 @@ impl App {
         );
     }
 
+    fn chat_send_mode(&self, queued: bool) -> SendMode {
+        if queued {
+            SendMode::Queue
+        } else if self.running() {
+            SendMode::Steer
+        } else {
+            SendMode::Send
+        }
+    }
+
+    fn mcp_submit_mode(&self, queued: bool) -> Option<SendMode> {
+        (self.input.is_mcp_preview()
+            && self.view == View::Chat
+            && self.current.is_some()
+            && self.current_question().is_none()
+            && self.approvals.is_empty()
+            && self.promotions.is_empty()
+            && self.find.is_none()
+            && self.input.searching().is_none()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && !self.search_mode
+            && !self.editing_step)
+            .then(|| self.chat_send_mode(queued))
+    }
+
     fn submit_chat(&mut self, queued: bool) {
+        // Legacy terminals report a held Enter as ordinary presses. No
+        // number of send/queue keys can confirm a server-authored draft.
+        if self.input.is_mcp_preview() && !self.input.trim().is_empty() {
+            self.input.mcp_submit = self.mcp_submit_mode(queued);
+            return;
+        }
+        self.submit_reviewed_chat(queued);
+    }
+
+    fn submit_reviewed_chat(&mut self, queued: bool) {
         if self.offline.is_some() {
             // Nothing can be sent: keep the draft until the daemon is back.
             self.notes
@@ -8485,13 +8527,7 @@ impl App {
             self.answer_question(i, answer);
             return;
         }
-        let mode = if queued {
-            SendMode::Queue
-        } else if self.running() {
-            SendMode::Steer
-        } else {
-            SendMode::Send
-        };
+        let mode = self.chat_send_mode(queued);
         self.follow_chat_bottom();
         // `@path` mentions are attached first: the daemon handles requests
         // concurrently, so the message waits for them.
@@ -11191,6 +11227,8 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // Higher-priority dialogs keep their keys and cancel any intent.
+        let mcp_submit = self.input.mcp_submit.take();
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -11653,6 +11691,24 @@ impl App {
                 self.rename_key(key);
             }
             return;
+        }
+        if let Some(mode) = mcp_submit {
+            let queued = mode == SendMode::Queue;
+            let current = self.mcp_submit_mode(queued);
+            match key.code {
+                // A Run may have started while the user was reviewing. Esc
+                // still cancels this intent, never interrupts that new Run.
+                KeyCode::Esc if current.is_some() => return,
+                KeyCode::F(4)
+                    if current == Some(mode)
+                        && key.kind == KeyEventKind::Press
+                        && key.modifiers.is_empty() =>
+                {
+                    self.submit_reviewed_chat(queued);
+                    return;
+                }
+                _ => {}
+            }
         }
         // The first composer Insert Escape only changes mode. Thereafter
         // completion dialogs keep their normal Escape/navigation ownership
@@ -13673,11 +13729,6 @@ impl App {
             }
             KeyCode::End if self.input.is_empty() => self.follow_chat_bottom(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.input.newline(),
-            // A held submit key must not send a preview that arrived
-            // after the original press. Editing and navigation still repeat.
-            _ if self.input.is_mcp_preview()
-                && key.kind == KeyEventKind::Repeat
-                && (key.code == KeyCode::Enter || is_queue_key(&key)) => {}
             _ if is_queue_key(&key) => self.submit_chat(true),
             // A final backslash can belong to a typed MCP argument or the
             // staged preview. Unrelated drafts keep the newline shortcut.
@@ -13791,6 +13842,7 @@ impl App {
 
     /// A bracketed paste: one block, wherever text is being typed.
     fn paste(&mut self, text: &str) {
+        self.input.mcp_submit = None;
         // These full-screen views return before drawing the ordinary overlays.
         if let Some(wizard) = &self.wizard {
             if !wizard.confirm_key_change
@@ -15117,6 +15169,14 @@ fn draw_input(
     if let Some(notice) = app.input.edit_notice() {
         title = format!(" {notice} ");
     }
+    if let Some(mode) = app.input.mcp_submit {
+        let action = match mode {
+            SendMode::Send => "send",
+            SendMode::Steer => "steer",
+            SendMode::Queue => "queue",
+        };
+        title = format!(" F4: {action} MCP · Esc: edit ·{title}");
+    }
     let flashing =
         app.input.edit_notice().is_some() || app.target_flash.is_some_and(|t| Instant::now() < t);
     let mut block = ui::panel(
@@ -15127,9 +15187,14 @@ fn draw_input(
     if flashing {
         block = block.border_style(bold_fg(app.color, Color::Yellow));
     }
-    if area.width > 64 && focus.is_none() {
+    if area.width > 64 && focus.is_none() && app.input.mcp_submit.is_none() {
         block = block.title(ui::hint(
-            &if app.running() {
+            &if app.input.is_mcp_preview() {
+                format!(
+                    "Enter review · {} review queue · Shift+Enter newline",
+                    app.queue_label()
+                )
+            } else if app.running() {
                 format!("Enter steer · {} queue · Esc stop", app.queue_label())
             } else {
                 format!(

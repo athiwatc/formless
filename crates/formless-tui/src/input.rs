@@ -14,6 +14,8 @@ pub struct InputLine {
     literal: bool,
     /// Distinct from ordinary literal text, such as an edit or a history recall.
     mcp_preview: bool,
+    /// A single next-key intent, never part of undo, history or saved drafts.
+    pub(crate) mcp_submit: Option<formless_protocol::SendMode>,
     pub(crate) project_review_pending: bool,
     text: String,
     history: crate::text_history::History<EditSnapshot>,
@@ -148,6 +150,7 @@ impl InputLine {
         }
     }
     fn restore(&mut self, s: EditSnapshot) {
+        self.mcp_submit = None;
         self.visual_goal = None;
         self.logical_goal = None;
         self.literal = s.literal;
@@ -164,6 +167,7 @@ impl InputLine {
         self.last_kill = false;
     }
     fn before_edit(&mut self, typing: bool) {
+        self.mcp_submit = None;
         self.visual_goal = None;
         self.logical_goal = None;
         self.history_notice = None;
@@ -375,11 +379,15 @@ impl InputLine {
     /// Intent is part of the next editing snapshot; marking an expansion does
     /// not add a separate text edit or split one undo operation.
     pub(crate) fn set_literal(&mut self, literal: bool) {
+        self.mcp_submit = None;
         self.literal = literal;
-        self.mcp_preview = false;
+        // Vim put/dot and voice can reassert literal intent in-place.
+        // A replacement via set() still clears the previous draft's origin.
+        self.mcp_preview &= literal;
     }
 
     pub(crate) fn mark_mcp_preview(&mut self) {
+        self.mcp_submit = None;
         self.literal = true;
         self.mcp_preview = true;
     }
@@ -1009,6 +1017,7 @@ impl InputLine {
     /// index from its previous ordering. Enter cancels this invalidated search
     /// instead of accidentally submitting the draft as a new message.
     pub(crate) fn invalidate_history(&mut self) {
+        self.mcp_submit = None;
         self.browsing = None;
         if let Some((_, found)) = &mut self.search {
             *found = None;
