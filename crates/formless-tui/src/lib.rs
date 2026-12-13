@@ -4001,6 +4001,13 @@ impl App {
         if !self.is_current(session_id) {
             return;
         }
+        // The instructions editor borrows the composer. Never turn its
+        // contents into a chat draft on a switch, deletion or reconnect.
+        if self.instructing.take().as_deref() == Some(session_id) {
+            self.input = Default::default();
+            self.notes
+                .push("Session changed; instructions edit cancelled.".into());
+        }
         self.input.invalidate_history();
         let draft = Draft {
             input: std::mem::take(&mut self.input),
@@ -7421,16 +7428,9 @@ impl App {
         self.invalidate_chat_index();
         self.request_session_runs(&id);
         // Each Session keeps its own unsent input (SPEC §10.2).
-        if self.current.as_deref() != Some(id.as_str()) {
-            if let Some(old) = self.current.take() {
-                self.input.invalidate_history();
-                let draft = Draft {
-                    input: std::mem::take(&mut self.input),
-                    attachments: std::mem::take(&mut self.attachments),
-                };
-                if !draft.input.is_empty() || !draft.attachments.is_empty() {
-                    self.drafts.insert(old, draft);
-                }
+        if !already_current {
+            if let Some(old) = self.current.clone() {
+                self.stash_current_draft(&old);
             }
             let draft = self.drafts.remove(&id).unwrap_or_default();
             self.input = draft.input;
@@ -9054,6 +9054,16 @@ impl App {
     }
 
     fn submit_reviewed_chat(&mut self, queued: bool) {
+        if self
+            .instructing
+            .as_deref()
+            .is_some_and(|id| !self.is_current(id))
+        {
+            self.instructing = None;
+            self.notes
+                .push("Session changed; instructions not saved. Draft kept.".into());
+            return;
+        }
         if self.offline.is_some() {
             // Nothing can be sent: keep the draft until the daemon is back.
             self.notes
@@ -14441,7 +14451,11 @@ impl App {
             .filter(|(_, d)| !d.input.is_empty())
             .map(|(k, d)| (k.as_str(), encode(&d.input, d.input.is_literal())))
             .collect();
-        if let Some(cur) = self.current.as_deref().filter(|_| !self.input.is_empty()) {
+        if let Some(cur) = self
+            .current
+            .as_deref()
+            .filter(|&id| self.instructing.as_deref() != Some(id) && !self.input.is_empty())
+        {
             out.insert(cur, encode(&self.input, self.input.is_literal()));
         }
         let file = drafts_file(&self.paths);
@@ -18577,12 +18591,16 @@ impl App {
         };
         match arg {
             "" => {
-                let text = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == id)
-                    .and_then(|s| s.instructions.clone())
-                    .unwrap_or_default();
+                // Saving replaces the entire field. An off-page Session is
+                // not the same as one with no standing instructions.
+                let Some(session) = self.current_session() else {
+                    self.notes.push(
+                        "Session details unavailable. Reopen the Session before editing instructions."
+                            .into(),
+                    );
+                    return;
+                };
+                let text = session.instructions.clone().unwrap_or_default();
                 self.instructing = Some(id);
                 self.view = View::Chat;
                 self.input.set(&text);
@@ -39337,6 +39355,107 @@ mod tests {
         assert!(render(&mut app, 80, 20).contains("instructions ›"));
         app.key(key(KeyCode::Esc));
         assert!(app.instructing.is_none());
+    }
+
+    #[test]
+    fn instructions_preserve_off_page_text_on_submit() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut rows = archive_fixture(2, 1);
+        rows[1].instructions = Some("answer in Thai".into());
+        app.apply_session_list(rows[..2].to_vec(), false, None);
+        app.session_page_archived = Some(true);
+        app.apply_session_list(rows[2..].to_vec(), false, None);
+        assert!(app.sessions.iter().all(|s| s.id != "s1"));
+
+        app.slash("instructions");
+        assert_eq!(&*app.input, "answer in Thai");
+        app.input.insert_str("\ninclude examples");
+        app.submit_chat(false);
+        let saved: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(saved.request,
+            Request::SetSessionInstructions { id, instructions: Some(text) }
+            if id == "s1" && text == "answer in Thai\ninclude examples"
+        ));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn instructions_distinguish_missing_metadata_from_no_instructions() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current_session_info = archive_fixture(1, 0).pop(); // s0, not the active s1
+        app.slash("instructions");
+        assert!(app.instructing.is_none());
+        assert!(app.notes.last().unwrap().contains("Reopen the Session"));
+        assert!(sent.try_recv().is_err());
+
+        app.apply_session_list(archive_fixture(2, 0), false, None);
+        app.slash("instructions");
+        assert_eq!(app.instructing.as_deref(), Some("s1"));
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn instructions_reject_a_stale_target_before_consuming_the_new_draft() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.instructing = Some("s0".into());
+        app.input.set("  draft for s1\n");
+        app.attachments.push(("s1.txt".into(), b"one".to_vec()));
+        app.submit_chat(false);
+        assert!(app.instructing.is_none());
+        assert_eq!(app.input.expanded(), "  draft for s1\n");
+        assert_eq!(app.attachments, [("s1.txt".into(), b"one".to_vec())]);
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn instructions_are_not_chat_drafts_across_session_switches_or_restart() {
+        let mut app = test_app();
+        let mut rows = archive_fixture(3, 0);
+        rows[1].instructions = Some("answer in Thai".into());
+        app.apply_session_list(rows, false, None);
+        app.switch_session("s2".into());
+        app.input.set("  draft for s2\n");
+        app.attachments.push(("s2.txt".into(), b"two".to_vec()));
+        app.switch_session("s1".into());
+        app.attachments.push(("s1.txt".into(), b"one".to_vec()));
+        app.input.set("/instructions");
+        app.submit_chat(false);
+        app.input.insert_str("\nunsaved edit");
+        app.switch_session("s1".into());
+        assert_eq!(app.instructing.as_deref(), Some("s1"));
+        assert_eq!(app.input.expanded(), "answer in Thai\nunsaved edit");
+
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        app.save_drafts();
+        let mut restored = test_app();
+        restored.paths = app.paths.clone();
+        restored.load_drafts();
+        assert!(!restored.drafts.contains_key("s1"));
+        assert_eq!(restored.drafts["s2"].input.expanded(), "  draft for s2\n");
+
+        app.switch_session("s2".into());
+        assert!(app.instructing.is_none());
+        assert_eq!(app.input.expanded(), "  draft for s2\n");
+        assert_eq!(app.attachments, [("s2.txt".into(), b"two".to_vec())]);
+        app.switch_session("s1".into());
+        assert!(app.instructing.is_none() && app.input.is_empty());
+        assert_eq!(app.attachments, [("s1.txt".into(), b"one".to_vec())]);
+        app.slash("instructions");
+        assert_eq!(app.input.expanded(), "answer in Thai");
+        app.key(key(KeyCode::Esc));
+        assert!(app.instructing.is_none() && app.input.is_empty());
+        assert_eq!(app.attachments, [("s1.txt".into(), b"one".to_vec())]);
+        assert_eq!(app.drafts["s2"].input.expanded(), "  draft for s2\n");
+        assert_eq!(
+            app.drafts["s2"].attachments,
+            [("s2.txt".into(), b"two".to_vec())]
+        );
     }
 
     #[test]

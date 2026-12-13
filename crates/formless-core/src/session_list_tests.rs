@@ -17,9 +17,11 @@ async fn paged_session_lists_keep_legacy_response_and_apply_filters() {
     let paths = Paths::from_dirs(directory.0.join("data"), directory.0.join("config")).unwrap();
     Config::default().save(&paths).unwrap();
     let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let instructions = format!("{}end of instructions", "ตอบเป็นภาษาไทย\n".repeat(256));
     let ids = daemon
         .with_store(|store| {
             let alpha = store.create_session(Some("alpha fixture Équipe".into()))?;
+            store.set_session_instructions(&alpha.id, Some(&instructions))?;
             let beta = store.create_session(Some("beta fixture".into()))?;
             let archived = store.create_session(Some("beta archived".into()))?;
             store.set_session_archived(&archived.id, true)?;
@@ -74,6 +76,7 @@ async fn paged_session_lists_keep_legacy_response_and_apply_filters() {
             .unwrap();
         assert_eq!(result["total"], 1);
         assert_eq!(result["sessions"][0]["id"], ids.0);
+        assert_eq!(result["sessions"][0]["instructions"], instructions);
     }
 
     let archived = daemon
