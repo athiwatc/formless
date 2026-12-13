@@ -8308,6 +8308,8 @@
     const history = d.version_summaries?.length ? d.version_summaries : d.versions;
     const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
     const select = h("select", { "aria-label": owner.name + " source version" },
+      kind === "module" && d.current_source_missing
+        ? h("option", { value: "", selected: true, disabled: true }, "v" + owner.current_version + " (missing)") : [],
       history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
         "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
         (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
@@ -8324,7 +8326,7 @@
       pre.hidden = version === owner.current_version;
       if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
       const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
-      if (loaded && active()) action.replaceChildren(h("button", {
+      if (loaded && active() && !d.current_source_missing) action.replaceChildren(h("button", {
         type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
       }, "Roll back to v" + version));
     });
@@ -8343,24 +8345,36 @@
   }
   function moduleDetail(d) {
     const m = d.module;
-    const cur = d.versions.find((v) => v.version === m.current_version) || d.versions[d.versions.length - 1] || { code: "" };
+    const cur = d.versions.find((v) => v.version === m.current_version);
+    const missing = !cur && d.current_source_missing === true;
+    const recovery = missing && !m.retired && Number.isSafeInteger(m.current_version) && m.current_version > 0;
+    const editable = cur || recovery;
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
         h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, (version) => rollbackModule(m, version))),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
-    if (S.moduleEditing) {
+    if (!cur) box.append(h("p", { role: "alert" }, missing
+      ? "Current v" + m.current_version + " source is missing. Earlier versions are for reference only."
+      : "Current source not loaded. Reopen this module to edit."));
+    if (S.moduleEditing && editable) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
-      area.value = cur.code;
+      area.value = cur ? cur.code : "";
       box.append(area, h("div", { class: "detail-actions" },
         h("button", { class: "btn small primary", type: "button", onclick: async () => {
-          const r = await act({ type: "update_module_code", id: m.id, code: area.value });
+          if (S.moduleDetail !== d || !S.moduleEditing) return;
+          if (recovery && !area.value.trim()) return toast("Replacement source is required.", true);
+          const r = await act(recovery
+            ? { type: "recover_missing_module_source", id: m.id, expected_current_version: m.current_version, code: area.value }
+            : { type: "update_module_code", id: m.id, code: area.value });
           if (r) { toast("Saved " + m.name + " v" + r.version); openModule(m.id); }
-        } }, "Save as new version"),
+        } }, recovery ? "Save replacement as new version" : "Save as new version"),
         h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = false; renderTools(); } }, "Cancel")));
     } else {
-      box.append(h("pre", { class: "code" }, cur.code), h("div", { class: "detail-actions" },
-        h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } }, "Edit code"),
+      if (cur) box.append(h("pre", { class: "code" }, cur.code));
+      box.append(h("div", { class: "detail-actions" },
+        editable ? h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } },
+          recovery ? "Replace missing source" : "Edit code") : null,
         h("button", { class: "btn small danger", type: "button", onclick: async () => {
           const impact = await registryImpact(m.id, "module", "delete");
           if (!impact) return;

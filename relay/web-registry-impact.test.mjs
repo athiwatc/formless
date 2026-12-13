@@ -142,3 +142,59 @@ test('projected module history reviews the selected version before rollback', as
   await rollback(1);
   assert.deepEqual(events, [...review, ...review, ['rollback_module', 'target', 1], ['reload', 'target']]);
 });
+
+test('only a marked missing current source opens a blank, version-pinned replacement', async () => {
+  const detail = {
+    module: { id: 'm1', name: 'target', current_version: 3 },
+    versions: [{ version: 1, code: 'old body' }],
+    used_by: [],
+  };
+  const S = { moduleEditing: false, moduleDetail: detail };
+  const writes = [], warnings = [];
+  let buttons, area, text, selected;
+  function renderTools() {
+    buttons = new Map();
+    area = null;
+    text = [];
+    selected = null;
+    context.moduleDetail(detail);
+  }
+  const context = vm.createContext({
+    S, renderTools, descriptionReviewCard: () => null, approvalText: value => value,
+    h: (tag, attrs, label) => {
+      const node = { append() {}, addEventListener() {} };
+      if (tag === 'button') buttons.set(label, attrs.onclick);
+      if (tag === 'textarea') area = node;
+      if (tag === 'option' && attrs.selected) selected = label;
+      if ((tag === 'pre' || tag === 'p') && !attrs?.hidden) text.push(label);
+      return node;
+    },
+    act: async request => { writes.push({ ...request }); },
+    toast: message => warnings.push(message),
+  });
+  vm.runInContext([fn('registryHistory'), fn('moduleDetail')].join('\n'), context);
+  renderTools();
+  assert.deepEqual(text, ['Current source not loaded. Reopen this module to edit.']);
+  assert.deepEqual([...buttons.keys()], ['Delete']);
+  detail.current_source_missing = true;
+  renderTools();
+  assert.match(text[0], /Current v3 source is missing/);
+  assert.equal(selected, 'v3 (missing)');
+  assert.ok(!text.includes('old body'));
+  buttons.get('Replace missing source')();
+  assert.equal(area.value, '');
+  area.value = '  ';
+  await buttons.get('Save replacement as new version')();
+  assert.deepEqual(warnings, ['Replacement source is required.']);
+  assert.equal(writes.length, 0);
+  area.value = 'replacement';
+  await buttons.get('Save replacement as new version')();
+  assert.deepEqual(writes, [{ type: 'recover_missing_module_source', id: 'm1', expected_current_version: 3, code: 'replacement' }]);
+  delete detail.current_source_missing;
+  detail.versions.push({ version: 3, code: 'current' });
+  renderTools();
+  assert.equal(area.value, 'current');
+  assert.match(selected, /v3 \(current\)/);
+  await buttons.get('Save as new version')();
+  assert.deepEqual(writes[1], { type: 'update_module_code', id: 'm1', code: 'current' });
+});

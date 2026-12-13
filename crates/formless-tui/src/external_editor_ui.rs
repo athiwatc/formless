@@ -110,7 +110,7 @@ impl Origin {
     fn extension(&self) -> &'static str {
         match self.target {
             Target::Tool {
-                mode: EditMode::Code | EditMode::Module,
+                mode: EditMode::Code | EditMode::Module | EditMode::RecoverModule(_),
                 ..
             } => "js",
             Target::Tool {

@@ -117,16 +117,38 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
         .await
         .unwrap();
     assert_eq!(detail["module"]["current_version"], missing_version);
+    assert_eq!(detail["current_source_missing"], true);
     assert!(detail["versions"].as_array().unwrap().is_empty());
     assert!(store
         .create_module_version("abandoned", "fixture", "module.exports = 3;", "agent")
         .is_err());
     assert!(store.module_versions(&orphan.id).unwrap().is_empty());
 
-    let save = |code: &str| Request::UpdateModuleCode {
+    for request in [
+        Request::UpdateModuleCode {
+            id: orphan.id.clone(),
+            code: "module.exports = 3;".into(),
+        },
+        Request::RecoverMissingModuleSource {
+            id: orphan.name.clone(),
+            expected_current_version: missing_version,
+            code: "module.exports = 3;".into(),
+        },
+        Request::RecoverMissingModuleSource {
+            id: orphan.id.clone(),
+            expected_current_version: missing_version - 1,
+            code: "module.exports = 3;".into(),
+        },
+    ] {
+        assert!(daemon.handle(request).await.is_err());
+    }
+    let save = |code: &str| Request::RecoverMissingModuleSource {
         id: orphan.id.clone(),
+        expected_current_version: missing_version,
         code: code.into(),
     };
+    let blank = daemon.handle(save("   ")).await.unwrap_err();
+    assert!(blank.to_string().contains("replacement source is required"));
     let bad = daemon.handle(save("module.exports = {")).await.unwrap_err();
     assert!(bad.to_string().contains("syntax check failed"));
     let bad = daemon
@@ -139,6 +161,12 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
     let code = "module.exports = requireModule('wrapper');";
     let saved = daemon.handle(save(code)).await.unwrap();
     assert_eq!(saved["version"], missing_version + 1);
+    assert!(daemon.handle(save(code)).await.is_err());
+    let audit = store.recent_audit(Some("module.recover"), 2).unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].0, "user");
+    assert_eq!(audit[0].1, "module.recover");
+    assert_eq!(audit[0].2, "abandoned: missing v2 replaced by v3");
     let (repaired, source) = store.get_module_by_name("abandoned").unwrap().unwrap();
     assert_eq!(repaired.id, orphan.id);
     assert!(!repaired.retired);

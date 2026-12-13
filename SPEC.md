@@ -2372,8 +2372,8 @@ pattern (§4.4).
   the read-only preview marks known results `module_sources_incomplete`.
   Clients warn instead of confirming, and the daemon refuses these changes.
   Agent retirement clears pending confirmation and reports no module names.
-  An authorized save with replacement source can append a new version to an
-  active module with missing source; reads and previews never repair it.
+  Only explicit user recovery (§7.7) can replace a missing current source.
+  Reads, previews, ordinary edits, agent creation and imports never repair it.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 
@@ -2718,6 +2718,14 @@ pattern (§4.4).
   - **Editing:** `UpdateModuleCode` saves new code as a new version
     (author `user`) through the same syntax and load check as
     `create_module`. Module code needs no `run()`.
+  - **Missing source:** if the current version is absent, module detail flags
+    `current_source_missing`. A projection omitting source is not evidence of
+    loss. TUI and web mark the missing version and open an empty replacement
+    editor, never a previous body. Save uses `RecoverMissingModuleSource
+    {id, expected_current_version, code}`, not an ordinary edit. Nonblank
+    source must pass the same syntax and load checks. The writer rechecks
+    the active ID and exact absent version, then appends a new user version
+    and records `module.recover` atomically. A stale request is refused.
   - **Rollback:** `RollbackModule {id, version}` makes an earlier
     version's code current again, as a new version.
   - **Deleting:** `DeleteModule` removes the module and its versions

@@ -58,6 +58,20 @@ pub(crate) struct ModuleCodeSnapshot {
     pub incomplete: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum UserModuleEdit<'a> {
+    Save(&'a ModuleInfo),
+    Recover(&'a ModuleInfo),
+}
+
+impl<'a> UserModuleEdit<'a> {
+    pub(crate) fn target(self) -> &'a ModuleInfo {
+        match self {
+            Self::Save(module) | Self::Recover(module) => module,
+        }
+    }
+}
+
 pub struct ImportedChat {
     pub(crate) name: String,
     pub(crate) messages: Vec<ImportedChatMessage>,
@@ -7245,19 +7259,39 @@ impl Store {
         })
     }
 
+    /// A recovery is never resolved by name. A new module may reuse the old name.
+    pub(crate) fn module_for_recovery(&self, id: &str, expected: i64) -> Result<ModuleInfo> {
+        let module = self.module_info(id)?.context("module not found")?;
+        self.check_missing_module_source(&module, expected)?;
+        Ok(module)
+    }
+
+    fn check_missing_module_source(&self, module: &ModuleInfo, expected: i64) -> Result<()> {
+        anyhow::ensure!(!module.retired, "cannot recover a retired module");
+        anyhow::ensure!(
+            expected > 0
+                && module.current_version == expected
+                && self
+                    .selected_module_version(&module.id, expected)?
+                    .is_none(),
+            "module changed or current source is present; reopen it and try again"
+        );
+        Ok(())
+    }
+
     pub(crate) fn update_module_code(
         &self,
-        module: &ModuleInfo,
+        edit: UserModuleEdit<'_>,
         code: &str,
-        author: &str,
     ) -> Result<(ModuleInfo, i64)> {
         self.transaction(|st| {
+            let module = edit.target();
             st.create_module_version_locked(
                 &module.name,
                 &module.description,
                 code,
-                author,
-                Some(&module.id),
+                "user",
+                Some(edit),
             )
         })
     }
@@ -7268,12 +7302,14 @@ impl Store {
         description: &str,
         code: &str,
         author: &str,
-        expected_id: Option<&str>,
+        edit: Option<UserModuleEdit<'_>>,
     ) -> Result<(ModuleInfo, i64)> {
         let existing = self.module_info_by_name(name)?;
-        if let Some(id) = expected_id {
+        if let Some(edit) = edit {
             anyhow::ensure!(
-                existing.as_ref().is_some_and(|info| info.id == id),
+                existing
+                    .as_ref()
+                    .is_some_and(|info| info.id == edit.target().id),
                 "module changed while validating; reopen it and try again"
             );
         }
@@ -7290,9 +7326,16 @@ impl Store {
                 ))
             }
             Some(info) => {
-                if expected_id.is_none() {
+                if let Some(UserModuleEdit::Recover(expected)) = edit {
+                    // The smoke check ran outside the writer. Recheck the exact
+                    // missing version under the same lock as the append.
+                    anyhow::ensure!(!code.trim().is_empty(), "replacement source is required");
+                    self.check_missing_module_source(info, expected.current_version)?;
+                } else {
                     self.selected_module_version(&info.id, info.current_version)?
-                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                        .context(
+                            "current module source is missing; reopen the module to recover it",
+                        )?;
                 }
                 let v: i64 = self.conn.query_row(
                     "SELECT MAX(COALESCE(MAX(version),0),?2)+1 FROM module_versions WHERE module_id=?1",
@@ -7319,6 +7362,16 @@ impl Store {
             params![module_id, description, version, t],
         )?;
         self.record_description_review("module", name, version, author, before, raw_description)?;
+        if let Some(UserModuleEdit::Recover(expected)) = edit {
+            self.audit(
+                "user",
+                "module.recover",
+                &format!(
+                    "{name}: missing v{} replaced by v{version}",
+                    expected.current_version
+                ),
+            )?;
+        }
         Ok((
             self.module_info(&module_id)?.context("module vanished")?,
             version,

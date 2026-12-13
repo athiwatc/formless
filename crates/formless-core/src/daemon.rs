@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{Config, ProviderCfg};
 use crate::namer::{self, ModelSpec};
 use crate::provider::{DeltaKind, Provider, ToolCall, SYSTEM_PROMPT};
-use crate::storage::{ContextCache, MessageSearchIndex, Store};
+use crate::storage::{ContextCache, MessageSearchIndex, Store, UserModuleEdit};
 use crate::tools as toolreg;
 use crate::Paths;
 use correction_loop::{CorrectionBatch, CorrectionClass, CorrectionStreak};
@@ -6671,18 +6671,18 @@ impl Daemon {
                 let m = self
                     .with_reader(|st| st.find_module(&id))?
                     .context(RequestFailure::not_found("module not found"))?;
-                let args = json!({"name": m.name, "description": m.description, "implementation_js": code});
-                let cfg = self.config()?;
-                let out = self
-                    .create_module_as(
-                        &args,
-                        &cfg,
-                        "user",
-                        &Arc::new(AtomicBool::new(false)),
-                        Some(&m),
-                    )
-                    .await?;
-                Ok(serde_json::from_str(&out)?)
+                self.save_user_module(UserModuleEdit::Save(&m), code).await
+            }
+            Request::RecoverMissingModuleSource {
+                id,
+                expected_current_version,
+                code,
+            } => {
+                anyhow::ensure!(!code.trim().is_empty(), "replacement source is required");
+                let m =
+                    self.with_reader(|st| st.module_for_recovery(&id, expected_current_version))?;
+                self.save_user_module(UserModuleEdit::Recover(&m), code)
+                    .await
             }
             Request::RollbackModule { id, version } => {
                 let impact = self.with_reader(|st| {
@@ -14058,6 +14058,26 @@ impl Daemon {
         code
     }
 
+    async fn save_user_module(
+        self: &Arc<Self>,
+        edit: UserModuleEdit<'_>,
+        code: String,
+    ) -> Result<Value> {
+        let module = edit.target();
+        let args =
+            json!({"name":module.name,"description":module.description,"implementation_js":code});
+        let out = self
+            .create_module_as(
+                &args,
+                &self.config()?,
+                "user",
+                &Arc::new(AtomicBool::new(false)),
+                Some(edit),
+            )
+            .await?;
+        Ok(serde_json::from_str(&out)?)
+    }
+
     /// Create a module version through the syntax and load gate (SPEC
     /// §7.7); `author` is agent or user.
     async fn create_module_as(
@@ -14066,7 +14086,7 @@ impl Daemon {
         cfg: &Config,
         author: &str,
         cancel: &Arc<AtomicBool>,
-        updating: Option<&ModuleInfo>,
+        updating: Option<UserModuleEdit<'_>>,
     ) -> Result<String> {
         let name = args["name"]
             .as_str()
@@ -14123,11 +14143,13 @@ impl Daemon {
             Bounded::Panicked(e) => return Err(anyhow::Error::new(RequestFailure::internal( format!("module smoke test panicked: {e}")))),
         }
         let (info, version) = self.with_store(|st| match updating {
-            Some(module) => st.update_module_code(module, &code, author),
+            Some(edit) => st.update_module_code(edit, &code),
             None => st.create_module_version(name, &description, &code, author),
         })?;
-        let _ =
-            self.with_store(|st| st.audit(author, "module.create", &format!("{name} v{version}")));
+        if !matches!(updating, Some(UserModuleEdit::Recover(_))) {
+            let _ = self
+                .with_store(|st| st.audit(author, "module.create", &format!("{name} v{version}")));
+        }
         self.broadcast(Event::ModuleUpdated { module: info });
         Ok(json!({"created_module": name, "version": version}).to_string())
     }

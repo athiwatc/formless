@@ -2002,6 +2002,9 @@ pub struct ModuleDetail {
     #[serde(default)]
     pub description_reviews: Vec<DescriptionReview>,
     pub module: ModuleInfo,
+    /// The current version is absent from the registry, not just omitted by a projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_source_missing: bool,
     /// Oldest first.
     pub versions: Vec<ModuleVersionInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4260,6 +4263,13 @@ pub enum Request {
     /// same syntax and load check as `create_module`.
     UpdateModuleCode {
         id: String,
+        code: String,
+    },
+    /// User-supplied replacement for an exact missing current version. Keep
+    /// separate from ordinary edits so older daemons reject it, not ignore a precondition.
+    RecoverMissingModuleSource {
+        id: String,
+        expected_current_version: i64,
         code: String,
     },
     /// Make an earlier version's code current again, as a new version.

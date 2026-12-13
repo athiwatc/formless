@@ -1677,6 +1677,8 @@ enum EditMode {
     Schemas,
     /// A shared module's code (`tool_id` holds the module id).
     Module,
+    /// User-provided replacement, pinned to the missing version the editor showed.
+    RecoverModule(i64),
 }
 
 impl EditorState {
@@ -11491,14 +11493,27 @@ impl App {
                 self.run_from_editor(false);
                 return;
             }
-            if let Some(ed) = self.editor.as_ref().filter(|e| e.mode == EditMode::Module) {
-                self.request(
-                    Pending::UpdateModule,
-                    Request::UpdateModuleCode {
-                        id: ed.tool_id.clone(),
-                        code: ed.text(),
-                    },
-                );
+            if let Some(ed) = self
+                .editor
+                .as_ref()
+                .filter(|e| matches!(e.mode, EditMode::Module | EditMode::RecoverModule(_)))
+            {
+                let code = ed.text();
+                let id = ed.tool_id.clone();
+                let request = if let EditMode::RecoverModule(expected_current_version) = ed.mode {
+                    if code.trim().is_empty() {
+                        self.notes.push("Replacement source is required.".into());
+                        return;
+                    }
+                    Request::RecoverMissingModuleSource {
+                        id,
+                        expected_current_version,
+                        code,
+                    }
+                } else {
+                    Request::UpdateModuleCode { id, code }
+                };
+                self.request(Pending::UpdateModule, request);
                 self.notes.push("saving module code...".into());
             } else if let Some(ed) = &self.editor {
                 self.request(
@@ -12796,12 +12811,18 @@ impl App {
                 );
             }
             ("edit", Some(d)) => {
-                let code = d
-                    .versions
-                    .iter()
-                    .find(|v| v.version == d.module.current_version)
-                    .map(|v| v.code.clone())
-                    .unwrap_or_default();
+                let version = d.module.current_version;
+                let (mode, code) = match d.versions.iter().find(|v| v.version == version) {
+                    Some(current) => (EditMode::Module, current.code.as_str()),
+                    None if d.current_source_missing && !d.module.retired && version > 0 => {
+                        (EditMode::RecoverModule(version), "")
+                    }
+                    None => {
+                        self.notes
+                            .push("Current module source not loaded; reopen the module.".into());
+                        return;
+                    }
+                };
                 let chars: Vec<char> = code.chars().collect();
                 self.editor_generation = self.editor_generation.wrapping_add(1);
                 self.editor = Some(EditorState {
@@ -12815,7 +12836,7 @@ impl App {
                     name: m.name,
                     cursor: chars.len(),
                     chars,
-                    mode: EditMode::Module,
+                    mode,
                 });
             }
             ("rollback", Some(_)) => match words
@@ -23152,7 +23173,12 @@ fn module_detail_lines(d: &ModuleDetail, color: bool) -> Vec<Line<'static>> {
             .into_iter()
             .map(Line::raw),
     );
-    if let Some(cur) = d.versions.iter().find(|v| v.version == m.current_version) {
+    if d.current_source_missing {
+        lines.push(Line::styled(
+            format!("Current v{} source is missing.", m.current_version),
+            bold_fg(color, Color::Yellow),
+        ));
+    } else if let Some(cur) = d.versions.iter().find(|v| v.version == m.current_version) {
         for (i, l) in cur.code.lines().take(60).enumerate() {
             lines.push(Line::from(vec![
                 Span::styled(format!("{:>4} ", i + 1), ui::dim(color)),
@@ -23892,6 +23918,9 @@ fn draw_editor(f: &mut Frame, ed: &EditorState, app: &App) {
         EditMode::Schemas => format!(" {} · schemas (JSON) ", ed.name),
         EditMode::Code => format!(" Edit {} ", ed.name),
         EditMode::Module => format!(" Edit module {} ", ed.name),
+        EditMode::RecoverModule(version) => {
+            format!(" Missing v{version} source · replace module {} ", ed.name)
+        }
     };
     let title = if app.vim_mode {
         format!("{title}[{}] · ? help · Ctrl+Q cancel ", ed.vim.label())
@@ -23987,6 +24016,7 @@ fn draw_editor(f: &mut Frame, ed: &EditorState, app: &App) {
     let hints = match ed.mode {
         EditMode::Run => " Ctrl+S run (asks for approval as usual) · Ctrl+D dry run · Esc cancel",
         EditMode::Code => " Ctrl+D review diff and checks · Ctrl+S save as new version (smoke-tested) · Esc cancel",
+        EditMode::RecoverModule(_) => " Ctrl+S save replacement as a new version · Esc cancel",
         _ => " Ctrl+S save as new version (smoke-tested) · Esc cancel",
     };
     let hints = if ed.confirm_exit {
@@ -32467,6 +32497,52 @@ mod tests {
     }
 
     #[test]
+    fn module_editor_only_recovers_a_marked_missing_version() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut detail: ModuleDetail = serde_json::from_value(serde_json::json!({
+            "module": { "id":"m1", "name":"helper", "description":"", "current_version":2,
+                        "retired":false, "created_at":"", "updated_at":"" },
+            "versions":[], "used_by":[],
+            "version_summaries":[{"version":2, "author":"user", "size_bytes":10, "created_at":""}]
+        }))
+        .unwrap();
+        app.modules = vec![detail.module.clone()];
+        app.module_detail = Some(detail.clone());
+        app.slash("module helper edit");
+        assert!(app.editor.is_none(), "a summary is not a lost body");
+        detail.version_summaries.clear();
+        detail.versions.push(ModuleVersionInfo {
+            version: 1,
+            author: "user".into(),
+            created_at: String::new(),
+            code: "old body".into(),
+        });
+        detail.current_source_missing = true;
+        app.module_detail = Some(detail);
+        app.view = View::Tools;
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Current v2 source is missing."), "{screen}");
+        assert!(!screen.contains("old body"));
+        app.slash("module helper edit");
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.mode, EditMode::RecoverModule(2));
+        assert!(editor.text().is_empty());
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.key(save);
+        assert!(sent.try_recv().is_err());
+        app.paste("module.exports = 3;");
+        app.key(save);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::RecoverMissingModuleSource {
+            id, expected_current_version: 2, code
+        } if id == "m1" && code == "module.exports = 3;")
+        );
+    }
+
+    #[test]
     fn modules_open_with_detail_and_guarded_delete() {
         let mut app = test_app();
         let module = ModuleInfo {
@@ -32494,6 +32570,7 @@ mod tests {
             code: code.into(),
         };
         app.module_detail = Some(ModuleDetail {
+            current_source_missing: false,
             version_summaries: vec![],
             description_review: Default::default(),
             description_reviews: Vec::new(),
