@@ -6918,6 +6918,18 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Message links and Find:** the message menu copies
+  `#s=<session-id>&m=<seq>&i=<message-id>` without a pairing key or message
+  text, including for persisted system notes. A link to a replaced message
+  reports it unavailable, even if Edit & re-run reused the sequence. Existing
+  links without `i` still resolve by sequence. In a connected browser, the
+  link or a Session search result opens the destination, expands its Tool
+  details and briefly highlights the message. Find in Session (Ctrl/Cmd+F
+  or the Find control) searches the
+  rendered message text and Tool inputs/results, including unmounted rows.
+  Previous/Next moves between occurrences. Back dismisses the top dialog or
+  mobile Sessions or Activity drawer before returning to a previous Session or
+  view in this tab. Back and Forward skip deleted Sessions and dismissed dialogs.
   **Long transcripts:** the web client mounts a sliding window of 16 messages
   for Sessions with at least 64 messages. Scroll or use the earlier/later
   controls to move the window. Keyboard activation focuses the nearest
