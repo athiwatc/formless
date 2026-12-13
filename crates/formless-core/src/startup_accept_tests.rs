@@ -210,6 +210,46 @@ async fn failed_restart_note_allows_diagnostics_and_shutdown_then_retries_once()
     let transcript = || Request::GetSession { id: id.clone() };
     let error = daemon.handle(transcript()).await.unwrap_err();
     assert!(format!("{error:#}").contains("fixture restart failure"));
+    // Check routing only; no live Topic attempt or capability is required.
+    assert!(needs_restart_notes(&Request::TopicMcp {
+        request: TopicMcpRequest {
+            attempt_id: "fixture".into(),
+            capability_token: String::new(),
+            operation: TopicMcpOperation::ReadConversation {
+                session_id: id.clone(),
+            },
+        },
+    }));
+    // These writers must not make a partial change ahead of the notice.
+    for request in [
+        Request::SetSessionCwd {
+            id: id.clone(),
+            cwd: Some(root.to_string_lossy().into_owned()),
+        },
+        Request::CommentReviewHunk {
+            review_id: "fixture".into(),
+            file_id: "fixture".into(),
+            hunk_id: "fixture".into(),
+            expected_hash: "fixture".into(),
+            comment: "fixture".into(),
+        },
+        Request::SaveCanvasVersion {
+            session_id: id.clone(),
+            canvas_id: "fixture".into(),
+            expected_head_version_id: "fixture".into(),
+            content: "fixture".into(),
+            restore_from_version_id: None,
+        },
+    ] {
+        let error = daemon.handle(request).await.unwrap_err();
+        assert!(format!("{error:#}").contains("fixture restart failure"));
+    }
+    assert!(daemon
+        .with_reader(|st| st.get_session(&id))
+        .unwrap()
+        .unwrap()
+        .cwd
+        .is_none());
     assert!(daemon
         .with_reader(|st| st.list_messages(&id))
         .unwrap()
@@ -217,9 +257,18 @@ async fn failed_restart_note_allows_diagnostics_and_shutdown_then_retries_once()
 
     // Hold the recovery lock too: none of these requests should even queue
     // behind restart work, regardless of whether the DB error is transient.
+    daemon
+        .with_store(|st| st.mark_session_deleted(&id))
+        .unwrap()
+        .unwrap();
     let gate = daemon.restart_handles.lock().await;
     tokio::time::timeout(Duration::from_secs(10), async {
         for request in [
+            Request::RestoreSession { id: id.clone() },
+            Request::RenameSession {
+                id: id.clone(),
+                name: "still editable".into(),
+            },
             Request::Ping,
             Request::Status,
             Request::GetSettings,

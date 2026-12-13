@@ -4127,11 +4127,14 @@ Startup logs and the Status field `startup_phases_ms` report completed phases,
 including database open (which includes migration backup and steps), orphan recovery,
 expired-session cleanup, initial MCP sync and time to first accepted client.
 Restart notices and expired-session cleanup yield to the first connection,
-or start after a short grace period on unattended daemons. Transcript reads,
+or start after a short grace period on unattended daemons. Transcript snapshots,
 edits, Session deletion and work that uses existing Session history (including
-scheduled delivery) await interrupted-handle recovery. A failed notice write
-can be retried without gating diagnostics or shutdown. Maintenance retains its
-separate idle checks and can still report busy while handles are pending.
+scheduled delivery) await interrupted-handle recovery. This includes CWD
+changes, review comments, Canvas saves and Topic MCP conversation access.
+Metadata-only actions (restore, rename, tags, archive, pin, model and instructions)
+remain available. A failed notice write can be retried without gating diagnostics
+or shutdown. Maintenance retains its separate idle checks and can still report
+busy while handles are pending.
 Each Session's notices and matching handle updates commit together. A restored
 or newly re-deleted Session keeps its undo window.
 

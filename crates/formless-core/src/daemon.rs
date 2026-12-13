@@ -1993,8 +1993,11 @@ pub struct Daemon {
     _ownership: crate::profile_lock::ProfileLock,
 }
 
-/// Only work which consumes, mutates or exports a transcript, or starts a
-/// Run against existing Session state, needs the interrupted-handle notices.
+/// Order transcript snapshots, appends, deletion and new Runs against
+/// existing Session history after the interrupted-handle notices. Restoring
+/// visibility, renaming, tagging, archiving, pinning and changing model or
+/// instructions affect metadata only. In contrast, a CWD change may append
+/// a note, and a Canvas save or review comment may append user content.
 /// Diagnostics and shutdown do not wait. Maintenance keeps its own idle guard.
 fn needs_restart_notes(req: &Request) -> bool {
     matches!(
@@ -2011,6 +2014,9 @@ fn needs_restart_notes(req: &Request) -> bool {
             | Request::SearchSessions { .. }
             | Request::SearchSessionsWithScope { .. }
             | Request::EditMessage { .. }
+            | Request::SetSessionCwd { .. }
+            | Request::CommentReviewHunk { .. }
+            | Request::SaveCanvasVersion { .. }
             | Request::ForecastRun { .. }
             | Request::ConfirmForecast { .. }
             | Request::StartPipelineRun { .. }
@@ -2035,6 +2041,7 @@ fn needs_restart_notes(req: &Request) -> bool {
             | Request::StartTopicWorkflow { .. }
             | Request::RecoverTopic { .. }
             | Request::RetryTopicFeature { .. }
+            | Request::TopicMcp { .. }
     )
 }
 
