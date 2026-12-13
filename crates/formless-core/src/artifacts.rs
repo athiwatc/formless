@@ -547,12 +547,7 @@ pub(crate) fn remove_record(store: &Store, id: &str) -> Result<()> {
 
 /// (count, bytes) of stored artifacts.
 pub fn usage(store: &Store) -> Result<(usize, u64)> {
-    let all = store.list_artifacts()?;
-    Ok((
-        all.len(),
-        all.iter()
-            .fold(0u64, |sum, a| sum.saturating_add(a.2.max(0) as u64)),
-    ))
+    store.artifact_usage()
 }
 
 #[cfg(test)]
@@ -564,6 +559,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fl-recon-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open_in_memory().unwrap();
+        assert_eq!(usage(&store).unwrap(), (0, 0));
         let kept = dir.join("kept.txt");
         std::fs::write(&kept, "keep").unwrap();
         store
@@ -579,8 +575,13 @@ mod tests {
         let r = reconcile(&store, &dir, std::time::Duration::ZERO).unwrap();
         assert_eq!((r.orphan_files, r.orphan_bytes, r.missing_rows), (1, 5, 1));
         assert!(kept.exists() && !dir.join("orphan.txt").exists());
+        let other = dir.join("other.txt");
+        std::fs::write(&other, "abc").unwrap();
+        store
+            .save_artifact(None, &other.display().to_string(), "", 3)
+            .unwrap();
         let (n, bytes) = usage(&store).unwrap();
-        assert_eq!((n, bytes), (1, 4), "usage matches the disk");
+        assert_eq!((n, bytes), (2, 7), "usage matches the disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

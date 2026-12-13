@@ -675,7 +675,7 @@ async fn schema_save_flag_is_required_despite_forged_author_and_reports_reach_re
         .unwrap()
         .contains("schema_compatibility"));
     let detail = daemon
-        .handle_inner(Request::GetTool { id: id.clone() })
+        .handle_inner(Request::get_tool(id.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -921,6 +921,24 @@ async fn read_tool_diff_from_names_the_invalid_argument_without_executing_tools(
     );
     assert_eq!(read(json!({"name":name})), omitted);
     assert_eq!(omitted["metrics"]["invocations"], 0);
+    let conn = rusqlite::Connection::open(daemon.paths.db_file()).unwrap();
+    conn.execute(
+        "UPDATE tool_versions SET code=x'FF' WHERE tool_id=?1 AND version=1",
+        [&id],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        read(json!({"name":name})),
+        omitted,
+        "only version labels and the selected source should be decoded"
+    );
+    for args in [
+        json!({"name":name,"version":1}),
+        json!({"name":name,"diff_from":1}),
+    ] {
+        assert!(daemon.read_tool_impl(&session, &args).is_err());
+    }
     drop(daemon);
     std::fs::remove_dir_all(root).unwrap();
 }

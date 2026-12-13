@@ -226,7 +226,7 @@ fn daemon_serve_cleans_up_after_sigterm_and_sigint() {
         assert!(paths.lock_file().exists());
         assert!(paths.socket_path().exists());
         let child = fixture.daemon.as_mut().unwrap();
-        // The fixture owns this unreaped child, so its PID cannot be reused.
+        // SAFETY: The fixture owns this unreaped child, so its PID cannot be reused.
         assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {

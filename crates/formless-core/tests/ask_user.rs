@@ -1,5 +1,6 @@
 //! `ask_user` (SPEC §5.5): the agent asks mid-Run; a client answers.
-#![cfg(unix)]
+#[path = "support/daemon_transport.rs"]
+mod daemon_transport;
 
 use formless_core::Paths;
 use formless_protocol::{
@@ -10,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 fn temp_paths(tag: &str) -> Paths {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-{tag}-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-{tag}-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -45,15 +46,7 @@ async fn ask_user_fails_fast_headless_and_waits_for_a_client_answer() {
         let d = daemon.clone();
         async move { d.serve().await }
     });
-    for _ in 0..50 {
-        if formless_core::daemon::daemon_reachable(&paths) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let stream = tokio::net::UnixStream::connect(paths.socket_path())
-        .await
-        .unwrap();
+    let stream = daemon_transport::connect(&paths).await;
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = tokio::io::BufReader::new(r).lines();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

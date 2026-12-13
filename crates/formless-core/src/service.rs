@@ -273,7 +273,9 @@ fn login_name() -> Option<std::ffi::OsString> {
     let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buffer = [0u8; 16 * 1024];
     let mut found = std::ptr::null_mut();
-    // The reentrant call stores the username in this call's scratch buffer.
+    // SAFETY: record, buffer, and found are writable for the call. On success
+    // with a non-null result, pw_name points into buffer and is copied before
+    // the scratch storage goes out of scope.
     unsafe {
         let status = libc::getpwuid_r(
             libc::getuid(),
