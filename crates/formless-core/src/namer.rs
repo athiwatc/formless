@@ -1491,8 +1491,30 @@ mod tests {
     }
 
     #[cfg(all(feature = "embedded-llm", unix))]
-    #[tokio::test]
-    async fn download_stops_when_pending_cleanup_cannot_remove_failed_files() {
+    mod unprivileged {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/unprivileged.rs"
+        ));
+    }
+
+    #[cfg(all(feature = "embedded-llm", unix))]
+    #[test]
+    fn download_stops_when_pending_cleanup_cannot_remove_failed_files() {
+        unprivileged::run(
+            "namer::tests::download_stops_when_pending_cleanup_cannot_remove_failed_files",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(check_pending_cleanup_unlink_failure());
+            },
+        );
+    }
+
+    #[cfg(all(feature = "embedded-llm", unix))]
+    async fn check_pending_cleanup_unlink_failure() {
         use std::os::unix::fs::PermissionsExt;
 
         let (paths, root) = cache_fixture();

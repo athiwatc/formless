@@ -99,7 +99,7 @@ def inspect_chromium_ax(page, list_id, option_id):
 
 
 def exercise(page, url, engine):
-    page.route("**/app.js", serve_app)
+    page.route("**/app.js*", serve_app)
     page.goto(url)
     page.wait_for_function("!!window.__pickerFixture")
     page.evaluate("(model) => __pickerFixture.show(model)", MODELS[199])

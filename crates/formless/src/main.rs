@@ -1,3 +1,13 @@
+//! # Unsafe code inventory
+//!
+//! - `session_export_windows` owns Win32 token handles, SID strings and security
+//!   descriptors, reads ACLs and publishes private exports using native file APIs.
+//!   Its Windows tests inspect the file ACL and the expected security descriptor.
+//! - The Unix integration tests in `cli_attach` signal owned children, configure
+//!   a listener backlog, and open and own a PTY. The `colorblind` tests also open
+//!   a PTY. The `bundle_encoding` tests signal owned children and `user_commands`
+//!   creates a FIFO fixture with `mkfifo`.
+
 mod cli_artifacts;
 mod cli_attach;
 mod cli_commands;
@@ -88,6 +98,9 @@ struct Cli {
     /// spinners or borders); also `tui.screen_reader = true`
     #[arg(long)]
     plain: bool,
+    /// Read finished answers via [voice].speak (requires --plain)
+    #[arg(long)]
+    speak: bool,
     /// Ask for approval before sensitive Tool calls (default: run them
     /// without asking); also `security.secure = true`
     #[arg(long, global = true)]
@@ -530,6 +543,9 @@ enum Cmd {
         /// Use the existing line-oriented screen-reader client
         #[arg(long)]
         plain: bool,
+        /// Read finished answers via [voice].speak (requires --plain)
+        #[arg(long)]
+        speak: bool,
         /// Open the most recently active Session; conflicts with --new
         #[arg(short = 'c', long = "continue", conflicts_with = "new")]
         continue_last: bool,
@@ -1695,7 +1711,11 @@ fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
                     .collect()
             } else {
                 let tool = tool.ok_or_else(|| usage("name a Tool, or pass --all"))?;
-                let id = find_tool(paths, &tool)?.id;
+                let id = if tool.starts_with("hook:") {
+                    tool
+                } else {
+                    find_tool(paths, &tool)?.id
+                };
                 vec![(id, capability, scope_of(&scope)?, session)]
             };
             let mut seen = std::collections::HashSet::new();
@@ -2449,13 +2469,18 @@ fn validate_mcp_prompt_args(cli: &Cli) -> Result<()> {
 fn validate_tui_start(cli: &mut Cli) -> Result<()> {
     if let Some(Cmd::Tui {
         plain,
+        speak,
         continue_last,
         new,
     }) = &cli.cmd
     {
         cli.plain |= *plain;
+        cli.speak |= *speak;
         cli.continue_last |= *continue_last;
         cli.new |= *new;
+    }
+    if cli.speak && !cli.plain {
+        return Err(usage("--speak requires --plain"));
     }
     if cli.continue_last && cli.new {
         return Err(usage(
@@ -2832,7 +2857,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
     );
     match cli.cmd {
         Some(Cmd::TopicMcp { attempt }) => cli_topic_mcp::serve(&paths, &attempt),
-        None | Some(Cmd::Tui { .. }) if cli.plain => formless_tui::plain::run(paths),
+        None | Some(Cmd::Tui { .. }) if cli.plain => {
+            formless_tui::plain::run_with_speech(paths, cli.speak)
+        }
         None | Some(Cmd::Tui { .. }) => formless_tui::run_with(
             paths,
             match (cli.continue_last, cli.new) {
@@ -3762,9 +3789,13 @@ fn print_daemon_status(v: &serde_json::Value) {
         );
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         println!(
-            "memory:      {}  ·  cpu {}% (total {})",
+            "memory:      {}  ·  CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -5381,7 +5412,7 @@ fn attachment_budget_state(
     let pending_bytes = pending
         .iter()
         .try_fold(0u64, |total, attachment| {
-            total.checked_add(attachment["bytes"].as_u64()?)
+            total.checked_add(formless_core::daemon::attachment_source_bytes(attachment)?)
         })
         .ok_or_else(|| anyhow::anyhow!("could not determine pending attachment sizes"))?;
     Ok((limits, pending.len(), pending_bytes))
@@ -6179,6 +6210,9 @@ fn run_headless(
                 result: Some(result),
                 ..
             }) if critical.contains(&id) => {
+                if result["metadata_notice"] == "photo metadata stripped" {
+                    eprintln!("photo metadata stripped");
+                }
                 if id == send_request {
                     if target.acknowledge(&result)? == cli_run_identity::Acknowledged::Queued {
                         queued_delivery = true;
@@ -7045,6 +7079,17 @@ enum SessionsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Print a stored model comparison and its fork results in model order as JSON
+    Comparison {
+        /// Comparison ID returned when starting the model comparison
+        comparison_id: String,
+    },
+    /// Print one stored model comparison result and its sibling Run IDs as JSON
+    ComparisonResult {
+        /// Original Run ID of the comparison fork
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run_id: String,
+    },
     /// Compare stored branch messages and recorded local usage (no model call)
     Compare {
         /// First Session ID or unambiguous prefix, in comparison order
@@ -7255,6 +7300,20 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |r| formless_tui::client::request_once(&paths, r);
     match action {
+        SessionsAction::Comparison { comparison_id } => {
+            let result = daemon(Request::GetComparison { comparison_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
+        SessionsAction::ComparisonResult { run_id } => {
+            let result = daemon(Request::GetComparisonFork { run_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
         SessionsAction::Usage { id, json } => {
             let session = find_session(&paths, &id)?;
             cli_session_usage::write_report(
@@ -9103,9 +9162,6 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
         McpAction::Remove { name } => {
             let r = daemon(Request::RemoveMcpServer { name: name.clone() })?;
             println!("removed: {name} ({} tool(s) retired)", r["retired_tools"]);
-            if let Some(warning) = r["logout_warning"].as_str() {
-                eprintln!("warning: {warning}");
-            }
         }
         McpAction::Prompts { json } => {
             cli_mcp_prompts::list(json, daemon, &mut std::io::stdout().lock())?;
@@ -9359,8 +9415,15 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 lines: Some(lines),
             })?;
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
-            if tail.is_empty() {
-                println!("(no output in {})", r["file"].as_str().unwrap_or_default());
+            if let Some(message) = r["message"].as_str() {
+                println!("{message}");
+            } else if let Some(file) = r["file"].as_str() {
+                if let Some(bytes) = r["bytes"].as_u64() {
+                    println!("{file} ({bytes} bytes)");
+                }
+                if tail.is_empty() {
+                    println!("(no output in {file})");
+                }
             }
             for l in tail {
                 println!("{}", l.as_str().unwrap_or_default());
@@ -9650,12 +9713,8 @@ fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
 fn set_tool_pinned(paths: &Paths, name: &str, pinned: bool) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    let detail: formless_protocol::ToolDetail = serde_json::from_value(request_once(
-        paths,
-        Request::GetTool {
-            id: tool.id.clone(),
-        },
-    )?)?;
+    let detail: formless_protocol::ToolDetail =
+        serde_json::from_value(request_once(paths, Request::get_tool(tool.id.clone()))?)?;
     request_once(
         paths,
         Request::SetToolPinned {
@@ -9782,8 +9841,21 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         }
         ToolsAction::Show { name, json, code } => {
             let tool = find_tool(&paths, &name)?;
-            let d: formless_protocol::ToolDetail =
-                serde_json::from_value(request_once(&paths, Request::GetTool { id: tool.id })?)?;
+            use formless_protocol::RegistryVersions;
+            let versions = if json {
+                RegistryVersions::All
+            } else if code {
+                RegistryVersions::Current
+            } else {
+                RegistryVersions::History
+            };
+            let d: formless_protocol::ToolDetail = serde_json::from_value(request_once(
+                &paths,
+                Request::GetTool {
+                    id: tool.id,
+                    versions,
+                },
+            )?)?;
             if code {
                 std::io::stdout().write_all(cli_tool_detail::current_source(&d)?.as_bytes())?;
                 return Ok(());
@@ -10027,7 +10099,7 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Tools whose code calls this one (SPEC §10.4).
 fn tool_dependents(paths: &Paths, id: &str) -> Vec<String> {
-    formless_tui::client::request_once(paths, Request::GetTool { id: id.into() })
+    formless_tui::client::request_once(paths, Request::get_tool(id.into()))
         .ok()
         .and_then(|v| serde_json::from_value(v["used_by"].clone()).ok())
         .unwrap_or_default()
@@ -10883,6 +10955,22 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_speak_is_plain_only() {
+        use clap::Parser;
+        for args in [
+            vec!["formless", "--plain", "--speak"],
+            vec!["formless", "tui", "--plain", "--speak"],
+            vec!["formless", "--plain", "tui", "--speak"],
+        ] {
+            let mut cli = super::Cli::try_parse_from(args).unwrap();
+            super::validate_tui_start(&mut cli).unwrap();
+            assert!(cli.plain && cli.speak);
+        }
+        let mut cli = super::Cli::try_parse_from(["formless", "--speak"]).unwrap();
+        assert!(super::validate_tui_start(&mut cli).is_err());
+    }
+
     #[derive(Default)]
     struct SharedMockBuilder(
         std::sync::Mutex<

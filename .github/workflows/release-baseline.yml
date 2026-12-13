@@ -46,7 +46,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Require a fresh job-local Cargo home and target
@@ -65,8 +65,9 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -ne $env:GITHUB_SHA) { throw "checkout differs from measured SHA" }
           "SHA=$head runner=$env:RUNNER_OS arch=$env:RUNNER_ARCH image=$env:ImageOS version=$env:ImageVersion"
           "## build $env:TARGET`nSHA: $head`nImage: $env:ImageOS $env:ImageVersion; architecture: $env:RUNNER_ARCH`nCache: fresh Cargo home/target, no restored cache. Toolchain/image/network caches are not claimed cold." >> $env:GITHUB_STEP_SUMMARY
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Record actual toolchain and verify cold state
         shell: pwsh
@@ -167,7 +168,7 @@ jobs:
         run: |
           test ! -L "$GITHUB_WORKSPACE"
           echo "CI_WORKSPACE_OWNER=$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Record source, image and cold state
@@ -258,7 +259,7 @@ jobs:
             dpkg -I dist/*.deb | sed -n '/Depends/p'
           }
       - name: Transfer fixtures only to this run's install jobs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: baseline-linux
           retention-days: 1
@@ -315,7 +316,7 @@ jobs:
         run: |
           fixtures=$(mktemp -d "$RUNNER_TEMP/formless-install.XXXXXX")
           echo "INSTALL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: baseline-linux
           path: ${{ env.INSTALL_FIXTURES }}
@@ -397,7 +398,7 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
       DOCKER_BUILD_SUMMARY: "false"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Isolate Docker client configuration
@@ -405,7 +406,7 @@ jobs:
         run: |
           docker_config=$(mktemp -d "$RUNNER_TEMP/formless-docker-config.XXXXXX")
           echo "DOCKER_CONFIG=$docker_config" >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Record source and runner
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -414,7 +415,7 @@ jobs:
           docker version
           echo "## Docker cold-layer baseline; SHA: $GITHUB_SHA; image: $ImageOS/$ImageVersion" >> "$GITHUB_STEP_SUMMARY"
       - name: Build local image (never log in or push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           load: true
@@ -484,7 +485,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Require and record cold source state
@@ -503,7 +504,9 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -ne $env:GITHUB_SHA) { throw "checkout differs from measured SHA" }
           "SHA=$head runner=$env:RUNNER_OS arch=$env:RUNNER_ARCH image=$env:ImageOS version=$env:ImageVersion"
           "## pipe; SHA: $head; Image: $env:ImageOS $env:ImageVersion; fresh Cargo home/target" >> $env:GITHUB_STEP_SUMMARY
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Actual toolchain and verified cold state
         shell: pwsh
         run: |

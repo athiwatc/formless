@@ -958,29 +958,6 @@ mod tests {
     }
     #[test]
     fn routing_task_batches_share_calls_and_preserve_counts_and_costs() {
-        use rusqlite::ffi;
-        use std::{
-            cell::Cell,
-            ffi::{c_int, c_uint, c_void, CStr},
-        };
-
-        unsafe extern "C" fn count_batches(
-            _: c_uint,
-            data: *mut c_void,
-            _: *mut c_void,
-            sql: *mut c_void,
-        ) -> c_int {
-            // SAFETY: SQLITE_TRACE_STMT supplies a NUL-terminated SQL string.
-            // The caller owns this Cell for the duration of the registered trace.
-            let sql = unsafe { CStr::from_ptr(sql.cast()) };
-            if sql.to_bytes().starts_with(b"SELECT t.task_id,r.payload") {
-                let count = unsafe { &*data.cast::<Cell<usize>>() };
-                count.set(count.get() + 1);
-            }
-            0
-        }
-
-        let count = Cell::new(0usize);
         let st = Store::open_in_memory().unwrap();
         let mut cfg = crate::Config::default();
         cfg.provider.prices.insert(
@@ -1018,28 +995,13 @@ mod tests {
         receipts.push(Receipt::Call(shared));
         st.record_routing(&receipts).unwrap();
 
-        // SAFETY: this handle remains open throughout the trace; SQLite calls
-        // the callback synchronously and we unregister before examining results.
-        let handle = unsafe { st.conn.handle() };
-        assert_eq!(
-            unsafe {
-                ffi::sqlite3_trace_v2(
-                    handle,
-                    ffi::SQLITE_TRACE_STMT as c_uint,
-                    Some(count_batches),
-                    (&count as *const Cell<usize>).cast_mut().cast(),
-                )
-            },
-            ffi::SQLITE_OK
+        let (result, [count]) = crate::storage::statement_counts::measure(
+            &st.conn,
+            [&[b"SELECT t.task_id,r.payload"]],
+            || st.routing_task_stats(&cfg, "worker", "default", now),
         );
-        let result = st.routing_task_stats(&cfg, "worker", "default", now);
-        unsafe { ffi::sqlite3_trace_v2(handle, 0, None, std::ptr::null_mut()) };
         let stats = result.unwrap();
-        assert_eq!(
-            count.get(),
-            3,
-            "one linked-call read per bounded task batch"
-        );
+        assert_eq!(count, 3, "one linked-call read per bounded task batch");
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].model, "agent");
         assert_eq!(stats[0].samples, n as i64 - 1);

@@ -750,17 +750,64 @@ fn wait_response(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalKind {
+    Tool,
+    Other,
+    Promotion,
+}
+
 /// Something waiting for the user's next line.
 enum Prompt {
     Approval {
         id: String,
-        promotion: bool,
+        kind: ApprovalKind,
+        path_options: Vec<PathOption>,
     },
     Question {
         id: String,
         questions: Vec<Question>,
         answers: Vec<QuestionAnswer>,
     },
+}
+
+/// Widen only to a unique daemon-offered choice for every path.
+fn plain_approval_paths(
+    options: &[PathOption],
+    kind: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if options.is_empty() || !matches!(kind, "folder" | "repo" | "project") {
+        return None;
+    }
+    options
+        .iter()
+        .map(|option| {
+            let mut matching = option
+                .choices
+                .iter()
+                .skip(1)
+                .filter(|choice| choice.kind == kind);
+            let selected = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            Some((option.capability.clone(), selected.path.clone()))
+        })
+        .collect()
+}
+
+/// Never suggest a wider reply the parser would reject for this combination.
+fn plain_scope_hint(options: &[PathOption]) -> Option<String> {
+    if !options.iter().any(|option| option.choices.len() > 1) {
+        return None;
+    }
+    let example = ["folder", "repo", "project"]
+        .into_iter()
+        .find(|kind| plain_approval_paths(options, kind).is_some());
+    Some(match example {
+        Some(kind) => format!("To widen every listed path, add a scope offered for all paths after y, s or h, for example y {kind}."),
+        None => "There is no wider scope common to all paths. Reply without a scope to keep the exact paths.".into(),
+    })
 }
 
 /// Submission and application are distinct: an open prompt may have been
@@ -771,6 +818,66 @@ enum PendingReply {
     Promotion,
     Question,
 }
+fn plain_approval_reply(
+    id: &str,
+    kind: ApprovalKind,
+    options: &[PathOption],
+    text: &str,
+) -> Result<(Request, PendingReply), &'static str> {
+    let answer = text.trim().to_ascii_lowercase();
+    if kind == ApprovalKind::Promotion {
+        let approved = match answer.as_str() {
+            "y" | "yes" => true,
+            "n" | "no" => false,
+            _ => return Err("Type y to promote or n to deny."),
+        };
+        return Ok((
+            Request::PromotionDecision {
+                promotion_id: id.into(),
+                approved,
+            },
+            PendingReply::Promotion,
+        ));
+    }
+    let remember_denial = answer == "always deny";
+    if remember_denial && kind != ApprovalKind::Tool {
+        return Err("This request can only be denied once. Type n to deny it.");
+    }
+    let (mode, path_kind) = if remember_denial {
+        ("n", None)
+    } else {
+        answer
+            .split_once(' ')
+            .map_or((answer.as_str(), None), |(mode, kind)| {
+                (mode, Some(kind.trim()))
+            })
+    };
+    let (approved, scope) = match mode {
+        "y" | "yes" => (true, ApprovalScope::Always),
+        "o" | "once" => (true, ApprovalScope::Once),
+        "s" | "session" => (true, ApprovalScope::Session),
+        "h" | "hour" => (true, ApprovalScope::Hour),
+        "n" | "no" => (false, ApprovalScope::Always),
+        _ if kind == ApprovalKind::Tool => return Err("Type y, o, s, h, n, or always deny."),
+        _ => return Err("Type y, o, s, h or n."),
+    };
+    let paths = match path_kind {
+        None => Default::default(),
+        Some(_) if !approved || scope == ApprovalScope::Once => return Err("Wider paths require y, s or h."),
+        Some(kind) => plain_approval_paths(options, kind).ok_or("Choose a scope offered for every path, or reply without a scope to keep the exact paths.")?,
+    };
+    Ok((
+        Request::ApprovalDecision {
+            approval_id: id.into(),
+            approved,
+            scope,
+            paths,
+            remember_denial,
+        },
+        PendingReply::Approval(approved),
+    ))
+}
+
 #[derive(Default)]
 struct ReplyAcks(HashMap<u64, PendingReply>);
 impl ReplyAcks {
@@ -816,21 +923,24 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (
             Prompt::Approval {
                 id,
-                promotion: true,
+                kind: ApprovalKind::Promotion,
+                ..
             },
             Event::PromotionApprovalResolved { promotion_id },
         ) => id == promotion_id,
         (
             Prompt::Approval {
                 id,
-                promotion: false,
+                kind: ApprovalKind::Tool | ApprovalKind::Other,
+                ..
             },
             Event::ApprovalAnswered { approval_id, .. },
         ) => id == approval_id,
         (
             Prompt::Approval {
                 id,
-                promotion: false,
+                kind: ApprovalKind::Tool | ApprovalKind::Other,
+                ..
             },
             Event::ApprovalClosed { approval_id },
         ) => id == approval_id,
@@ -963,7 +1073,9 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::ApprovalRequested {
             context,
             tool_name,
+            tool_id,
             capabilities,
+            path_options,
             detail,
             ..
         } => {
@@ -991,6 +1103,14 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                     evidence.push(format!("⚠ {capability}: {warning}"));
                 }
             }
+            for option in path_options {
+                for choice in option.choices.iter().skip(1) {
+                    evidence.push(format!("{} offers {} scope: {}", option.capability, choice.kind, choice.path));
+                }
+            }
+            if let Some(hint) = plain_scope_hint(path_options) {
+                evidence.push(hint);
+            }
             let evidence = evidence.join("\n");
             let what = if evidence.is_empty() {
                 what
@@ -998,8 +1118,13 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                 format!("{what}\n{evidence}")
             };
             let what = escape_approval_controls(&what);
+            let denial = if tool_id.is_some() {
+                "n or N to deny once, or type always deny to remember the denial"
+            } else {
+                "or n to deny this request"
+            };
             format!(
-                "{}Approval needed. {what}. Type y to always allow, o for this once, s for this Session, h for an hour, or n to deny.",
+                "{}Approval needed. {what}. Type y to always allow, o for this once, s for this Session, h for an hour, {denial}.",
                 end_stream(streaming)
             )
         }
@@ -1299,7 +1424,11 @@ pub(crate) fn question_text(q: &Question, n: usize, total: usize) -> String {
 }
 
 pub fn run(paths: Paths) -> Result<()> {
-    run_with(paths, ChatStart::Recent, "plain mode")
+    run_with_speech(paths, false)
+}
+
+pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
+    run_inner(paths, ChatStart::Recent, "plain mode", speak)
 }
 
 /// Which Session a line-mode chat opens on.
@@ -1313,6 +1442,10 @@ pub enum ChatStart {
 /// The line-oriented client: the TUI's `--plain`/screen-reader mode and
 /// `formless chat` (SPEC §10.5).
 pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
+    run_inner(paths, start, label, false)
+}
+
+fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Result<()> {
     let _ = Config::persist_naming_download_migration(&paths);
     let cfg = Config::load(&paths)?;
     if !cfg.provider.is_configured() {
@@ -1367,6 +1500,14 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         client: Some("TUI (plain)".into()),
     });
 
+    let mut voice = crate::voice::Voice::new(cfg.voice, &cfg.security.secret_patterns);
+    if speak && !voice.configured_to_speak() {
+        say("To enable --speak, set [voice].speak to a local executable and arguments in config.toml.");
+        speak = false;
+    }
+    if speak {
+        say("Speech on. Any submitted line stops speech (Esc then Enter or /speak stop).");
+    }
     let (line_tx, lines) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -1448,6 +1589,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             if !run_state.accept(&ev) {
                 continue;
             }
+            if mine && voice.observe(&ev) && speak {
+                if let Err(note) = voice.auto_speak(&mut speak) {
+                    say(note);
+                }
+            }
             for (kind, request) in gap_requests(&ev) {
                 if !gap_refreshes.values().any(|pending| *pending == kind) {
                     gap_refreshes.insert(client.send(request), kind);
@@ -1467,16 +1613,25 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             remove_resolved_prompt(&mut prompts, &ev);
             match ev {
-                Event::ApprovalRequested { approval_id, .. } => {
-                    prompts.push_back(Prompt::Approval {
-                        id: approval_id,
-                        promotion: false,
-                    })
-                }
+                Event::ApprovalRequested {
+                    approval_id,
+                    tool_id,
+                    path_options,
+                    ..
+                } => prompts.push_back(Prompt::Approval {
+                    id: approval_id,
+                    kind: if tool_id.is_some() {
+                        ApprovalKind::Tool
+                    } else {
+                        ApprovalKind::Other
+                    },
+                    path_options,
+                }),
                 Event::PromotionApprovalRequested { promotion_id, .. } => {
                     prompts.push_back(Prompt::Approval {
                         id: promotion_id,
-                        promotion: true,
+                        kind: ApprovalKind::Promotion,
+                        path_options: vec![],
                     })
                 }
                 Event::UserQuestion {
@@ -1499,54 +1654,44 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 _ => {}
             }
         }
+        if let Err(note) = voice.poll() {
+            voice.stop();
+            say(note);
+            speak = false;
+        }
         let line = match lines.recv_timeout(Duration::from_millis(50)) {
             Ok(l) => l,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        // A submitted line may enter a synchronous confirmation or RPC
+        // wait. Stop the foreground reader before that wait, not after it.
+        voice.stop();
         let text = line.trim().to_string();
+        if text == "\x1b" || text == "/speak stop" {
+            continue;
+        }
         // A waiting approval or question takes the next line.
         if let Some(p) = prompts.front_mut() {
             match p {
-                Prompt::Approval { id, promotion } => {
-                    let choice = text.to_lowercase();
-                    let (approved, scope) = match choice.as_str() {
-                        "y" | "yes" => (true, ApprovalScope::Always),
-                        "o" | "once" if !*promotion => (true, ApprovalScope::Once),
-                        "s" | "session" if !*promotion => (true, ApprovalScope::Session),
-                        "h" | "hour" if !*promotion => (true, ApprovalScope::Hour),
-                        "n" | "no" => (false, ApprovalScope::Always),
-                        _ => {
-                            say("Please type y, o, s, h or n.");
-                            continue;
-                        }
-                    };
+                Prompt::Approval {
+                    id,
+                    kind,
+                    path_options,
+                } => {
+                    let (decision, pending) =
+                        match plain_approval_reply(id, *kind, path_options, &text) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                say(error);
+                                continue;
+                            }
+                        };
                     if !reply_acks.has_room() {
                         say("Too many prompt replies await confirmation; wait before replying again.");
                         continue;
                     }
-                    let request = if *promotion {
-                        client.send(Request::PromotionDecision {
-                            promotion_id: id.clone(),
-                            approved,
-                        })
-                    } else {
-                        client.send(Request::ApprovalDecision {
-                            remember_denial: Default::default(),
-                            paths: Default::default(),
-                            approval_id: id.clone(),
-                            approved,
-                            scope,
-                        })
-                    };
-                    reply_acks.insert(
-                        request,
-                        if *promotion {
-                            PendingReply::Promotion
-                        } else {
-                            PendingReply::Approval(approved)
-                        },
-                    );
+                    reply_acks.insert(client.send(decision), pending);
                     say("Decision sent; awaiting daemon confirmation.");
                     prompts.pop_front();
                 }
@@ -1590,7 +1735,25 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             say(&note);
         }
         match templates::expand(&templates, &text) {
-            Ok(Some(expanded)) => {
+            Ok(Some((source, expanded))) => {
+                if source == formless_core::user_commands::Source::Project {
+                    say(&format!(
+                        "Project command draft:\n{}",
+                        expanded
+                            .split('\n')
+                            .map(|line| crate::text::escape_terminal_line(
+                                &escape_approval_controls(line)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                    say("Send this project command? [y/N]");
+                    if !lines.recv().is_ok_and(|line| {
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }) {
+                        continue;
+                    }
+                }
                 // Do not redispatch a body beginning with slash or shell syntax.
                 send_plain_text(&sends, &client, session.id.clone(), expanded);
                 continue;
@@ -1678,10 +1841,20 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                 }
             }
+            "/speak" => {
+                if let Err(note) = voice.speak() {
+                    say(note);
+                }
+            }
             "/quit" | "/exit" => break,
+            "/security" => match wait(client.send(Request::SecurityStatus)) {
+                Ok(status) => say(&formless_protocol::security_report(&status)),
+                Err(error) => say(&format!("Security status: {error}")),
+            },
             "/help" => {
-                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
+                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /security shows grants and denials, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
                 say(PLAIN_CONTROL_HELP);
+                say("/speak reads the latest completed answer. To stop, use Esc then Enter or /speak stop.");
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
                 }
@@ -1731,6 +1904,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 let s: SessionInfo = serde_json::from_value(wait(
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
+                voice.reset();
                 switch_plain_session(
                     &client,
                     &mut session,
@@ -1761,6 +1935,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .and_then(|n| list.get(n.wrapping_sub(1)))
                 {
                     Some(s) => {
+                        voice.reset();
                         switch_plain_session(
                             &client,
                             &mut session,
@@ -2699,15 +2874,121 @@ mod tests {
     }
 
     #[test]
+    fn plain_scope_help_uses_a_reply_available_for_every_path() {
+        let option = |cap: &str, wider: &str| PathOption {
+            capability: cap.to_owned(),
+            choices: vec![
+                PathChoice {
+                    kind: "folder".into(),
+                    path: "/demo/sub".into(),
+                    ..Default::default()
+                },
+                PathChoice {
+                    kind: wider.into(),
+                    path: "/demo".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(plain_scope_hint(&[]).is_none());
+        for wider in ["repo", "project"] {
+            let choices = [option("fs:read:/demo/sub", wider)];
+            let hint = plain_scope_hint(&choices).unwrap();
+            assert!(hint.contains(&format!("y {wider}")));
+            assert!(!hint.contains("y folder"));
+            assert!(plain_approval_reply(
+                "id",
+                ApprovalKind::Tool,
+                &choices,
+                &format!("y {wider}")
+            )
+            .is_ok());
+        }
+        let different = [
+            option("fs:read:/demo/sub", "repo"),
+            option("fs:write:/demo/sub", "project"),
+        ];
+        let hint = plain_scope_hint(&different).unwrap();
+        assert!(hint.contains("Reply without a scope"));
+        assert!(plain_approval_reply("id", ApprovalKind::Tool, &different, "y repo").is_err());
+    }
+
+    #[test]
+    fn plain_approval_uses_only_scopes_offered_by_the_daemon() {
+        let option = PathOption {
+            capability: "fs:read:/fixture/a".into(),
+            choices: vec![
+                PathChoice {
+                    path: "/fixture/a".into(),
+                    kind: "file".into(),
+                    ..Default::default()
+                },
+                PathChoice {
+                    path: "/fixture".into(),
+                    kind: "folder".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let options = [option];
+        let (
+            Request::ApprovalDecision {
+                approved: true,
+                scope: ApprovalScope::Always,
+                paths,
+                remember_denial: false,
+                ..
+            },
+            _,
+        ) = plain_approval_reply("id", ApprovalKind::Tool, &options, "y folder").unwrap()
+        else {
+            panic!("expected approval")
+        };
+        assert_eq!(
+            paths.get("fs:read:/fixture/a").map(String::as_str),
+            Some("/fixture")
+        );
+        for invalid in [
+            "y repo",
+            "o folder",
+            "n folder",
+            "y /arbitrary",
+            "always deny folder",
+        ] {
+            assert!(plain_approval_reply("id", ApprovalKind::Tool, &options, invalid).is_err());
+        }
+        for (answer, remember) in [("n", false), ("N", false), ("always deny", true)] {
+            assert!(
+                matches!(plain_approval_reply("id",ApprovalKind::Tool,&options,answer), Ok((Request::ApprovalDecision {approved:false,remember_denial,paths,..},_)) if remember_denial == remember && paths.is_empty())
+            );
+        }
+        assert!(plain_approval_reply("id", ApprovalKind::Other, &options, "always deny").is_err());
+        assert!(matches!(
+            plain_approval_reply("id", ApprovalKind::Other, &options, "n"),
+            Ok((
+                Request::ApprovalDecision {
+                    approved: false,
+                    remember_denial: false,
+                    ..
+                },
+                _
+            ))
+        ));
+        assert!(plain_approval_reply("id", ApprovalKind::Promotion, &options, "y folder").is_err());
+    }
+
+    #[test]
     fn resolved_promotion_releases_the_next_plain_prompt() {
         let mut prompts = VecDeque::from([
             Prompt::Approval {
                 id: "p".into(),
-                promotion: true,
+                kind: ApprovalKind::Promotion,
+                path_options: vec![],
             },
             Prompt::Approval {
                 id: "next".into(),
-                promotion: false,
+                kind: ApprovalKind::Other,
+                path_options: vec![],
             },
         ]);
         remove_resolved_prompt(
@@ -2724,7 +3005,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(prompts.front(), Some(Prompt::Approval { id, promotion: false }) if id == "next")
+            matches!(prompts.front(), Some(Prompt::Approval { id, kind: ApprovalKind::Other, .. }) if id == "next")
         );
     }
 
@@ -2822,18 +3103,22 @@ mod tests {
             text.contains("net:example.com (can reach example.com over the network)"),
             "{text}"
         );
-        assert!(text.ends_with("or n to deny."));
+        assert!(text.ends_with("or n to deny this request."));
+        assert!(!text.contains("always deny"));
         let mut sensitive = approval.clone();
         if let Event::ApprovalRequested {
             capabilities,
             detail,
+            tool_id,
             ..
         } = &mut sensitive
         {
+            *tool_id = Some("reader".into());
             *capabilities = vec!["fs:read-sensitive:/private/project/token\u{200b}.json".into()];
             *detail = Some("Pinned reader v2 requests credential access\u{e0061}".into());
         }
         let text = format_event(&sensitive, &mut streaming, "").unwrap();
+        assert!(text.ends_with("n or N to deny once, or type always deny to remember the denial."));
         assert!(text.contains("Pinned reader v2 requests credential access⟨U+E0061⟩"));
         assert!(text.contains("fs:read-sensitive:/private/project/token⟨U+200B⟩.json"));
         assert!(text.contains("exact approved path identity only, not descendants"));
