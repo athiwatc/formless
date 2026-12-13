@@ -35,14 +35,14 @@ parser.add_argument('--app',type=Path,help='Optional baseline JS for negative co
 args=parser.parse_args()
 hook=r'''
   const fixturePending=[];
-  request=async()=>({});
+  request=async req=>req.type==='get_session_page'?new Promise(resolve=>fixturePending.push({id:req.id,resolve})):{};
   act=async req=>req.type==='get_session'?new Promise(resolve=>fixturePending.push({id:req.id,resolve})):null;
   window.__fixture={
     setup(){ $('pair').classList.add('hidden');$('app').classList.remove('hidden');S.view='chat';S.daemonOnline=true;
       S.sessions=['A','B'].map(id=>({id,name:'Fixture '+id,updated_at:'2026-11-01T00:00:00Z'})); },
     start(id){void openSession(id);},
     reply(index,text){const p=fixturePending.splice(index,1)[0];p.resolve(text===null?null:{
-      session:S.sessions.find(s=>s.id===p.id),messages:text?[{id:'stored-'+p.id,session_id:p.id,seq:0,role:'assistant',content:text,meta:'{}'}]:[],queued_items:[]});},
+      session:S.sessions.find(s=>s.id===p.id),messages:text?[{id:'stored-'+p.id,session_id:p.id,seq:0,role:'assistant',content:text,meta:'{}'}]:[],queued_items:[],history_has_older:false,history_revision:0});},
     repaint(){renderHistory();},
     live(text){onEvent({type:'message_appended',session_id:S.current,message:{id:'live-fixture',session_id:S.current,seq:1,role:'assistant',content:text,meta:'{}'}});},
     disconnect(){clearLiveState();renderHistory();}

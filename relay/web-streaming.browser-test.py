@@ -97,8 +97,8 @@ def expose_script(route):
     };
     const reply816=async req=>{
       fixture816.calls.push(req.type);
-      if(req.type==='get_session'&&fixture816.snapshots.has(req.id))return fixture816.snapshots.get(req.id);
-      if(req.type==='get_session')return {session:S.sessions.find(s=>s.id===req.id),messages:fixture816.messages(req.id,24),queued_items:[],plan_items:[]};
+      if(req.type==='get_session_page'&&fixture816.snapshots.has(req.id))return fixture816.snapshots.get(req.id);
+      if(req.type==='get_session_page'||req.type==='get_session')return {session:S.sessions.find(s=>s.id===req.id),messages:fixture816.messages(req.id,24),queued_items:[],plan_items:[],history_has_older:false,history_revision:0};
       if(req.type==='subscribe')return {conn:'fixture-browser'};
       if(req.type==='context_usage')return {used_tokens:100,context_tokens:10000};
       if(req.type==='session_usage')return {runs:0,total:{}};

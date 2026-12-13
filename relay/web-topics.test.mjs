@@ -21,12 +21,14 @@ const topic = (status = 'pending_approval') => ({ id: 'topic', name: 'Formless',
     { id: 'review-x', step_title: 'Review', access: 'read_only', harness: 'codex', conversation_session_id: 'review-transcript', feature_id: 'x' }] });
 const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 function setup(names, extra = {}) {
-  const c = vm.createContext({ S: { current: 'main', mainChat: { id: 'main' }, sessions: [], topicsAvailable: true,
+  const c = vm.createContext({ sessionSeq: 1, S: { current: 'main', mainChat: { id: 'main' }, sessions: [], topicsAvailable: true,
     topics: [topic()], channel: {}, daemonOnline: true, messages: [], sessionLoad: { id: 'main', status: 'loaded' } },
     toast() {}, note() {}, renderSessions() {}, renderComposer() {}, renderTopicContext() {}, renderTopicNavigation() {},
+    currentTopicAttempt: () => null,
     refreshSessions: async () => {}, refreshTopics: async () => {}, openSession: async id => { c.S.current = id; },
     setView() {}, closeSidebar() {}, ...extra });
-  vm.runInContext(names.map(fn).join('\n'), c);
+  vm.runInContext([fn('sessionPageOptions'), fn('olderSessionPageOptions'), fn('mergeMessagePage'), fn('loadSessionPage'),
+    "const TRANSCRIPT_PAGE_SIZE=100;", fn('loadUserMessageContext'), ...names.map(fn)].join('\n'), c);
   return c;
 }
 const json = value => JSON.parse(JSON.stringify(value));
@@ -510,7 +512,7 @@ test('attempt snapshot polling refreshes only the open transcript and rejects la
   vm.runInContext('let attemptRefresh = null; let sessionSeq = 1;', c);
   c.S.current = 'build-transcript'; c.S.sessionLoad = { id: c.S.current, status: 'loaded' };
   const first = c.refreshAttemptTranscript(), duplicate = c.refreshAttemptTranscript();
-  assert.deepEqual(replies.map(item => item.req), [{ type: 'get_session', id: 'build-transcript' }]);
+  assert.deepEqual(replies.map(item => item.req), [{ type: 'get_session_page', id: 'build-transcript', after_seq: -1 }]);
   replies[0].wait.resolve({ messages: [{ id: 'm', content: 'Claude progress' }] });
   await Promise.all([first, duplicate]);
   assert.equal(c.S.messages[0].content, 'Claude progress');
@@ -577,6 +579,150 @@ test('proposal request binds selected messages and workflow without moving or st
   c.S.messages = [{ id: 'x', role: 'user', content: 'Add X' }, { id: 'a', role: 'assistant', content: 'Sure' }, { id: 'y', role: 'user', content: 'Add Y' }];
   await c.proposeTopic('x');
   assert.deepEqual(calls, [{ type: 'propose_topic', proposal: { source_session_id: 'main', message_ids: ['x'], name: 'Accounts', parent_topic_id: null, workspace: null, outline: [] } }]);
+});
+
+test('/edit finds the latest eligible request beyond the loaded page without replacing the transcript', async () => {
+  const calls = [], edited = [];
+  const tail = Array.from({ length: 100 }, (_, i) => ({ id: 'tail-' + i, seq: 901 + i, role: i % 2 ? 'assistant' : 'tool', content: 'tail' }));
+  const firstOlder = Array.from({ length: 100 }, (_, i) => ({ id: 'middle-' + i, seq: 801 + i, role: i % 2 ? 'assistant' : 'tool', content: 'middle' }));
+  const secondOlder = Array.from({ length: 100 }, (_, i) => ({ id: 'old-' + i, seq: 701 + i, role: i % 2 ? 'assistant' : 'tool', content: 'old' }));
+  secondOlder[49] = { id: 'older-request', seq: 750, role: 'user', generated_by: null, content: 'Earlier user request' };
+  const pages = new Map([
+    [901, { messages: firstOlder, history_has_older: true, history_revision: 4 }],
+    [801, { messages: secondOlder, history_has_older: false, history_revision: 4 }],
+  ]);
+  const c = setup(['editLastUserMessage'], {
+    request: async req => { calls.push(json(req)); return pages.get(req.before_seq); },
+    beginEdit: message => edited.push(message),
+  });
+  c.S.messages = tail;
+  c.S.historyHasOlder = true;
+  c.S.historyRevision = 4;
+  await c.editLastUserMessage();
+  assert.equal(edited[0].id, 'older-request');
+  assert.deepEqual(calls.map(({ type, id, before_seq, limit, known_revision }) => ({ type, id, before_seq, limit, known_revision })), [
+    { type: 'get_session_page', id: 'main', before_seq: 901, limit: 100, known_revision: 4 },
+    { type: 'get_session_page', id: 'main', before_seq: 801, limit: 100, known_revision: 4 },
+  ]);
+  assert.deepEqual(c.S.messages.map(message => message.id), tail.map(message => message.id));
+  c.S.messages = [{ id: 'empty-request', seq: 1001, role: 'user', generated_by: null, content: '' }];
+  c.S.historyHasOlder = false;
+  await c.editLastUserMessage();
+  assert.equal(edited[1].id, 'empty-request', 'blank user messages retain the existing /edit behavior');
+
+  const blocked = setup(['editLastUserMessage'], {
+    currentTopicAttempt: () => ({}),
+    request: async () => { calls.push('unexpected-history-read'); },
+    beginEdit: () => assert.fail('editing is unavailable during a topic attempt'),
+  });
+  blocked.S.historyHasOlder = true;
+  blocked.S.messages = tail;
+  await blocked.editLastUserMessage();
+  assert.ok(!calls.includes('unexpected-history-read'));
+});
+
+test('off-page topic requests are collected through bounded pages and can be selected', async () => {
+  const calls = [], fields = new Map();
+  const tail = Array.from({ length: 100 }, (_, i) => ({ id: 'tail-' + i, seq: 901 + i, role: i % 2 ? 'assistant' : 'tool', content: 'tail' }));
+  const firstOlder = Array.from({ length: 100 }, (_, i) => ({ id: 'middle-' + i, seq: 801 + i, role: i % 2 ? 'assistant' : 'tool', content: 'middle' }));
+  firstOlder[49] = { id: 'middle-request', seq: 850, role: 'user', generated_by: null, content: 'Request from the middle page' };
+  firstOlder[54] = { id: 'generated', seq: 855, role: 'user', generated_by: 'topic_kickoff', content: 'Generated instructions' };
+  const secondOlder = Array.from({ length: 100 }, (_, i) => ({ id: 'old-' + i, seq: 701 + i, role: i % 2 ? 'assistant' : 'tool', content: 'old' }));
+  secondOlder[49] = { id: 'old-request', seq: 750, role: 'user', generated_by: null, content: 'Older user request' };
+  const pages = new Map([
+    [901, { messages: firstOlder, history_has_older: true, history_revision: 9 }],
+    [801, { messages: secondOlder, history_has_older: false, history_revision: 9 }],
+  ]);
+  let proposal;
+  const c = setup(['proposeTopic', 'recordValue', 'harnessLabel', 'topicPath', 'topicOutlineEditor'], {
+    currentTopicAttempt: () => null, prefs: { get: () => ({}), set() {} },
+    request: async req => { calls.push(json(req)); return pages.get(req.before_seq); },
+    h: (tag, props, ...children) => {
+      const node = element(tag, props, ...children);
+      if (props?.['aria-label']) fields.set(props['aria-label'], node);
+      return node;
+    },
+    ask: async options => {
+      const choices = descendants(options.body).filter(node => node.props?.type === 'checkbox');
+      assert.equal(choices.length, 2);
+      assert.deepEqual(choices.map(node => node.props.checked), [false, true]);
+      choices[0].props.onchange({ target: { checked: true } });
+      fields.get('Topic name').value = 'Off-page work';
+      proposal = json(options.saveRequest());
+      return false;
+    },
+  });
+  c.S.messages = tail;
+  c.S.historyHasOlder = true;
+  c.S.historyRevision = 9;
+  await c.proposeTopic();
+  assert.deepEqual(proposal.proposal.message_ids, ['old-request', 'middle-request']);
+  assert.deepEqual(calls.map(({ before_seq, known_revision }) => ({ before_seq, known_revision })), [
+    { before_seq: 901, known_revision: 9 }, { before_seq: 801, known_revision: 9 },
+  ]);
+  assert.deepEqual(c.S.messages.map(message => message.id), tail.map(message => message.id));
+});
+
+test('edit context restarts after a history reset instead of reporting an off-page request absent', async () => {
+  const calls = [], edited = [];
+  const tail = Array.from({ length: 100 }, (_, i) => ({ id: 'tail-' + i, seq: 901 + i, role: 'assistant', content: 'tail' }));
+  const resetTail = Array.from({ length: 100 }, (_, i) => ({ id: 'reset-' + i, seq: 901 + i, role: 'assistant', content: 'reset tail' }));
+  const older = Array.from({ length: 100 }, (_, i) => ({ id: 'old-' + i, seq: 801 + i, role: 'assistant', content: 'old' }));
+  older[49] = { id: 'current-request', seq: 850, role: 'user', generated_by: null, content: 'Request after reset' };
+  const callsPages = [
+    { history_reset: true, messages: resetTail, history_has_older: true, history_revision: 5 },
+    { messages: older, history_has_older: false, history_revision: 5 },
+  ];
+  const c = setup(['editLastUserMessage'], {
+    request: async req => { calls.push(json(req)); return callsPages.shift(); },
+    beginEdit: message => edited.push(message),
+  });
+  c.S.messages = tail;
+  c.S.historyHasOlder = true;
+  c.S.historyRevision = 4;
+  await c.editLastUserMessage();
+  assert.equal(edited[0].id, 'current-request');
+  assert.deepEqual(calls.map(({ before_seq, known_revision }) => ({ before_seq, known_revision })), [
+    { before_seq: 901, known_revision: 4 }, { before_seq: 901, known_revision: 5 },
+  ]);
+});
+
+test('/edit reports absence only after older pages are exhausted', async () => {
+  const calls = [], notices = [];
+  const c = setup(['editLastUserMessage'], {
+    toast: message => notices.push(message),
+    request: async req => { calls.push(json(req)); return { messages: [], history_has_older: false, history_revision: 3 }; },
+  });
+  c.S.messages = Array.from({ length: 100 }, (_, i) => ({ id: 'tail-' + i, seq: 901 + i, role: 'assistant', content: 'tail' }));
+  c.S.historyHasOlder = true;
+  c.S.historyRevision = 3;
+  await c.editLastUserMessage();
+  assert.deepEqual(calls.map(({ before_seq }) => before_seq), [901]);
+  assert.deepEqual(notices, ['No user message to edit.']);
+});
+
+test('off-page edit ignores a page reply after the session changes', async () => {
+  let resolvePage;
+  const pendingPage = new Promise(resolve => { resolvePage = resolve; });
+  const notices = [], edited = [], calls = [];
+  const c = setup(['editLastUserMessage'], {
+    toast: message => notices.push(message),
+    request: async req => { calls.push(json(req)); return pendingPage; },
+    beginEdit: message => edited.push(message),
+  });
+  c.S.messages = Array.from({ length: 100 }, (_, i) => ({ id: 'tail-' + i, seq: 901 + i, role: 'assistant', content: 'tail' }));
+  c.S.historyHasOlder = true;
+  c.S.historyRevision = 3;
+  const action = c.editLastUserMessage();
+  assert.equal(calls.length, 1);
+  c.S.current = 'other-session';
+  c.S.sessionLoad = { id: 'other-session', status: 'loaded' };
+  c.S.channel = {};
+  resolvePage({ messages: [{ id: 'stale-request', seq: 800, role: 'user', content: 'Stale request' }],
+    history_has_older: false, history_revision: 3 });
+  await action;
+  assert.deepEqual(edited, []);
+  assert.deepEqual(notices, []);
 });
 
 test('proposal picker excludes every generated marker and defaults to an actual user request after retries', async () => {

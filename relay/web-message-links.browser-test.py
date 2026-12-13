@@ -48,9 +48,20 @@ try:
             Object.assign(data.A[32], {role:"user", generated_by:"topic_kickoff", content:"inside generated instructions"});
             data.A[37].content=Array.from({length:120},(_,i)=>"Long paragraph "+i).join("\n\n");
             S.current="A"; S.messages=data.A; S.sessionLoad={id:"A",status:"loaded"};
-            request=async r=>r.type==="session_usage" ? {runs:0,total:{steps:0}} :
+            const historyReply = r => {
+              const messages = data[r.id];
+              const session = S.sessions.find(s=>s.id===r.id);
+              if (r.type==="get_session") return {session,messages};
+              const prior = r.before_seq == null ? messages : messages.filter(m=>m.seq<r.before_seq);
+              const page = r.after_seq != null ? messages.filter(m=>m.seq>r.after_seq) : prior.slice(-r.limit);
+              return {session,messages:page,history_has_older:r.after_seq == null && prior.length>page.length,history_revision:0};
+            };
+            request=async r=>r.type==="get_session_page" || r.type==="get_session" ? historyReply(r) :
+              r.type==="session_usage" ? {runs:0,total:{steps:0}} :
+              r.type==="get_proposals_snapshot" || r.type==="get_tools_snapshot" ?
+                (r.known_version===r.type ? {version:r.type,unchanged:true} : {version:r.type,unchanged:false,value:[]}) :
               r.type==="list_description_reviews" ? [] : {};
-            act=async r=>r.type==="get_session" ? {session:S.sessions.find(s=>s.id===r.id),messages:data[r.id]} : null;
+            act=async r=>r.type==="get_session" ? historyReply(r) : null;
             window.showHits=(session="B")=>renderSearch([{session_id:session,session_name:session==="B"?"Second":"First",seq:5,snippet:"searchable",role:"tool"}],"searchable");
             window.fixtureModal=(title="Test modal")=>modal(title,"Body");
             window.fixtureRelay = local => {
@@ -72,10 +83,10 @@ try:
             window.loaded = id => S.current === id && S.sessionLoad?.status === "loaded";
             window.fixtureRequired = () => { modal("Required decision", "Select explicitly.", {canDismiss:false}); };
             window.delaySession = () => {
-              const normal = act;
-              act = async r => {
-                if (r.type === "get_session" && r.id === "A") {
-                  act = normal;
+              const normal = request;
+              request = async r => {
+                if (r.type === "get_session_page" && r.id === "A") {
+                  request = normal;
                   await new Promise(resolve => { window.finishRestore = resolve; });
                 }
                 return normal(r);

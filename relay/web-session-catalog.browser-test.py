@@ -30,6 +30,10 @@ HOOK = r"""
     request = async r => {
       if (r.type === "session_usage") return {runs: 0, total: {steps: 0}};
       if (r.type === "add_job") throw new Error("paging must not submit a job");
+      if (r.type === "get_session_page") return {
+        session: rows.find(s => s.id === r.id), history_revision: 0, history_has_older: false,
+        messages: [{id: r.id + "-msg", seq: 3, role: "assistant", content: "Linked response"}],
+      };
       if (r.type !== "list_sessions_page") return {};
       calls.push(r);
       const q = (r.query || "").toLowerCase();
@@ -40,8 +44,6 @@ HOOK = r"""
     };
     act = async r => {
       if (r.type === "create_session") calls.push(r);
-      if (r.type === "get_session") return {session: rows.find(s => s.id === r.id),
-        messages: [{id: r.id + "-msg", seq: 3, role: "assistant", content: "Linked response"}]};
       return null;
     };
     window.catalogState = () => [S.sessions.length, S.catalog.cursor, S.current];

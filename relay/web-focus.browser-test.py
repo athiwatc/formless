@@ -93,6 +93,9 @@ def expose_script(route):
         return {...S.sessions.find(s=>s.id===req.id),pinned:req.pinned};
       }
       if(req.type==='run_files') return {run_id:'fixture-run',files:[{path:'example.txt',status:'unchanged',revertible:false}],untracked_writes_possible:false};
+      if(req.type==='get_tools_snapshot') return req.known_version
+        ? {version:req.known_version,unchanged:true}
+        : {version:'focus-tools-v1',unchanged:false,value:[]};
       if(req.type==='list_tools'||req.type==='list_modules') return [];
       if(req.type==='list_harnesses') return ['claude','codex','pi','opencode','antigravity','acp','muse'].map(kind=>({
         kind,installed:true,signed_in:null,detail:'Long harness probe detail. '.repeat(12)}));
@@ -471,7 +474,7 @@ def run():
             session_trigger='#sessions .session.active .menu'
             message_trigger='#transcript .msg-menu'
             menu_check(page,session_trigger,'session menu')
-            check(page.evaluate('!__focus817.calls.includes("get_session")'),'session trigger Enter does not bubble into row navigation')
+            check(page.evaluate('!__focus817.calls.includes("get_session")&&!__focus817.calls.includes("get_session_page")'),'session trigger Enter does not bubble into row navigation')
             inactive_row='#sessions .session:not(.active)'
             inactive_trigger=inactive_row+' .menu'
             page.locator(inactive_row+' .mark').first.focus();page.keyboard.press('Tab');page.keyboard.press('Tab')

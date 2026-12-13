@@ -36,7 +36,9 @@ HOOK = r"""
       if (reply.error) throw Object.assign(new Error(reply.error), {daemonResponse:!!reply.daemon});
       return reply;
     }
-    if (req.type === "get_session") return { session:S.sessions.find(s=>s.id===req.id), messages:[] };
+    if (req.type === "get_session_page" || req.type === "get_session") return {
+      session:S.sessions.find(s=>s.id===req.id), messages:[], queued_items:[], history_has_older:false, history_revision:0,
+    };
     if (req.type === "session_usage") return {runs:0,total:{steps:0,prompt_tokens:0,completion_tokens:0}};
     if (req.type === "list_approvals") return F.grants;
     if (req.type === "revoke_grant") {
@@ -231,10 +233,10 @@ def keyboard(page):
     second.press("Space")
     expect(second).to_have_attribute("aria-current", "true")
     expect(second).to_be_focused()
-    assert calls(page, "get_session")[-1]["id"] == "second"
+    assert calls(page, "get_session_page")[-1]["id"] == "second"
     first.press("Enter")
     expect(first).to_have_attribute("aria-current", "true")
-    assert [r["id"] for r in calls(page, "get_session")] == ["second", "first"]
+    assert [r["id"] for r in calls(page, "get_session_page")] == ["second", "first"]
     select = page.get_by_role("checkbox", name="Select Second Session", exact=True)
     select.press("Space")
     expect(select).to_be_checked()
@@ -246,7 +248,7 @@ def keyboard(page):
     expect(menu).to_be_focused()
     page.keyboard.press("Enter")
     expect(page.get_by_role("menu")).to_be_visible()
-    assert len(calls(page, "get_session")) == 2
+    assert len(calls(page, "get_session_page")) == 2
 
 
 def undo(page):

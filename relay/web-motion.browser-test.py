@@ -39,6 +39,12 @@ def expose(route):
     const fixture992={S,onEvent,renderAll,next:true,fail:false,calls:[]};
     request=async req=>{
       fixture992.calls.push(req.type);
+      if(req.type==='get_settings_snapshot'){
+        if(fixture992.fail)throw new Error('fixture settings unavailable');
+        const version=`settings-${fixture992.next}`;
+        const value={tui:{animations:fixture992.next},provider:{model:'fixture'},limits:{}};
+        return req.known_version===version?{version,unchanged:true}:{version,unchanged:false,value};
+      }
       if(req.type==='get_settings'){
         if(fixture992.fail)throw new Error('fixture settings unavailable');
         return {tui:{animations:fixture992.next},provider:{model:'fixture'},limits:{}};
@@ -76,9 +82,9 @@ def assert_motion(page, reduced, label):
 
 
 def settings(page, setting):
-    before = page.evaluate('__motion992.calls.filter(x=>x==="get_settings").length')
+    before = page.evaluate('__motion992.calls.filter(x=>x==="get_settings_snapshot").length')
     page.evaluate('(setting)=>{__motion992.next=setting;__motion992.onEvent({type:"settings_changed"});}', setting)
-    page.wait_for_function('(before)=>__motion992.calls.filter(x=>x==="get_settings").length>before', arg=before)
+    page.wait_for_function('(before)=>__motion992.calls.filter(x=>x==="get_settings_snapshot").length>before', arg=before)
     page.wait_for_function('(setting)=>__motion992.S.settings?.tui?.animations===setting', arg=setting)
 
 

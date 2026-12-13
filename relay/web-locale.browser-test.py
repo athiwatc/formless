@@ -41,6 +41,11 @@ def expose(route):
     const fixture1040={S,h,renderAll,uiLang,uiLocale,uiFormat,uiFixed,uiMoney,clock,relTime,onEvent,viewportVariable,next:'auto',calls:[]};
     request=async req=>{
       fixture1040.calls.push(req);
+      if(req.type==='get_settings_snapshot'){
+        const version=`settings-${fixture1040.next}`;
+        const value={tui:{language:fixture1040.next,animations:false},provider:{model:'fixture'},limits:{}};
+        return req.known_version===version?{version,unchanged:true}:{version,unchanged:false,value};
+      }
       if(req.type==='get_settings')return {tui:{language:fixture1040.next,animations:false},provider:{model:'fixture'},limits:{}};
       return null;
     };
@@ -143,11 +148,11 @@ def run_engine(p, engine, url, out):
               LOCALE_FIXTURE['locales'][changed]['order'], engine+' live name order '+changed)
         for key, target in [('k', '3'), ('j', '0')]:
             page.keyboard.press(key)
-            opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session").at(-1)?.id')
+            opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session_page").at(-1)?.id')
             check(opened == target, f'{engine} {key} opens the adjacent Session in live name order')
         sorter.click()
         page.keyboard.press('j')
-        opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session").at(-1)?.id')
+        opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session_page").at(-1)?.id')
         check(opened == '1', engine+' j follows recent order when name sorting is off')
         out.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(out / f'{native}.png'))

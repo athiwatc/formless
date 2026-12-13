@@ -11,7 +11,7 @@ from browser_fixture import browser_engines, chromium_executable
 
 
 ROOT = Path(__file__).resolve().parent
-BACKGROUND = ["get_settings", "status", "list_description_reviews"]
+BACKGROUND = ["get_settings_snapshot", "status", "list_description_reviews"]
 LISTS = [
     "list_mcp_servers", "list_providers", "list_harness_changes", "list_relay_clients",
     "list_skills", "list_memories", "list_jobs",
@@ -30,7 +30,12 @@ HOOK = """
     active.set(conn, count);
     maximum = Math.max(maximum, count);
     calls.push(type);
-    const response = {get_settings: settings, list_description_reviews: [review],
+    const settingsVersion = 'settings-v1';
+    const settingsSnapshot = command => command.known_version === settingsVersion
+      ? {version: settingsVersion, unchanged: true}
+      : {version: settingsVersion, unchanged: false, value: settings};
+    const response = {get_settings: settings, get_settings_snapshot: settingsSnapshot(command),
+      list_description_reviews: [review],
       status: {pid: 42}, list_providers: {providers: [], roles: {}}, list_audit: []};
     const result = type === holdType
       ? new Promise((resolve, reject) => { holdType = null; held.push({resolve, reject}); })
@@ -152,7 +157,7 @@ def exercise(page, url, app):
     # A late global snapshot and a manual audit page both belong to the old transport.
     page.evaluate("""() => {
       const f = __settingsRefreshFixture;
-      f.hold('get_settings');
+      f.hold('get_settings_snapshot');
       f.events('settings_changed');
     }""")
     wait_held(page, 3)
@@ -169,7 +174,8 @@ def exercise(page, url, app):
     }""")
     page.evaluate("""() => {
       const f = __settingsRefreshFixture;
-      f.settle(2, {tui: {language:'en', animations: true}});
+      f.settle(2, {version: 'settings-late', unchanged: false,
+        value: {tui: {language:'en', animations: true}}});
       f.settle(3, [{cursor: 'obsolete-audit'}]);
     }""")
     result = after_requests(page)

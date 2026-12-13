@@ -36,8 +36,13 @@ args=parser.parse_args()
 hook=r'''
   const fixtureData={docs:{'fixture.flag':{description:'Boolean fixture'},'fixture.number':{description:'Number fixture'}},values:{'fixture.flag':true,'fixture.number':5}};
   const fixturePending=[];
+  let fixtureVersion=0;
   request=async req=>{
     if(req.type==='set_setting')return new Promise(resolve=>fixturePending.push({req,resolve}));
+    if(req.type==='get_settings_snapshot'){
+      const version=`settings-${fixtureVersion}`;
+      return req.known_version===version?{version,unchanged:true}:{version,unchanged:false,value:structuredClone(fixtureData)};
+    }
     if(req.type==='get_settings')return structuredClone(fixtureData);
     if(req.type==='list_providers')return {providers:[],roles:{}};
     if(req.type==='status')return {secure:false,protocol:1,pid:42,sessions:0};
@@ -48,7 +53,7 @@ hook=r'''
       S.ws={readyState:1};S.channel={local:true};S.local=true;
       S.settings=structuredClone(fixtureData);S.providers={providers:[],roles:{}};renderChrome();renderSettings();},
     pending(){return fixturePending.length;},
-    save(remove=false){const p=fixturePending.shift();fixtureData.values[p.req.key]=p.req.value;if(remove)delete fixtureData.docs[p.req.key];p.resolve({applies:'now'});}
+    save(remove=false){const p=fixturePending.shift();fixtureData.values[p.req.key]=p.req.value;if(remove)delete fixtureData.docs[p.req.key];fixtureVersion++;p.resolve({applies:'now'});}
   };
 '''
 def check(page):

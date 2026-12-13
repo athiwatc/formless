@@ -404,6 +404,11 @@
     messages: [],
     canvas: null,
     sessionLoad: null, // { id, status: pending | failed | loaded }
+    historyInitialized: false,
+    historyHasOlder: false,
+    historyRevision: null,
+    historyLoadingOlder: false,
+    fullTranscriptReload: null,
     streaming: "",
     thinking: "",
     running: new Set(),
@@ -435,6 +440,23 @@
     pending: new Map(),
     subagents: [], // last /agents listing
   };
+  const resourceSnapshots = {
+    tools: { version: null, supported: null, scope: null, scopeLocal: null, scopeRoom: null, supportChannel: null, requestId: 0 },
+    settings: { version: null, supported: null, scope: null, scopeLocal: null, scopeRoom: null, supportChannel: null, requestId: 0 },
+    proposals: { version: null, supported: null, scope: null, scopeLocal: null, scopeRoom: null, supportChannel: null, requestId: 0 },
+  };
+  const TRANSCRIPT_PAGE_SIZE = 100;
+  function sessionPageOptions(id, incremental, messages, knownRevision) {
+    if (!incremental) return { id, limit: TRANSCRIPT_PAGE_SIZE };
+    const options = { id, after_seq: messages.reduce((seq, message) => Math.max(seq, message.seq ?? -1), -1) };
+    if (Number.isSafeInteger(knownRevision)) options.known_revision = knownRevision;
+    return options;
+  }
+  function olderSessionPageOptions(id, beforeSeq, knownRevision) {
+    const options = { id, before_seq: beforeSeq, limit: TRANSCRIPT_PAGE_SIZE };
+    if (Number.isSafeInteger(knownRevision)) options.known_revision = knownRevision;
+    return options;
+  }
 
   function saveDraft(sessionId, value, scope = S.storageScope) {
     if (!sessionId) return true;
@@ -2351,7 +2373,20 @@
     const ticket = Symbol();
     S.messageFocusTicket = ticket;
     if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session, false, ticket);
-    if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
+    const isCurrent = () => S.messageFocusTicket === ticket && S.current === target.session;
+    if (!isCurrent()) return;
+    if (S.historyHasOlder && target.seq < S.messages[0]?.seq) {
+      const initial = { messages: S.messages, history_has_older: true, history_revision: S.historyRevision };
+      const anchor = { candidates: [{ seq: target.seq }] };
+      const page = await loadBookmarkedSessionPage({ id: target.session }, anchor, isCurrent, initial);
+      if (!isCurrent() || !page) return;
+      if (S.historyRevision === initial.history_revision) {
+        if (page.history_reset) S.messages = page.messages;
+        else S.messages = mergeMessagePage(page.messages, S.messages);
+        if (page.messages[0]?.seq === S.messages[0]?.seq) S.historyHasOlder = page.history_has_older;
+        S.historyRevision = page.history_revision;
+      }
+    }
     // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
     if ($("sidebar").classList.contains("open")) closeSidebar();
     if (S.view !== "chat") setView("chat");
@@ -3331,11 +3366,13 @@
     const current = () => id === S.current && channel === S.channel && sequence === sessionSeq;
     refresh.promise = (async () => {
       try {
-        const result = await request({ type: "get_session", id });
+        const result = await loadSessionPage(sessionPageOptions(id, true, S.messages, S.historyRevision), { notify: false });
         if (!current()) return;
-        if (!Array.isArray(result.messages)) throw new Error("Invalid transcript response");
+        if (!result || !Array.isArray(result.messages)) throw new Error("Invalid transcript response");
         S.attemptTranscriptError = null;
-        const next = result.messages;
+        if (Number.isSafeInteger(result.history_revision)) S.historyRevision = result.history_revision;
+        if (result.history_reset === true) S.historyHasOlder = result.history_has_older === true;
+        const next = result.history_reset === true ? result.messages : mergeMessagePage(S.messages, result.messages);
         const unchanged = next.length === S.messages.length && next.every((message, i) => {
           const old = S.messages[i];
           return message.id === old.id && message.content === old.content && message.meta === old.meta;
@@ -3607,8 +3644,10 @@
   async function proposeTopic(selectedMessageId) {
     if (!S.topicsAvailable || !S.current || currentTopicAttempt()) return;
     if (S.sessionLoad?.status !== "loaded" || S.sessionLoad.id !== S.current) return toast("Wait for this conversation to load first.", true);
-    const source = S.current, channel = S.channel;
-    const messages = S.messages.filter(message => message.role === "user" && message.generated_by == null && message.content?.trim());
+    const source = S.current, channel = S.channel, session = sessionSeq;
+    const context = await loadUserMessageContext({ all: true });
+    if (!context || source !== S.current || channel !== S.channel || session !== sessionSeq || currentTopicAttempt()) return;
+    const messages = context.messages;
     if (!messages.length) return toast("Send your requests in this chat first, then move them to a topic.", true);
     const defaults = prefs.get("topicWorkflowV2", {}) || {};
     const field = (label, input) => h("label", { class: "topic-form-field" }, h("span", null, label), input);
@@ -3630,13 +3669,13 @@
       h("p", { class: "muted" }, "Uses the official harnesses installed on your machine. Review the proposal before anything moves or starts."));
     const topic = await ask({ title: "Create a topic for focused work", text: "Everyday conversation stays in Main Chat. Pick the requests and workflow for this topic.", body, ok: "Review proposal",
       saveRequest: () => {
-        if (channel !== S.channel || source !== S.current) throw new Error("This conversation changed. Close and create a fresh proposal.");
+        if (channel !== S.channel || source !== S.current || session !== sessionSeq) throw new Error("This conversation changed. Close and create a fresh proposal.");
         if (!selected.size) throw new Error("Select at least one request to move.");
         return { type: "propose_topic", proposal: { source_session_id: source, message_ids: messages.filter(message => selected.has(message.id)).map(message => message.id),
           name: recordValue(name, "Enter a topic name."), parent_topic_id: parent.value || sourceTopic?.id || null,
           workspace: workspace.value.trim() || null, outline: outline.read() } };
       } });
-    if (!topic || channel !== S.channel) return;
+    if (!topic || channel !== S.channel || source !== S.current || session !== sessionSeq) return;
     prefs.set("topicWorkflowV2", { workspace: workspace.value.trim(), outline: outline.read() });
     storeTopic(topic);
     await openTopic(topic);
@@ -7387,6 +7426,7 @@
   $("transcript").addEventListener("scroll", () => {
     if (!readingVisible()) return;
     const box = $("transcript"), now = performance.now();
+    if (S.historyHasOlder && box.scrollTop <= 80) void loadOlderMessages({ automatic: true });
     const ownWrite = reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && now < reading.writeUntil;
     if (ownWrite) { updateReadingPill(); return; }
     const bottom = box.scrollHeight - box.scrollTop - box.clientHeight <= 1;
@@ -10131,9 +10171,63 @@
   function catalogSession(id, current, fresh = false) {
     return resolveCatalogRef(id, true, current, fresh);
   }
+  const resourceSnapshotTypes = {
+    tools: "get_tools_snapshot",
+    settings: "get_settings_snapshot",
+    proposals: "get_proposals_snapshot",
+  };
+  async function fetchResourceSnapshot(name, legacyType) {
+    const cache = resourceSnapshots[name];
+    const scope = S.storageScope, scopeLocal = S.local, scopeRoom = S.room;
+    if (cache.scope !== scope || cache.scopeLocal !== scopeLocal || cache.scopeRoom !== scopeRoom) {
+      cache.scope = scope;
+      cache.scopeLocal = scopeLocal;
+      cache.scopeRoom = scopeRoom;
+      cache.version = null;
+      cache.supported = null;
+      cache.supportChannel = null;
+      cache.requestId++;
+    }
+    if (cache.supportChannel !== S.channel) {
+      cache.supportChannel = S.channel;
+      cache.supported = null;
+    }
+    const requestChannel = S.channel, requestSocket = S.ws;
+    const requestId = ++cache.requestId;
+    const current = () => cache.requestId === requestId && cache.scope === scope && cache.scopeLocal === scopeLocal &&
+      cache.scopeRoom === scopeRoom && S.storageScope === scope && S.local === scopeLocal && S.room === scopeRoom &&
+      S.channel === requestChannel && S.ws === requestSocket;
+    if (cache.supported !== false) {
+      try {
+        const result = await request({ type: resourceSnapshotTypes[name], known_version: cache.version });
+        if (!current()) return null;
+        if (!result || typeof result.version !== "string") throw new Error("Invalid " + name + " snapshot response");
+        cache.supported = true;
+        cache.version = result.version;
+        if (result.unchanged === true) return { unchanged: true };
+        if (!Object.prototype.hasOwnProperty.call(result, "value")) throw new Error("Invalid " + name + " snapshot response");
+        return { unchanged: false, value: result.value };
+      } catch (error) {
+        if (!current()) return null;
+        if (!error.daemonResponse || !["bad_request", "unsupported"].includes(error.code)) throw error;
+        cache.supported = false;
+        cache.version = null;
+      }
+    }
+    const value = await request({ type: legacyType });
+    return current() ? { unchanged: false, value } : null;
+  }
+  async function actResourceSnapshot(name, legacyType) {
+    try { return await fetchResourceSnapshot(name, legacyType); }
+    catch (error) {
+      toast(error.message, true);
+      note(error.message, true);
+      return null;
+    }
+  }
   async function refreshTools() {
-    const list = await act({ type: "list_tools" });
-    if (list) S.tools = list;
+    const snapshot = await actResourceSnapshot("tools", "list_tools");
+    if (snapshot && !snapshot.unchanged) S.tools = snapshot.value;
     await refreshDescriptionReviews();
     renderView();
   }
@@ -10148,8 +10242,8 @@
     renderView();
   }
   async function refreshProposals() {
-    const list = await act({ type: "list_proposals" });
-    if (list) S.proposals = list;
+    const snapshot = await actResourceSnapshot("proposals", "list_proposals");
+    if (snapshot && !snapshot.unchanged) S.proposals = snapshot.value;
     renderView();
   }
   async function reviewSkill(name) {
@@ -10988,11 +11082,14 @@
   async function loadSettingsDomain(domain, connection) {
     switch (domain) {
       case "settings": {
-        const settings = await request({ type: "get_settings" }).catch(e => ({
+        const snapshot = await fetchResourceSnapshot("settings", "get_settings").catch(e => ({
+          unchanged: false,
+          value: {
           error: "This daemon does not expose settings remotely (" + e.message + "). Update formless to see them here.",
+          },
         }));
-        if (!isSettingsConnection(connection)) return;
-        S.settings = settings;
+        if (!snapshot || !isSettingsConnection(connection)) return;
+        if (!snapshot.unchanged) S.settings = snapshot.value;
         applyMotion();
         if (applyLanguage()) renderAll();
         break;
@@ -11173,6 +11270,7 @@
     const session = sessionSeq;
     const result = await act({ type: "get_session", id });
     if (!result || seq !== metadataRefreshSeq || session !== sessionSeq || S.current !== id) return;
+    if (Number.isSafeInteger(result.history_revision)) S.historyRevision = result.history_revision;
     const current = new Map((S.messages || []).map((message) => [message.id, message]));
     for (const updated of result.messages || []) {
       const message = current.get(updated.id);
@@ -11182,9 +11280,135 @@
     }
     if (S.view === "chat") renderHistory();
   }
+  function mergeMessagePage(existing, page) {
+    const messages = new Map(existing.map(message => [message.id, message]));
+    for (const message of page) messages.set(message.id, message);
+    return [...messages.values()].sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
+  }
+  function mergeSessionPage(existing, page, liveOnly, incremental, historyReset) {
+    return incremental && !historyReset
+      ? mergeMessagePage(existing, [...page, ...liveOnly])
+      : page.concat(liveOnly);
+  }
+  async function loadSessionPage(options, { full = false, notify = true } = {}) {
+    try {
+      if (full) return await request({ type: "get_session", id: options.id });
+      return await request({ type: "get_session_page", ...options });
+    } catch (error) {
+      if (!full && error.daemonResponse && ["bad_request", "unsupported"].includes(error.code)) {
+        try { return { ...(await request({ type: "get_session", id: options.id })), history_reset: true }; }
+        catch (fallbackError) { error = fallbackError; }
+      }
+      if (typeof notify === "function" ? notify(error) : notify) {
+        toast(error.message, true);
+        note(error.message, true);
+      }
+      return null;
+    }
+  }
+  async function loadUserMessageContext({ all = false, includeEmpty = false } = {}) {
+    const id = S.current;
+    const session = sessionSeq;
+    const channel = S.channel, ws = S.ws;
+    const isCurrent = () => S.current === id && sessionSeq === session && S.channel === channel && S.ws === ws &&
+      S.sessionLoad?.status === "loaded" && S.sessionLoad.id === id;
+    if (!id || !isCurrent()) return null;
+    const messages = new Map();
+    const collect = page => {
+      for (const message of page || []) {
+        if (message.role === "user" && message.generated_by == null && (includeEmpty || message.content?.trim())) messages.set(message.id, message);
+      }
+    };
+    const ordered = () => [...messages.values()].sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
+    collect(S.messages);
+    let historyHasOlder = S.historyHasOlder === true;
+    let historyRevision = Number.isSafeInteger(S.historyRevision) ? S.historyRevision : null;
+    let beforeSeq = S.messages?.[0]?.seq;
+    let resets = 0;
+    if (!all && messages.size) return { messages: ordered() };
+    while (historyHasOlder) {
+      if (!Number.isSafeInteger(beforeSeq)) {
+        toast("Older history could not be loaded for this request.", true);
+        return null;
+      }
+      const page = await loadSessionPage(olderSessionPageOptions(id, beforeSeq, historyRevision), {
+        notify: () => isCurrent(),
+      });
+      if (!isCurrent()) return null;
+      if (!page || !Array.isArray(page.messages)) return null;
+      if (page.history_reset === true) {
+        if (++resets > 3) {
+          toast("This conversation keeps changing. Try again.", true);
+          return null;
+        }
+        messages.clear();
+        collect(page.messages);
+        historyHasOlder = page.history_has_older === true;
+        historyRevision = Number.isSafeInteger(page.history_revision) ? page.history_revision : null;
+        beforeSeq = page.messages[0]?.seq;
+        if (!all && messages.size) return { messages: ordered() };
+        continue;
+      }
+      if (!page.messages.length) {
+        historyHasOlder = false;
+        break;
+      }
+      collect(page.messages);
+      historyHasOlder = page.history_has_older === true;
+      if (Number.isSafeInteger(page.history_revision)) historyRevision = page.history_revision;
+      beforeSeq = page.messages[0]?.seq;
+      if (!all && messages.size) break;
+    }
+    if (!isCurrent()) return null;
+    return { messages: ordered() };
+  }
+  function sessionPageContainsAnchor(messages, anchor) {
+    const primary = anchor?.candidates?.[0];
+    if (!primary) return true;
+    return messages.some(message =>
+      (primary.id && message.id === primary.id) ||
+      (Number.isSafeInteger(primary.seq) && message.seq === primary.seq) ||
+      (primary.live && readingStreamMatches(message, primary.stream)));
+  }
+  async function loadBookmarkedSessionPage(options, anchor, isCurrent, initial = null) {
+    let result = initial || await loadSessionPage(options);
+    if (!isCurrent()) return null;
+    if (!result || !Array.isArray(result.messages)) return result;
+    let messages = result.messages;
+    let historyHasOlder = result.history_has_older === true;
+    let historyRevision = Number.isSafeInteger(result.history_revision) ? result.history_revision : null;
+    let historyReset = result.history_reset === true;
+    while (historyHasOlder && !sessionPageContainsAnchor(messages, anchor)) {
+      const beforeSeq = messages[0]?.seq;
+      if (!Number.isSafeInteger(beforeSeq)) break;
+      const page = await loadSessionPage(olderSessionPageOptions(options.id, beforeSeq, historyRevision));
+      if (!isCurrent()) return null;
+      if (!page || !Array.isArray(page.messages)) return page;
+      result = { ...result, ...page };
+      historyReset ||= page.history_reset === true;
+      if (page.history_reset === true) {
+        messages = page.messages;
+        historyHasOlder = page.history_has_older === true;
+        historyRevision = Number.isSafeInteger(page.history_revision) ? page.history_revision : null;
+        continue;
+      }
+      if (!page.messages.length) {
+        historyHasOlder = false;
+        break;
+      }
+      messages = mergeMessagePage(page.messages, messages);
+      historyHasOlder = page.history_has_older === true;
+      if (Number.isSafeInteger(page.history_revision)) historyRevision = page.history_revision;
+    }
+    return { ...result, messages, history_has_older: historyHasOlder, history_revision: historyRevision,
+      history_reset: historyReset };
+  }
   async function openSession(id, stay, messageTicket = null) {
     S.messageFocusTicket = messageTicket;
     const sameSession = S.current === id;
+    const full = sameSession && S.fullTranscriptReload === id;
+    if (full) S.fullTranscriptReload = null;
+    const incremental = sameSession && S.historyInitialized && !full;
     const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
     const editingMessageId = sameSession ? S.editMessageId : null;
     if (S.current && !S.editMessageId) saveDraft(S.current, $("input").value);
@@ -11192,6 +11416,7 @@
     if (S.current !== id) invalidateBranchSummary();
     cancelEventRender();
     resetReadingSession(id);
+    const restoreBookmark = !sameSession && !!reading.anchor;
     if (!sameSession && $("message-find")?.findSession != null) toggleMessageFind(false, { reset: true });
     const seq = ++sessionSeq;
     closeSidebar();
@@ -11201,6 +11426,9 @@
     const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
       S.messages = [];
+      S.historyInitialized = false;
+      S.historyHasOlder = false;
+      S.historyRevision = null;
       clearLiveText();
       S.liveTools = []; S.liveRun = null;
       if (S.activity?.retryAt) S.activity = null;
@@ -11246,18 +11474,26 @@
     S.plan = []; S.planState = null; renderPlan();
     if (!sameSession) { S.step = null; renderStep(); }
     S.recap = null; S.recapRunId = null;
-    const r = await act({ type: "get_session", id });
+    const sessionRequest = sessionPageOptions(id, incremental, S.messages, S.historyRevision);
+    const r = restoreBookmark
+      ? await loadBookmarkedSessionPage(sessionRequest, reading.anchor, () => seq === sessionSeq && S.current === id)
+      : await loadSessionPage(sessionRequest, { full });
     if (seq !== sessionSeq || S.current !== id) return;
     S.sessionSnapshot = null;
     S.sessionLoad = { id, status: r ? "loaded" : "failed" };
     if (r) {
+      S.historyInitialized = true;
+      if (!incremental || r.history_reset === true) S.historyHasOlder = r.history_has_older === true;
+      if (Number.isSafeInteger(r.history_revision)) S.historyRevision = r.history_revision;
       applySessionLiveState(id, r, snapshot.events);
       const retrying = snapshotRetryActivity(snapshot, r);
       if (retrying?.type === "provider_retrying" && retrying.session_id === id) onEvent(retrying);
       const live = S.messages;
-      const ids = new Set((r.messages || []).map((m) => m.id));
-      S.messages = (r.messages || []).concat(live.filter((message) =>
-        !ids.has(message.id) && cachedMessages.get(message.id) !== message));
+      const page = r.messages || [];
+      const ids = new Set(page.map((message) => message.id));
+      const liveOnly = live.filter((message) =>
+        !ids.has(message.id) && cachedMessages.get(message.id) !== message);
+      S.messages = mergeSessionPage([...cachedMessages.values()], page, liveOnly, incremental, r.history_reset === true);
       if (!snapshot.events.some((ev) => ev.session_id === id && ["run_started", "run_finished", "run_paused"].includes(ev.type))) {
         S.unfinished = r.unfinished_run || null;
       }
@@ -11300,6 +11536,42 @@
     renderAll();
     void flushOutbox();
   }
+  async function loadOlderMessages({ automatic = false } = {}) {
+    if (!S.historyHasOlder || S.historyLoadingOlder || !S.current || S.sessionLoad?.status !== "loaded" ||
+        !S.ws || S.ws.readyState !== 1 || !S.channel || (!S.local && !S.relayReady)) return;
+    const first = S.messages[0];
+    if (!Number.isSafeInteger(first?.seq)) return;
+    const id = S.current, sequence = sessionSeq;
+    const channel = S.channel, ws = S.ws;
+    S.historyLoadingOlder = true;
+    try {
+      const result = await loadSessionPage(olderSessionPageOptions(id, first.seq, S.historyRevision), {
+        notify: () => !automatic || (S.channel === channel && S.ws === ws && S.ws.readyState === 1 &&
+          (S.local || S.relayReady)),
+      });
+      if (!result || S.current !== id || sequence !== sessionSeq || !Array.isArray(result.messages)) return;
+      if (Number.isSafeInteger(result.history_revision)) S.historyRevision = result.history_revision;
+      if (result.history_reset === true) {
+        S.messages = result.messages;
+        S.historyHasOlder = result.history_has_older === true;
+        renderHistory();
+        return;
+      }
+      if (!result.messages.length) {
+        S.historyHasOlder = false;
+        return;
+      }
+      const view = historyRender.window;
+      const firstMounted = view?.session === id ? S.messages[view.start] : null;
+      S.messages = mergeMessagePage(S.messages, result.messages);
+      if (firstMounted) view.start = S.messages.findIndex(message => message.id === firstMounted.id);
+      S.historyHasOlder = result.history_has_older === true;
+      renderHistory();
+    } finally {
+      S.historyLoadingOlder = false;
+    }
+  }
+
   function snapshotRetryActivity(snapshot, result) {
     if (snapshot.retrying !== undefined) return snapshot.retrying;
     const retrying = result.provider_retrying;
@@ -11595,6 +11867,13 @@
     renderComposer();
     $("input").focus();
   }
+  async function editLastUserMessage() {
+    if (S.topicsAvailable && currentTopicAttempt()) return;
+    const context = await loadUserMessageContext({ all: false, includeEmpty: true });
+    if (!context) return;
+    const message = context.messages[context.messages.length - 1];
+    return message ? beginEdit(message) : toast("No user message to edit.", true);
+  }
   function cancelEdit() {
     S.editMessageId = null;
     restoreDraft(S.current);
@@ -11748,8 +12027,7 @@
     { name: "fork", group: "Session", desc: "fork the current Session", run: () => forkSession(S.current) },
     { name: "search", args: "[QUERY]", group: "Session", desc: "search all Sessions", run: (arg) => { setView("chat"); openSidebar(); $("search").value = arg; return arg ? search(arg) : $("search").focus(); } },
     { name: "edit", group: "Session", desc: "edit your last message and retry from there", run: () => {
-      const m = [...S.messages].reverse().find((x) => x.role === "user" && x.generated_by == null);
-      return m ? beginEdit(m) : toast("No user message to edit.", true);
+      return editLastUserMessage();
     } },
     { name: "usage", group: "Session", desc: "tokens and cost of this Session", run: async () => {
       if (!S.current) return note("open a session first", true);
@@ -13135,6 +13413,7 @@
           if (ev.metadata_only === true) {
             return refreshEditedMessages(S.current);
           }
+          S.fullTranscriptReload = S.current;
           openSession(S.current);
         }
         break;

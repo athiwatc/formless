@@ -200,38 +200,81 @@ impl Drop for Attempt {
 // Shared synchronous read: do not recursively construct the large async
 // request handler just to obtain the existing canonical snapshot.
 impl Daemon {
-    pub(super) fn transcript_snapshot(&self, id: String) -> Result<Value> {
-        let (session, messages, queued, last, latest_run, last_recap, running, steerable_run_id) =
-            self.with_store(|st| {
-                st.read_transaction(|st| {
-                    let s = st
-                        .get_session(&id)?
-                        .filter(|_| !st.session_deleted(&id).unwrap_or(false))
-                        .context(RequestFailure::not_found("session not found"))?;
-                    let m = st.list_messages(&id)?;
-                    let q = (st.queued_items(&id)?, st.session_plan_snapshot(&id)?);
-                    let l = st.unfinished_last_run(&id)?;
-                    let latest = st
-                        .last_run(&id)?
-                        .map(|(rid, _)| st.inspect_run(&rid))
-                        .transpose()?
-                        .flatten();
-                    let last_recap = st.latest_recorded_run_recap(&id)?;
-                    // Hold the writer mutex through this sample: terminal
-                    // capture commits its recap before releasing controls.
-                    #[cfg(test)]
-                    if let Some(hook) = self.session_snapshot_test.locked().clone() {
-                        hook();
-                    }
-                    let runs = self.runs.locked();
-                    let control = runs.get(&id);
-                    let running = control.is_some() || self.session_is_publishing(&id);
-                    let steerable_run_id = control
-                        .and_then(reviewed_send::steerable_run_id)
-                        .map(str::to_string);
-                    Ok((s, m, q, l, latest, last_recap, running, steerable_run_id))
-                })
-            })?;
+    pub(super) fn transcript_snapshot(
+        &self,
+        id: String,
+        after_seq: Option<i64>,
+        known_revision: Option<i64>,
+        before_seq: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let (
+            session,
+            messages,
+            history_has_older,
+            history_revision,
+            history_reset,
+            queued,
+            last,
+            latest_run,
+            last_recap,
+            running,
+            steerable_run_id,
+        ) = self.with_store(|st| {
+            st.read_transaction(|st| {
+                let s = st
+                    .get_session(&id)?
+                    .filter(|_| !st.session_deleted(&id).unwrap_or(false))
+                    .context(RequestFailure::not_found("session not found"))?;
+                let history_revision = st.transcript_mutation_revision(&id)?;
+                let history_reset =
+                    known_revision.is_some_and(|revision| revision != history_revision);
+                let (m, has_older) = if history_reset {
+                    st.list_messages_tail_page(&id, limit.unwrap_or(100))?
+                } else if let Some(after) = after_seq {
+                    (st.list_messages_after(&id, after)?, false)
+                } else if let Some(before) = before_seq {
+                    st.list_messages_before_page(&id, before, limit.unwrap_or(100))?
+                } else if let Some(limit) = limit {
+                    st.list_messages_tail_page(&id, limit)?
+                } else {
+                    (st.list_messages(&id)?, false)
+                };
+                let q = (st.queued_items(&id)?, st.session_plan_snapshot(&id)?);
+                let l = st.unfinished_last_run(&id)?;
+                let latest = st
+                    .last_run(&id)?
+                    .map(|(rid, _)| st.inspect_run(&rid))
+                    .transpose()?
+                    .flatten();
+                let last_recap = st.latest_recorded_run_recap(&id)?;
+                // Hold the writer mutex through this sample: terminal
+                // capture commits its recap before releasing controls.
+                #[cfg(test)]
+                if let Some(hook) = self.session_snapshot_test.locked().clone() {
+                    hook();
+                }
+                let runs = self.runs.locked();
+                let control = runs.get(&id);
+                let running = control.is_some() || self.session_is_publishing(&id);
+                let steerable_run_id = control
+                    .and_then(reviewed_send::steerable_run_id)
+                    .map(str::to_string);
+                Ok((
+                    s,
+                    m,
+                    has_older,
+                    history_revision,
+                    history_reset,
+                    q,
+                    l,
+                    latest,
+                    last_recap,
+                    running,
+                    steerable_run_id,
+                ))
+            })
+        })?;
         // An unfinished last Run (interrupted/paused) gets a banner
         // with Resume / Abandon in clients (SPEC §5.4).
         let last_run = last.filter(|_| !running).map(
@@ -251,7 +294,7 @@ impl Daemon {
             None
         };
         Ok(
-            json!({"session": session, "messages": messages, "queued": texts, "queued_items": queued, "plan": plan, "plan_state": plan_state, "last_recap": last_recap, "step_mode": self.step_sessions.locked().contains(&id), "unfinished_run": last_run, "running": running, "steerable_run_id": steerable_run_id, "provider_retrying": provider_retrying,
+            json!({"session": session, "messages": messages, "history_has_older": history_has_older, "history_revision": history_revision, "history_reset": history_reset, "queued": texts, "queued_items": queued, "plan": plan, "plan_state": plan_state, "last_recap": last_recap, "step_mode": self.step_sessions.locked().contains(&id), "unfinished_run": last_run, "running": running, "steerable_run_id": steerable_run_id, "provider_retrying": provider_retrying,
                 "latest_run": latest_run, "pending_events": self.pending_attention.locked().clone(), "pending_steps": self.pending_steps_snapshot(&id) }),
         )
     }
