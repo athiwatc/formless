@@ -3987,13 +3987,41 @@ impl App {
         }
     }
 
-    fn restore_unsent_draft(&mut self) {
-        if self.input.is_empty() {
-            if let Some(text) = self.current.as_deref().and_then(|id| self.sends.unsent(id)) {
-                self.input.set(text);
-                self.input.set_literal(true);
-                self.restored_send = self.current.clone().map(|id| (id, text.to_string()));
+    // While instructions borrow the composer, the Session's ordinary draft
+    // slot owns chat recovery, even if the editor happens to be blank.
+    fn owns_chat_input(&self, id: &str) -> bool {
+        self.is_current(id) && self.instructing.as_deref() != Some(id)
+    }
+
+    fn chat_draft_input(&mut self, id: &str) -> &mut input::InputLine {
+        if self.owns_chat_input(id) {
+            &mut self.input
+        } else {
+            &mut self.drafts.entry(id.to_string()).or_default().input
+        }
+    }
+
+    fn resume_chat_input(&mut self, id: &str) {
+        if self.is_current(id) {
+            if let Some(draft) = self.drafts.remove(id) {
+                self.input = draft.input;
+                self.attachments.splice(0..0, draft.attachments);
             }
+        }
+    }
+
+    fn restore_unsent_draft(&mut self) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let Some(text) = self.sends.unsent(&id).map(str::to_owned) else {
+            return;
+        };
+        let input = self.chat_draft_input(&id);
+        if input.is_empty() {
+            input.set(&text);
+            input.set_literal(true);
+            self.restored_send = Some((id, text));
         }
     }
 
@@ -4005,6 +4033,7 @@ impl App {
         // contents into a chat draft on a switch, deletion or reconnect.
         if self.instructing.take().as_deref() == Some(session_id) {
             self.input = Default::default();
+            self.resume_chat_input(session_id);
             self.notes
                 .push("Session changed; instructions edit cancelled.".into());
         }
@@ -4042,7 +4071,7 @@ impl App {
         let mut index = 0;
         while index < self.interrupted_attachment_sends.len() {
             let send = &self.interrupted_attachment_sends[index];
-            let current = self.is_current(&send.session_id);
+            let current = self.owns_chat_input(&send.session_id);
             let empty = if current {
                 self.input.is_empty()
             } else {
@@ -4137,10 +4166,11 @@ impl App {
                         })
                     {
                         if let Some((session, text)) = self.restored_send.take() {
-                            if self.current.as_deref() == Some(&session)
-                                && self.input.expanded() == text
-                            {
-                                self.input.clear();
+                            if self.is_current(&session) {
+                                let input = self.chat_draft_input(&session);
+                                if input.expanded() == text {
+                                    input.clear();
+                                }
                             }
                         }
                     }
@@ -4150,15 +4180,10 @@ impl App {
                             .message(id)
                             .map(|(s, t)| (s.to_string(), t.to_string()))
                         {
-                            if self.current.as_deref() == Some(&session) && self.input.is_empty() {
-                                self.input.set(&text);
-                                self.input.set_literal(true);
-                            } else if self.current.as_deref() != Some(&session) {
-                                let draft = self.drafts.entry(session).or_default();
-                                if draft.input.is_empty() {
-                                    draft.input.set(&text);
-                                    draft.input.set_literal(true);
-                                }
+                            let input = self.chat_draft_input(&session);
+                            if input.is_empty() {
+                                input.set(&text);
+                                input.set_literal(true);
                             }
                         }
                     }
@@ -6639,7 +6664,7 @@ impl App {
                             };
                             self.notes.push(match result["max_steps"].as_u64() {
                                 Some(n) => format!(
-                                    "{which} stops after {n} steps (pauses: /resume continues, /abandon stops)"
+                                    "{which} stops after {n} main-loop turns (retries count once; sub-agent and Tool-side model completions are excluded; pauses: /resume continues, /abandon stops)"
                                 ),
                                 None => format!("no step limit for {which}"),
                             });
@@ -9114,7 +9139,9 @@ impl App {
                 return;
             }
         }
-        self.restored_send = None;
+        if self.instructing.is_none() {
+            self.restored_send = None;
+        }
         let literal_input = self.input.is_literal();
         let raw_text = self.input.take();
         self.vim_input.reset();
@@ -9170,6 +9197,7 @@ impl App {
             return;
         }
         if let Some(id) = self.instructing.take() {
+            self.resume_chat_input(&id);
             self.set_instructions(id, &text);
             return;
         }
@@ -11012,7 +11040,7 @@ impl App {
                     n => match n.parse::<u32>() {
                         Ok(n) => Some(n),
                         Err(_) => {
-                            self.notes.push("usage: /limit N (steps) or /limit off".into());
+                            self.notes.push("usage: /limit N (main-loop turns; retries count once; sub-agent and Tool-side model completions are excluded) or /limit off".into());
                             return;
                         }
                     },
@@ -14693,8 +14721,10 @@ impl App {
                 self.toasts.clear();
             }
             KeyCode::Esc if self.instructing.is_some() => {
-                self.instructing = None;
                 self.input.clear();
+                if let Some(id) = self.instructing.take() {
+                    self.resume_chat_input(&id);
+                }
                 self.notes.push("cancelled".into());
             }
             KeyCode::Esc if self.bulk.is_some() => {
@@ -25432,6 +25462,18 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_limit_usage_explains_main_loop_counting_and_exclusions() {
+        let mut app = test_app();
+        app.input.set("/limit invalid");
+        app.key(key(KeyCode::Enter));
+        let help = app.notes.last().unwrap();
+        assert!(help.contains("main-loop turns"), "{help}");
+        assert!(help.contains("retries count once"), "{help}");
+        assert!(help.contains("sub-agent"), "{help}");
+        assert!(help.contains("Tool-side model completions"), "{help}");
+    }
 
     #[test]
     fn mcp_import_parser_rejects_unknown_flags_and_preserves_known_flags() {
@@ -39336,6 +39378,137 @@ mod tests {
         assert_eq!(app.current.as_deref(), Some("s1"));
         assert_eq!(app.input.expanded(), "draft for the current Session");
         assert_eq!(app.input.cursor_byte(), cursor);
+    }
+
+    #[test]
+    fn instructions_recovery_returns_interrupted_upload_to_its_chat() {
+        for exit in ["switch", "cancel", "save"] {
+            let mut app = test_app();
+            app.sessions = archive_fixture(2, 0);
+            let file = ("waiting.bin".to_string(), vec![7, 8]);
+            let newer = ("new.bin".to_string(), vec![9]);
+            app.pending_send = Some(PendingSend {
+                session_id: "s1".into(),
+                content: "/literal draft".into(),
+                mode: SendMode::Send,
+                waiting: 1,
+                attachments: vec![None, Some(file.clone())],
+            });
+            app.attachments.push(newer.clone());
+            app.slash("instructions");
+            app.interrupt_attachment_send("synthetic interrupted upload");
+            assert_eq!(app.instructing.as_deref(), Some("s1"));
+            assert!(app.input.is_empty());
+            assert_eq!(app.attachments, [newer.clone()]);
+            app.input.set("only the instructions");
+            std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+            app.save_drafts();
+            let mut restored = test_app();
+            restored.paths = app.paths.clone();
+            restored.load_drafts();
+            assert_eq!(restored.drafts["s1"].input.expanded(), "/literal draft");
+            assert!(restored.drafts["s1"].input.is_literal());
+            match exit {
+                "switch" => {
+                    app.switch_session("s0".into());
+                    assert!(app.input.is_empty() && app.attachments.is_empty());
+                    app.switch_session("s1".into());
+                }
+                "cancel" => app.key(key(KeyCode::Esc)),
+                _ => {
+                    let (client, sent) = DaemonClient::recording();
+                    app.client = Some(client);
+                    app.submit_chat(false);
+                    let reply: RequestEnvelope =
+                        serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                    assert!(
+                        matches!(reply.request, Request::SetSessionInstructions { id, instructions: Some(text) } if id == "s1" && text == "only the instructions")
+                    );
+                    assert!(sent.try_recv().is_err());
+                }
+            }
+            assert!(app.instructing.is_none());
+            assert_eq!(app.input.expanded(), "/literal draft");
+            assert!(app.input.is_literal());
+            assert_eq!(app.attachments, [file, newer]);
+            assert!(!app.drafts.contains_key("s1"));
+            assert!(app.interrupted_attachment_sends.is_empty());
+        }
+    }
+
+    #[test]
+    fn instructions_recovery_keeps_rejected_or_unacknowledged_chat_out_of_the_editor() {
+        for reply in [
+            "rejection",
+            "timeout",
+            "ack",
+            "ack after save",
+            "ack after switch",
+        ] {
+            let mut app = test_app();
+            app.sessions = archive_fixture(2, 0);
+            let (client, sent) = DaemonClient::recording();
+            let (tx, inbox) = mpsc::channel();
+            let id = app
+                .sends
+                .send(&client, "s1".into(), "same text".into(), SendMode::Send);
+            let _ = sent.try_recv().unwrap();
+            app.client = Some(client);
+            app.inbox = Some(inbox);
+            app.slash("instructions");
+            if reply != "rejection" {
+                app.restore_unsent_draft();
+                assert!(app.input.is_empty());
+            }
+            if reply.starts_with("ack") {
+                app.input.set("same text");
+            }
+            if reply == "ack after save" {
+                app.submit_chat(false);
+                let req: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                assert!(matches!(
+                    req.request,
+                    Request::SetSessionInstructions { .. }
+                ));
+                assert_eq!(app.input.expanded(), "same text");
+                assert!(app.input.is_literal());
+            }
+            if reply == "ack after switch" {
+                app.client = None;
+                app.switch_session("s0".into());
+                app.input.set("same text");
+            }
+            if reply != "timeout" {
+                tx.send(ServerMessage::Response {
+                    id,
+                    ok: reply.starts_with("ack"),
+                    result: None,
+                    error: None,
+                })
+                .unwrap();
+                app.drain_daemon();
+            }
+            if reply == "ack after switch" {
+                assert_eq!(app.input.expanded(), "same text");
+                assert_eq!(app.drafts["s1"].input.expanded(), "same text");
+                continue;
+            }
+            if reply != "ack after save" {
+                assert_eq!(app.instructing.as_deref(), Some("s1"));
+                assert_eq!(
+                    app.input.expanded(),
+                    if reply == "ack" { "same text" } else { "" }
+                );
+                app.key(key(KeyCode::Esc));
+            }
+            if reply.starts_with("ack") {
+                assert!(app.input.is_empty());
+            } else {
+                assert_eq!(app.input.expanded(), "same text");
+                assert!(app.input.is_literal());
+            }
+            assert!(sent.try_recv().is_err());
+        }
     }
 
     #[test]

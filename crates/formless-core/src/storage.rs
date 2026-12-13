@@ -564,7 +564,28 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_current_schema_and_preserve_data() {
+fn run_usd_lineage_requires_a_same_session_root() -> Result<()> {
+    let st = Store::open_in_memory()?;
+    st.conn.execute_batch(
+        "INSERT INTO sessions(id,name,created_at,updated_at) VALUES
+           ('s','fixture','',''),('other','other','','');
+         INSERT INTO runs(id,session_id,status,created_at,updated_at,run_usd_parent_id) VALUES
+           ('a','s','resumed','','',NULL),('b','s','resumed','','','a'),
+           ('c','s','running','','','b'),('d','other','running','','','a');",
+    )?;
+    assert!(st.run_usd_ancestor_ids("branch-summary")?.is_empty());
+    assert!(st.run_usd_ancestor_ids("a")?.is_empty());
+    assert_eq!(st.run_usd_ancestor_ids("c")?, ["b", "a"]);
+    assert!(st.run_usd_usage_rows("d").is_err());
+    st.conn
+        .execute("UPDATE runs SET run_usd_parent_id='b' WHERE id='a'", [])?;
+    assert!(st.run_usd_usage_rows("c").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_paths_from_v80_v81_and_v82_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -624,6 +645,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_current_schema_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        assert!(has_col("runs", "run_usd_parent_id"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1627,7 +1649,7 @@ fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 87;
+pub const SCHEMA_VERSION: i64 = 88;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1935,7 +1957,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 85] = [
+const MIGRATIONS: [(i64, MigrationStep); 86] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2318,6 +2340,13 @@ const MIGRATIONS: [(i64, MigrationStep); 85] = [
         Ok(())
     }),
     (87, |c| {
+        add_column(
+            c,
+            "runs",
+            "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
+        )
+    }),
+    (88, |c| {
         add_column(
             c,
             "sessions",
@@ -5289,6 +5318,30 @@ impl Store {
             )
             .ok())
     }
+    pub(crate) fn run_usd_parent(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run_usd_parent_id FROM runs WHERE id=?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+    pub(crate) fn set_run_usd_parent(&self, run_id: &str, parent: &str) -> Result<()> {
+        if run_id == parent {
+            return Err(anyhow!("a Run cannot carry its own prior spend"));
+        }
+        let changed = self.conn.execute(
+            "UPDATE runs SET run_usd_parent_id=?2 WHERE id=?1 AND session_id=(SELECT session_id FROM runs WHERE id=?2)",
+            params![run_id, parent],
+        )?;
+        if changed != 1 {
+            return Err(anyhow!("could not associate resumed Run with prior spend"));
+        }
+        Ok(())
+    }
 
     pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self
@@ -5916,6 +5969,47 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok((rows, steps))
+    }
+
+    pub(crate) fn run_usd_ancestor_ids(&self, run_id: &str) -> Result<Vec<String>> {
+        // UNION visits each stored Run once. A same-Session walk must reach a
+        // root: a broken link or repeated edge must not truncate charged spend.
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE lineage(id, session_id, parent_id) AS (
+               SELECT id, session_id, run_usd_parent_id FROM runs WHERE id=?1
+               UNION
+               SELECT p.id, p.session_id, p.run_usd_parent_id FROM runs p
+               JOIN lineage child ON p.id=child.parent_id AND p.session_id=child.session_id
+             )
+             SELECT id, parent_id IS NULL FROM lineage",
+        )?;
+        let mut rows = stmt.query(params![run_id])?;
+        let mut ancestors = Vec::new();
+        let mut has_run = false;
+        let mut rooted = false;
+        while let Some(row) = rows.next()? {
+            has_run = true;
+            let id: String = row.get(0)?;
+            rooted |= row.get::<_, bool>(1)?;
+            if id != run_id {
+                ancestors.push(id);
+            }
+        }
+        // Standalone usage (such as branch summaries) has no Run row.
+        anyhow::ensure!(
+            !has_run || rooted,
+            "cannot verify prior Run spend: inconsistent Run lineage"
+        );
+        Ok(ancestors)
+    }
+
+    pub(crate) fn run_usd_usage_rows(&self, run_id: &str) -> Result<Vec<ModelUsage>> {
+        let (mut rows, _) = self.usage_rows(None, Some(run_id))?;
+        for ancestor in self.run_usd_ancestor_ids(run_id)? {
+            let (mut ancestor_rows, _) = self.usage_rows(None, Some(&ancestor))?;
+            rows.append(&mut ancestor_rows);
+        }
+        Ok(rows)
     }
 
     /// Error of the immediately preceding Run only when it was explicitly
@@ -14513,14 +14607,14 @@ mod transcript_page_tests {
     use super::*;
 
     #[test]
-    fn v86_history_upgrade_keeps_messages_schedules_and_tool_quota() {
-        let dir = std::env::temp_dir().join(format!("fl-v86-history-{}", uuid::Uuid::new_v4()));
+    fn v87_history_upgrade_keeps_messages_schedules_tool_quota_and_spend() {
+        let dir = std::env::temp_dir().join(format!("fl-v87-history-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("history.db");
-        let before = schema_at(86).unwrap();
+        let before = schema_at(87).unwrap();
         before
             .execute_batch(
-                "PRAGMA user_version=86;
+                "PRAGMA user_version=87;
                  INSERT INTO sessions(id,name,created_at,updated_at)
                     VALUES('s','Existing session','2026-12-01','2026-12-01');
                  INSERT INTO messages(id,session_id,seq,role,content,created_at)
@@ -14531,7 +14625,13 @@ mod transcript_page_tests {
                            '2031-01-06T09:00:00Z',1,1,'user','2026-12-01','queue');
                  INSERT INTO tool_kv(namespace,key,value,updated_at)
                     VALUES('shared:fixture','key','{\"note\":\"λ\"}','2026-12-01'),
-                          ('harness:fixture','meta','true','2026-12-01');",
+                          ('harness:fixture','meta','true','2026-12-01');
+                 INSERT INTO runs(id,session_id,status,created_at,updated_at,run_usd_parent_id)
+                    VALUES('prior','s','resumed','2026-12-01','2026-12-01',NULL),
+                          ('continued','s','interrupted','2026-12-01','2026-12-01','prior');
+                 INSERT INTO run_usage(session_id,run_id,model,prompt_tokens,completion_tokens,reasoning_tokens,cached_tokens,cost,created_at)
+                    VALUES('s','prior','fixture-model',20,10,0,0,0.50,'2026-12-01'),
+                          ('s','continued','fixture-model',8,4,0,0,0.25,'2026-12-01');",
             )
             .unwrap();
         before
@@ -14567,12 +14667,12 @@ mod transcript_page_tests {
                 0
             );
         };
-        assert_schema(&store.conn, 87, true);
-        let backup = newest_backup(&path).expect("required v86 backup");
+        assert_schema(&store.conn, 88, true);
+        let backup = newest_backup(&path).expect("required v87 backup");
         let backup =
             Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
-        assert_schema(&backup, 86, false);
+        assert_schema(&backup, 87, false);
 
         // Compare the persisted values and relationships, not just row counts.
         for sql in [
@@ -14584,6 +14684,10 @@ mod transcript_page_tests {
             "SELECT json_group_array(json_array(namespace,key,value,updated_at))
              FROM (SELECT * FROM tool_kv ORDER BY namespace,key)",
             "SELECT json_array(singleton,bytes) FROM tool_store_profile_usage",
+            "SELECT json_group_array(json_array(id,session_id,status,run_usd_parent_id))
+             FROM (SELECT * FROM runs ORDER BY id)",
+            "SELECT json_group_array(json_array(session_id,run_id,model,prompt_tokens,completion_tokens,cost))
+             FROM (SELECT * FROM run_usage ORDER BY run_id)",
         ] {
             let read = |conn: &Connection| {
                 conn.query_row(sql, [], |row| row.get::<_, String>(0))
@@ -14592,6 +14696,11 @@ mod transcript_page_tests {
             assert_eq!(read(&store.conn), read(&before), "live: {sql}");
             assert_eq!(read(&backup), read(&before), "backup: {sql}");
         }
+
+        assert_eq!(store.run_usd_ancestor_ids("continued").unwrap(), ["prior"]);
+        let usage = store.run_usd_usage_rows("continued").unwrap();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage.iter().map(|row| row.6.unwrap()).sum::<f64>(), 0.75);
 
         let payload = json!({"note": "λ"});
         let used = ("shared:fixture".len() + "key".len() + payload.to_string().len()) as u64;
