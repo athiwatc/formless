@@ -1,7 +1,8 @@
 //! Concurrent main/nested ask_user calls share one FIFO gate per Session.
-#![cfg(unix)]
 #[path = "support/env.rs"]
 mod credential_env;
+#[path = "support/daemon_transport.rs"]
+mod daemon_transport;
 use formless_core::{daemon::Daemon, Config, Paths, Store};
 use formless_protocol::{Event, Request, ServerMessage};
 use serde_json::json;
@@ -11,7 +12,7 @@ use tokio::io::AsyncBufReadExt;
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_questions_are_presented_and_answered_in_call_order() {
     let _env = credential_env::EnvGuard::isolated();
-    let base = std::path::PathBuf::from(format!("/tmp/fl-qq-{}", uuid::Uuid::new_v4()));
+    let base = std::env::temp_dir().join(format!("fl-qq-{}", uuid::Uuid::new_v4()));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
@@ -30,16 +31,7 @@ async fn concurrent_questions_are_presented_and_answered_in_call_order() {
         let daemon = daemon.clone();
         async move { daemon.serve().await }
     });
-    let stream = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(stream) = tokio::net::UnixStream::connect(paths.socket_path()).await {
-                break stream;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("daemon socket never appeared");
+    let stream = daemon_transport::connect(&paths).await;
     let mut lines = tokio::io::BufReader::new(stream).lines();
     tokio::time::timeout(Duration::from_secs(10), async {
         while daemon.subscriber_count() == 0 {

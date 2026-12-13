@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["embedded-llm"]
+default = []
 # In-process session-naming model (candle, CPU). Without it, sessions are
 # named heuristically from the first message.
 embedded-llm = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
@@ -42,7 +42,7 @@ jsonschema.workspace = true
 futures-util.workspace = true
 keyring.workspace = true
 reqwest.workspace = true
-rusqlite = { workspace = true, features = ["blob"] }
+rusqlite = { workspace = true, features = ["blob", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng = "0.10"

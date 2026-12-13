@@ -278,7 +278,9 @@ impl App {
             Target::Composer { .. } => {
                 let mode = self.vim_input.mode;
                 let literal = self.input.is_literal();
+                let review_pending = self.input.project_review_pending;
                 self.input.set(text);
+                self.input.project_review_pending = review_pending;
                 self.input.set_literal(literal);
                 self.vim_input.reset();
                 self.vim_input.mode = mode;

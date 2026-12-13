@@ -1,9 +1,21 @@
+//! # Unsafe code inventory
+//!
+//! - `session_export_windows` owns Win32 token handles, SID strings and security
+//!   descriptors, reads ACLs and publishes private exports using native file APIs.
+//!   Its Windows tests inspect the file ACL and the expected security descriptor.
+//! - The Unix integration tests in `cli_attach` signal owned children, configure
+//!   a listener backlog, and open and own a PTY. The `colorblind` tests also open
+//!   a PTY. The `bundle_encoding` tests signal owned children and `user_commands`
+//!   creates a FIFO fixture with `mkfifo`.
+
 mod cli_artifacts;
 mod cli_attach;
 mod cli_commands;
 #[cfg(test)]
 mod cli_help_tests;
 mod cli_main_chat;
+#[cfg(test)]
+mod cli_mcp_json_tests;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
 mod cli_metrics;
@@ -284,7 +296,7 @@ enum Cmd {
     Man,
     /// External MCP servers (SPEC §7.9)
     #[command(
-        after_help = "Examples:\n  formless mcp list\n  formless mcp catalog\n  formless mcp tools SERVER_NAME\n  formless mcp prompts --json\n  formless mcp prompt SERVER NAME --arg key=value"
+        after_help = "Examples:\n  formless mcp list\n  formless mcp catalog\n  formless mcp catalog --json\n  formless mcp import --json\n  formless mcp log SERVER_NAME --json\n  formless mcp tools SERVER_NAME --json\n  formless mcp tool SERVER_NAME TOOL_NAME --on --json\n  formless mcp prompts --json\n  formless mcp prompt SERVER NAME --arg key=value"
     )]
     Mcp {
         #[command(subcommand)]
@@ -1290,6 +1302,10 @@ fn parse_mcp_log_lines(value: &str) -> std::result::Result<usize, String> {
         .ok_or_else(|| "--lines must be between 1 and 1000".into())
 }
 
+fn mcp_json(value: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
 #[derive(Subcommand)]
 enum McpAction {
     /// Add a server: `add NAME -- COMMAND [ARGS]` (stdio), `add NAME --url
@@ -1358,7 +1374,11 @@ enum McpAction {
         server: String,
     },
     /// Popular servers you can add by name (`formless mcp add ID`)
-    Catalog,
+    Catalog {
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Find servers configured in Claude Desktop, Cursor or VS Code and
     /// add them (each command is shown and asked about first)
     Import {
@@ -1374,6 +1394,9 @@ enum McpAction {
         /// Explicitly replace servers whose sanitized name is already configured.
         #[arg(long)]
         replace: bool,
+        /// Print candidates as JSON without importing any servers
+        #[arg(long)]
+        json: bool,
     },
     /// The end of a stdio server's stderr log
     Log {
@@ -1382,11 +1405,17 @@ enum McpAction {
         /// Recent stderr log lines to show (minimum 1, maximum 1000)
         #[arg(long, default_value_t = 50, value_parser = parse_mcp_log_lines)]
         lines: usize,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// A server's tools, on or off, with their token cost
     Tools {
         /// Configured MCP server name
         name: String,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Report prompts from reachable enabled servers (discovery may be incomplete)
     #[command(
@@ -1425,6 +1454,9 @@ enum McpAction {
         /// Disable this server Tool
         #[arg(long)]
         off: bool,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1701,7 +1733,11 @@ fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
                     .collect()
             } else {
                 let tool = tool.ok_or_else(|| usage("name a Tool, or pass --all"))?;
-                let id = find_tool(paths, &tool)?.id;
+                let id = if tool.starts_with("hook:") {
+                    tool
+                } else {
+                    find_tool(paths, &tool)?.id
+                };
                 vec![(id, capability, scope_of(&scope)?, session)]
             };
             let mut seen = std::collections::HashSet::new();
@@ -3380,7 +3416,7 @@ fn platform_upgrade_command(exe: &str, windows: bool) -> &'static str {
                 .to_ascii_lowercase()
                 .contains("/.cargo/bin/"))
     {
-        "cargo install --git https://github.com/athiwatc/formless --locked formless-bin --force"
+        "cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin --force"
     } else if windows && is_cargo_build_executable(exe) {
         WINDOWS_SOURCE_BUILD_UPGRADE_GUIDANCE
     } else if windows && is_winget_executable(exe) {
@@ -3649,7 +3685,7 @@ fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
                     #[cfg(windows)]
                     interrupt.recv().await;
                 };
-                let d = Arc::new(Daemon::new(paths)?);
+                let d = Arc::new(Daemon::new_for_serving(paths)?);
                 let serve = d.clone().serve();
                 tokio::pin!(serve);
                 tokio::select! {
@@ -3775,9 +3811,13 @@ fn print_daemon_status(v: &serde_json::Value) {
         );
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         println!(
-            "memory:      {}  ·  cpu {}% (total {})",
+            "memory:      {}  ·  CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -7061,6 +7101,17 @@ enum SessionsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Print a stored model comparison and its fork results in model order as JSON
+    Comparison {
+        /// Comparison ID returned when starting the model comparison
+        comparison_id: String,
+    },
+    /// Print one stored model comparison result and its sibling Run IDs as JSON
+    ComparisonResult {
+        /// Original Run ID of the comparison fork
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run_id: String,
+    },
     /// Compare stored branch messages and recorded local usage (no model call)
     Compare {
         /// First Session ID or unambiguous prefix, in comparison order
@@ -7271,6 +7322,20 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |r| formless_tui::client::request_once(&paths, r);
     match action {
+        SessionsAction::Comparison { comparison_id } => {
+            let result = daemon(Request::GetComparison { comparison_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
+        SessionsAction::ComparisonResult { run_id } => {
+            let result = daemon(Request::GetComparisonFork { run_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
         SessionsAction::Usage { id, json } => {
             let session = find_session(&paths, &id)?;
             cli_session_usage::write_report(
@@ -9176,8 +9241,12 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 tbl.print();
             }
         }
-        McpAction::Catalog => {
+        McpAction::Catalog { json } => {
             let list = daemon(Request::McpCatalog)?;
+            if json {
+                println!("{}", mcp_json(&list)?);
+                return Ok(());
+            }
             let mut tbl = Table::new(&["ID", "SERVER", "WHAT IT DOES", "COMMAND / URL", "NEEDS"]);
             for e in list.as_array().into_iter().flatten() {
                 let mut needs: Vec<String> = e["params"]
@@ -9238,6 +9307,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             copy_secrets,
             allow_unresolved,
             replace,
+            json,
         } => {
             let cwd = std::env::current_dir()
                 .ok()
@@ -9246,6 +9316,10 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 cwd,
                 include_errors: true,
             })?;
+            if json {
+                println!("{}", mcp_json(&list)?);
+                return Ok(());
+            }
             for error in list["errors"].as_array().into_iter().flatten() {
                 println!(
                     "{}: {}",
@@ -9366,21 +9440,36 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 }
             }
         }
-        McpAction::Log { name, lines } => {
+        McpAction::Log { name, lines, json } => {
             let r = daemon(Request::McpServerLog {
                 name,
                 lines: Some(lines),
             })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
-            if tail.is_empty() {
-                println!("(no output in {})", r["file"].as_str().unwrap_or_default());
+            if let Some(message) = r["message"].as_str() {
+                println!("{message}");
+            } else if let Some(file) = r["file"].as_str() {
+                if let Some(bytes) = r["bytes"].as_u64() {
+                    println!("{file} ({bytes} bytes)");
+                }
+                if tail.is_empty() {
+                    println!("(no output in {file})");
+                }
             }
             for l in tail {
                 println!("{}", l.as_str().unwrap_or_default());
             }
         }
-        McpAction::Tools { name } => {
+        McpAction::Tools { name, json } => {
             let r = daemon(Request::ListMcpTools { name: name.clone() })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             let mut tbl = Table::new(&["TOOL", "ON", "ACCESS", "TOKENS", "DESCRIPTION"]);
             for tool in r["tools"].as_array().into_iter().flatten() {
                 let on = tool["enabled"] == true;
@@ -9418,6 +9507,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             tool,
             on,
             off,
+            json,
         } => {
             if on == off {
                 return Err(usage("pass --on or --off"));
@@ -9427,6 +9517,10 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 tool: tool.clone(),
                 enabled: on,
             })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             println!("{name}: {tool} is {}", if on { "on" } else { "off" });
             if !on {
                 for message in mcp_tool_disable_messages(&r) {
@@ -9454,7 +9548,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             println!("Logged in to '{server}'.");
         }
         McpAction::Logout { server } => {
-            for line in formless_core::mcp_auth::logout(&paths, &server) {
+            for line in formless_core::mcp_auth::logout(&paths, &server)? {
                 println!("{line}");
             }
             println!("Deleted stored OAuth tokens for '{server}'.");
@@ -9663,12 +9757,8 @@ fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
 fn set_tool_pinned(paths: &Paths, name: &str, pinned: bool) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    let detail: formless_protocol::ToolDetail = serde_json::from_value(request_once(
-        paths,
-        Request::GetTool {
-            id: tool.id.clone(),
-        },
-    )?)?;
+    let detail: formless_protocol::ToolDetail =
+        serde_json::from_value(request_once(paths, Request::get_tool(tool.id.clone()))?)?;
     request_once(
         paths,
         Request::SetToolPinned {
@@ -9795,8 +9885,21 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         }
         ToolsAction::Show { name, json, code } => {
             let tool = find_tool(&paths, &name)?;
-            let d: formless_protocol::ToolDetail =
-                serde_json::from_value(request_once(&paths, Request::GetTool { id: tool.id })?)?;
+            use formless_protocol::RegistryVersions;
+            let versions = if json {
+                RegistryVersions::All
+            } else if code {
+                RegistryVersions::Current
+            } else {
+                RegistryVersions::History
+            };
+            let d: formless_protocol::ToolDetail = serde_json::from_value(request_once(
+                &paths,
+                Request::GetTool {
+                    id: tool.id,
+                    versions,
+                },
+            )?)?;
             if code {
                 std::io::stdout().write_all(cli_tool_detail::current_source(&d)?.as_bytes())?;
                 return Ok(());
@@ -10040,7 +10143,7 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Tools whose code calls this one (SPEC §10.4).
 fn tool_dependents(paths: &Paths, id: &str) -> Vec<String> {
-    formless_tui::client::request_once(paths, Request::GetTool { id: id.into() })
+    formless_tui::client::request_once(paths, Request::get_tool(id.into()))
         .ok()
         .and_then(|v| serde_json::from_value(v["used_by"].clone()).ok())
         .unwrap_or_default()
@@ -12494,6 +12597,8 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
                 "--git",
                 "https://github.com/athiwatc/formless",
                 "--locked",
+                "--features",
+                "embedded-llm",
                 "formless-bin",
             ]
         );

@@ -432,9 +432,7 @@ async fn approval_grants_show_in_tool_detail_and_revoke_per_item() {
     store.set_approval(&tool.id, &caps, 64).unwrap();
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let detail = daemon
-        .handle(Request::GetTool {
-            id: tool.id.clone(),
-        })
+        .handle(Request::get_tool(tool.id.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -449,9 +447,7 @@ async fn approval_grants_show_in_tool_detail_and_revoke_per_item() {
         .await
         .unwrap();
     let detail = daemon
-        .handle(Request::GetTool {
-            id: tool.id.clone(),
-        })
+        .handle(Request::get_tool(tool.id.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -473,9 +469,7 @@ async fn approval_grants_show_in_tool_detail_and_revoke_per_item() {
         .await
         .unwrap();
     let detail = daemon
-        .handle(Request::GetTool {
-            id: tool.id.clone(),
-        })
+        .handle(Request::get_tool(tool.id.clone()))
         .await
         .unwrap();
     assert!(detail["approval"].is_null());
