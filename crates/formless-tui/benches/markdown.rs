@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use formless_tui::markdown;
+use std::hint::black_box;
 
 fn bench_long_markdown(c: &mut Criterion) {
     let answer = (0..256)

@@ -2,6 +2,12 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    unsafe { libc::geteuid() }
+}
+
 /// Longest unix socket path, NUL included (`sun_path`: 104 bytes on
 /// macOS and the BSDs, 108 on Linux).
 #[cfg(all(unix, target_os = "linux"))]
@@ -485,7 +491,7 @@ impl Paths {
                 .with_context(|| format!("open daemon directory {}", dir.display()))?;
             let metadata = directory.metadata()?;
             anyhow::ensure!(
-                metadata.uid() == unsafe { libc::geteuid() },
+                metadata.uid() == effective_uid(),
                 "daemon directory {} must be owned by this user",
                 dir.display()
             );
@@ -504,8 +510,7 @@ impl Paths {
         match std::fs::symlink_metadata(socket) {
             Ok(metadata) => {
                 anyhow::ensure!(
-                    metadata.file_type().is_socket()
-                        && metadata.uid() == unsafe { libc::geteuid() },
+                    metadata.file_type().is_socket() && metadata.uid() == effective_uid(),
                     "daemon endpoint {} must be a socket owned by this user",
                     socket.display()
                 );
@@ -554,7 +559,7 @@ impl Paths {
             match metadata {
                 Ok(metadata) => {
                     anyhow::ensure!(
-                        metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() },
+                        metadata.is_dir() && metadata.uid() == effective_uid(),
                         "daemon directory {} must be a folder owned by this user",
                         dir.display()
                     );

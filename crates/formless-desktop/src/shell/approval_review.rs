@@ -1,6 +1,30 @@
 use super::*;
 use crate::approvals::{Action, Inventory, Prompt, Status};
 
+fn environment_guidance_rows(
+    prompt: Option<&Prompt>,
+    layout: &ViewerLayout,
+    cx: &App,
+) -> (String, Box<[u32]>) {
+    let Some(prompt) = prompt else {
+        return (String::new(), Box::default());
+    };
+    let mut guidance = prompt.environment_guidance().join("\n");
+    if guidance.is_empty() {
+        return (guidance, Box::default());
+    }
+    guidance.push('\n');
+    let (starts, error) = Shell::measure_viewer(&guidance, layout, cx);
+    let starts = if error.is_some() {
+        full_view::row_starts(&guidance, 1)
+            .unwrap_or_default()
+            .into_boxed_slice()
+    } else {
+        starts
+    };
+    (guidance, starts)
+}
+
 pub(super) struct Panel {
     instance: uuid::Uuid,
     connection: u64,
@@ -400,12 +424,17 @@ impl Shell {
         let Some(p) = &self.approval_panel else {
             return;
         };
-        if p.rows_focus.is_focused(window) && !p.starts.is_empty() {
+        let viewport = window.viewport_size();
+        let mut layout = self.viewer_layout(window, cx);
+        layout.width = (self.scaled(680.).min(viewport.width - px(32.)) - px(48.)).max(px(1.));
+        let (_, environment_starts) = environment_guidance_rows(p.prompt.as_ref(), &layout, cx);
+        let row_count = p.starts.len() + environment_starts.len();
+        if p.rows_focus.is_focused(window) && row_count > 0 {
             let state = p.rows.0.borrow();
             let (top, page) = state
                 .last_item_size
                 .and_then(|size| {
-                    let height = size.contents.height / p.starts.len().max(1) as f32;
+                    let height = size.contents.height / row_count.max(1) as f32;
                     (height > px(0.)).then(|| {
                         (
                             (-state.base_handle.offset().y / height).floor().max(0.) as usize,
@@ -421,7 +450,7 @@ impl Shell {
             } else {
                 rows.unsigned_abs()
             };
-            let last = p.starts.len() - 1;
+            let last = row_count - 1;
             let target = match to {
                 WindowMove::Start => 0,
                 WindowMove::End => last,
@@ -462,21 +491,42 @@ impl Shell {
             && p.error.is_none()
             && p.prompt.is_some()
             && !self.client.as_ref().unwrap().approval_status().blocked();
+        let mut layout = self.viewer_layout(window, cx);
+        layout.width = (self.scaled(680.).min(viewport.width - px(32.)) - px(48.)).max(px(1.));
+        let (environment_guidance, environment_starts) =
+            environment_guidance_rows(p.prompt.as_ref(), &layout, cx);
+        let environment_row_count = environment_starts.len();
         let rows = gpui_kit::uniform_list(
             "approval-evidence-rows",
-            p.starts.len(),
-            cx.processor(|this, range: Range<usize>, _, _| {
+            p.starts.len() + environment_row_count,
+            cx.processor(move |this, range: Range<usize>, _, _| {
                 let Some(p) = &this.approval_panel else {
                     return Vec::new();
                 };
                 range
-                    .filter(|i| *i < p.starts.len())
+                    .filter(|i| *i < p.starts.len() + environment_row_count)
                     .map(|i| {
-                        let text = SharedString::from(
-                            full_view::row(&p.details, &p.starts, i).to_string(),
-                        );
+                        let (id, text): (ElementId, String) = if i < environment_row_count {
+                            let id = if i == 0 {
+                                "approval-environment-guidance".into()
+                            } else {
+                                ("approval-environment-guidance-row", i).into()
+                            };
+                            (
+                                id,
+                                full_view::row(&environment_guidance, &environment_starts, i)
+                                    .into(),
+                            )
+                        } else {
+                            let index = i - environment_row_count;
+                            (
+                                ("approval-evidence-row", index).into(),
+                                full_view::row(&p.details, &p.starts, index).into(),
+                            )
+                        };
+                        let text = SharedString::from(text);
                         div()
-                            .id(("approval-evidence-row", i))
+                            .id(id)
                             .test_support()
                             .role(Role::Label)
                             .aria_value(text.clone())
@@ -584,7 +634,7 @@ impl Shell {
                 .id("approval-evidence")
                 .test_support()
                 .role(Role::Group)
-                .aria_label("Complete approval JSON; use arrow and page keys to read")
+                .aria_label("Environment guidance and complete approval JSON; use arrow and page keys to read")
                 .track_focus(&p.rows_focus)
                 .anchor_scroll(Some(p.rows_anchor.clone()))
                 .h(self.scaled(160.).min(viewport.height * 0.4))
