@@ -442,3 +442,75 @@ fn an_unrelated_complete_pending_request_does_not_turn_one_decision_into_a_batch
         "a receipt must not decide the next request"
     );
 }
+
+#[test]
+fn selected_receipt_survives_engine_retirement_only_after_its_own_ack() {
+    for confirmed in [false, true] {
+        let (mut engine, ledger, dispatch) = setup(true);
+        let selected = dispatch.action().clone();
+        drop(dispatch);
+        let mut inventory = crate::approvals::fixture_multiple();
+        inventory.as_array_mut().unwrap().reverse();
+        inspect(&mut engine, inventory);
+        engine.before_approval_writes().unwrap();
+        let request = engine.outgoing.pop_front().unwrap();
+        assert!(
+            matches!(&request.request, Request::ApprovalDecision { approval_id, .. }
+            if approval_id == selected.prompt.id())
+        );
+        assert!(engine.outgoing.is_empty());
+        engine
+            .receive(ServerMessage::Event(Event::ApprovalAnswered {
+                approval_id: selected.prompt.id().into(),
+                approved: true,
+                by: None,
+            }))
+            .unwrap();
+        assert_eq!(ledger.status(), Status::Sent(selected.clone()));
+        if confirmed {
+            engine
+                .receive(ServerMessage::ok(
+                    request.id,
+                    json!({"resolved":true,"audit_recorded":true}),
+                ))
+                .unwrap();
+        }
+        // No UI drain before disconnect. The Client ledger, not the
+        // connection's Engine or a fresh inventory, owns the receipt.
+        drop(engine);
+        let expected = Status::Finished {
+            action: selected.clone(),
+            outcome: if confirmed {
+                Outcome::Accepted {
+                    audit_recorded: true,
+                }
+            } else {
+                Outcome::Unknown
+            },
+        };
+        assert_eq!(ledger.status(), expected);
+        let mut next = Engine {
+            instance: selected.client,
+            connection: selected.connection + 1,
+            epoch: selected.epoch + 1,
+            ready: true,
+            ..Default::default()
+        };
+        next.command(Command::ReadApprovals {
+            connection: next.connection,
+            operation: uuid::Uuid::new_v4(),
+        });
+        inspect(&mut next, json!([]));
+        assert_eq!(ledger.status(), expected);
+        assert!(ledger
+            .reserve(Decision {
+                connection: next.connection,
+                epoch: next.epoch,
+                operation: uuid::Uuid::new_v4(),
+                ..selected
+            })
+            .is_err());
+        assert_eq!(ledger.status(), expected);
+        assert!(next.outgoing.is_empty());
+    }
+}
