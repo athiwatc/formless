@@ -21,12 +21,12 @@ covers every visible root command, including `help`. Use `formless COMMAND --hel
 | `formless config` | `path`, `get`, `set`, `edit` | Locate, inspect, validate, or edit configuration. |
 | `formless daemon` | `start`, `stop`, `restart`, `status`, `serve`, `install-service`, `uninstall-service` | Manage the daemon and its optional login service. |
 | `formless docs` | Optional topic; `--text`, `--print`, `--keys` | Read bundled Markdown, open the current online guide (gallery by default), print its URL, or print the keyboard reference. |
-| `formless doctor` | `--json`, `--fix`, `--restore-drill` | Diagnose setup, apply safe fixes, or rehearse the newest backup. |
+| `formless doctor` | `--json`, `--fix`, `--restore-drill` | Diagnose setup using read-only database access; apply safe fixes or rehearse the newest backup. |
 | `formless export-all` | `--sessions`, `-o FILE` / `--output FILE`, `--overwrite` | Write a portable setup bundle, optionally including Session transcripts. To replace a file, pass `--overwrite` with `--output`. |
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
-| `formless jobs` | `list`, `add`, `run`, `history`, `enable`, `disable`, `rm` | Manage scheduled prompts and inspect their history. |
+| `formless jobs` | `list`, `add`, `run`, `options`, `history`, `enable`, `disable`, `rm` | Manage scheduled prompts, overlap and delivery options, and history. `add` and `run` accept `--json`; started or queued manual runs succeed, while skipped, paused, or error results exit 1. |
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless main` | `backend [show [--json]\|set inherit\|set provider NAME [--model ID] [--effort LEVEL]\|set harness KIND [--acp-agent NAME]]` | Show or save the active profile's Main Chat backend. The bare `backend` command shows the saved choice and daemon inventory. |
 | `formless mcp` | `add`, `remove`, `list`, `test`, `login`, `logout`, `catalog`, `import`, `log`, `tools`, `tool`, `prompts`, `prompt` | Manage external MCP servers and inspect their tools/logs. |
@@ -53,7 +53,7 @@ covers every visible root command, including `help`. Use `formless COMMAND --hel
 | `formless skills` | `reviews`, `add`, `remove`, `list`, `enable`, `disable`, `show`, `export`, `import` | Inspect and manage Skills and their retained description reviews. |
 | `formless storage` | `--json` | Report disk usage by data category. |
 | `formless tools` | `reviews`, `list`, `disable`, `enable`, `undo`, `pin`, `unpin`, `tag`, `show`, `diff`, `retire`, `restore`, `rollback`, `purge`, `run`, `export`, `import` | Inspect, manage, run, or transfer registry Tools. |
-| `formless tui` | `--plain`, `-c` / `--continue`, `--new` | Launch the full-screen terminal client; also the default with no command. |
+| `formless tui` | `--plain`, `--speak`, `-c` / `--continue`, `--new` | Launch the full-screen terminal client; also the default with no command. |
 | `formless uninstall` | `--keep-data`, `--keep-binary`, `--yes` (alias `--force`) | Remove Formless, optionally retaining data or the binary. |
 | `formless update` | No action, `check`, or `--check`; `--json` | Show newer release notes and the applicable upgrade command; never rewrite the binary. |
 | `formless usage` | `--by GROUP`, `--since DURATION`, `--json` | Read full-range grouped tokens and currently computed cost estimates. |
@@ -199,10 +199,10 @@ metadata rows. Omitted counts point to `--json`, which retains the existing
 complete detail contract. No new call inputs/outputs are added to these
 summaries; the existing schema/example sections remain. `--code` conflicts
 with JSON and writes only the exact current version source, preserving its
-trailing newline state; a missing current version is an error. This intentional
-human-detail layout change leaves fetching, metrics and security fields intact.
-The existing GetTool all-version payload remains until protocol selectors
-are addressed separately (#889).
+trailing newline state; a missing current version is an error. The human view
+requests current source and code-free history; `--code` requests only the
+current version. Only `--json` requests every version's source and metrics.
+Older daemons can still return the full history; the same output rules apply.
 
 #### Root and global flags
 
@@ -211,14 +211,18 @@ are addressed separately (#889).
 | `--profile` | — | Global | Select isolated profile `NAME`; separate daemon and data directory. |
 | `--secure` | — | Global | Ask for approval before sensitive Tool calls; also `security.secure = true`. |
 | `--plain` | — | Root/TUI startup | Use line-oriented, screen-reader-friendly output without redraws, spinners, or borders. |
+| `--speak` | - | Root/TUI startup | Read completed answers with the local `voice.speak` command. Requires `--plain`. |
 | `--continue` | `-c` | Root/TUI startup | Open the most recently active Session; conflicts with `--new`. |
 | `--new` | — | Root/TUI startup | Start a fresh Session; conflicts with `--continue`. |
 | `--help` | `-h` | Root; also available on subcommands | Print help for the selected command. |
 | `--version` | `-V` | Root | Print the executable version. |
 
-Global flags can appear before or after a subcommand. `--plain`,
-`--continue`/`-c`, and `--new` are root-only options for TUI startup: put them
-before `tui`, or omit the command. They are not inherited by subcommands.
+Global flags can appear before or after a subcommand. `--plain`, `--speak`,
+`--continue`/`-c`, and `--new` apply to TUI startup only: use them with `tui`
+or omit the command. `--plain --speak` requires a trusted local reader command
+in `voice.speak` in your profile’s `config.toml`. The reader skips early-stop
+answers and text matching built-in or profile redaction rules. Any submitted line
+interrupts playback; type `/speak stop` to stop without sending a message.
 The separate `run --continue`/`run -c`
 continues the Session used by the previous headless Run.
 

@@ -50,7 +50,7 @@ def serve_app(route):
 
 
 def start(page, url):
-    page.route('**/app.js', serve_app)
+    page.route('**/app.js*', serve_app)
     page.set_default_timeout(5000)
     page.goto(url)
     page.wait_for_function('!!window.__modelFixture')

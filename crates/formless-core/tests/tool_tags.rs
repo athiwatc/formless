@@ -147,10 +147,7 @@ async fn tool_detail_lists_uses_and_used_by() {
         base
     };
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths).unwrap());
-    let d = daemon
-        .handle(Request::GetTool { id: base_id })
-        .await
-        .unwrap();
+    let d = daemon.handle(Request::get_tool(base_id)).await.unwrap();
     assert_eq!(d["used_by"], serde_json::json!(["summarise_page"]));
     assert_eq!(d["uses"], serde_json::json!([]));
     let _ = std::fs::remove_dir_all(dir);

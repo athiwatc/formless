@@ -255,6 +255,143 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+
+#[tokio::test]
+async fn storage_full_pipeline_gate_precedes_message_and_attachment_side_effects() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d().clone();
+    let other_session = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let run = store.create_run(&session.id)?;
+            Ok((session.id, run))
+        })
+        .unwrap();
+    let attachment = json!({
+        "id": "storage-full-attachment",
+        "path": "attached.txt",
+        "name": "attached.txt",
+        "mime": "text/plain",
+        "bytes": 12,
+    });
+    daemon
+        .with_store(|store| store.add_pending_attachment(&f.session, &attachment))
+        .unwrap();
+    let before = daemon
+        .with_reader(|store| {
+            Ok((
+                store.list_messages(&f.session)?.len(),
+                store.pending_attachment_inventory(&f.session)?,
+                store.last_run(&f.session)?,
+            ))
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (steer_tx, _) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        other_session.0.clone(),
+        RunCtl {
+            run_id: other_session.1.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, Some((&other_session.0, &other_session.1)));
+    let error = daemon
+        .handle(Request::StartPipelineRun {
+            session_id: f.session.clone(),
+            content: "must not be saved".into(),
+            options: RunOptions::default(),
+            client_msg_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+    let after = daemon
+        .with_reader(|store| {
+            Ok((
+                store.list_messages(&f.session)?.len(),
+                store.pending_attachment_inventory(&f.session)?,
+                store.last_run(&f.session)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after, before);
+    daemon.runs.locked().remove(&other_session.0);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_messages_retry_after_storage_recovery() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d().clone();
+    let (other_session, recovery_session) = daemon
+        .with_store(|store| {
+            let other = store.create_session(None)?;
+            let recovery = store.create_session(None)?;
+            store.enqueue_message(&f.session, "first queued during storage outage")?;
+            store.enqueue_message(&other.id, "second queued during storage outage")?;
+            Ok((other.id, recovery.id))
+        })
+        .unwrap();
+    let page_count = daemon
+        .with_store(|store| store.limit_to_current_page_count_for_test())
+        .unwrap();
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, None);
+    daemon.run_due_jobs().await;
+    assert!(daemon.storage_full.locked().is_some());
+    daemon
+        .with_store(|store| store.set_max_page_count_for_test(page_count + 32))
+        .unwrap();
+
+    f.queue(Reply::text("recovery trigger"));
+    f.queue(Reply::text("first queued message"));
+    f.queue(Reply::text("second queued message"));
+    let recovery = daemon
+        .handle(Request::StartPipelineRun {
+            session_id: recovery_session.clone(),
+            content: "trigger storage recovery".into(),
+            options: RunOptions::default(),
+            client_msg_id: None,
+        })
+        .await
+        .unwrap();
+    let recovery_run = recovery["run_id"].as_str().unwrap().to_string();
+    assert!(daemon.storage_full.locked().is_none());
+
+    daemon.run_due_jobs().await;
+
+    assert!(daemon
+        .with_reader(|store| store.list_queued_messages(&f.session))
+        .unwrap()
+        .is_empty());
+    assert!(daemon
+        .with_reader(|store| store.list_queued_messages(&other_session))
+        .unwrap()
+        .is_empty());
+    for session in [&f.session, &other_session, &recovery_session] {
+        let run_id = daemon
+            .with_reader(|store| store.last_run(session))
+            .unwrap()
+            .unwrap()
+            .0;
+        let status = f.settled(&run_id).await;
+        assert_eq!(status, "completed");
+        if session == &recovery_session {
+            assert_eq!(run_id, recovery_run);
+        }
+    }
+    f.shutdown().await;
+}
+
 fn schema_options() -> RunOptions {
     RunOptions {
         system: Some("one-Run-only ไทย private instructions".into()),
@@ -1322,4 +1459,121 @@ async fn pipeline_approval_summary_spawn_retains_policy_and_cannot_escape_the_or
         );
         f.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_completion() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let (run, owner) = f.manual(1.0);
+    let mut cfg = f.d().config().unwrap();
+    cfg.tools.pending_threshold_secs = 0;
+    cfg.hooks.push(crate::config::HookCfg {
+        event: "post_tool".into(),
+        tool: Some("held_reader".into()),
+        run_tool: Some("after_reader".into()),
+        ..Default::default()
+    });
+    f.d()
+        .with_store(|st| {
+            let caps = Capabilities::parse(&["llm".into()]).unwrap();
+            for name in ["held_reader", "after_reader"] {
+                let (tool, _) = st.create_tool_version(
+                    name,
+                    "Fixture",
+                    "{}",
+                    "{}",
+                    "function run(){return llm.complete('private fixture');}",
+                    &caps,
+                    64,
+                    "user",
+                )?;
+                st.set_approval(&tool.id, &caps, 64)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for output in ["error: worker result", "hook result"] {
+        let mut reply = Reply::text(output);
+        reply.hold = true;
+        f.queue(reply);
+    }
+    let (tx, mut records) = mpsc::unbounded_channel();
+    let task = crate::routing_task_observation::Task::new(
+        "pending-hook",
+        None,
+        Arc::new(move |event| {
+            if let crate::routing_task_observation::Event::Closed(record) = event {
+                tx.send(record).unwrap();
+            }
+        }),
+    )
+    .unwrap();
+    let call = ToolCall {
+        id: "fixture".into(),
+        name: "held_reader".into(),
+        arguments: "{}".into(),
+    };
+    let (answer, failed) = crate::routing_task_observation::scope(
+        Some(task.clone()),
+        f.d().dispatch_call(
+            &f.session,
+            &run,
+            &call,
+            &cfg,
+            &Arc::new(AtomicBool::new(false)),
+            &CancellationToken::new(),
+            &HashMap::new(),
+        ),
+    )
+    .await;
+    assert!(!failed);
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["status"], "pending");
+    tokio::time::timeout(Duration::from_secs(5), f.entered.notified())
+        .await
+        .unwrap();
+    drop(owner);
+    f.d()
+        .with_store(|st| st.set_run_status(&run, "completed"))
+        .unwrap();
+    f.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), f.entered.notified())
+        .await
+        .expect("the hook can still call the pipeline provider after the worker completes");
+    f.d()
+        .forget_pending(answer["invocation_id"].as_str().unwrap());
+    assert!(
+        !f.d().nothing_in_flight(),
+        "the held hook prevents idle shutdown without a Run or handle"
+    );
+    f.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.d().nothing_in_flight() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.d().pipeline_policies.locked().lookup(&run).is_none());
+    task.finish(crate::routing_task_observation::TaskOutcome::Completed);
+    let record = records.try_recv().unwrap();
+    assert_eq!(record.id, task.id());
+    assert_eq!(
+        record.expected_calls, 2,
+        "both worker and hook belong to the original task"
+    );
+    // The task has drained, so there cannot be a second callback racing
+    // the assertion. Inspect the real hook input, not just its call count.
+    let rows = f.d().with_reader(|st| st.run_invocations(&run)).unwrap();
+    let mut callbacks = rows.iter().filter(|(name, _, _)| name == "after_reader");
+    let (_, input, status) = callbacks.next().unwrap();
+    assert!(callbacks.next().is_none());
+    assert_eq!(status, "success");
+    let payload: Value = serde_json::from_str(input).unwrap();
+    assert_eq!(payload["event"], "post_tool");
+    assert_eq!(payload["tool"], "held_reader");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["result"], "error: worker result");
+    f.shutdown().await;
 }

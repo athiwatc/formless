@@ -18,8 +18,6 @@ if '--version' in sys.argv:
         child=subprocess.Popen(['sleep','120'])
         pathlib.Path(os.environ['PROBE_PID']).write_text(str(child.pid))
         time.sleep(120)
-    if pathlib.Path(sys.argv[0]).name=='opencode' and os.environ.get('PROBE_OPENCODE_VERSION_DELAY'):
-        time.sleep(float(os.environ['PROBE_OPENCODE_VERSION_DELAY']))
     if os.environ.get('PROBE_GATE'):
         gate=pathlib.Path(os.environ['PROBE_GATE'])
         (gate/(pathlib.Path(sys.argv[0]).name+'.ready')).write_text('ready')
@@ -162,6 +160,32 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     ] {
         let target = root.0.join(kind_name(kind));
         std::fs::copy(&ctx.executable, &target).unwrap();
+        // Version-only adapters should not spend their 3s / 5s deadlines
+        // importing Python modules while the ACP fixtures are starting.
+        match kind {
+            HarnessKind::Pi => {
+                std::fs::write(&target, "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.6.0\n")
+                    .unwrap();
+            }
+            HarnessKind::OpenCode => {
+                // Keep the real delay longer than the former test-only 2s budget.
+                std::fs::write(
+                    &target,
+                    r#"#!/bin/sh
+set -eu
+[ "$1" = --version ]
+sleep 2.2
+echo ready > "$PROBE_GATE/opencode.ready"
+while [ ! -f "$PROBE_GATE/claude.ready" ] || [ ! -f "$PROBE_GATE/codex.ready" ]; do
+    sleep 0.01
+done
+echo 'opencode v2.3.2'
+"#,
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
         ctx.environment.insert(
             format!(
                 "FORMLESS_TOPIC_{}_EXE",
@@ -173,9 +197,6 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     }
     ctx.environment
         .insert("PROBE_GATE".into(), root.0.clone().into_os_string());
-    // Exceeds the former test-only 2s budget while staying within production's 5s budget.
-    ctx.environment
-        .insert("PROBE_OPENCODE_VERSION_DELAY".into(), "2.2".into());
     let acp_starts = root.0.join("acp-starts");
     std::fs::create_dir(&acp_starts).unwrap();
     ctx.environment.insert(
@@ -199,17 +220,17 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
         .iter()
         .all(|value| value.version.as_deref() == Some("fixture 1.0")
             && value.signed_in == Some(true)));
-    assert!(root.0.join("opencode.ready").is_file());
+    let opencode = &values[3];
+    assert!(root.0.join("opencode.ready").is_file(), "{opencode:?}");
     assert!(started.elapsed() >= Duration::from_millis(2200));
     let pi = &values[2];
     assert_eq!(pi.kind, HarnessKind::Pi);
-    assert_eq!(pi.version.as_deref(), Some("1.6.0"));
+    assert_eq!(pi.version.as_deref(), Some("1.6.0"), "{pi:?}");
     assert_eq!(pi.signed_in, None);
     assert!(pi.detail.as_deref().unwrap().contains("Sign-in unknown"));
-    let opencode = &values[3];
     assert_eq!(opencode.kind, HarnessKind::OpenCode);
     assert!(opencode.installed);
-    assert_eq!(opencode.version.as_deref(), Some("2.3.2"));
+    assert_eq!(opencode.version.as_deref(), Some("2.3.2"), "{opencode:?}");
     assert_eq!(opencode.signed_in, None);
     assert!(opencode
         .detail

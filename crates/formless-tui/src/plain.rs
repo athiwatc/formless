@@ -524,6 +524,7 @@ pub fn unfinished_run_text(value: &serde_json::Value) -> Option<String> {
 /// since the request. An older terminal event cannot replace a newer Run.
 #[derive(Default)]
 struct RunState {
+    step_revision: u64,
     generation: u64,
     running: bool,
     run_id: Option<String>,
@@ -535,6 +536,9 @@ struct RunState {
 impl RunState {
     fn accept(&mut self, event: &Event) -> bool {
         match event {
+            Event::StepPending { .. } | Event::StepResolved { .. } => {
+                self.step_revision = self.step_revision.wrapping_add(1);
+            }
             Event::RunStarted { run_id, .. } => {
                 self.generation = self.generation.wrapping_add(1);
                 self.running = true;
@@ -665,7 +669,7 @@ impl RunState {
     }
 }
 
-type PendingSnapshots = HashMap<u64, (String, u64, bool)>;
+type PendingSnapshots = HashMap<u64, (String, u64, bool, u64)>;
 
 fn request_session_snapshot(
     client: &DaemonClient,
@@ -679,7 +683,12 @@ fn request_session_snapshot(
     });
     snapshots.insert(
         request_id,
-        (session_id.to_owned(), state.generation, explicit),
+        (
+            session_id.to_owned(),
+            state.generation,
+            explicit,
+            state.step_revision,
+        ),
     );
     request_id
 }
@@ -692,7 +701,7 @@ fn apply_snapshot_response(
     result: Option<&serde_json::Value>,
     state: &mut RunState,
 ) -> Vec<String> {
-    let Some((snapshot_session_id, generation, explicit)) = snapshots.remove(&request_id) else {
+    let Some((snapshot_session_id, generation, explicit, _)) = snapshots.remove(&request_id) else {
         return Vec::new();
     };
     if !ok || snapshot_session_id != selected_session_id {
@@ -751,11 +760,23 @@ fn wait_response(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalKind {
+    Tool,
+    Other,
+    Promotion,
+}
+
 /// Something waiting for the user's next line.
 enum Prompt {
+    Step {
+        id: String,
+        complete: bool,
+    },
     Approval {
         id: String,
-        promotion: bool,
+        kind: ApprovalKind,
+        path_options: Vec<PathOption>,
     },
     Question {
         id: String,
@@ -764,19 +785,123 @@ enum Prompt {
     },
 }
 
+/// Widen only to a unique daemon-offered choice for every path.
+fn plain_approval_paths(
+    options: &[PathOption],
+    kind: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if options.is_empty() || !matches!(kind, "folder" | "repo" | "project") {
+        return None;
+    }
+    options
+        .iter()
+        .map(|option| {
+            let mut matching = option
+                .choices
+                .iter()
+                .skip(1)
+                .filter(|choice| choice.kind == kind);
+            let selected = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            Some((option.capability.clone(), selected.path.clone()))
+        })
+        .collect()
+}
+
+/// Never suggest a wider reply the parser would reject for this combination.
+fn plain_scope_hint(options: &[PathOption]) -> Option<String> {
+    if !options.iter().any(|option| option.choices.len() > 1) {
+        return None;
+    }
+    let example = ["folder", "repo", "project"]
+        .into_iter()
+        .find(|kind| plain_approval_paths(options, kind).is_some());
+    Some(match example {
+        Some(kind) => format!("To widen every listed path, add a scope offered for all paths after y, s or h, for example y {kind}."),
+        None => "There is no wider scope common to all paths. Reply without a scope to keep the exact paths.".into(),
+    })
+}
+
 /// Submission and application are distinct: an open prompt may have been
 /// cancelled or answered by another client before this request is processed.
-#[derive(Clone, Copy)]
 enum PendingReply {
+    Step { id: String, action: &'static str },
     Approval(bool),
     Promotion,
     Question,
 }
+fn plain_approval_reply(
+    id: &str,
+    kind: ApprovalKind,
+    options: &[PathOption],
+    text: &str,
+) -> Result<(Request, PendingReply), &'static str> {
+    let answer = text.trim().to_ascii_lowercase();
+    if kind == ApprovalKind::Promotion {
+        let approved = match answer.as_str() {
+            "y" | "yes" => true,
+            "n" | "no" => false,
+            _ => return Err("Type y to promote or n to deny."),
+        };
+        return Ok((
+            Request::PromotionDecision {
+                promotion_id: id.into(),
+                approved,
+            },
+            PendingReply::Promotion,
+        ));
+    }
+    let remember_denial = answer == "always deny";
+    if remember_denial && kind != ApprovalKind::Tool {
+        return Err("This request can only be denied once. Type n to deny it.");
+    }
+    let (mode, path_kind) = if remember_denial {
+        ("n", None)
+    } else {
+        answer
+            .split_once(' ')
+            .map_or((answer.as_str(), None), |(mode, kind)| {
+                (mode, Some(kind.trim()))
+            })
+    };
+    let (approved, scope) = match mode {
+        "y" | "yes" => (true, ApprovalScope::Always),
+        "o" | "once" => (true, ApprovalScope::Once),
+        "s" | "session" => (true, ApprovalScope::Session),
+        "h" | "hour" => (true, ApprovalScope::Hour),
+        "n" | "no" => (false, ApprovalScope::Always),
+        _ if kind == ApprovalKind::Tool => return Err("Type y, o, s, h, n, or always deny."),
+        _ => return Err("Type y, o, s, h or n."),
+    };
+    let paths = match path_kind {
+        None => Default::default(),
+        Some(_) if !approved || scope == ApprovalScope::Once => return Err("Wider paths require y, s or h."),
+        Some(kind) => plain_approval_paths(options, kind).ok_or("Choose a scope offered for every path, or reply without a scope to keep the exact paths.")?,
+    };
+    Ok((
+        Request::ApprovalDecision {
+            approval_id: id.into(),
+            approved,
+            scope,
+            paths,
+            remember_denial,
+        },
+        PendingReply::Approval(approved),
+    ))
+}
+
 #[derive(Default)]
 struct ReplyAcks(HashMap<u64, PendingReply>);
 impl ReplyAcks {
     fn has_room(&self) -> bool {
         self.0.len() < 128
+    }
+    fn step_sent(&self, step_id: &str) -> bool {
+        self.0
+            .values()
+            .any(|reply| matches!(reply, PendingReply::Step { id, .. } if id == step_id))
     }
     fn insert(&mut self, request: u64, reply: PendingReply) {
         self.0.insert(request, reply);
@@ -789,22 +914,32 @@ impl ReplyAcks {
         error: Option<&str>,
     ) -> Option<String> {
         let reply = self.0.remove(&request)?;
-        let (kind, field) = match reply {
+        let (kind, field) = match &reply {
+            PendingReply::Step { .. } => ("Step decision", "action"),
             PendingReply::Approval(_) => ("Approval decision", "resolved"),
             PendingReply::Promotion => ("Promotion decision", "resolved"),
             PendingReply::Question => ("Answer", "answered"),
+        };
+        let accepted = match &reply {
+            PendingReply::Step { id, action } => result.is_some_and(|v| {
+                v["step_id"].as_str() == Some(id.as_str()) && v["action"].as_str() == Some(*action)
+            }),
+            _ => result.and_then(|v| v[field].as_bool()) == Some(true),
         };
         Some(if !ok {
             format!(
                 "{kind} was not applied: {}",
                 display_text(error.unwrap_or("request failed"))
             )
-        } else if result.and_then(|v| v[field].as_bool()) == Some(true) {
+        } else if accepted {
             match reply {
                 PendingReply::Approval(true) => "Approved.".into(),
                 PendingReply::Approval(false) => "Denied.".into(),
                 PendingReply::Promotion => "Promotion decision accepted.".into(),
                 PendingReply::Question => "Answered.".into(),
+                PendingReply::Step { .. } => {
+                    "Step decision accepted. This is not a Tool execution receipt.".into()
+                }
             }
         } else {
             format!("{kind} was not applied: the prompt was already closed, cancelled, or resolved elsewhere.")
@@ -817,29 +952,132 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (
             Prompt::Approval {
                 id,
-                promotion: true,
+                kind: ApprovalKind::Promotion,
+                ..
             },
             Event::PromotionApprovalResolved { promotion_id },
         ) => id == promotion_id,
         (
             Prompt::Approval {
                 id,
-                promotion: false,
+                kind: ApprovalKind::Tool | ApprovalKind::Other,
+                ..
             },
             Event::ApprovalAnswered { approval_id, .. },
         ) => id == approval_id,
         (
             Prompt::Approval {
                 id,
-                promotion: false,
+                kind: ApprovalKind::Tool | ApprovalKind::Other,
+                ..
             },
             Event::ApprovalClosed { approval_id },
         ) => id == approval_id,
+        (Prompt::Step { id, .. }, Event::StepResolved { step_id, .. }) => id == step_id,
         (Prompt::Question { id, .. }, Event::UserQuestionClosed { question_id, .. }) => {
             id == question_id
         }
         _ => false,
     });
+}
+
+const STEP_REPLIES: &str = "Press Enter or type continue, edit <JSON object>, skip, or all (continue and turn off Step mode for this Session). /stop interrupts the Run.";
+const STEP_PREVIEW_REPLIES: &str =
+    "Incomplete preview: type skip or /stop. Continue, edit and all require complete arguments.";
+
+fn step_text(name: &str, arguments: &str, index: usize, count: usize, complete: bool) -> String {
+    format!(
+        "Step {} of {}: Tool {} with arguments {}. {}",
+        index.saturating_add(1),
+        count,
+        display_text(name),
+        display_text(arguments),
+        if complete {
+            STEP_REPLIES
+        } else {
+            STEP_PREVIEW_REPLIES
+        }
+    )
+}
+
+fn queue_step(prompts: &mut VecDeque<Prompt>, step_id: &str, complete: bool) -> bool {
+    if let Some(Prompt::Step {
+        complete: prior, ..
+    }) = prompts
+        .iter_mut()
+        .find(|p| matches!(p, Prompt::Step { id, .. } if id == step_id))
+    {
+        // A live event has the full arguments; never downgrade it to a preview.
+        *prior |= complete;
+        return false;
+    }
+    prompts.push_back(Prompt::Step {
+        id: step_id.to_owned(),
+        complete,
+    });
+    true
+}
+
+fn restore_plain_steps(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: &str,
+    result: &serde_json::Value,
+    requested_revision: u64,
+    current_revision: u64,
+) -> Vec<String> {
+    // An older GetSession must not re-open an already resolved prompt.
+    if requested_revision != current_revision {
+        return vec![];
+    }
+    let Ok(inventory) = serde_json::from_value::<PendingSteps>(result["pending_steps"].clone())
+    else {
+        return vec![];
+    };
+    let mut notices = Vec::new();
+    for step in inventory.prompts.into_iter().take(MAX_PENDING_STEPS) {
+        if step.session_id != session_id
+            || step.step_id.is_empty()
+            || step.index >= step.count
+            || step.arguments_preview.len() > STEP_PREVIEW_BYTES
+            || step.arguments_preview.len() > step.arguments_bytes
+        {
+            continue;
+        }
+        let complete = step.arguments_preview.len() == step.arguments_bytes;
+        if queue_step(prompts, &step.step_id, complete) {
+            notices.push(format!(
+                "Restored {}",
+                step_text(
+                    &step.tool_name,
+                    &step.arguments_preview,
+                    step.index,
+                    step.count,
+                    complete
+                )
+            ));
+        }
+    }
+    notices
+}
+
+fn parse_step_reply(text: &str, complete: bool) -> Option<(&'static str, Option<String>)> {
+    match text.trim() {
+        "skip" => Some(("skip", None)),
+        _ if !complete => None,
+        "" | "continue" | "c" => Some(("continue", None)),
+        "all" | "a" => Some(("all", None)),
+        text => {
+            let (command, arguments) = text.split_once(char::is_whitespace)?;
+            if !matches!(command, "edit" | "e") {
+                return None;
+            }
+            let arguments = arguments.trim();
+            serde_json::from_str::<serde_json::Value>(arguments)
+                .ok()?
+                .is_object()
+                .then(|| ("edit", Some(arguments.to_owned())))
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -929,6 +1167,9 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
             "Tool {}: {tool_name}{}.",
             if *ok { "finished" } else { "failed" }, call_label
         ),
+        Event::StepPending {tool_name,arguments,index,count,..} => format!(
+            "{}{}",end_stream(streaming),step_text(tool_name,arguments,*index,*count,true)
+        ),
         Event::ModelPullProgress {
             model,
             requested_model,
@@ -1013,7 +1254,9 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::ApprovalRequested {
             context,
             tool_name,
+            tool_id,
             capabilities,
+            path_options,
             detail,
             ..
         } => {
@@ -1041,6 +1284,14 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                     evidence.push(format!("⚠ {capability}: {warning}"));
                 }
             }
+            for option in path_options {
+                for choice in option.choices.iter().skip(1) {
+                    evidence.push(format!("{} offers {} scope: {}", option.capability, choice.kind, choice.path));
+                }
+            }
+            if let Some(hint) = plain_scope_hint(path_options) {
+                evidence.push(hint);
+            }
             let evidence = evidence.join("\n");
             let what = if evidence.is_empty() {
                 what
@@ -1048,8 +1299,13 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                 format!("{what}\n{evidence}")
             };
             let what = escape_approval_controls(&what);
+            let denial = if tool_id.is_some() {
+                "n or N to deny once, or type always deny to remember the denial"
+            } else {
+                "or n to deny this request"
+            };
             format!(
-                "{}Approval needed. {what}. Type y to always allow, o for this once, s for this Session, h for an hour, or n to deny.",
+                "{}Approval needed. {what}. Type y to always allow, o for this once, s for this Session, h for an hour, {denial}.",
                 end_stream(streaming)
             )
         }
@@ -1304,7 +1560,12 @@ fn forecast_confirmation_prompt(forecast: &serde_json::Value) -> String {
         forecast["cost_usd"]["p50"].as_f64(),
         forecast["cost_usd"]["p90"].as_f64(),
     ) {
-        details.push(format!("estimated cost p50 ${p50:.4}, p90 ${p90:.4}"));
+        use crate::i18n::{money, Money};
+        details.push(format!(
+            "estimated cost p50 {}, p90 {}",
+            money(p50, Money::Estimate),
+            money(p90, Money::Estimate)
+        ));
     } else if forecast["unpriced"] == true {
         details.push("cost estimate unavailable".into());
     }
@@ -1393,8 +1654,76 @@ pub(crate) fn question_text(q: &Question, n: usize, total: usize) -> String {
 }
 
 pub fn run(paths: Paths) -> Result<()> {
-    run_with(paths, ChatStart::Recent, "plain mode")
+    run_with_speech(paths, false)
 }
+
+pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
+    run_inner(paths, ChatStart::Recent, "plain mode", speak)
+}
+
+// Reject unsupported built-ins before a line can reach a pending prompt,
+// template or message. A double slash is an explicit literal.
+fn plain_command_rejection(command: &str, reject_mcp_typos: bool) -> Option<&'static str> {
+    // Input still rejects MCP-like typos, but reply unescaping needs a command boundary.
+    if command
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/mcp"))
+        && (reject_mcp_typos
+            || command[4..]
+                .chars()
+                .next()
+                .is_none_or(|ch| ch == ':' || ch.is_whitespace()))
+    {
+        return Some(
+            "MCP commands are not available in plain mode; use the full TUI, web, or CLI.",
+        );
+    }
+    if command.starts_with("/skill:")
+        || matches!(
+            command.split_whitespace().next(),
+            Some("/remember" | "/forget" | "/jobs")
+        )
+    {
+        return Some("Plain mode cannot run /skill:NAME, /remember, /forget or /jobs. Use the full TUI instead.");
+    }
+    None
+}
+
+fn plain_prompt_for_line<'a>(
+    prompts: &'a mut VecDeque<Prompt>,
+    command: &str,
+) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
+    if command == "/stop" && matches!(prompts.front(), Some(Prompt::Step { .. })) {
+        return Ok(None);
+    }
+    if let Some(reason) = plain_command_rejection(command, true) {
+        return Err(reason);
+    }
+    Ok(prompts.front_mut())
+}
+
+fn plain_literal_message(line: &str) -> &str {
+    line.strip_prefix('/')
+        .filter(|text| text.starts_with('/'))
+        .unwrap_or(line)
+}
+
+fn plain_question_reply(question: &Question, text: &str) -> QuestionAnswer {
+    // Only reserved commands need escaping in answers. Leave //server/share
+    // and other ordinary text alone; ///jobs can still answer "//jobs".
+    let mut command = text;
+    while command.starts_with("//") {
+        command = &command[1..];
+    }
+    let answer = if plain_command_rejection(command, false).is_some() {
+        plain_literal_message(text)
+    } else {
+        text
+    };
+    question.parse_reply(answer)
+}
+
+const PLAIN_MCP_HELP: &str = "Plain mode recognizes but cannot run /mcp, /mcp catalog, /mcp import, /mcp log, /mcp tools, /mcp tool and /mcp:SERVER:PROMPT. Use the full TUI, web, or CLI instead.";
 
 /// Which Session a line-mode chat opens on.
 pub enum ChatStart {
@@ -1407,8 +1736,18 @@ pub enum ChatStart {
 /// The line-oriented client: the TUI's `--plain`/screen-reader mode and
 /// `formless chat` (SPEC §10.5).
 pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
-    let _ = Config::persist_naming_download_migration(&paths);
-    let cfg = Config::load(&paths)?;
+    run_inner(paths, start, label, false)
+}
+
+fn load_plain_config(paths: &Paths) -> Result<Config> {
+    let _ = Config::persist_naming_download_migration(paths);
+    let cfg = Config::load(paths)?;
+    crate::i18n::set(&cfg.tui.language);
+    Ok(cfg)
+}
+
+fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Result<()> {
+    let cfg = load_plain_config(&paths)?;
     if !cfg.provider.is_configured() {
         return Err(anyhow::anyhow!(
             formless_core::profile_setup::missing_setup_message(&paths)
@@ -1461,6 +1800,14 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         client: Some("TUI (plain)".into()),
     });
 
+    let mut voice = crate::voice::Voice::new(cfg.voice, &cfg.security.secret_patterns);
+    if speak && !voice.configured_to_speak() {
+        say("To enable --speak, set [voice].speak to a local executable and arguments in config.toml.");
+        speak = false;
+    }
+    if speak {
+        say("Speech on. Any submitted line stops speech (Esc then Enter or /speak stop).");
+    }
     let (line_tx, lines) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -1500,6 +1847,23 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                         println!();
                     }
                     say(&notice);
+                }
+                if let (Some((sid, _, false, revision)), Some(value)) = (snapshots.get(id), result)
+                {
+                    if *ok && sid == &session.id {
+                        for text in restore_plain_steps(
+                            &mut prompts,
+                            sid,
+                            value,
+                            *revision,
+                            run_state.step_revision,
+                        ) {
+                            if std::mem::take(&mut streaming) {
+                                println!();
+                            }
+                            say(&text);
+                        }
+                    }
                 }
                 for text in apply_snapshot_response(
                     &mut snapshots,
@@ -1543,6 +1907,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             if !run_state.accept(&ev) {
                 continue;
             }
+            if mine && voice.observe(&ev) && speak {
+                if let Err(note) = voice.auto_speak(&mut speak) {
+                    say(note);
+                }
+            }
             if let Event::ModelPullProgress {
                 pull_id: Some(event_pull_id),
                 done,
@@ -1572,16 +1941,28 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             remove_resolved_prompt(&mut prompts, &ev);
             match ev {
-                Event::ApprovalRequested { approval_id, .. } => {
-                    prompts.push_back(Prompt::Approval {
-                        id: approval_id,
-                        promotion: false,
-                    })
+                Event::StepPending { step_id, .. } => {
+                    queue_step(&mut prompts, &step_id, true);
                 }
+                Event::ApprovalRequested {
+                    approval_id,
+                    tool_id,
+                    path_options,
+                    ..
+                } => prompts.push_back(Prompt::Approval {
+                    id: approval_id,
+                    kind: if tool_id.is_some() {
+                        ApprovalKind::Tool
+                    } else {
+                        ApprovalKind::Other
+                    },
+                    path_options,
+                }),
                 Event::PromotionApprovalRequested { promotion_id, .. } => {
                     prompts.push_back(Prompt::Approval {
                         id: promotion_id,
-                        promotion: true,
+                        kind: ApprovalKind::Promotion,
+                        path_options: vec![],
                     })
                 }
                 Event::UserQuestion {
@@ -1604,54 +1985,83 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 _ => {}
             }
         }
+        if let Err(note) = voice.poll() {
+            voice.stop();
+            say(note);
+            speak = false;
+        }
         let line = match lines.recv_timeout(Duration::from_millis(50)) {
             Ok(l) => l,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        // A submitted line may enter a synchronous confirmation or RPC
+        // wait. Stop the foreground reader before that wait, not after it.
+        voice.stop();
         let text = line.trim().to_string();
-        // A waiting approval or question takes the next line.
-        if let Some(p) = prompts.front_mut() {
+        if text == "\x1b" || text == "/speak stop" {
+            continue;
+        }
+        // A waiting prompt takes the next eligible line.
+        let prompt = match plain_prompt_for_line(&mut prompts, &text) {
+            Ok(prompt) => prompt,
+            Err(message) => {
+                say(message);
+                continue;
+            }
+        };
+        if let Some(p) = prompt {
             match p {
-                Prompt::Approval { id, promotion } => {
-                    let choice = text.to_lowercase();
-                    let (approved, scope) = match choice.as_str() {
-                        "y" | "yes" => (true, ApprovalScope::Always),
-                        "o" | "once" if !*promotion => (true, ApprovalScope::Once),
-                        "s" | "session" if !*promotion => (true, ApprovalScope::Session),
-                        "h" | "hour" if !*promotion => (true, ApprovalScope::Hour),
-                        "n" | "no" => (false, ApprovalScope::Always),
-                        _ => {
-                            say("Please type y, o, s, h or n.");
-                            continue;
-                        }
-                    };
+                Prompt::Step { id, complete } => {
+                    if reply_acks.step_sent(id) {
+                        say("A Step decision is still awaiting confirmation.");
+                        continue;
+                    }
                     if !reply_acks.has_room() {
                         say("Too many prompt replies await confirmation; wait before replying again.");
                         continue;
                     }
-                    let request = if *promotion {
-                        client.send(Request::PromotionDecision {
-                            promotion_id: id.clone(),
-                            approved,
-                        })
-                    } else {
-                        client.send(Request::ApprovalDecision {
-                            remember_denial: Default::default(),
-                            paths: Default::default(),
-                            approval_id: id.clone(),
-                            approved,
-                            scope,
-                        })
+                    let Some((action, arguments)) = parse_step_reply(&text, *complete) else {
+                        say(if *complete {
+                            STEP_REPLIES
+                        } else {
+                            STEP_PREVIEW_REPLIES
+                        });
+                        continue;
                     };
+                    let request = client.send(Request::StepDecision {
+                        step_id: id.clone(),
+                        action: action.into(),
+                        arguments,
+                    });
                     reply_acks.insert(
                         request,
-                        if *promotion {
-                            PendingReply::Promotion
-                        } else {
-                            PendingReply::Approval(approved)
+                        PendingReply::Step {
+                            id: id.clone(),
+                            action,
                         },
                     );
+                    // A rejected edit leaves the prompt open. Only StepResolved retires it.
+                    say("Step decision sent; awaiting daemon confirmation.");
+                }
+                Prompt::Approval {
+                    id,
+                    kind,
+                    path_options,
+                } => {
+                    let (decision, pending) =
+                        match plain_approval_reply(id, *kind, path_options, &text) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                say(error);
+                                continue;
+                            }
+                        };
+                    if !reply_acks.has_room() {
+                        say("Too many prompt replies await confirmation; wait before replying again.");
+                        continue;
+                    }
+                    reply_acks.insert(client.send(decision), pending);
                     say("Decision sent; awaiting daemon confirmation.");
                     prompts.pop_front();
                 }
@@ -1664,7 +2074,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                         say("Too many prompt replies await confirmation; wait before replying again.");
                         continue;
                     }
-                    let answer = questions[answers.len()].parse_reply(&text);
+                    let answer = plain_question_reply(&questions[answers.len()], &text);
                     answers.push(answer);
                     if answers.len() < questions.len() {
                         say(&question_text(
@@ -1695,7 +2105,25 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             say(&note);
         }
         match templates::expand(&templates, &text) {
-            Ok(Some(expanded)) => {
+            Ok(Some((source, expanded))) => {
+                if source == formless_core::user_commands::Source::Project {
+                    say(&format!(
+                        "Project command draft:\n{}",
+                        expanded
+                            .split('\n')
+                            .map(|line| crate::text::escape_terminal_line(
+                                &escape_approval_controls(line)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                    say("Send this project command? [y/N]");
+                    if !lines.recv().is_ok_and(|line| {
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }) {
+                        continue;
+                    }
+                }
                 // Do not redispatch a body beginning with slash or shell syntax.
                 send_plain_text(&sends, &client, session.id.clone(), expanded);
                 continue;
@@ -1783,6 +2211,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                 }
             }
+            "/speak" => {
+                if let Err(note) = voice.speak() {
+                    say(note);
+                }
+            }
             "/quit" | "/exit" => break,
             cmd if cmd == "/pull" || cmd.starts_with("/pull ") => {
                 let arguments = cmd.strip_prefix("/pull").unwrap_or_default();
@@ -1826,9 +2259,15 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     Err(error) => say(&format!("Pull: {error}")),
                 }
             }
+            "/security" => match wait(client.send(Request::SecurityStatus)) {
+                Ok(status) => say(&formless_protocol::security_report(&status)),
+                Err(error) => say(&format!("Security status: {error}")),
+            },
             "/help" => {
-                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /pull MODEL [--provider NAME] starts or attaches to a pull, /pull cancel [PULL_ID] cancels one, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
+                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /pull MODEL [--provider NAME] starts or attaches to a pull, /pull cancel [PULL_ID] cancels one, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /security shows grants and denials, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Plain mode cannot run /skill:NAME, /remember, /forget or /jobs. Begin a message with // to send a literal leading slash.");
                 say(PLAIN_CONTROL_HELP);
+                say(PLAIN_MCP_HELP);
+                say("/speak reads the latest completed answer. To stop, use Esc then Enter or /speak stop.");
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
                 }
@@ -1878,6 +2317,8 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 let s: SessionInfo = serde_json::from_value(wait(
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
+                voice.reset();
+                prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                 switch_plain_session(
                     &client,
                     &mut session,
@@ -1908,6 +2349,8 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .and_then(|n| list.get(n.wrapping_sub(1)))
                 {
                     Some(s) => {
+                        voice.reset();
+                        prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                         switch_plain_session(
                             &client,
                             &mut session,
@@ -1931,10 +2374,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 say(&format!("{name} is not a command here; /help lists them.{suggestion} To send it as a message, begin it with //."));
             }
             msg => {
-                let msg = msg
-                    .strip_prefix('/')
-                    .filter(|m| m.starts_with('/'))
-                    .unwrap_or(msg);
+                let msg = plain_literal_message(msg);
                 send_plain_text(&sends, &client, session.id.clone(), msg.to_string());
             }
         }
@@ -1949,6 +2389,178 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn pending_step(session: &str, id: &str, bytes: usize) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": session, "run_id": "r", "step_id": id,
+            "tool_name": "fixture-read", "arguments_preview":"{}",
+            "arguments_bytes":bytes, "index":0, "count":1
+        })
+    }
+
+    #[test]
+    fn plain_step_attach_keeps_approvals_and_controls_separate() {
+        let mut prompts = VecDeque::from([Prompt::Approval {
+            id: "approval".into(),
+            kind: ApprovalKind::Tool,
+            path_options: vec![],
+        }]);
+        let value = serde_json::json!({"pending_steps":{"more":false,"prompts":[
+            pending_step("elsewhere","other",2),pending_step("selected","one",2)
+        ]}});
+        let notices = restore_plain_steps(&mut prompts, "selected", &value, 0, 0);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("fixture-read"));
+        assert!(matches!(prompts.pop_front(), Some(Prompt::Approval { .. })));
+        assert!(plain_prompt_for_line(&mut prompts, "/mcp log").is_err());
+        assert!(matches!(
+            plain_prompt_for_line(&mut prompts, "/stop"),
+            Ok(None)
+        ));
+        assert!(matches!(plain_prompt_for_line(&mut prompts,"continue"),
+            Ok(Some(Prompt::Step { id, complete:true })) if id=="one"));
+        assert_eq!(parse_step_reply("", true), Some(("continue", None)));
+        assert_eq!(parse_step_reply("skip", true), Some(("skip", None)));
+        assert_eq!(parse_step_reply("all", true), Some(("all", None)));
+        assert_eq!(
+            parse_step_reply("edit {}", true),
+            Some(("edit", Some("{}".into())))
+        );
+        for line in ["s", "y", "always deny", "e []", "/mcp log"] {
+            assert!(parse_step_reply(line, true).is_none());
+        }
+        let mut acks = ReplyAcks::default();
+        acks.insert(
+            7,
+            PendingReply::Step {
+                id: "one".into(),
+                action: "continue",
+            },
+        );
+        assert!(acks.step_sent("one") && !acks.step_sent("other"));
+        let ack = serde_json::json!({"step_id":"one","action":"continue"});
+        assert!(acks
+            .response(7, true, Some(&ack), None)
+            .unwrap()
+            .starts_with("Step decision accepted."));
+        assert!(acks.response(7, true, Some(&ack), None).is_none());
+        assert!(!acks.step_sent("one"));
+        assert_eq!(prompts.len(), 1);
+    }
+
+    #[test]
+    fn plain_step_restoration_obeys_live_events_and_does_not_edit_previews() {
+        let mut prompts = VecDeque::new();
+        let value = serde_json::json!({"pending_steps":{"more":false,"prompts":[pending_step("s","one",8)]}});
+        assert!(
+            restore_plain_steps(&mut prompts, "s", &value, 0, 0)[0].contains("Incomplete preview")
+        );
+        for line in ["", "continue", "edit {}", "all"] {
+            assert!(parse_step_reply(line, false).is_none());
+        }
+        assert_eq!(parse_step_reply("skip", false), Some(("skip", None)));
+        let mut state = RunState::default();
+        let event = Event::StepPending {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "one".into(),
+            tool_name: "read\nonly".into(),
+            arguments: "{\n}".into(),
+            index: 0,
+            count: 1,
+        };
+        assert!(state.accept(&event));
+        assert!(!format_event(&event, &mut false, "").unwrap().contains('\n'));
+        assert!(!queue_step(&mut prompts, "one", true));
+        assert!(matches!(
+            prompts.front(),
+            Some(Prompt::Step { complete: true, .. })
+        ));
+        assert!(restore_plain_steps(&mut prompts, "s", &value, 0, state.step_revision).is_empty());
+        let old = state.step_revision;
+        let resolved = Event::StepResolved {
+            session_id: "s".into(),
+            step_id: "one".into(),
+            outcome: "continue".into(),
+        };
+        assert!(state.accept(&resolved));
+        remove_resolved_prompt(&mut prompts, &resolved);
+        assert!(
+            restore_plain_steps(&mut prompts, "s", &value, old, state.step_revision).is_empty()
+        );
+        assert!(prompts.is_empty());
+    }
+
+    #[test]
+    fn plain_mode_recognizes_and_rejects_mcp_slash_commands() {
+        let mut prompts = VecDeque::new();
+        for command in [
+            "/mcp",
+            "/mcp catalog",
+            "/mcp import",
+            "/mcp log",
+            "/mcp tools",
+            "/mcp:server:prompt",
+            "/mcpanything",
+            "/MCP log example",
+            "/McP:server:prompt",
+        ] {
+            assert!(
+                plain_prompt_for_line(&mut prompts, command).is_err(),
+                "{command}"
+            );
+        }
+        for ordinary in ["/message", "//mcp", "hello", "ไทย", "/"] {
+            assert!(
+                matches!(plain_prompt_for_line(&mut prompts, ordinary), Ok(None)),
+                "{ordinary}"
+            );
+        }
+        for command in [
+            "/mcp",
+            "/mcp catalog",
+            "/mcp import",
+            "/mcp log",
+            "/mcp tools",
+            "/mcp:SERVER:PROMPT",
+        ] {
+            assert!(PLAIN_MCP_HELP.contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn rejected_mcp_commands_preserve_pending_approval_and_unanswered_question() {
+        let mut prompts = VecDeque::from([
+            Prompt::Approval {
+                id: "review".into(),
+                kind: ApprovalKind::Tool,
+                path_options: Vec::new(),
+            },
+            Prompt::Question {
+                id: "question".into(),
+                questions: vec![Question::single("Pick".into(), vec![])],
+                answers: Vec::new(),
+            },
+        ]);
+        assert!(plain_prompt_for_line(&mut prompts, "/mcp log").is_err());
+        assert_eq!(prompts.len(), 2);
+        let Ok(Some(Prompt::Approval {
+            id,
+            kind,
+            path_options,
+        })) = plain_prompt_for_line(&mut prompts, "once")
+        else {
+            panic!("approval was consumed");
+        };
+        let (decision, _) = plain_approval_reply(id, *kind, path_options, "once").unwrap();
+        assert!(matches!(decision, Request::ApprovalDecision {
+            approval_id, approved: true, scope: ApprovalScope::Once, ..
+        } if approval_id == "review"));
+        prompts.pop_front();
+        assert!(plain_prompt_for_line(&mut prompts, "/mcp:server:prompt").is_err());
+        assert!(matches!(plain_prompt_for_line(&mut prompts, "my answer"),
+            Ok(Some(Prompt::Question { id, answers, .. })) if id == "question" && answers.is_empty()));
+    }
+
     fn retrying_event() -> Event {
         serde_json::from_value(serde_json::json!({
             "type": "provider_retrying",
@@ -1962,6 +2574,108 @@ mod tests {
             "retry_at_ms": 0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn plain_job_skill_and_memory_commands_leave_pending_prompts_untouched() {
+        let mut prompts = VecDeque::new();
+        let commands = [
+            "/jobs",
+            "/jobs run example",
+            "/jobs\trun example",
+            "/skill:example args",
+            "/remember example",
+            "/forget example",
+        ];
+        for command in commands {
+            assert!(plain_prompt_for_line(&mut prompts, command).is_err());
+        }
+        prompts.push_back(Prompt::Approval {
+            id: "review".into(),
+            kind: ApprovalKind::Tool,
+            path_options: Vec::new(),
+        });
+        prompts.push_back(Prompt::Question {
+            id: "question".into(),
+            questions: vec![Question::single("Pick".into(), vec![])],
+            answers: Vec::new(),
+        });
+        for command in commands {
+            assert!(plain_prompt_for_line(&mut prompts, command).is_err());
+        }
+        assert!(matches!(plain_prompt_for_line(&mut prompts, "once"),
+            Ok(Some(Prompt::Approval { id, .. })) if id == "review"));
+        prompts.pop_front();
+        for command in commands {
+            assert!(plain_prompt_for_line(&mut prompts, command).is_err());
+        }
+        for answer in [
+            "my answer",
+            "/jobsworth",
+            "/remembered",
+            "/forgetful",
+            "/skillset",
+            "//jobs run example",
+        ] {
+            assert!(matches!(plain_prompt_for_line(&mut prompts, answer),
+                Ok(Some(Prompt::Question { id, answers, .. })) if id == "question" && answers.is_empty()));
+        }
+    }
+
+    #[test]
+    fn plain_escaped_commands_remain_literal_messages() {
+        let mut prompts = VecDeque::new();
+        for (input, expected) in [
+            ("//jobs run example", "/jobs run example"),
+            ("//skill:example", "/skill:example"),
+            ("//remember example", "/remember example"),
+            ("//forget example", "/forget example"),
+            ("//mcp log", "/mcp log"),
+            ("ordinary text", "ordinary text"),
+        ] {
+            assert!(matches!(
+                plain_prompt_for_line(&mut prompts, input),
+                Ok(None)
+            ));
+            assert_eq!(plain_literal_message(input), expected);
+        }
+    }
+
+    #[test]
+    fn plain_question_escapes_only_reserved_commands() {
+        let mut question = Question::single("Pick".into(), vec!["first".into(), "second".into()]);
+        for (input, expected) in [
+            ("//jobs", "/jobs"),
+            ("//jobs run example", "/jobs run example"),
+            ("///jobs", "//jobs"),
+            ("//skill:example", "/skill:example"),
+            ("//remember example", "/remember example"),
+            ("//forget example", "/forget example"),
+            ("//mcp log", "/mcp log"),
+            ("//McP:server:prompt", "/McP:server:prompt"),
+            ("//server/share", "//server/share"),
+            ("//mcp-server/share", "//mcp-server/share"),
+            ("//MCP/share", "//MCP/share"),
+            ("//mcpanything", "//mcpanything"),
+            ("//jobs/data", "//jobs/data"),
+            ("//jobsworth", "//jobsworth"),
+            ("my answer", "my answer"),
+        ] {
+            let answer = plain_question_reply(&question, input);
+            assert!(answer.selected.is_empty());
+            assert_eq!(answer.text.as_deref(), Some(expected));
+            assert_eq!(QuestionAnswer::summary_of(&[answer]), expected);
+        }
+        assert_eq!(
+            plain_question_reply(&question, "2"),
+            question.parse_reply("2")
+        );
+        question.multi_select = true;
+        assert_eq!(
+            plain_question_reply(&question, "1,2"),
+            question.parse_reply("1,2")
+        );
+        assert!(plain_approval_reply("review", ApprovalKind::Tool, &[], "//jobs").is_err());
     }
 
     #[test]
@@ -2084,6 +2798,38 @@ mod tests {
         let envelope: formless_protocol::RequestEnvelope =
             serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(envelope.request, Request::RetryRun { .. }));
+    }
+
+    #[test]
+    fn plain_startup_uses_configured_locale_for_forecasts() {
+        let app = crate::tests::test_app();
+        let mut cfg = Config::default();
+        let forecast = serde_json::json!({"cost_usd": {"p50": 0.00005, "p90": 1234.5}});
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            for (language, expected) in [
+                ("th", "p50 US$0.0001, p90 US$1,234.5000"),
+                ("en", "p50 $0.0001, p90 $1,234.5000"),
+            ] {
+                cfg.tui.language = language.into();
+                cfg.save(&app.paths).unwrap();
+                load_plain_config(&app.paths).unwrap();
+                let prompt = forecast_confirmation_prompt(&forecast);
+                assert!(prompt.contains(expected), "{language}: {prompt}");
+            }
+        });
+    }
+
+    #[test]
+    fn plain_forecast_uses_the_shared_estimate_precision() {
+        crate::i18n::with_system_locale("de-DE", || {
+            let prompt = forecast_confirmation_prompt(&serde_json::json!({
+                "cost_usd": {"p50": 0.00005, "p90": 1234.5}
+            }));
+            assert!(
+                prompt.contains("p50 0,0001\u{a0}$, p90 1.234,5000\u{a0}$"),
+                "{prompt}"
+            );
+        });
     }
 
     #[test]
@@ -2846,15 +3592,121 @@ mod tests {
     }
 
     #[test]
+    fn plain_scope_help_uses_a_reply_available_for_every_path() {
+        let option = |cap: &str, wider: &str| PathOption {
+            capability: cap.to_owned(),
+            choices: vec![
+                PathChoice {
+                    kind: "folder".into(),
+                    path: "/demo/sub".into(),
+                    ..Default::default()
+                },
+                PathChoice {
+                    kind: wider.into(),
+                    path: "/demo".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(plain_scope_hint(&[]).is_none());
+        for wider in ["repo", "project"] {
+            let choices = [option("fs:read:/demo/sub", wider)];
+            let hint = plain_scope_hint(&choices).unwrap();
+            assert!(hint.contains(&format!("y {wider}")));
+            assert!(!hint.contains("y folder"));
+            assert!(plain_approval_reply(
+                "id",
+                ApprovalKind::Tool,
+                &choices,
+                &format!("y {wider}")
+            )
+            .is_ok());
+        }
+        let different = [
+            option("fs:read:/demo/sub", "repo"),
+            option("fs:write:/demo/sub", "project"),
+        ];
+        let hint = plain_scope_hint(&different).unwrap();
+        assert!(hint.contains("Reply without a scope"));
+        assert!(plain_approval_reply("id", ApprovalKind::Tool, &different, "y repo").is_err());
+    }
+
+    #[test]
+    fn plain_approval_uses_only_scopes_offered_by_the_daemon() {
+        let option = PathOption {
+            capability: "fs:read:/fixture/a".into(),
+            choices: vec![
+                PathChoice {
+                    path: "/fixture/a".into(),
+                    kind: "file".into(),
+                    ..Default::default()
+                },
+                PathChoice {
+                    path: "/fixture".into(),
+                    kind: "folder".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let options = [option];
+        let (
+            Request::ApprovalDecision {
+                approved: true,
+                scope: ApprovalScope::Always,
+                paths,
+                remember_denial: false,
+                ..
+            },
+            _,
+        ) = plain_approval_reply("id", ApprovalKind::Tool, &options, "y folder").unwrap()
+        else {
+            panic!("expected approval")
+        };
+        assert_eq!(
+            paths.get("fs:read:/fixture/a").map(String::as_str),
+            Some("/fixture")
+        );
+        for invalid in [
+            "y repo",
+            "o folder",
+            "n folder",
+            "y /arbitrary",
+            "always deny folder",
+        ] {
+            assert!(plain_approval_reply("id", ApprovalKind::Tool, &options, invalid).is_err());
+        }
+        for (answer, remember) in [("n", false), ("N", false), ("always deny", true)] {
+            assert!(
+                matches!(plain_approval_reply("id",ApprovalKind::Tool,&options,answer), Ok((Request::ApprovalDecision {approved:false,remember_denial,paths,..},_)) if remember_denial == remember && paths.is_empty())
+            );
+        }
+        assert!(plain_approval_reply("id", ApprovalKind::Other, &options, "always deny").is_err());
+        assert!(matches!(
+            plain_approval_reply("id", ApprovalKind::Other, &options, "n"),
+            Ok((
+                Request::ApprovalDecision {
+                    approved: false,
+                    remember_denial: false,
+                    ..
+                },
+                _
+            ))
+        ));
+        assert!(plain_approval_reply("id", ApprovalKind::Promotion, &options, "y folder").is_err());
+    }
+
+    #[test]
     fn resolved_promotion_releases_the_next_plain_prompt() {
         let mut prompts = VecDeque::from([
             Prompt::Approval {
                 id: "p".into(),
-                promotion: true,
+                kind: ApprovalKind::Promotion,
+                path_options: vec![],
             },
             Prompt::Approval {
                 id: "next".into(),
-                promotion: false,
+                kind: ApprovalKind::Other,
+                path_options: vec![],
             },
         ]);
         remove_resolved_prompt(
@@ -2871,7 +3723,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(prompts.front(), Some(Prompt::Approval { id, promotion: false }) if id == "next")
+            matches!(prompts.front(), Some(Prompt::Approval { id, kind: ApprovalKind::Other, .. }) if id == "next")
         );
     }
 
@@ -2969,18 +3821,22 @@ mod tests {
             text.contains("net:example.com (can reach example.com over the network)"),
             "{text}"
         );
-        assert!(text.ends_with("or n to deny."));
+        assert!(text.ends_with("or n to deny this request."));
+        assert!(!text.contains("always deny"));
         let mut sensitive = approval.clone();
         if let Event::ApprovalRequested {
             capabilities,
             detail,
+            tool_id,
             ..
         } = &mut sensitive
         {
+            *tool_id = Some("reader".into());
             *capabilities = vec!["fs:read-sensitive:/private/project/token\u{200b}.json".into()];
             *detail = Some("Pinned reader v2 requests credential access\u{e0061}".into());
         }
         let text = format_event(&sensitive, &mut streaming, "").unwrap();
+        assert!(text.ends_with("n or N to deny once, or type always deny to remember the denial."));
         assert!(text.contains("Pinned reader v2 requests credential access⟨U+E0061⟩"));
         assert!(text.contains("fs:read-sensitive:/private/project/token⟨U+200B⟩.json"));
         assert!(text.contains("exact approved path identity only, not descendants"));
