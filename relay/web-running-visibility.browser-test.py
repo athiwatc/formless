@@ -21,14 +21,14 @@ HOOK = """
   let holdSessionList = false, resolveSessionList = null, reconnectLoad = null;
   Object.defineProperty(document, 'hidden', {configurable: true, get: () => fixtureHidden});
   request = command => {
+    if (command.type === 'list_sessions_page' && holdSessionList) {
+      return new Promise(resolve => { resolveSessionList = resolve; });
+    }
     if (command.type !== 'list_invocations') return Promise.resolve(null);
     return new Promise((resolve, reject) => invocationRequests.push({resolve, reject}));
   };
   act = async command => {
     invocationActions.push(command);
-    if (command.type === 'list_sessions' && holdSessionList) {
-      return new Promise(resolve => { resolveSessionList = resolve; });
-    }
     return null;
   };
   window.__runningFixture = {
@@ -61,7 +61,7 @@ HOOK = """
     },
     async finishReconnect() {
       holdSessionList = false;
-      resolveSessionList([]);
+      resolveSessionList({sessions: [], next_cursor: null});
       await reconnectLoad;
     },
     hide(hidden) {

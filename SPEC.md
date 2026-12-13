@@ -5564,17 +5564,34 @@ daemon security report.
   The legacy no-argument request still returns the full array.
   `ListSessionsPage {limit, cursor, query, archived}` is additive: it returns
   up to 200 `SessionInfo` rows, the filtered `total`, and an opaque next cursor.
-  Omitted page limits default to 200; query is a case-insensitive substring
-  over the name and preview, and an omitted archived filter includes both
-  groups. Cursors seek after the last row in the existing archive, pin,
-  activity and id order. A truncated, unfiltered first page may also
-  return `resume_id` for the latest unarchived Session, so pinned rows do
-  not change what `tui.on_start = "last"` resumes. This is an id, not an
+  Omitted page limits default to 200. A query matches an ID prefix or a
+  substring of a name, preview, or tag using Unicode lowercase on both
+  sides (not accent removal or locale-specific collation). Omitting the
+  archived filter includes both groups. Cursors seek after the last row
+  in the existing archive, pin, activity and id order. A truncated,
+  unfiltered first page may also return `resume_id` for the latest
+  unarchived Session, so pinned rows do not change what
+  `tui.on_start = "last"` resumes. This is an id, not an
   extra catalog row.
   - TUI: `a` archives or restores the selected Session, and the `v`
     quick filter cycles all → running → archived.
-  - Web: a collapsible "Archived (N)" group and Archive/Unarchive in the
-    Session menu.
+  - Web: the sidebar loads 50 Sessions at a time. Load more Sessions reads
+    the next page. New job can load another page of Session choices
+    without changing the selection or submitting the form.
+    The switcher searches beyond the loaded rows, includes
+    ID prefixes, and ranks an exact ID first among the loaded rows and one
+    filtered page. A collapsible archive group shows loaded archived
+    Sessions. Archive/Unarchive stays in the Session menu.
+    Back and Forward also resolve missing rows on a partial catalog,
+    rather than assuming off-page Sessions are deleted. Off-page history,
+    link and command lookups each read at most four filtered pages of
+    50 rows. Even a full ID can occur in unrelated names or previews. If
+    200 earlier matches hide the target, the lookup reports too many
+    results rather than guessing or scanning the entire catalog.
+    Only an explicit unsupported reply to the first page request enables
+    legacy full lists for that connection. A daemon with the earlier
+    name/preview-only page filter cannot reliably locate off-page IDs or
+    tags. Update the daemon and web client together for those lookups.
   - CLI: `formless sessions list [--archived]`, `formless sessions
     archive|unarchive ID` (an id prefix is enough).
 - **Pinned Sessions.** `SetSessionPinned {id, pinned}` (`sessions.pinned`,
