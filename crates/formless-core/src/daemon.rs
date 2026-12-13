@@ -10248,14 +10248,30 @@ impl Daemon {
         send("ended".into(), None, None, true, None);
     }
 
+    fn check_comparison_target(
+        targets: &mut HashMap<(String, String), String>,
+        requested: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        let key = (provider.to_owned(), model.to_owned());
+        if let Some(first) = targets.insert(key, requested.to_owned()) {
+            return Err(RequestFailure::invalid(format!(
+                "Comparison not started: '{first}' and '{requested}' both resolve to '{model}' on provider '{provider}'. Choose distinct models."
+            )).into());
+        }
+        Ok(())
+    }
+
     fn comparison_selections(
         st: &Store,
         cfg: &Config,
         models: &[String],
     ) -> Result<Vec<crate::forecast::ModelSelection>> {
         let resolve = |id: &str| crate::forecast::model_selection(st, cfg, None, Some(id));
+        let mut targets = HashMap::new();
         models.iter().map(|model| {
-            resolve(model).map_err(|error| {
+            let mut selection = resolve(model).map_err(|error| {
                 let mut alternatives = models.iter().cloned()
                     .chain(std::iter::once(cfg.provider.model.clone()))
                     .chain(cfg.provider.routing_candidates())
@@ -10273,7 +10289,14 @@ impl Daemon {
                 anyhow::Error::new(RequestFailure::invalid(format!(
                     "cannot resolve comparison model '{model}': {error}. Locally resolvable models: {available}"
                 )))
-            })
+            })?;
+            if selection.provider.is_empty() {
+                selection.provider = crate::config::DEFAULT_PROVIDER.to_owned();
+            }
+            if !ProviderCfg::is_auto_model(&selection.model) {
+                Self::check_comparison_target(&mut targets, model, &selection.provider, &selection.model)?;
+            }
+            Ok(selection)
         }).collect()
     }
 
@@ -10410,6 +10433,7 @@ impl Daemon {
             let (session, up_to, text) = context(st)?;
             let (comparison_id, prepared, mut active) = st.transaction(|st| {
                 let mut prepared = Vec::new();
+                let mut targets = HashMap::new();
                 for (model, selection) in models.iter().zip(&selections) {
                     let fork = st
                         .fork_session(
@@ -10428,6 +10452,14 @@ impl Daemon {
                     };
                     let selected = self.action_model(st, &cfg, &input)?;
                     validate(model, &selection.provider, &selected)?;
+                    // Auto routes only become concrete here. Reject the entire
+                    // batch before any of the tentative Runs can be published.
+                    Self::check_comparison_target(
+                        &mut targets,
+                        model,
+                        &selection.provider,
+                        &selected,
+                    )?;
                     let forecast =
                         self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
                     if forecast.confirmation_required {

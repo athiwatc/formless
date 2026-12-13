@@ -2004,6 +2004,9 @@ pasting paths.
   shared working directory, so tool side effects can happen once per model.
   Compare checks the selected models against their providers’ listings before
   launching any Run. A missing model or unavailable listing leaves no forks.
+  If two entries resolve to the same provider and model, including through
+  aliases, roles or automatic routing, the whole comparison is rejected
+  before any Run starts. The same model ID on different providers is allowed.
   Before launching the Runs, the daemon reports their count, the configured
   dollar thresholds across all forks, and the per-fork step limit. Unpriced
   usage is excluded from dollar limits. Each fork inherits the originating

@@ -773,3 +773,67 @@ fn comparison_selections_name_an_invalid_role_and_local_alternatives() {
     );
     assert!(store.list_sessions().unwrap().is_empty());
 }
+
+#[test]
+fn comparison_selections_reject_duplicate_targets_before_provider_contact() {
+    let store = Store::open_in_memory().unwrap();
+    let mut config = Config::default();
+    config
+        .provider
+        .aliases
+        .insert("fast".into(), "alpha".into());
+    config
+        .provider
+        .aliases
+        .insert("quick".into(), "fast".into());
+    config
+        .providers
+        .insert("other".into(), config.provider.clone());
+    for (role, provider) in [("local", ""), ("remote", "other")] {
+        config.roles.insert(
+            role.into(),
+            crate::config::RoleCfg {
+                provider: Some(provider.into()),
+                model: "fast".into(),
+                ..Default::default()
+            },
+        );
+    }
+    for (left, right) in [
+        ("fast", "alpha"),
+        ("alpha", "alpha"),
+        ("QUICK", "fast"),
+        ("role:local", "alpha"),
+    ] {
+        let error = Daemon::comparison_selections(
+            &store,
+            &config,
+            &["beta".into(), left.into(), right.into()],
+        )
+        .err()
+        .expect("identical provider and model");
+        assert_eq!(
+            error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::INVALID
+        );
+        let detail = error.to_string();
+        assert!(
+            detail.contains(left)
+                && detail.contains(right)
+                && detail.contains("alpha")
+                && detail.contains("default"),
+            "{detail}"
+        );
+    }
+    // A different configured provider is a different comparison target.
+    // An auto route has no concrete model until atomic admission.
+    let targets = Daemon::comparison_selections(
+        &store,
+        &config,
+        &["alpha".into(), "role:remote".into(), "auto".into()],
+    )
+    .unwrap();
+    assert_eq!(targets[0].model, targets[1].model);
+    assert_ne!(targets[0].provider, targets[1].provider);
+    assert_eq!(targets[2].model, "auto");
+}
