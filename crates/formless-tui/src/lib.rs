@@ -2493,6 +2493,8 @@ struct App {
     /// bulk action waiting for its typed input (tags, or "delete").
     marked: session_marks::Marks,
     bulk: Option<(BulkAction, Vec<String>)>,
+    // Marked tag/delete prompts borrow the composer, never chat's undo stack.
+    marked_chat: Option<Box<input::InputLine>>,
     modules: Vec<ModuleInfo>,
     /// The module opened with `/module NAME` (SPEC §7.7).
     module_detail: Option<ModuleDetail>,
@@ -2983,6 +2985,7 @@ impl App {
             instructing: None,
             marked: Default::default(),
             bulk: None,
+            marked_chat: None,
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
@@ -3070,6 +3073,7 @@ impl App {
 
     /// Initial connection and reconnect both refresh connection-specific state.
     fn attach_daemon(&mut self, client: DaemonClient, inbox: mpsc::Receiver<ServerMessage>) {
+        self.release_marked_input();
         self.marked.disconnect();
         if self
             .renaming
@@ -3150,6 +3154,7 @@ impl App {
     /// The daemon went away (restart, crash): keep everything on screen,
     /// show "reconnecting…" and try again every 2 s (SPEC §10.5).
     fn daemon_lost(&mut self) {
+        self.release_marked_input();
         self.marked.disconnect();
         if self
             .renaming
@@ -4027,6 +4032,7 @@ impl App {
 
     fn chat_draft_input(&mut self, id: &str) -> &mut input::InputLine {
         if self.owns_chat_input(id) {
+            self.release_marked_input();
             &mut self.input
         } else {
             &mut self.drafts.entry(id.to_string()).or_default().input
@@ -4061,12 +4067,10 @@ impl App {
         if !self.is_current(session_id) {
             return;
         }
-        if let Some(owned) = self.marked_prompt_valid() {
+        if self.marked_prompt_valid().is_some() {
             // Stop even A → B → A from reviving the old confirmation. Only
             // discard prompt text, never a recovered or destination draft.
-            if owned {
-                self.input = Default::default();
-            }
+            self.release_marked_input();
             self.marked.invalidate_prompt();
         }
         // The instructions editor borrows the composer. Never turn its
@@ -4113,7 +4117,7 @@ impl App {
             let send = &self.interrupted_attachment_sends[index];
             let current = self.owns_chat_input(&send.session_id);
             let empty = if current {
-                self.input.is_empty()
+                self.input.is_empty() || self.owns_marked_input()
             } else {
                 self.drafts
                     .get(&send.session_id)
@@ -4126,8 +4130,9 @@ impl App {
             let send = self.interrupted_attachment_sends.remove(index).unwrap();
             let attachments: Vec<_> = send.attachments.into_iter().flatten().collect();
             if current {
-                self.input.set(&send.content);
-                self.input.set_literal(true);
+                let input = self.chat_draft_input(&send.session_id);
+                input.set(&send.content);
+                input.set_literal(true);
                 self.attachments.splice(0..0, attachments);
             } else {
                 let draft = self.drafts.entry(send.session_id).or_default();
@@ -9179,9 +9184,24 @@ impl App {
     }
 
     fn submit_reviewed_chat(&mut self, queued: bool) {
-        if self.marked_prompt_valid() == Some(false) {
-            self.bulk = None;
-            self.unavailable_selection();
+        if let Some(valid) = self.marked_prompt_valid() {
+            if !valid {
+                self.release_marked_input();
+                self.bulk = None;
+                self.unavailable_selection();
+                return;
+            }
+            if self.topic_blocks_submit() {
+                return;
+            }
+            // Use the prompt as typed, before any chat command expansion.
+            let text = self.input.expanded();
+            if !text.trim().is_empty() {
+                self.release_marked_input();
+                if let Some((action, ids)) = self.bulk.take() {
+                    self.finish_bulk(action, ids, text.trim());
+                }
+            }
             return;
         }
         if self
@@ -10050,6 +10070,7 @@ impl App {
     }
 
     fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
+        self.release_marked_input();
         if self.bulk.take().is_some() {
             self.notes
                 .push("pending bulk action canceled; MCP prompt response discarded".into());
@@ -12899,8 +12920,10 @@ impl App {
                 KeyCode::Char(' ') => {
                     if let Some(s) = self.selected_session().cloned() {
                         if !self.marked.toggle(&s) {
-                            self.notes
-                                .push("Wait for the new Session list before marking rows.".into());
+                            self.notes.push(
+                                "Session row unavailable. Refresh /sessions before marking it."
+                                    .into(),
+                            );
                         }
                     }
                 }
@@ -13271,6 +13294,7 @@ impl App {
             &self.sessions,
             self.session_page_generation,
             self.session_page_archived.is_none() && self.session_page_cursor.is_none(),
+            append,
         );
         self.restore_session_selection(selected.as_deref());
 
@@ -14577,11 +14601,11 @@ impl App {
             .filter(|(_, d)| !d.input.is_empty())
             .map(|(k, d)| (k.as_str(), encode(&d.input, d.input.is_literal())))
             .collect();
-        if let Some(cur) = self
-            .current
-            .as_deref()
-            .filter(|&id| self.instructing.as_deref() != Some(id) && !self.input.is_empty())
-        {
+        if let Some(cur) = self.current.as_deref().filter(|&id| {
+            self.instructing.as_deref() != Some(id)
+                && !self.owns_marked_input()
+                && !self.input.is_empty()
+        }) {
             out.insert(cur, encode(&self.input, self.input.is_literal()));
         }
         let file = drafts_file(&self.paths);
@@ -14698,6 +14722,7 @@ impl App {
         // On the empty-Session screen, 1–4 put an example in the input.
         if let KeyCode::Char(d @ '1'..='4') = key.code {
             if !self.vim_mode
+                && self.marked_chat.is_none()
                 && self.input.is_empty()
                 && self.messages.is_empty()
                 && !self.running()
@@ -14720,7 +14745,13 @@ impl App {
         let page = self.chat_view_height.saturating_sub(1).max(1);
         let empty = self.input.is_empty();
         // Step mode: a call waits, and the input is free for the choice.
-        if self.step.is_some() && empty && !self.editing_step && !ctrl && !alt {
+        if self.step.is_some()
+            && self.marked_chat.is_none()
+            && empty
+            && !self.editing_step
+            && !ctrl
+            && !alt
+        {
             match key.code {
                 KeyCode::Enter => return self.step_decide("continue", None),
                 KeyCode::Char('s') => return self.step_decide("skip", None),
@@ -14783,6 +14814,7 @@ impl App {
                         .vertical_wrapped(true, self.composer_text_width.get()) => {}
             KeyCode::Up if !self.input.on_first_line() => self.input.vertical(false),
             KeyCode::Down if !self.input.on_last_line() => self.input.vertical(true),
+            KeyCode::Up | KeyCode::Down if self.marked_chat.is_some() => return,
             KeyCode::Up => {
                 let history: Vec<_> =
                     input_history(&self.messages, self.current.as_deref()).collect();
@@ -14826,7 +14858,9 @@ impl App {
                 self.notes.push("cancelled".into());
             }
             KeyCode::Esc if self.bulk.is_some() => {
-                if self.marked_prompt_valid() != Some(false) {
+                if self.marked_prompt_valid().is_some() {
+                    self.release_marked_input();
+                } else {
                     self.input.clear();
                 }
                 self.bulk = None;
@@ -14884,7 +14918,7 @@ impl App {
                 'u' => self.input.kill_to_start(),
                 'k' => self.input.kill_to_end(),
                 'd' => self.input.delete(),
-                'r' => {
+                'r' if self.marked_chat.is_none() => {
                     let history: Vec<_> =
                         input_history(&self.messages, self.current.as_deref()).collect();
                     self.input.search_older(&history);
@@ -18515,9 +18549,11 @@ impl App {
 
     // A recovered chat draft is literal input, not a typed confirmation.
     fn marked_input_available(&self) -> bool {
-        self.offline.is_none()
-            && self.attachments.is_empty()
-            && !self.input.is_literal()
+        self.offline.is_none() && self.attachments.is_empty() && self.marked_text_source()
+    }
+
+    fn marked_text_source(&self) -> bool {
+        !self.input.is_literal()
             && !self.input.project_review_pending
             && !self.input.is_mcp_preview()
             && self.instructing.is_none()
@@ -18529,6 +18565,25 @@ impl App {
             && self.editing_queued.is_none()
     }
 
+    // A stale selection can still own its prompt text. Conversely a
+    // recovered or destination draft never belongs to that prompt.
+    fn owns_marked_input(&self) -> bool {
+        self.marked_chat.is_some()
+            && self.marked_text_source()
+            && matches!(&self.bulk,
+                Some((BulkAction::Tag(_, owner) | BulkAction::MarkedDelete(_, owner), _))
+                if self.is_current(owner))
+    }
+
+    fn release_marked_input(&mut self) {
+        let owned = self.owns_marked_input();
+        if let Some(chat) = self.marked_chat.take() {
+            if owned {
+                self.input = *chat;
+            }
+        }
+    }
+
     // None leaves comparison, memory and normal chat inputs unchanged.
     fn marked_prompt_valid(&self) -> Option<bool> {
         let (BulkAction::Tag(revision, owner) | BulkAction::MarkedDelete(revision, owner), ids) =
@@ -18537,7 +18592,8 @@ impl App {
             return None;
         };
         Some(
-            self.is_current(owner)
+            self.marked_chat.is_some()
+                && self.is_current(owner)
                 && self.marked_input_available()
                 && self.marked.valid(*revision, ids),
         )
@@ -18589,6 +18645,7 @@ impl App {
                     self.notes.push("Finish the current input before tagging or deleting marked Sessions. Draft and marks kept.".into());
                     return;
                 }
+                self.marked_chat = Some(Box::new(std::mem::take(&mut self.input)));
                 if code == KeyCode::Char('d') {
                     self.confirm_session_delete(BulkAction::MarkedDelete(revision, owner), ids);
                 } else {
@@ -26763,6 +26820,7 @@ mod tests {
             instructing: None,
             marked: Default::default(),
             bulk: None,
+            marked_chat: None,
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
@@ -39669,6 +39727,149 @@ mod tests {
                     matches!(request, Request::SetSessionArchived { archived, .. }
                     if archived == (changed == "archived"))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn marked_reselection_waits_for_fresh_live_tags_or_replacement_page() {
+        for live in [false, true] {
+            for clear_before_reply in [false, true] {
+                let (mut app, sent) = mark_across_pages();
+                let (tx, inbox) = mpsc::channel();
+                app.inbox = Some(inbox);
+                let reply = |app: &mut App, row: &SessionInfo| {
+                    let env: RequestEnvelope =
+                        serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                    tx.send(ServerMessage::Response {
+                        id: env.id,
+                        ok: true,
+                        result: Some(
+                            serde_json::json!({"sessions":[row],"next_cursor":"more","total":2}),
+                        ),
+                        error: None,
+                    })
+                    .unwrap();
+                    app.drain_daemon();
+                };
+                app.session_filter.quick = 0;
+                app.refresh_session_list();
+                let mut old = archive_fixture(1, 0).pop().unwrap();
+                old.tags = vec!["first".into()];
+                let mut latest = old.clone();
+                latest.tags.push("updated".into());
+                app.on_event(Event::SessionUpdated {
+                    session: latest.clone(),
+                });
+                if clear_before_reply {
+                    app.key(key(KeyCode::Esc));
+                }
+                reply(&mut app, &old);
+                if !clear_before_reply {
+                    assert!(app.marked.selection(&app.sessions).is_none());
+                    app.key(key(KeyCode::Esc));
+                }
+                app.key(key(KeyCode::Char(' ')));
+                assert!(app.marked.is_empty());
+                // Appending another page hasn't refreshed the stale row.
+                app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), true, None);
+                app.key(key(KeyCode::Char(' ')));
+                assert!(app.marked.is_empty());
+                if live {
+                    app.on_event(Event::SessionUpdated { session: latest });
+                } else {
+                    app.refresh_session_list();
+                    reply(&mut app, &latest);
+                }
+                app.key(key(KeyCode::Char(' ')));
+                assert!(app.marked.contains("s0"));
+                app.session_filter.quick = 2;
+                app.session_page_archived = Some(true);
+                app.session_page_cursor = None;
+                app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), false, None);
+                app.key(key(KeyCode::Char('t')));
+                app.input.insert_str("extra");
+                app.submit_chat(false);
+                assert!(matches!(marked_requests(&sent).as_slice(),
+                    [Request::SetSessionTags { id, tags }] if id == "s0" && tags == &["first", "updated", "extra"]));
+            }
+        }
+    }
+
+    #[test]
+    fn marked_prompts_isolate_and_restore_chat_undo() {
+        for command in ['d', 't'] {
+            let (mut app, sent) = mark_across_pages();
+            app.view = View::Chat;
+            app.input.insert_str("delete");
+            app.ctrl_c();
+            assert!(app.input.is_empty());
+            app.view = View::Sessions;
+            app.key(key(KeyCode::Char(command)));
+            let undo = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
+            for _ in 0..3 {
+                assert!(history_key(&mut app.input, undo));
+                assert!(app.input.is_empty());
+            }
+            app.submit_chat(false);
+            assert!(app.bulk.is_some() && sent.try_recv().is_err());
+            app.key(key(KeyCode::Esc));
+            assert!(app.bulk.is_none() && app.marked.len() == 2);
+            assert!(history_key(&mut app.input, undo));
+            assert_eq!(app.input.expanded(), "delete");
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn marked_stale_escape_or_enter_discards_only_prompt_text() {
+        for command in ['t', 'd'] {
+            for escape in [true, false] {
+                let (mut app, sent) = mark_across_pages();
+                app.key(key(KeyCode::Char(command)));
+                app.input.insert_str("sample");
+                app.on_event(Event::SessionDeleted { id: "s0".into() });
+                app.save_drafts();
+                assert!(!drafts_file(&app.paths).exists());
+                if escape {
+                    app.key(key(KeyCode::Esc));
+                } else {
+                    app.submit_chat(false);
+                }
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(app.input.is_empty());
+                app.input.undo();
+                assert!(app.input.is_empty() && sent.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn marked_attachment_recovery_displaces_the_prompt_not_the_chat() {
+        for command in ['t', 'd'] {
+            for escape in [true, false] {
+                let (mut app, sent) = mark_across_pages();
+                app.key(key(KeyCode::Char(command)));
+                app.input.insert_str("partial");
+                app.pending_send = Some(PendingSend {
+                    session_id: "s1".into(),
+                    content: "delete".into(),
+                    mode: SendMode::Send,
+                    waiting: 1,
+                    attachments: vec![None, Some(("tiny.bin".into(), vec![7, 8]))],
+                });
+                app.interrupt_attachment_send("synthetic");
+                if escape {
+                    app.key(key(KeyCode::Esc));
+                } else {
+                    app.submit_chat(false);
+                }
+                assert_eq!(app.input.expanded(), "delete");
+                assert!(app.input.is_literal());
+                assert_eq!(app.attachments, [("tiny.bin".into(), vec![7, 8])]);
+                assert!(app.interrupted_attachment_sends.is_empty());
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(sent.try_recv().is_err());
             }
         }
     }
