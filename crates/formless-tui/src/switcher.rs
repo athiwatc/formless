@@ -378,6 +378,185 @@ mod tests {
         Some(a.switcher_row(*m.get(pos)?).id)
     }
 
+    fn open_off_page(
+        a: &mut App,
+        tx: &mpsc::Sender<ServerMessage>,
+        sent: &mpsc::Receiver<String>,
+    ) -> u64 {
+        a.key(ctrl('k'));
+        page(
+            a,
+            tx,
+            next(sent, None),
+            json!({"sessions":[row(3),row(2),row(1)],"total":3}),
+        );
+        assert_eq!(choice(a), Some("chat3"));
+        a.key(key(KeyCode::Enter));
+        assert_eq!(a.current.as_deref(), Some("chat3"));
+        let requests: Vec<RequestEnvelope> = sent
+            .try_iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        assert!(
+            matches!(&requests[0].request, Request::Subscribe {sessions:Some(ids),..} if ids==&["chat3"])
+        );
+        let (last, before) = requests.split_last().unwrap();
+        assert!(matches!(&last.request, Request::GetSession {id} if id=="chat3"));
+        assert!(before[1..].iter().all(|e| matches!(
+            e.request,
+            Request::ContextUsage { .. } | Request::RunMetrics { .. } | Request::PendingApprovals
+        )));
+        last.id
+    }
+
+    fn snapshot(running: bool) -> Value {
+        json!({"session":row(3),"messages":[],"running":running,"latest_run":{"run_id":"existing"}})
+    }
+
+    #[test]
+    fn ctrl_k_off_page_restores_run_controls_only_from_the_subscribed_snapshot() {
+        for active in [true, false] {
+            let (mut a, tx, sent) = fixture();
+            a.set_session_running("chat3", !active);
+            let read = open_off_page(&mut a, &tx, &sent);
+            assert_ne!(a.running(), active);
+            page(&mut a, &tx, read, snapshot(active));
+            assert_eq!(a.running(), active);
+            assert_eq!(a.live_run, Some(("existing".into(), !active)));
+            assert_eq!(
+                a.chat_send_mode(false),
+                if active {
+                    crate::SendMode::Steer
+                } else {
+                    crate::SendMode::Send
+                }
+            );
+            assert!(sent.try_recv().is_err());
+            assert_eq!(a.sessions, vec![row(1), row(2)]);
+        }
+    }
+
+    #[test]
+    fn ctrl_k_off_page_newer_run_events_supersede_the_snapshot_for_that_session_only() {
+        for case in ["started", "paused", "finished", "foreign"] {
+            let (mut a, tx, sent) = fixture();
+            let read = open_off_page(&mut a, &tx, &sent);
+            let event = match case {
+                "started" => Event::RunStarted {
+                    session_id: "chat3".into(),
+                    run_id: "new".into(),
+                },
+                "finished" => Event::RunFinished {
+                    session_id: "chat3".into(),
+                    run_id: "existing".into(),
+                    status: "completed".into(),
+                },
+                _ => Event::RunPaused {
+                    session_id: if case == "foreign" { "chat1" } else { "chat3" }.into(),
+                    run_id: "existing".into(),
+                    error: "paused".into(),
+                    explained: None,
+                },
+            };
+            a.on_event(event);
+            page(&mut a, &tx, read, snapshot(case != "started"));
+            let active = matches!(case, "started" | "foreign");
+            let run = if case == "started" { "new" } else { "existing" };
+            assert_eq!(a.running(), active, "{case}");
+            assert_eq!(a.live_run, Some((run.into(), !active)), "{case}");
+            assert!(sent.try_iter().all(|line| matches!(
+                serde_json::from_str::<RequestEnvelope>(&line)
+                    .unwrap()
+                    .request,
+                Request::RunMetrics { .. } | Request::ListSessionsPage { .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn ctrl_k_off_page_missing_or_wrong_session_never_restores_run_controls() {
+        for case in ["missing", "empty", "wrong", "mixed"] {
+            let (mut a, tx, sent) = fixture();
+            let origin = json!({"session_id":"origin","id":"previous","seq":1,"role":"user","content":"previous","created_at":""});
+            a.messages
+                .push(serde_json::from_value(origin.clone()).unwrap());
+            let read = open_off_page(&mut a, &tx, &sent);
+            assert!(a.messages.is_empty());
+            let mut value = snapshot(true);
+            match case {
+                "empty" => value["session"] = Value::Null,
+                "wrong" => value["session"] = json!(row(1)),
+                "mixed" => value["messages"] = json!([origin]),
+                _ => {}
+            }
+            let ok = case != "missing";
+            tx.send(ServerMessage::Response {
+                id: read,
+                ok,
+                result: ok.then_some(value),
+                error: None,
+            })
+            .unwrap();
+            a.drain_daemon();
+            assert!(
+                !a.running()
+                    && a.live_run.is_none()
+                    && a.current_session().is_none()
+                    && a.messages.is_empty(),
+                "{case}"
+            );
+            assert_eq!(
+                a.notes.last().map(String::as_str),
+                Some("selected Session is unavailable")
+            );
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn ctrl_k_off_page_retired_snapshot_cannot_survive_reselection_or_reconnect() {
+        for case in ["reselect", "reconnect", "eof"] {
+            let (mut a, tx, sent) = fixture();
+            let read = open_off_page(&mut a, &tx, &sent);
+            let response = ServerMessage::Response {
+                id: read,
+                ok: true,
+                result: Some(snapshot(true)),
+                error: None,
+            };
+            match case {
+                "reselect" => {
+                    a.switch_session("chat2".into());
+                    a.switch_session("chat3".into());
+                    assert!(
+                        !a.pending_since.contains_key(&read)
+                            && !a.run_state_reads.contains_key(&read)
+                            && !a.retry_activity_reads.contains_key(&read)
+                    );
+                    tx.send(response).unwrap();
+                }
+                "reconnect" => {
+                    let (client, _sent) = DaemonClient::recording();
+                    let (_new_tx, rx) = mpsc::channel();
+                    a.attach_daemon(client, rx);
+                    assert!(tx.send(response).is_err());
+                    assert!(a.run_state_reads.is_empty() && a.retry_activity_reads.is_empty());
+                    assert!(!a.running() && a.live_run.is_none());
+                    continue;
+                }
+                _ => {
+                    tx.send(response).unwrap();
+                    drop(tx);
+                }
+            }
+            a.drain_daemon();
+            assert!(
+                !a.running() && a.live_run.is_none() && a.current_session().is_none(),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn ctrl_k_finds_fuzzy_active_201_beyond_normal_or_archived_sidebar() {
         for archived in [false, true] {
@@ -651,6 +830,12 @@ mod tests {
         assert_eq!(a.switcher_position(&a.switcher_matches(""), 1), Some(3));
         a.key(key(KeyCode::Enter));
         assert_eq!(a.current.as_deref(), Some("chat1"));
+        assert!(
+            a.pending
+                .values()
+                .any(|kind| matches!(kind, crate::Pending::GetSession)),
+            "an on-page selection keeps its ordinary read"
+        );
         assert!(!a.pending.contains_key(&second) && !a.pending_since.contains_key(&second));
         page(
             &mut a,

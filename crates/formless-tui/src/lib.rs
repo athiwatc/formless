@@ -453,6 +453,11 @@ enum Pending {
     },
     GetSession,
     GetSessionMetadataOnly,
+    /// Only off-page Ctrl+K destinations need to restore Run controls from the read.
+    SwitcherSession {
+        session_id: String,
+        run_event_seen: bool,
+    },
     /// Some(origin) checks an off-page ID; None is the subscribed transcript.
     ToolCallSession {
         serial: u64,
@@ -3833,6 +3838,7 @@ impl App {
                         &kind,
                         Pending::GetSession
                             | Pending::GetSessionMetadataOnly
+                            | Pending::SwitcherSession { .. }
                             | Pending::ToolCallSession { lookup: None, .. }
                     ) =>
                 {
@@ -3844,7 +3850,9 @@ impl App {
                 Request::GetSession { id }
                     if matches!(
                         kind,
-                        Pending::GetSession | Pending::ToolCallSession { lookup: None, .. }
+                        Pending::GetSession
+                            | Pending::SwitcherSession { .. }
+                            | Pending::ToolCallSession { lookup: None, .. }
                     ) =>
                 {
                     Some((id.clone(), self.retry_activity_revision, HashSet::new()))
@@ -3946,7 +3954,7 @@ impl App {
                 self.switcher_page(None);
                 continue;
             }
-            if self.stale_call_jump(&kind) {
+            if self.stale_navigation_read(&kind) {
                 continue;
             }
             if let Pending::SessionListPage { generation, .. } = &kind {
@@ -4271,12 +4279,15 @@ impl App {
                         }
                         continue;
                     }
-                    if matches!(&kind, Pending::ToolCallSession { .. }) {
-                        if lost || self.stale_call_jump(&kind) {
+                    if matches!(
+                        &kind,
+                        Pending::ToolCallSession { .. } | Pending::SwitcherSession { .. }
+                    ) {
+                        if lost || self.stale_navigation_read(&kind) {
                             continue;
                         }
                         if !ok || result.is_none() {
-                            self.notes.push("that call's Session is unavailable".into());
+                            self.note_unavailable_session(&kind);
                             continue;
                         }
                     }
@@ -6793,6 +6804,7 @@ impl App {
                         }
                         kind @ (Pending::GetSession
                         | Pending::GetSessionMetadataOnly
+                        | Pending::SwitcherSession { .. }
                         | Pending::ToolCallSession { .. }) => {
                             // Leaving Chat or scrolling supersedes the focus, not the
                             // current Session's first subscribed snapshot.
@@ -6815,10 +6827,12 @@ impl App {
                             });
                             if let Pending::ToolCallSession {
                                 session_id,
-                                at,
-                                lookup,
                                 run_event_seen,
                                 ..
+                            }
+                            | Pending::SwitcherSession {
+                                session_id,
+                                run_event_seen,
                             } = &kind
                             {
                                 let Some(found) = session.as_ref().filter(|s| {
@@ -6827,10 +6841,15 @@ impl App {
                                             v.iter().all(|m| m.session_id == *session_id)
                                         })
                                 }) else {
-                                    self.notes.push("that call's Session is unavailable".into());
+                                    self.note_unavailable_session(&kind);
                                     continue;
                                 };
-                                if lookup.is_some() {
+                                if let Pending::ToolCallSession {
+                                    at,
+                                    lookup: Some(_),
+                                    ..
+                                } = &kind
+                                {
                                     self.open_call_session(found.clone(), at.clone());
                                     continue;
                                 }
@@ -7544,6 +7563,10 @@ impl App {
                 lookup: None,
                 run_event_seen,
                 ..
+            }
+            | Pending::SwitcherSession {
+                session_id,
+                run_event_seen,
             } = pending
             {
                 if session_id == id {
@@ -7559,7 +7582,7 @@ impl App {
         if !self.is_current(&id) {
             self.retire_switcher_catalog();
         }
-        self.retire_call_jumps(|_, _| true);
+        self.retire_navigation_reads(|_, _| true);
         self.voice.reset();
         let next_session = self
             .sessions
@@ -8975,11 +8998,11 @@ impl App {
                 }
                 if self.pending.values().any(|kind| {
                     matches!(kind, Pending::ToolCallSession { session_id, lookup: Some(_), .. }
-                        if *session_id == id && !self.stale_call_jump(kind))
+                        if *session_id == id && !self.stale_navigation_read(kind))
                 }) {
                     self.notes.push("that call's Session is unavailable".into());
                 }
-                self.retire_call_jumps(|session, _| session == id);
+                self.retire_navigation_reads(|session, _| session == id);
                 let selected = self.selected_session().map(|s| s.id.clone());
                 self.sessions.retain(|s| s.id != id);
                 self.running_sessions.remove(&id);
@@ -12221,7 +12244,7 @@ impl App {
         // A later Tools action supersedes an unresolved jump, even if it
         // returns to the original selection. Keep subscribed reads alive.
         if self.view == View::Tools {
-            self.retire_call_jumps(|_, lookup| lookup);
+            self.retire_navigation_reads(|_, lookup| lookup);
         }
         // Higher-priority dialogs keep their keys and cancel any intent.
         let mcp_submit = self.input.mcp_submit.take();
@@ -19313,15 +19336,16 @@ impl App {
         );
     }
 
-    fn retire_call_jumps(&mut self, retire: impl Fn(&str, bool) -> bool) {
+    fn retire_navigation_reads(&mut self, retire: impl Fn(&str, bool) -> bool) {
         self.pending.retain(|request, kind| {
-            let Pending::ToolCallSession {
-                session_id, lookup, ..
-            } = kind
-            else {
-                return true;
+            let (session_id, lookup) = match kind {
+                Pending::ToolCallSession {
+                    session_id, lookup, ..
+                } => (session_id, lookup.is_some()),
+                Pending::SwitcherSession { session_id, .. } => (session_id, false),
+                _ => return true,
             };
-            if !retire(session_id, lookup.is_some()) {
+            if !retire(session_id, lookup) {
                 return true;
             }
             self.pending_since.remove(request);
@@ -19331,7 +19355,18 @@ impl App {
         });
     }
 
-    fn stale_call_jump(&self, pending: &Pending) -> bool {
+    fn note_unavailable_session(&mut self, pending: &Pending) {
+        let note = match pending {
+            Pending::ToolCallSession { .. } => "that call's Session is unavailable",
+            _ => "selected Session is unavailable",
+        };
+        self.notes.push(note.into());
+    }
+
+    fn stale_navigation_read(&self, pending: &Pending) -> bool {
+        if let Pending::SwitcherSession { session_id, .. } = pending {
+            return self.offline.is_some() || self.client.is_none() || !self.is_current(session_id);
+        }
         let Pending::ToolCallSession {
             serial,
             session_id,
@@ -19528,8 +19563,20 @@ impl App {
                 if let Some(&i) = matches.get(choice) {
                     let id = self.switcher_row(i).id.to_owned();
                     self.close_switcher();
+                    let pending = if self.sessions.iter().any(|s| s.id == id) {
+                        Pending::GetSession
+                    } else {
+                        // A Run may predate this connection and never have been listed.
+                        if !self.is_current(&id) {
+                            self.replace_messages(Vec::new());
+                        }
+                        Pending::SwitcherSession {
+                            session_id: id.clone(),
+                            run_event_seen: false,
+                        }
+                    };
                     self.switch_session(id.clone());
-                    self.request(Pending::GetSession, Request::GetSession { id });
+                    self.request(pending, Request::GetSession { id });
                     self.view = View::Chat;
                 } else if self.switcher_status().is_none() {
                     self.close_switcher();
