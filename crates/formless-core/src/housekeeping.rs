@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::{Paths, Store};
 
+/// `doctor` warns when less than 1 GiB is available for writes.
+pub const STORAGE_FREE_SPACE_WARNING_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Pre-migration database copies kept by `gc` (newest first).
 const MIGRATION_BACKUPS_KEEP: usize = 2;
 /// Recovery points have independent retention from daily snapshots.
@@ -86,6 +89,29 @@ fn available_space_in(_path: &Path) -> std::io::Result<u64> {
         std::io::ErrorKind::Unsupported,
         "available storage space is unsupported on this platform",
     ))
+}
+
+/// Largest on-disk consumers that can guide safe cleanup.
+pub fn largest_consumers(paths: &Paths) -> Vec<(String, u64)> {
+    let disk = disk_bytes(paths, path_bytes);
+    let database = paths.db_file();
+    let mut wal_name = database.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let mut consumers = vec![
+        ("formless.db".to_string(), path_bytes(&database)),
+        ("-wal".to_string(), path_bytes(&PathBuf::from(wal_name))),
+        (
+            "artifacts".to_string(),
+            path_bytes(&paths.data_dir.join("artifacts")),
+        ),
+        (
+            "rotated logs".to_string(),
+            crate::logs::log_usage(paths).saturating_add(disk.mcp_logs),
+        ),
+        ("backups (including .bak files)".to_string(), disk.backups),
+    ];
+    consumers.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    consumers
 }
 
 /// Bytes in a file or (recursively) a folder; 0 when missing.

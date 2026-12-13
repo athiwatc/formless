@@ -9,6 +9,9 @@ use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, Op
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::error::Error as StdError;
+use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
@@ -35,6 +38,103 @@ mod registry_versions;
 #[path = "short_ids.rs"]
 mod short_ids;
 use short_ids::insert_short_id;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageFullError;
+
+impl fmt::Display for StorageFullError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "disk full or storage quota exceeded; free space or increase the quota, then retry",
+        )
+    }
+}
+
+impl StdError for StorageFullError {}
+
+pub(crate) fn is_storage_full_error(error: &anyhow::Error) -> bool {
+    if error.is::<StorageFullError>() {
+        return true;
+    }
+    error.chain().any(|cause| {
+        if cause.is::<StorageFullError>() {
+            return true;
+        }
+        if let Some(sqlite) = cause.downcast_ref::<rusqlite::Error>() {
+            if matches!(
+                sqlite,
+                rusqlite::Error::SqliteFailure(failure, _)
+                    if failure.code == rusqlite::ErrorCode::DiskFull
+            ) {
+                return true;
+            }
+        }
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(storage_full_io_error)
+    })
+}
+
+pub(crate) fn normalize_storage_error(error: anyhow::Error) -> anyhow::Error {
+    if !error.is::<StorageFullError>() && is_storage_full_error(&error) {
+        error.context(StorageFullError)
+    } else {
+        error
+    }
+}
+
+fn normalize_database_error(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
+    use rusqlite::ffi;
+
+    if !is_storage_full_error(&error)
+        && error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if failure.extended_code == ffi::SQLITE_IOERR_WRITE
+            )
+        })
+    {
+        // SQLite can report WAL quota failures as IOERR_WRITE instead of SQLITE_FULL.
+        // SAFETY: The borrowed connection is still open and cannot be shared across threads.
+        let os_error = unsafe {
+            let handle = conn.handle();
+            (ffi::sqlite3_extended_errcode(handle) == ffi::SQLITE_IOERR_WRITE)
+                .then(|| ffi::sqlite3_system_errno(handle))
+        };
+        if os_error
+            .is_some_and(|code| storage_full_io_error(&std::io::Error::from_raw_os_error(code)))
+        {
+            return error.context(StorageFullError);
+        }
+    }
+    normalize_storage_error(error)
+}
+
+pub(crate) fn storage_full_message(error: &anyhow::Error) -> Option<String> {
+    is_storage_full_error(error).then(|| StorageFullError.to_string())
+}
+
+#[cfg(unix)]
+fn storage_full_io_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        || error
+            .raw_os_error()
+            .is_some_and(|code| code == libc::ENOSPC || code == libc::EDQUOT)
+}
+
+#[cfg(windows)]
+fn storage_full_io_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        || error
+            .raw_os_error()
+            .is_some_and(|code| matches!(code, 39 | 112 | 1816))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn storage_full_io_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+}
 
 /// A usage bucket's key, provider, model, prompt, completion, cache read and
 /// write tokens, reported cost, and whether the cost is explicitly unknown.
@@ -2617,7 +2717,8 @@ impl Store {
         mut record_phase: impl FnMut(&'static str, std::time::Instant),
     ) -> Result<Self> {
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| normalize_storage_error(error.into()))?;
         }
         // An existing file that isn't a SQLite database is reported, never
         // replaced by a fresh one (SPEC §16).
@@ -2632,18 +2733,22 @@ impl Store {
         let opened = (|| -> Result<Connection> {
             let conn =
                 Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
-            conn.execute_batch(PRAGMAS)?;
+            conn.execute_batch(PRAGMAS)
+                .map_err(|error| normalize_database_error(&conn, error.into()))?;
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
                 r.get::<_, i64>(0)
             })?;
             conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-            migrate(&conn, Some(file), &mut record_phase)?;
+            migrate(&conn, Some(file), &mut record_phase)
+                .map_err(|error| normalize_database_error(&conn, error))?;
             Ok(conn)
         })();
-        let conn = opened.map_err(|e| match corrupt_detail(&e) {
-            Some(detail) => damaged(file, &detail),
-            None => e,
-        })?;
+        let conn = opened
+            .map_err(|e| match corrupt_detail(&e) {
+                Some(detail) => damaged(file, &detail),
+                None => e,
+            })
+            .map_err(normalize_storage_error)?;
         Ok(Self {
             conn,
             rewrites: Default::default(),
@@ -2668,6 +2773,89 @@ impl Store {
         }
         let detail: Vec<&str> = found.iter().take(3).map(String::as_str).collect();
         Err(damaged(file, &detail.join("; ")))
+    }
+
+    pub(crate) fn probe_write(&self) -> Result<()> {
+        if let Some(artifact_root) = self.artifact_root.as_deref() {
+            let path = artifact_root.join(format!(".storage-probe-{}", uuid::Uuid::new_v4()));
+            let write_result = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(&[0u8; 4096])?;
+                file.sync_all()
+            })();
+            let remove_result = std::fs::remove_file(&path);
+            write_result.with_context(|| {
+                format!("probe artifact storage at {}", artifact_root.display())
+            })?;
+            remove_result.with_context(|| {
+                format!(
+                    "remove artifact storage probe at {}",
+                    artifact_root.display()
+                )
+            })?;
+        }
+        self.transaction(|store| {
+            store.ex(
+                "INSERT INTO profile_metadata(key,value)
+                 VALUES('storage_probe', printf('%04096d', 1))
+                 ON CONFLICT(key) DO UPDATE
+                 SET value=printf('%04096d', CAST(value AS INTEGER) + 1)",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit_to_current_page_count_for_test(&self) -> Result<i64> {
+        self.conn.execute_batch("VACUUM")?;
+        let page_count: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        self.conn
+            .pragma_update(None, "max_page_count", page_count)
+            .map_err(|error| normalize_storage_error(error.into()))?;
+        Ok(page_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_page_count_for_test(&self, page_count: i64) -> Result<()> {
+        self.conn
+            .pragma_update(None, "max_page_count", page_count)
+            .map_err(|error| normalize_storage_error(error.into()))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_run_status_update_with_full_pages_for_test(
+        &self,
+        run_id: &str,
+    ) -> Result<i64> {
+        let run_id = run_id.replace('\'', "''");
+        self.conn.execute_batch(&format!(
+            "CREATE TABLE storage_full_test_writes(payload BLOB);
+             CREATE TRIGGER storage_full_test_run_status
+             BEFORE UPDATE OF status ON runs WHEN NEW.id='{run_id}'
+             BEGIN
+                 INSERT INTO storage_full_test_writes(payload) VALUES(zeroblob(1048576));
+             END;"
+        ))?;
+        self.limit_to_current_page_count_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_run_status_update_after_full_pages_for_test(
+        &self,
+        page_count: i64,
+    ) -> Result<()> {
+        self.conn.execute_batch(
+            "DROP TRIGGER storage_full_test_run_status;
+             DROP TABLE storage_full_test_writes;",
+        )?;
+        self.set_max_page_count_for_test(page_count + 32)
     }
 
     /// Private snapshot reader; no SQLite connection ever opens the source.
@@ -2724,9 +2912,19 @@ impl Store {
         })
     }
 
+    pub(crate) fn normalize_write_error(&self, error: anyhow::Error) -> anyhow::Error {
+        normalize_database_error(&self.conn, error)
+    }
+
     /// `execute` through the connection's statement cache.
     fn ex(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
-        Ok(self.conn.prepare_cached(sql)?.execute(params)?)
+        let mut statement = self
+            .conn
+            .prepare_cached(sql)
+            .map_err(|error| self.normalize_write_error(error.into()))?;
+        statement
+            .execute(params)
+            .map_err(|error| self.normalize_write_error(error.into()))
     }
 
     #[cfg(test)]
@@ -3341,15 +3539,19 @@ impl Store {
                 format!("ROLLBACK TO {name}; RELEASE {name}"),
             )
         };
-        self.conn.execute_batch(&begin)?;
+        self.conn
+            .execute_batch(&begin)
+            .map_err(|error| self.normalize_write_error(error.into()))?;
         let mut guard = Guard {
             conn: &self.conn,
             rollback,
             commit,
             done: false,
         };
-        let result = action(self)?;
-        self.conn.execute_batch(&guard.commit)?;
+        let result = action(self).map_err(|error| self.normalize_write_error(error))?;
+        self.conn
+            .execute_batch(&guard.commit)
+            .map_err(|error| self.normalize_write_error(error.into()))?;
         guard.done = true;
         Ok(result)
     }
@@ -4432,6 +4634,28 @@ impl Store {
     }
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
+    }
+    pub(crate) fn pause_run_for_storage_full(
+        &self,
+        run_id: &str,
+        reason: &str,
+        terminal_pause: bool,
+    ) -> Result<()> {
+        let status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM runs WHERE id=?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(status.as_deref(), Some("running" | "paused"))
+            || (terminal_pause && status.as_deref() == Some("completed"))
+        {
+            self.set_run_error(run_id, reason)?;
+            self.set_run_status(run_id, "paused")?;
+        }
+        Ok(())
     }
     /// Only inspect the original Runs on tagged forks, not copied prompts.
     /// A crash can leave a terminal Run without its comparison snapshot. Rebuild
@@ -6569,6 +6793,18 @@ impl Store {
         Ok(rows)
     }
 
+    pub(crate) fn queued_message_sessions(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT q.session_id FROM queued_messages q
+             JOIN sessions s ON s.id=q.session_id
+             WHERE s.deleted_at IS NULL ORDER BY q.session_id",
+        )?;
+        let sessions = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(sessions)
+    }
+
     /// The Session's queued messages with their ids, in send order.
     pub fn queued_items(&self, session_id: &str) -> Result<Vec<formless_protocol::QueuedMessage>> {
         let mut stmt =
@@ -7016,7 +7252,7 @@ impl Store {
         // Look-up and insert under one write lock: two connections (the
         // daemon and a CLI import) creating one name must serialise into
         // versions of one Tool, not race on the unique name (SPEC §16).
-        let create = |store: &Self| {
+        self.transaction(|store| {
             store.create_tool_version_locked(
                 name,
                 description,
@@ -7028,13 +7264,7 @@ impl Store {
                 author,
                 policy,
             )
-        };
-        if self.conn.is_autocommit() {
-            // The guard rolls back even if SQLite rejects COMMIT.
-            self.transaction(create)
-        } else {
-            create(self)
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13898,3 +14128,7 @@ mod preview_schema_compat_tests;
 
 #[path = "session_selection_store.rs"]
 mod session_selection_store;
+
+#[cfg(test)]
+#[path = "storage_full_tests.rs"]
+mod storage_full_tests;
