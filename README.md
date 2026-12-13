@@ -61,8 +61,8 @@ Main Chat
 ## Harnesses
 
 Integrated adapters use each harness's official local interface and a private,
-per-step MCP bridge back to the topic. Install and sign in to a harness the
-usual way; Formless does not ship or log in to them for you. Availability
+per-step MCP bridge back to the topic. Install each harness and sign in as
+usual; Formless does not bundle harnesses or sign in on your behalf. Availability
 distinguishes installation from sign-in: an unknown sign-in status is not proof
 that a harness is signed in or authenticated.
 
@@ -89,11 +89,14 @@ install `pkg-config` and the D-Bus development headers. See the
 Install with `cargo install --git https://github.com/athiwatc/formless --locked formless-bin`,
 then run `formless` to start the daemon and open the setup wizard.
 
-If [GitHub Releases](https://github.com/athiwatc/formless/releases) has a matching
-asset for your platform, see the [macOS/Linux install guide](docs/usage.md#install)
-for the [installer script](https://raw.githubusercontent.com/athiwatc/formless/main/scripts/install.sh)
-and packages, or see the [Windows ZIP guide](docs/windows-install.md). For a
-headless setup without a published release, [build the Docker image from source](docs/docker.md#building-it-yourself)
+For prebuilt binaries, check [GitHub Releases](https://github.com/athiwatc/formless/releases)
+for a matching asset and checksum. The [macOS/Linux installer](https://raw.githubusercontent.com/athiwatc/formless/main/scripts/install.sh)
+looks up the latest stable release, not a `main-…` preview. See the
+[macOS/Linux install guide](docs/usage.md#install) or the
+[Windows ZIP guide](docs/windows-install.md).
+
+For a headless setup without a published image,
+[build the Docker image from source](docs/docker.md#building-it-yourself)
 and use `formless` as the local image name.
 
 The wizard needs a model endpoint with tool calling: OpenAI-compatible Chat

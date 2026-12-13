@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("templates", "", "list Session templates", Session),
     cmd(
+        "canvas",
+        "[NAME]",
+        "read a Session Canvas, then press a to draft an annotation",
+        App,
+    ),
+    cmd(
         "relay",
         "",
         "pair a phone or browser: the relay link as a QR code",
@@ -118,7 +124,7 @@ pub const COMMANDS: &[Command] = &[
         "list and switch Sessions (T toggles lineage tree)",
         Session,
     ),
-    cmd("main", "", "open the canonical Main Chat", Session),
+    cmd("main", "[backend]", "open Main Chat or choose its backend", Session),
     cmd("topics", "", "browse Main Chat and topic conversations", Session),
     cmd(
         "topic",
@@ -158,6 +164,7 @@ pub const COMMANDS: &[Command] = &[
         "attach an image from the clipboard (also Ctrl+V)",
         Session,
     ),
+    cmd("speak", "", "read the last completed answer aloud (terminal only)", Session),
     cmd("open", "[ID]", "show a stored output full-screen", Session),
     cmd(
         "open link",
@@ -250,13 +257,13 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "compare-models",
         "A B [prompt]",
-        "the same prompt on two models, side by side with time and cost",
+        "the same prompt on two models; each can run tools in the shared working directory",
         Run,
     ),
     cmd(
         "step",
         "",
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
+        "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
         Run,
     ),
     cmd(
@@ -707,6 +714,7 @@ pub fn help_lines() -> Vec<String> {
 
 const KEYS: &[(&str, &str)] = &[
     ("Enter", "send, or steer the running Run"),
+    ("Hold F8", "dictate a draft with configured voice helpers; Esc cancels voice"),
     ("Ctrl+J / Ctrl+Enter / Alt+Enter", "queue for after the Run"),
     (
         "Esc",

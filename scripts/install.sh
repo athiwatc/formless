@@ -174,10 +174,11 @@ install_guidance() {
 # running daemon keeps its old file.
 install_file() {
   tmpfile="$(dirname "$2")/.$(basename "$2").new.$$"
-  cp "$1" "$tmpfile" && chmod "$3" "$tmpfile" && mv -f "$tmpfile" "$2" || {
-    rm -f "$tmpfile"
-    die "could not write $2"
-  }
+  if cp "$1" "$tmpfile" && chmod "$3" "$tmpfile" && mv -f "$tmpfile" "$2"; then
+    return 0
+  fi
+  rm -f "$tmpfile"
+  return 1
 }
 
 # A source install renders the manual; an archive install supplies its file.
@@ -230,6 +231,32 @@ else
 fi
 
 os="$(uname -s)"; arch="$(uname -m)"
+if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] && command -v sysctl >/dev/null 2>&1; then
+  translated="$(sysctl -in sysctl.proc_translated 2>/dev/null || true)"
+  [ "$translated" != 1 ] || arch=arm64
+fi
+if [ "$os" = Linux ]; then
+  ldd_version=""
+  if command -v ldd >/dev/null 2>&1; then
+    ldd_version="$(ldd --version 2>&1 || true)"
+  fi
+  musl_loader=""
+  case "$ldd_version" in
+    *musl*) musl_loader=detected ;;
+    *GLIBC* | *glibc* | *GNU*) ;;
+    *)
+      for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        if [ -e "$loader" ]; then
+          musl_loader="$loader"
+          break
+        fi
+      done
+      ;;
+  esac
+  if [ -n "$musl_loader" ]; then
+    die "musl libc is not supported by prebuilt releases; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)"
+  fi
+fi
 case "${FORMLESS_TARGET:-$os/$arch}" in
   Darwin/arm64) target="aarch64-apple-darwin" ;;
   Darwin/x86_64) target="x86_64-apple-darwin" ;;
@@ -274,7 +301,31 @@ fetch "$RELEASES/$version/$asset" "$tmp/$asset" || die "could not download $asse
 fetch "$RELEASES/$version/$asset.sha256" "$tmp/$asset.sha256" || die "could not download $asset.sha256"
 (cd "$tmp" && check_sum "$asset.sha256") || die "checksum mismatch for $asset; nothing was installed"
 tar -xzf "$tmp/$asset" -C "$tmp"
-install_file "$tmp/formless-$version-$target/formless" "$PREFIX/bin/formless" 755
+installed_binary="$PREFIX/bin/formless"
+previous_binary="$PREFIX/bin/.formless-previous.$$"
+had_previous=""
+if [ -e "$installed_binary" ] || [ -L "$installed_binary" ]; then
+  if ! cp -Pp "$installed_binary" "$previous_binary"; then
+    rm -f "$previous_binary" || die "could not remove incomplete backup $previous_binary"
+    die "could not preserve existing $installed_binary"
+  fi
+  had_previous=1
+fi
+if ! install_file "$tmp/formless-$version-$target/formless" "$installed_binary" 755; then
+  [ -z "$had_previous" ] || rm -f "$previous_binary"
+  die "could not write $installed_binary"
+fi
+if ! "$installed_binary" --version >/dev/null 2>&1; then
+  if [ -n "$had_previous" ]; then
+    mv -f "$previous_binary" "$installed_binary" || die "could not restore previous $installed_binary from $previous_binary"
+  else
+    rm -f "$installed_binary" || die "could not remove failed executable $installed_binary"
+  fi
+  die "installed binary could not run; the release may not match this system's architecture or libc (build from source with FORMLESS_FROM_SOURCE=1)"
+fi
+if [ -n "$had_previous" ]; then
+  rm -f "$previous_binary"
+fi
 if [ -f "$tmp/formless-$version-$target/formless.1" ]; then
   install_optional_man_page "$tmp/formless-$version-$target/formless.1"
 fi

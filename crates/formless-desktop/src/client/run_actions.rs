@@ -1192,6 +1192,7 @@ mod tests {
         let old = e.outgoing.pop_front().unwrap();
         e.receive(ServerMessage::Event(Event::CompactionNotice {
             session_id: "s".into(),
+            run_id: None,
             summary_preview: "summary".into(),
         }))
         .unwrap();

@@ -941,11 +941,15 @@ impl Daemon {
         #[cfg(not(windows))]
         let _ = live;
         #[cfg(windows)]
+        let requires_confirmed_namespace = before.bytes.is_some() != after.bytes.is_some();
+        #[cfg(not(windows))]
+        let requires_confirmed_namespace = false;
+        #[cfg(windows)]
         let outcome = if let Some((prepared, source)) = prepared_move {
             retained_store
                 .as_ref()
                 .context("Retained store disappeared")?
-                .commit_move(prepared, &source)
+                .commit_move(prepared, source)
                 .map(|token| {
                     receipt.retained = Some(token);
                     Vec::new()
@@ -974,7 +978,7 @@ impl Daemon {
         let mut warnings=match outcome {
             Ok(warnings)=>warnings,
             Err(error)=>match &observed {
-                Ok(image) if image==&after=>vec![format!("File changed, but replacement reported an error: {error}. Private undo receipt {} is retained.",receipt.id)],
+                Ok(image) if image==&after && !requires_confirmed_namespace=>vec![format!("File changed, but replacement reported an error: {error}. Private undo receipt {} is retained.",receipt.id)],
                 Ok(image) if image==&before=>return Err(invalid(format!("No inverse edit was applied: {error}. Prepared private receipt {} is retained.",receipt.id))),
                 _=>{let _=journal.set_phase(&receipt,Phase::Ambiguous);return Err(invalid(format!("File state may have changed during replacement. No automatic retry or overwrite is allowed; private recovery receipt {} is retained.",receipt.id)));}
             }

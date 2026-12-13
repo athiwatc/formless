@@ -567,7 +567,13 @@ impl Access {
             bail!("Retained restoration identity changed");
         }
         let (security, complete) = snapshot_security(&file)?;
-        if Some(security) != desired.security || complete != desired.security_complete {
+        let object_security = object.object_security();
+        let security_matches = if let Some(digest) = object_security {
+            object_security_digest(&file, desired.security_complete)? == digest
+        } else {
+            Some(security) == desired.security
+        };
+        if !security_matches || complete != desired.security_complete {
             bail!("Retained original security descriptor no longer matches");
         }
         require_default_stream_only(&file)?;
@@ -614,6 +620,11 @@ impl Access {
             || physical_path(&linked)?.parent() != Some(physical_path(parent)?.as_path())
         {
             bail!("Linked restoration could not be verified; retain prepared receipt");
+        }
+        if let Some(digest) = object_security {
+            if object_security_digest(&file, desired.security_complete)? != digest {
+                bail!("Linked restoration security changed; retain prepared receipt");
+            }
         }
         self.recheck(raw, policy)?;
         Ok(Vec::new())
@@ -1044,6 +1055,53 @@ impl Permissions {
         Ok(())
     }
 }
+/// The kernel descriptor is independent of the link used to open the object.
+/// GetSecurityInfo's file provider can annotate ACE inheritance by parent.
+pub(crate) fn object_security_digest(file: &File, complete: bool) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use windows_sys::{
+        Wdk::Storage::FileSystem::NtQuerySecurityObject,
+        Win32::{
+            Foundation::{RtlNtStatusToDosError, STATUS_SUCCESS},
+            Security::*,
+        },
+    };
+    let mut flags = OWNER_SECURITY_INFORMATION
+        | GROUP_SECURITY_INFORMATION
+        | DACL_SECURITY_INFORMATION
+        | LABEL_SECURITY_INFORMATION
+        | ATTRIBUTE_SECURITY_INFORMATION
+        | SCOPE_SECURITY_INFORMATION;
+    if complete {
+        flags |= BACKUP_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION;
+    }
+    const MAX: u32 = 65536;
+    let mut buffer = vec![0u32; (MAX / 4) as usize];
+    let mut size = 0;
+    // SAFETY: the live file handle and aligned output storage survive the synchronous query.
+    let status = unsafe {
+        NtQuerySecurityObject(
+            file.as_raw_handle(),
+            flags,
+            buffer.as_mut_ptr().cast(),
+            MAX,
+            &mut size,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32
+        )
+        .into());
+    }
+    if !(20..=MAX).contains(&size) {
+        bail!("Invalid Windows object security descriptor length");
+    }
+    let descriptor =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size as usize) };
+    Ok(Sha256::digest(descriptor).into())
+}
+
 fn snapshot_security(file: &File) -> Result<(Vec<u8>, bool)> {
     use windows_sys::Win32::{
         Foundation::LocalFree,

@@ -464,6 +464,35 @@ pub(crate) fn read_artifact_record(
     Ok(bytes)
 }
 
+pub(crate) fn read_artifact_record_range(
+    paths: &Paths,
+    path: &str,
+    recorded_bytes: i64,
+    offset: usize,
+    length: usize,
+) -> Result<Vec<u8>> {
+    let size = usize::try_from(recorded_bytes)
+        .ok()
+        .filter(|size| *size <= MAX_ARTIFACT_TEXT_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("artifact has an invalid recorded size"))?;
+    anyhow::ensure!(offset <= size, "artifact offset exceeds its recorded size");
+    let length = length.min(size - offset);
+    let root = std::path::absolute(paths.data_dir.join("artifacts"))?;
+    let path = std::path::absolute(path)?;
+    let bytes = read_rooted_file_range_checked(&root, &path, size as u64, offset, length).map_err(
+        |_| {
+            anyhow::anyhow!(
+                "artifact is missing, changed, nonregular, or outside its owned directory"
+            )
+        },
+    )?;
+    anyhow::ensure!(
+        bytes.len() == length,
+        "artifact size changed since it was stored"
+    );
+    Ok(bytes)
+}
+
 /// Explicit @path intake has already authorized a working/home root. Reuse
 /// the same native no-follow handles, without granting provider file authority.
 pub(crate) fn read_rooted_file(
@@ -509,6 +538,38 @@ fn read_rooted_file_checked(
             "the inline file grew beyond its size limit",
         ));
     }
+    Ok(bytes)
+}
+
+fn read_rooted_file_range_checked(
+    root: &Path,
+    path: &Path,
+    expected_bytes: u64,
+    offset: usize,
+    length: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let relative = path.strip_prefix(root).map_err(|_| denied())?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(denied());
+    }
+    let info = std::fs::symlink_metadata(root)?;
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return Err(denied());
+    }
+    let mut file = open_rooted(root, relative, &info)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected_bytes {
+        return Err(denied());
+    }
+    file.seek(SeekFrom::Start(offset as u64))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -672,6 +733,22 @@ mod tests {
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(read_rooted_file(&root, &link, 100).is_err());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn artifact_ranges_are_bounded_and_read_only_the_requested_slice() {
+        let root = std::env::temp_dir().join(format!("fl-artifact-range-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let dir = paths.data_dir.join("artifacts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fixture");
+        std::fs::write(&file, b"abcdef").unwrap();
+        assert_eq!(
+            read_artifact_record_range(&paths, file.to_str().unwrap(), 6, 2, 3).unwrap(),
+            b"cde"
+        );
+        assert!(read_artifact_record_range(&paths, file.to_str().unwrap(), 6, 7, 1).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

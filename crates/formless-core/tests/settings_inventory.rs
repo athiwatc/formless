@@ -79,6 +79,7 @@ fn documented_settable_values_choices_and_optional_keys_are_complete() {
         summary["choices"]["tui.theme"],
         json!(["auto", "dark", "light", "high-contrast", "colorblind"])
     );
+    assert_eq!(summary["choices"]["naming.model"][0], "");
     for key in [
         "provider.base_url",
         "provider.extra_headers",

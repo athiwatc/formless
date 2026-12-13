@@ -10,6 +10,8 @@ pub use desktop_notification::desktop_notify;
 #[cfg(any(target_os = "macos", test))]
 pub use desktop_notification::macos_notification_script;
 mod process_executable;
+
+pub use process_executable::resolve_host_program;
 pub mod process_group;
 mod processes;
 mod read_size;
@@ -325,6 +327,7 @@ pub struct ExecRequest {
 pub struct ExecOutcome {
     pub output: Value,
     pub logs: Vec<String>,
+    pub after_stub: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -3690,7 +3693,11 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         )));
     }
     let logs = state.logs.lock().map(|l| l.snapshot()).unwrap_or_default();
-    Ok(ExecOutcome { output, logs })
+    Ok(ExecOutcome {
+        output,
+        logs,
+        after_stub: state.stubbed.load(Ordering::SeqCst),
+    })
 }
 
 /// Convenience for callers that only need a Result.
@@ -5473,6 +5480,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+            let (return_tx, return_rx) = std::sync::mpsc::channel();
             let caller = std::thread::spawn(move || {
                 cancellable_work(&flag, move || {
                     let result = send_prepared_timeout_request(req, addr, &client).and_then(
@@ -5486,6 +5494,9 @@ mod tests {
                     // A completion signal from inside the abandoned worker, not
                     // merely the caller returning or a sleep that hopes it stopped.
                     completed_tx.send(result.clone()).unwrap();
+                    // Keep the real I/O deadline, but don't race delivering its
+                    // result against scheduling the cancellation observer.
+                    let _ = return_rx.recv_timeout(std::time::Duration::from_secs(5));
                     result
                 })
             });
@@ -5494,6 +5505,7 @@ mod tests {
                 .unwrap();
             cancel.store(true, Ordering::SeqCst);
             assert_eq!(caller.join().unwrap().unwrap_err(), "interrupted");
+            return_tx.send(()).unwrap();
             let error = completed_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap()

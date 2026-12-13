@@ -1,0 +1,40 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 48, height: 14 },
+    content: [
+        " Chat  Sessions  Tools  Metrics  Proposals ›    ",
+        "╭ Chat ────────────────────────────────────────╮",
+        "│  Summarize the release notes.                │",
+        "│                                              █",
+        "│▍Formless                                     █",
+        "│  The release includes:                       █",
+        "│                                              █",
+        "│  • Faster search                             █",
+        "│  • Unicode labels: 東京                      █", // hidden by multi-width symbols: [(22, " "), (24, " ")]
+        "╰──────────────────────────────────────────────╯",
+        "╭ Message ─────────────────────────────────────╮",
+        "│steer › Add an example.                       │",
+        "╰──────────────────────────────────────────────╯",
+        " ● running │ no session │ test-model  Tab views ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD | REVERSED,
+        x: 6, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 44, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 4, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 10, y: 4, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 7, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 14, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 11, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 9, y: 11, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 10, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 13, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 23, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 36, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 38, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+    ]
+}

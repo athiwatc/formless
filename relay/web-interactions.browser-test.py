@@ -105,7 +105,7 @@ HOOK = r"""
   };
   F.push = (mode) => {
     F.reveal("settings");
-    S.local=false; S.relayReady=mode !== "offline";
+    S.room="fixture-room"; S.local=false; S.relayReady=mode !== "offline";
     let subscription={endpoint:"https://push-fixture.invalid/only",toJSON(){return {endpoint:this.endpoint};},async unsubscribe(){
       F.localStarted = true;
       await window.recordInteraction("local");
@@ -113,7 +113,17 @@ HOOK = r"""
       subscription=null;
       return true;
     }};
-    Object.defineProperty(navigator,"serviceWorker",{value:{getRegistration:async()=>({pushManager:{getSubscription:async()=>subscription}})}});
+    Object.defineProperty(navigator,"serviceWorker",{value:{getRegistration:async()=>({
+      active:{postMessage:async(message,ports=[])=>{
+        await window.recordInteraction(message.type);
+        const record=message.type==="formless-push-rotation-request"?{state:"none"}
+          :message.type==="formless-push-rotation-cancel"?{state:"disabled",relayEndpoint:null,sourceEndpoint:null,currentEndpoint:subscription?subscription.endpoint:null,revision:"fixture-disabled"}
+          :message.type==="formless-push-rotation-cancel-complete"?{state:"disabled",relayEndpoint:null,sourceEndpoint:null,currentEndpoint:null,revision:"fixture-cleared"}
+          :null;
+        if(record) ports[0]?.postMessage(record);
+      }},
+      pushManager:{getSubscription:async()=>subscription}
+    })}});
     class FixtureSocket extends EventTarget {
       readyState = mode==="offline" ? 3 : 1;
       send(text) {
@@ -436,6 +446,9 @@ def push(page, mode):
     assert page.evaluate("sessionStorage.getItem('formless_secret')") is None
     feedback = page.locator("#pair-error")
     assert "local" in actions and (mode == "offline" or "closed" in actions), actions
+    assert "formless-push-rotation-cancel" in actions, actions
+    if mode.startswith("registration-"):
+        assert "formless-push-rotation-request" in actions, actions
     if mode in ("offline", "timeout", "registration-close", "registration-timeout"):
         expect(feedback).to_contain_text("relay did not confirm removal")
         if mode == "timeout":
@@ -603,7 +616,7 @@ def run():
                 page.set_default_timeout(5000)
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
-                page.route("**/app.js", lambda route: route.fulfill(
+                page.route("**/app.js*", lambda route: route.fulfill(
                     status=200, content_type="text/javascript", body=source[:end] + HOOK + source[end:]))
                 page.goto(f"http://127.0.0.1:{server.server_port}/")
                 page.wait_for_function("window.__interaction !== undefined")

@@ -25,7 +25,7 @@ async fn pending_inventory_daemon_is_scoped_read_only_and_reports_unknown_or_del
     let value = daemon.handle(read()).await.unwrap();
     assert_eq!(
         value,
-        json!({"session_id":sid,"attachments":[record.clone()]})
+        json!({"session_id":sid,"attachments":[record.clone()],"attachment_limits":attachment_limits()})
     );
     assert_eq!(daemon.handle(read()).await.unwrap(), value);
     assert!(daemon

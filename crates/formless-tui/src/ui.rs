@@ -6,6 +6,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Borders};
 
 use super::{bold_fg, fg};
+use crate::i18n::{tr, tr_format};
 
 /// Rounded, titled panel used by every view.
 pub(crate) fn panel<'a>(title: impl Into<Line<'a>>, color: bool, border: Color) -> Block<'a> {
@@ -192,10 +193,19 @@ pub(crate) fn relative_time(ts: &str, now: DateTime<Utc>) -> String {
     };
     let secs = (now - t.with_timezone(&Utc)).num_seconds().max(0);
     match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86_399 => format!("{}h ago", secs / 3600),
-        86_400..=604_799 => format!("{}d ago", secs / 86_400),
+        0..=59 => tr("just now").into(),
+        60..=3599 => {
+            let minutes = (secs / 60).to_string();
+            tr_format("{}m ago", &[&minutes])
+        }
+        3600..=86_399 => {
+            let hours = (secs / 3600).to_string();
+            tr_format("{}h ago", &[&hours])
+        }
+        86_400..=604_799 => {
+            let days = (secs / 86_400).to_string();
+            tr_format("{}d ago", &[&days])
+        }
         _ => t.with_timezone(&Local).format("%Y-%m-%d").to_string(),
     }
 }
@@ -316,6 +326,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(relative_time("2026-10-21T11:59:30Z", now), "just now");
+        crate::i18n::with_lang(crate::i18n::Lang::Th, || {
+            assert_eq!(relative_time("2026-10-21T11:59:30Z", now), "เมื่อกี้");
+        });
         assert_eq!(relative_time("2026-10-21T11:15:00Z", now), "45m ago");
         assert_eq!(relative_time("2026-10-21T09:00:00Z", now), "3h ago");
         assert_eq!(relative_time("2026-10-19T12:00:00Z", now), "2d ago");
@@ -325,6 +338,18 @@ mod tests {
             r#"name="page_title"  code="x"  tags=[2]"#
         );
         assert_eq!(summarize_args("not json", 200), "not json");
+    }
+
+    #[test]
+    fn relative_time_templates_translate_the_complete_message() {
+        let now = DateTime::parse_from_rfc3339("2026-10-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        crate::i18n::with_lang(crate::i18n::Lang::Th, || {
+            assert_eq!(relative_time("2026-10-21T11:15:00Z", now), "45 นาทีที่แล้ว");
+            assert_eq!(relative_time("2026-10-21T09:00:00Z", now), "3 ชม.ที่แล้ว");
+            assert_eq!(relative_time("2026-10-19T12:00:00Z", now), "2 วันที่แล้ว");
+        });
     }
 }
 

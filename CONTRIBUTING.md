@@ -59,6 +59,25 @@ off `formless-core`'s default `embedded-llm` feature, which is useful when the
 focused test does not exercise embedded session naming. Do not use it to
 validate that feature itself.
 
+### Terminal layout snapshots
+
+Run the TUI render snapshots with `cargo test --locked -p formless-tui --lib render_snapshots`.
+They capture the Ratatui buffer's text, foreground/background colors, and modifiers
+at compact (48×14), standard (80×24), and wide (120×30) sizes, with color enabled
+and in the same rendering mode as `NO_COLOR`. The bounds checks also compare
+cells outside the assigned area before and after rendering.
+
+For intentional changes, install the review tool with `cargo install cargo-insta --locked`,
+then use:
+
+```bash
+cargo insta test -p formless-tui --lib -- render_snapshots
+cargo insta review
+```
+
+Review the text and style changes before accepting them. Commit the updated
+`.snap` files, not the pending `.snap.new` files, and rerun the locked test above.
+
 ## Change recipes
 
 ### Add a setting

@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::McpServerCfg;
@@ -634,14 +634,15 @@ pub struct Candidate {
     pub file: PathBuf,
     pub name: String,
     pub original_name: String,
+    pub(crate) workspace_folder: Option<PathBuf>,
     pub server: McpServerCfg,
-    /// Environment values that could not be imported (`${input:…}`
-    /// placeholders): set them before use.
-    pub missing_env: Vec<String>,
+    /// Config fields containing placeholders that remain unresolved.
+    pub unresolved: Vec<String>,
 }
 
 impl Candidate {
     pub fn to_json(&self) -> Value {
+        let unresolved = self.unresolved.clone();
         json!({
             "source": self.source,
             "file": self.file.display().to_string(),
@@ -652,9 +653,22 @@ impl Candidate {
             "env": self.server.env.keys().collect::<Vec<_>>(),
             "headers": self.server.headers.keys().collect::<Vec<_>>(),
             "secret_storage": "Literal env/header values are stored in plaintext config.toml unless skipped.",
-            "missing_env": self.missing_env,
+            "missing_env": unresolved,
+            "unresolved": self.unresolved,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceProblem {
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateScan {
+    pub candidates: Vec<Candidate>,
+    pub errors: Vec<SourceProblem>,
 }
 
 /// Config files other apps keep MCP servers in: Claude Desktop, Cursor
@@ -680,15 +694,32 @@ pub fn sources(home: &Path, project: Option<&Path>) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Every server in the given config files. Unreadable files are skipped.
-pub fn candidates(files: &[(String, PathBuf)]) -> Vec<Candidate> {
-    let mut out = Vec::new();
+/// Every server in the given config files, with failures retained per source.
+pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) -> CandidateScan {
+    let mut candidates = Vec::new();
+    let mut errors = Vec::new();
     for (source, file) in files {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
+        let candidate_workspace = workspace_folder;
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                errors.push(SourceProblem {
+                    source: source.clone(),
+                    message: format!("could not read {}", file.display()),
+                });
+                continue;
+            }
         };
-        let Ok(v) = serde_json::from_str::<Value>(&strip_json_comments(&text)) else {
-            continue;
+        let v = match serde_json::from_str::<Value>(&strip_json_comments(&text)) {
+            Ok(value) => value,
+            Err(_) => {
+                errors.push(SourceProblem {
+                    source: source.clone(),
+                    message: format!("could not parse {}", file.display()),
+                });
+                continue;
+            }
         };
         // Claude Desktop and Cursor: `mcpServers`; VS Code: `servers`.
         let servers = v
@@ -696,61 +727,197 @@ pub fn candidates(files: &[(String, PathBuf)]) -> Vec<Candidate> {
             .or_else(|| v.get("servers"))
             .and_then(Value::as_object);
         for (name, s) in servers.into_iter().flatten() {
-            if let Some((server, missing_env)) = parse_server(s) {
-                out.push(Candidate {
+            if let Some((server, unresolved)) = parse_server(s, candidate_workspace) {
+                candidates.push(Candidate {
                     source: source.clone(),
                     file: file.clone(),
                     name: sanitize_name(name),
                     original_name: name.clone(),
+                    workspace_folder: candidate_workspace.map(Path::to_path_buf),
                     server,
-                    missing_env,
+                    unresolved,
                 });
             }
         }
     }
-    out
+    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
+    let mut used_names = HashSet::new();
+    for candidate in &mut candidates {
+        let base = candidate.name.clone();
+        let name = if used_names.contains(&base) {
+            let mut suffix = 2;
+            loop {
+                let name = format!("{base}-{suffix}");
+                suffix += 1;
+                if !reserved_names.contains(&name) && !used_names.contains(&name) {
+                    break name;
+                }
+            }
+        } else {
+            base
+        };
+        used_names.insert(name.clone());
+        candidate.name = name;
+    }
+    CandidateScan { candidates, errors }
 }
 
 /// One server entry in the common JSON shape: `{command, args, env, cwd}`
 /// or `{url | serverUrl, headers}` (with an optional `type`).
-fn parse_server(s: &Value) -> Option<(McpServerCfg, Vec<String>)> {
+fn parse_server(s: &Value, workspace_folder: Option<&Path>) -> Option<(McpServerCfg, Vec<String>)> {
     let mut cfg = McpServerCfg::default();
-    let mut missing = Vec::new();
+    let mut unresolved = Vec::new();
     let url = s["url"].as_str().or_else(|| s["serverUrl"].as_str());
     if let Some(url) = url {
         cfg.transport = "http".into();
-        cfg.url = url.to_string();
+        cfg.url = resolve_placeholders(url, "url", workspace_folder, &mut unresolved);
         for (k, v) in s["headers"].as_object().into_iter().flatten() {
+            let label = format!("headers.{k}");
             match v.as_str() {
-                Some(v) if !v.contains("${") => {
-                    cfg.headers.insert(k.clone(), v.to_string());
+                Some(value) => {
+                    let mut field_unresolved = Vec::new();
+                    let value = resolve_placeholders(
+                        value,
+                        &label,
+                        workspace_folder,
+                        &mut field_unresolved,
+                    );
+                    if field_unresolved.is_empty() {
+                        cfg.headers.insert(k.clone(), value);
+                    } else {
+                        unresolved.extend(field_unresolved);
+                    }
                 }
-                _ => missing.push(k.clone()),
+                None => unresolved.push(label),
             }
         }
     } else {
         cfg.transport = "stdio".into();
-        cfg.command = s["command"].as_str()?.to_string();
+        cfg.command = resolve_placeholders(
+            s["command"].as_str()?,
+            "command",
+            workspace_folder,
+            &mut unresolved,
+        );
         cfg.args = s["args"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|a| a.as_str().map(str::to_string))
+            .enumerate()
+            .filter_map(|(index, arg)| {
+                arg.as_str().map(|arg| {
+                    resolve_placeholders(
+                        arg,
+                        &format!("args[{index}]"),
+                        workspace_folder,
+                        &mut unresolved,
+                    )
+                })
+            })
             .collect();
-        cfg.cwd = s["cwd"].as_str().map(str::to_string);
+        cfg.cwd = s["cwd"]
+            .as_str()
+            .map(|cwd| resolve_placeholders(cwd, "cwd", workspace_folder, &mut unresolved));
         let mut env = BTreeMap::new();
         for (k, v) in s["env"].as_object().into_iter().flatten() {
+            let label = format!("env.{k}");
             match v.as_str() {
-                Some(v) if !v.contains("${") => {
-                    env.insert(k.clone(), v.to_string());
+                Some(value) => {
+                    let mut field_unresolved = Vec::new();
+                    let value = resolve_placeholders(
+                        value,
+                        &label,
+                        workspace_folder,
+                        &mut field_unresolved,
+                    );
+                    if field_unresolved.is_empty() {
+                        env.insert(k.clone(), value);
+                    } else {
+                        unresolved.extend(field_unresolved);
+                    }
                 }
-                _ => missing.push(k.clone()),
+                None => unresolved.push(label),
             }
         }
         cfg.env = env;
     }
+    record_placeholders(&s["command"], "command", workspace_folder, &mut unresolved);
+    if let Some(args) = s["args"].as_array() {
+        for (index, arg) in args.iter().enumerate() {
+            record_placeholders(
+                arg,
+                &format!("args[{index}]"),
+                workspace_folder,
+                &mut unresolved,
+            );
+        }
+    }
+    record_placeholders(&s["cwd"], "cwd", workspace_folder, &mut unresolved);
+    record_placeholders(&s["url"], "url", workspace_folder, &mut unresolved);
+    record_placeholders(&s["serverUrl"], "url", workspace_folder, &mut unresolved);
+    for (field, values) in [("headers", &s["headers"]), ("env", &s["env"])] {
+        if let Some(values) = values.as_object() {
+            for (key, value) in values {
+                record_placeholders(
+                    value,
+                    &format!("{field}.{key}"),
+                    workspace_folder,
+                    &mut unresolved,
+                );
+            }
+        }
+    }
     cfg.disabled = s["disabled"].as_bool().unwrap_or(false);
-    Some((cfg, missing))
+    unresolved.sort();
+    unresolved.dedup();
+    Some((cfg, unresolved))
+}
+
+fn record_placeholders(
+    value: &Value,
+    field: &str,
+    workspace_folder: Option<&Path>,
+    unresolved: &mut Vec<String>,
+) {
+    if let Some(value) = value.as_str() {
+        let mut field_unresolved = Vec::new();
+        resolve_placeholders(value, field, workspace_folder, &mut field_unresolved);
+        unresolved.extend(field_unresolved);
+    }
+}
+
+fn resolve_placeholders(
+    value: &str,
+    field: &str,
+    workspace_folder: Option<&Path>,
+    unresolved: &mut Vec<String>,
+) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        output.push_str(&rest[..start]);
+        let placeholder_start = start + 2;
+        let Some(end) = rest[placeholder_start..].find('}') else {
+            unresolved.push(field.to_string());
+            output.push_str(&rest[start..]);
+            return output;
+        };
+        let end = placeholder_start + end;
+        if &rest[placeholder_start..end] == "workspaceFolder" {
+            if let Some(workspace_folder) = workspace_folder {
+                output.push_str(&workspace_folder.to_string_lossy());
+            } else {
+                unresolved.push(field.to_string());
+                output.push_str(&rest[start..=end]);
+            }
+        } else {
+            unresolved.push(field.to_string());
+            output.push_str(&rest[start..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    output.push_str(rest);
+    output
 }
 
 /// Config names Formless accepts: letters, digits, `-` and `_`.
@@ -773,8 +940,7 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
-/// VS Code's JSON allows `//` and `/* */` comments; drop them (outside
-/// strings) so serde can parse it.
+/// Strip the comments and trailing commas allowed by JSONC.
 fn strip_json_comments(text: &str) -> String {
     let (mut out, mut chars) = (String::with_capacity(text.len()), text.chars().peekable());
     let mut in_str = false;
@@ -816,12 +982,60 @@ fn strip_json_comments(text: &str) -> String {
             _ => out.push(c),
         }
     }
+    strip_trailing_commas(&out)
+}
+
+fn strip_trailing_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_str = false;
+    let mut previous_significant = None;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '"' {
+                in_str = false;
+                previous_significant = Some('"');
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                out.push(c);
+            }
+            ',' if previous_significant.is_some_and(|previous| {
+                matches!(previous, '"' | '}' | ']' | '0'..='9' | 'e' | 'l')
+            }) && chars
+                .clone()
+                .find(|next| !next.is_whitespace())
+                .is_some_and(|next| matches!(next, '}' | ']')) => {}
+            _ => {
+                out.push(c);
+                if !c.is_whitespace() {
+                    previous_significant = Some(c);
+                }
+            }
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_commas_do_not_hide_missing_json_values() {
+        let invalid = r#"{"mcpServers":{"bad":{"command":"synthetic","args":[,]}}}"#;
+        let valid = r#"{"mcpServers":{"good":{"command":"synthetic","args":["arg",]}}}"#;
+        assert!(serde_json::from_str::<Value>(&strip_json_comments(invalid)).is_err());
+        assert!(serde_json::from_str::<Value>(&strip_json_comments(valid)).is_ok());
+    }
 
     #[test]
     fn catalog_entries_fill_their_params() {
@@ -867,23 +1081,134 @@ mod tests {
             "// VS Code\n{\"servers\": {\"git\": {\"type\": \"stdio\", \"command\": \"uvx\", /* x */ \"args\": [\"mcp-server-git\"], \"env\": {\"T\": \"${input:t}\"}}}}",
         )
         .unwrap();
-        let got = candidates(&[
-            ("Claude Desktop".into(), claude),
-            ("VS Code (project)".into(), vscode),
-            ("Cursor".into(), dir.join("missing.json")),
-        ]);
-        assert_eq!(got.len(), 3);
-        let files = got.iter().find(|c| c.name == "files").unwrap();
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let got = candidates(
+            &[
+                ("Claude Desktop".into(), claude),
+                ("VS Code (project)".into(), vscode),
+                ("Cursor".into(), dir.join("missing.json")),
+            ],
+            Some(&workspace),
+        );
+        assert_eq!(got.candidates.len(), 3);
+        assert!(got.errors.is_empty());
+        let files = got.candidates.iter().find(|c| c.name == "files").unwrap();
         assert_eq!(files.server.args, ["-y", "@x/fs", "/tmp"]);
         assert_eq!(files.server.env.get("A").map(String::as_str), Some("1"));
         let public = files.to_json();
         assert!(public.get("server").is_none());
-        let remote = got.iter().find(|c| c.name == "remote-api").unwrap();
+        let remote = got
+            .candidates
+            .iter()
+            .find(|c| c.name == "remote-api")
+            .unwrap();
         assert_eq!(remote.server.transport, "http");
-        assert_eq!(remote.missing_env, ["Authorization"]);
-        let git = got.iter().find(|c| c.name == "git").unwrap();
+        assert_eq!(remote.unresolved, ["headers.Authorization"]);
+        let git = got.candidates.iter().find(|c| c.name == "git").unwrap();
         assert_eq!(git.source, "VS Code (project)");
-        assert_eq!(git.missing_env, ["T"]);
+        assert_eq!(git.unresolved, ["env.T"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_resolves_workspace_folder_tracks_other_placeholders_and_suffixes_collisions() {
+        let dir = std::env::temp_dir().join(format!("fl-mcp-import-vars-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        let cursor = dir.join("cursor.json");
+        let vscode = dir.join("vscode.json");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &cursor,
+            r#"{"mcpServers":{"remote api":{"command":"${env:LAUNCHER}","args":["${workspaceFolder}/server.js","${input:arg}"],"cwd":"${workspaceFolder}/${env:WORKSPACE_SUFFIX}","env":{"API_KEY":"${env:API_KEY}","ROOT":"${workspaceFolder}"}},},}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &vscode,
+            r#"{"servers":{"remote.api":{"url":"https://example.invalid/${input:path}","headers":{"Authorization":"${input:token}"}},},}"#,
+        )
+        .unwrap();
+        let scan = candidates(
+            &[
+                ("Cursor (project)".into(), cursor),
+                ("VS Code (project)".into(), vscode),
+            ],
+            Some(&workspace),
+        );
+        assert!(scan.errors.is_empty());
+        let stdio = &scan.candidates[0];
+        assert_eq!(stdio.name, "remote-api");
+        assert_eq!(
+            stdio.server.args[0],
+            format!("{}/server.js", workspace.display())
+        );
+        let unresolved_cwd = workspace.join("${env:WORKSPACE_SUFFIX}");
+        assert_eq!(
+            stdio.server.cwd.as_deref(),
+            Some(unresolved_cwd.to_str().unwrap())
+        );
+        assert_eq!(stdio.server.command, "${env:LAUNCHER}");
+        assert_eq!(
+            stdio.server.env.get("ROOT").map(String::as_str),
+            Some(workspace.to_str().unwrap())
+        );
+        assert!(!stdio.server.env.contains_key("API_KEY"));
+        assert_eq!(
+            stdio.unresolved,
+            ["args[1]", "command", "cwd", "env.API_KEY"]
+        );
+        let http = &scan.candidates[1];
+        assert_eq!(http.name, "remote-api-2");
+        assert_eq!(http.unresolved, ["headers.Authorization", "url"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_folder_uses_the_supplied_cwd_for_global_sources() {
+        let dir =
+            std::env::temp_dir().join(format!("fl-mcp-global-workspace-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        let config = dir.join("mcp.json");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"mcpServers":{"global":{"command":"${workspaceFolder}/bin/server"}}}"#,
+        )
+        .unwrap();
+        let scan = candidates(&[("Cursor".into(), config)], Some(&workspace));
+        assert!(scan.errors.is_empty());
+        assert_eq!(
+            scan.candidates[0].server.command,
+            format!("{}/bin/server", workspace.display())
+        );
+        assert!(scan.candidates[0].unresolved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_reports_parse_and_read_failures_per_source() {
+        let dir =
+            std::env::temp_dir().join(format!("fl-mcp-import-errors-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let invalid = dir.join("invalid.json");
+        std::fs::write(&invalid, r#"{"mcpServers": {"dummy":,}}"#).unwrap();
+        let unreadable = dir.join("unreadable.json");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let missing = dir.join("missing.json");
+        let scan = candidates(
+            &[
+                ("Cursor".into(), invalid),
+                ("VS Code".into(), unreadable),
+                ("Claude Desktop".into(), missing),
+            ],
+            None,
+        );
+        assert!(scan.candidates.is_empty());
+        assert_eq!(scan.errors.len(), 2);
+        assert_eq!(scan.errors[0].source, "Cursor");
+        assert!(scan.errors[0].message.starts_with("could not parse "));
+        assert_eq!(scan.errors[1].source, "VS Code");
+        assert!(scan.errors[1].message.starts_with("could not read "));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -967,7 +1292,8 @@ mod tests {
             file: PathBuf::from("config.json"),
             name: "server".into(),
             original_name: "server".into(),
-            missing_env: vec![],
+            workspace_folder: None,
+            unresolved: vec![],
             server: McpServerCfg {
                 env: BTreeMap::from([("K".into(), "s3cr3t".into())]),
                 headers: BTreeMap::from([("Authorization".into(), "header-secret".into())]),

@@ -1,10 +1,7 @@
 use super::*;
 use crate::forecast::{estimate_store, metrics};
 use formless_protocol::{ForecastInput, ForecastRange, RunForecast};
-use rusqlite::{ffi, Connection};
 use serde_json::{json, Value};
-use std::cell::Cell;
-use std::ffi::{c_int, c_uint, c_void, CStr};
 
 const DATE: &str = "2026-03-01T00:00:00Z";
 
@@ -202,53 +199,13 @@ fn forecast_report_matches_exact_identities_dates_cost_and_completeness() {
     assert!(row(&report, "known")["actual"]["cost_usd"].is_null());
 }
 
-// SQLite trace handles come from this test's private connection and are
-// removed before the stack-owned callback context is dropped.
 fn statements(store: &Store, action: impl FnOnce() -> Value) -> (Value, (usize, usize)) {
-    #[derive(Default)]
-    struct Counts {
-        queries: Cell<usize>,
-        transaction: Cell<usize>,
-    }
-    unsafe extern "C" fn trace(
-        _: c_uint,
-        state: *mut c_void,
-        stmt: *mut c_void,
-        _: *mut c_void,
-    ) -> c_int {
-        let state = unsafe { &*state.cast::<Counts>() };
-        let sql = unsafe { CStr::from_ptr(ffi::sqlite3_sql(stmt.cast())) }.to_bytes();
-        let count = if sql.starts_with(b"SELECT") || sql.starts_with(b"WITH") {
-            &state.queries
-        } else {
-            &state.transaction
-        };
-        count.set(count.get() + 1);
-        0
-    }
-    struct Trace<'a>(&'a Connection);
-    impl Drop for Trace<'_> {
-        fn drop(&mut self) {
-            unsafe {
-                ffi::sqlite3_trace_v2(self.0.handle(), 0, None, std::ptr::null_mut());
-            }
-        }
-    }
-    let counts = Counts::default();
-    assert_eq!(
-        unsafe {
-            ffi::sqlite3_trace_v2(
-                store.conn.handle(),
-                ffi::SQLITE_TRACE_STMT as c_uint,
-                Some(trace),
-                (&counts as *const Counts).cast_mut().cast(),
-            )
-        },
-        ffi::SQLITE_OK
+    let (value, [queries, total]) = crate::storage::statement_counts::measure(
+        &store.conn,
+        [&[b"SELECT", b"WITH"], &[b""]],
+        action,
     );
-    let _trace = Trace(&store.conn);
-    let value = action();
-    (value, (counts.queries.get(), counts.transaction.get()))
+    (value, (queries, total - queries))
 }
 
 #[test]
@@ -536,7 +493,7 @@ fn legacy_usage(st: &Store, run_id: &str, cfg: &Config) -> Result<(Option<f64>, 
         }
         cached += cache.max(0) as u64;
         cost = cost
-            .zip(cfg.cost_of_known(&p, &m, input, output, cache, write, reported, unknown))
+            .zip(cfg.cost_of_known_physical(&p, &m, input, output, cache, write, reported, unknown))
             .map(|(a, b)| a + b);
     }
     Ok((cost.filter(|_| any), peak, cached))

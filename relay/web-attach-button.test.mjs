@@ -41,3 +41,13 @@ test('clicking Attach opens the picker exactly once and never submits the compos
 test('the existing change handler still attaches every chosen file and resets the input', () => {
   assert.match(source, /\$\("attach-input"\)\.addEventListener\("change", \(e\) => \{ attachFiles\(\[\.\.\.e\.target\.files\]\); e\.target\.value = ""; \}\);/);
 });
+test('attachment chips warn when a binary format has no text reader', () => {
+  const start = source.indexOf('  function attachmentReadWarning(');
+  assert.ok(start >= 0, 'attachmentReadWarning helper');
+  const helper = source.slice(start, source.indexOf('\n  }', start) + 4);
+  const context = vm.createContext({});
+  vm.runInContext(helper, context);
+  assert.match(context.attachmentReadWarning({ mime: 'application/zip' }), /only the attachment name and size/);
+  assert.equal(context.attachmentReadWarning({ mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), '');
+  assert.equal(context.attachmentReadWarning({ mime: 'application/pdf' }), '');
+});

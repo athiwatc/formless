@@ -115,7 +115,7 @@ fn canonical_identity(path: &Path) -> Result<PathBuf> {
     absolute_identity(&formless_runtime::caps::canonical_path(path).map_err(anyhow::Error::msg)?)
 }
 
-fn create_private_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

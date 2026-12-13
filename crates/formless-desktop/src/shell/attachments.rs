@@ -176,8 +176,27 @@ impl Shell {
             ClipboardEntry::Image(image) => Some(image),
             _ => None,
         }) {
-            if image.bytes().len() > client::attachments::MAX_FILE_BYTES {
-                self.attachment_notice("Cannot attach clipboard image: file is larger than 20 MiB");
+            let Some(report) = self.attachments.pending.as_ref() else {
+                self.attachment_notice(
+                    "Attachment limits are unavailable; refresh pending attachments before pasting images.",
+                );
+                cx.notify();
+                return true;
+            };
+            let Some(limits) = report.attachment_limits() else {
+                self.attachment_notice(
+                    "Attachment limits are unavailable; refresh pending attachments before pasting images.",
+                );
+                cx.notify();
+                return true;
+            };
+            if image.bytes().len() as u64 > limits.max_file_bytes {
+                let limit = usize::try_from(limits.max_file_bytes)
+                    .map(crate::memory::format_bytes)
+                    .unwrap_or_else(|_| format!("{} bytes", limits.max_file_bytes));
+                self.attachment_notice(format!(
+                    "Cannot attach clipboard image: file is larger than {limit}"
+                ));
                 cx.notify();
                 return true;
             }
@@ -269,7 +288,7 @@ impl Shell {
                     paths.truncate(available);
                 }
             }
-            if self.attachments.pending.is_none() {
+            if self.attachments.pending.is_none() || !self.attachments.operations.is_empty() {
                 self.attachments.waiting.push((intake, notice_revision));
                 if self.attachments.operations.is_empty() {
                     self.refresh_composer_attachments(cx);
@@ -361,6 +380,8 @@ impl Shell {
             for (intake, revision) in waiting {
                 self.stage_attachments_with_notice(intake, revision, cx);
             }
+        } else if !waiting.is_empty() {
+            self.attachments.waiting = waiting;
         }
         cx.notify();
     }

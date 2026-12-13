@@ -226,7 +226,7 @@ fn setup(f: &Fixture, url: &str) -> String {
     cfg.security.secure = true;
     cfg.provider.base_url = url.into();
     cfg.provider.model = "private633".into();
-    cfg.provider.api_style = "openai".into();
+    cfg.provider.api_style = "chat".into();
     cfg.provider.tool_mode = "native".into();
     cfg.provider.max_retries = 0;
     cfg.provider.fallback_models.clear();
@@ -494,6 +494,12 @@ fn follow_resynchronizes_lost_finish_without_switching_to_replacement_run() {
             }
             let env: RequestEnvelope = serde_json::from_str(&line).unwrap();
             let result = match env.request {
+                Request::Ping => json!({
+                    "protocol": formless_protocol::PROTOCOL_VERSION,
+                    "min_protocol": formless_protocol::MIN_PROTOCOL_VERSION,
+                    "max_protocol": formless_protocol::PROTOCOL_VERSION,
+                    "features": formless_protocol::FEATURES
+                }),
                 Request::Subscribe { client, .. } => {
                     assert_eq!(client.as_deref(), Some("CLI"));
                     json!({})
@@ -628,6 +634,12 @@ fn ctrl_c_detaches_while_snapshot_reply_is_pending() {
             }
             let env: RequestEnvelope = serde_json::from_str(&line).unwrap();
             let value = match env.request {
+                Request::Ping => json!({
+                    "protocol": formless_protocol::PROTOCOL_VERSION,
+                    "min_protocol": formless_protocol::MIN_PROTOCOL_VERSION,
+                    "max_protocol": formless_protocol::PROTOCOL_VERSION,
+                    "features": formless_protocol::FEATURES
+                }),
                 Request::Subscribe { .. } => json!({}),
                 Request::ListSessions => json!([session]),
                 Request::GetSession { id } => {
@@ -852,7 +864,7 @@ fn peer(
         + Send
         + 'static,
 ) -> std::thread::JoinHandle<()> {
-    use formless_protocol::{RequestEnvelope, ServerMessage};
+    use formless_protocol::{Request, RequestEnvelope, ServerMessage};
     use std::io::BufRead;
     std::fs::create_dir_all(&f.paths.data_dir).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(f.paths.socket_path()).unwrap();
@@ -868,6 +880,27 @@ fn peer(
                 break;
             }
             let request: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            if matches!(&request.request, Request::Ping) {
+                let result = json!({
+                    "protocol": formless_protocol::PROTOCOL_VERSION,
+                    "min_protocol": formless_protocol::MIN_PROTOCOL_VERSION,
+                    "max_protocol": formless_protocol::PROTOCOL_VERSION,
+                    "features": formless_protocol::FEATURES
+                });
+                writeln!(
+                    socket,
+                    "{}",
+                    serde_json::to_string(&ServerMessage::Response {
+                        id: request.id,
+                        ok: true,
+                        result: Some(result),
+                        error: None
+                    })
+                    .unwrap()
+                )
+                .unwrap();
+                continue;
+            }
             let (events, result) = handle(request.request);
             for ev in events {
                 writeln!(

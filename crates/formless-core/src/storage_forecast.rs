@@ -90,7 +90,7 @@ impl ComparableUsage {
         }
         self.cost = self
             .cost
-            .zip(cfg.cost_of_known(
+            .zip(cfg.cost_of_known_physical(
                 &provider, &model, input, output, cached, write, reported, unknown,
             ))
             .map(|(a, b)| a + b);
@@ -195,46 +195,7 @@ impl Store {
 #[cfg(test)]
 impl Store {
     pub(crate) fn count_forecast_statements<T>(&self, action: impl FnOnce() -> T) -> (T, usize) {
-        use rusqlite::ffi::{sqlite3, sqlite3_trace_v2, SQLITE_TRACE_STMT};
-        use std::{cell::Cell, ffi::c_void};
-
-        unsafe extern "C" fn count(
-            _: u32,
-            context: *mut c_void,
-            _: *mut c_void,
-            _: *mut c_void,
-        ) -> i32 {
-            // SAFETY: the trace is synchronous and its guard clears the
-            // callback before the stack-local Cell can be dropped.
-            let calls = unsafe { &*context.cast::<Cell<usize>>() };
-            calls.set(calls.get() + 1);
-            0
-        }
-
-        struct Trace(*mut sqlite3);
-        impl Drop for Trace {
-            fn drop(&mut self) {
-                // SAFETY: the Store still owns this SQLite connection.
-                unsafe { sqlite3_trace_v2(self.0, 0, None, std::ptr::null_mut()) };
-            }
-        }
-
-        let calls = Cell::new(0);
-        // SAFETY: the Store owns the connection throughout the trace, and
-        // the context pointer refers to the local Cell for this whole scope.
-        let db = unsafe { self.conn.handle() };
-        assert_eq!(
-            unsafe {
-                sqlite3_trace_v2(
-                    db,
-                    SQLITE_TRACE_STMT as u32,
-                    Some(count),
-                    std::ptr::from_ref(&calls).cast_mut().cast(),
-                )
-            },
-            0
-        );
-        let _trace = Trace(db);
-        (action(), calls.get())
+        let (result, [count]) = super::statement_counts::measure(&self.conn, [&[b""]], action);
+        (result, count)
     }
 }

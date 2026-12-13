@@ -1,0 +1,42 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 80, height: 24 },
+    content: [
+        "                                                                                ",
+        "                                                                                ",
+        "╭ ◇ Formless setup · profile: default ─────────────────────────────────────────╮",
+        "│● ○ ○ ○ ○   step 1 of 5 · Provider                                            │",
+        "│                                                                              │",
+        "│Welcome to Formless. Choose your model provider.                              │",
+        "│                                                                              │",
+        "│› 1. OpenAI                                                                   │",
+        "│  2. Anthropic (native Messages API)                                          │",
+        "│  3. OpenRouter                                                               │",
+        "│  4. Google Gemini (OpenAI-compatible)                                        │",
+        "│  5. Groq                                                                     │",
+        "│  6. Ollama (local)                                                           │",
+        "│  7. LM Studio (local)                                                        │",
+        "│  8. Custom URL…                                                              │",
+        "│                                                                              │",
+        "│Enter continue · Esc back · Ctrl+C quit                                       │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+        "                                                                                ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 10, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 35, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 7, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 12, y: 7, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 16, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 40, y: 16, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}

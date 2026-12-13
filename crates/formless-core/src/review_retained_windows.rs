@@ -1,7 +1,10 @@
 //! Original-object retention never sets an existing object's security descriptor.
 //! All object/receipt opens and namespace changes are relative to a pinned HANDLE.
 use super::*;
-use crate::{review_journal, review_windows_namespace as namespace, Paths};
+use crate::{
+    review_file_io::object_security_digest, review_journal, review_windows_namespace as namespace,
+    Paths,
+};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -36,6 +39,7 @@ struct ReceiptNames {
     manifest: bool,
     missing: bool,
     object: bool,
+    acquired: bool,
     staging: Vec<String>,
 }
 
@@ -102,6 +106,7 @@ impl PreparedRetention {
 pub(crate) struct RetainedObject {
     file: File,
     before: ReviewImage,
+    object_security: Option<[u8; 32]>,
     identity: WindowsIdentity,
     token: RetainedToken,
     _pin: Arc<Pin>,
@@ -113,6 +118,9 @@ impl RetainedObject {
     }
     pub(crate) fn before(&self) -> &ReviewImage {
         &self.before
+    }
+    pub(crate) fn object_security(&self) -> Option<[u8; 32]> {
+        self.object_security
     }
     pub(crate) fn token(&self) -> RetainedToken {
         self.token
@@ -180,6 +188,9 @@ fn receipt_name(token: &RetainedToken) -> String {
 }
 fn missing_name(token: &RetainedToken) -> String {
     format!("{}.missing", token.id())
+}
+fn acquisition_name(token: &RetainedToken) -> String {
+    format!("{}.acquired", token.id())
 }
 fn regular(file: &File) -> Result<()> {
     let meta = file.metadata()?;
@@ -360,8 +371,7 @@ impl RetainedStore {
         receipt.set_len(0)?;
         receipt.write_all(&bytes(&intent)?)?;
         receipt.sync_all()?;
-        // Created-file Reject can use rename even on a filesystem without hard
-        // links. Prove its inverse link primitive BEFORE offering that Reject.
+        // Both created-file Reject and its inverse need a no-replace link.
         // SAFETY: our exact synchronous private probe and pinned target HANDLE;
         // the durable intent already binds its ID and the reserved peer names.
         unsafe {
@@ -423,16 +433,18 @@ impl RetainedStore {
         let commit = (|| -> Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;
-            // SAFETY: this exclusive synchronous HANDLE owns the new staging
-            // entry. The pinned directory and rename cannot replace a receipt.
-            unsafe { namespace::rename_existing(&file, &self.0.directory, OsStr::new(name))? };
+            // SAFETY: fresh exclusive synchronous staging HANDLE and pinned
+            // directory. Link publishes the flushed contents without replacement.
+            unsafe { namespace::link_existing(&file, &self.0.directory, OsStr::new(name))? };
+            file.sync_all()?;
             Ok(())
         })();
-        if commit.is_err() {
-            // The unpublished file is still exclusively held as a staging link.
-            let _ = remove_handle(&file);
-        }
-        commit
+        // Remove only our staging name. On an ambiguous native link the gate
+        // rejects unlink, leaving both names for fail-closed reconciliation.
+        let unstage = unsafe { namespace::unlink_existing(&file) };
+        drop(file);
+        commit?;
+        unstage.map_err(Into::into)
     }
 
     fn read_manifest(
@@ -448,6 +460,10 @@ impl RetainedStore {
         )?;
         regular(&file)?;
         review_journal::windows_private(&file)?;
+        anyhow::ensure!(
+            links(&file)? == 1,
+            "Retained intent still has a staging alias"
+        );
         if file.metadata()?.len() > MAX_RECORD_BYTES as u64 {
             bail!("Retained manifest is oversized");
         }
@@ -470,6 +486,10 @@ impl RetainedStore {
         )?;
         regular(&file)?;
         review_journal::windows_private(&file)?;
+        anyhow::ensure!(
+            links(&file)? == 1,
+            "Missing capture still has a staging alias"
+        );
         let mut bytes = Vec::new();
         (&file)
             .take(MAX_MARKER_BYTES as u64 + 1)
@@ -552,7 +572,7 @@ impl RetainedStore {
     }
     fn inventory(&self) -> Result<Inventory> {
         let names = pinned_entries::entries(&self.0.directory)?;
-        if names.len() > MAX_RECORDS * 5 {
+        if names.len() > MAX_RECORDS * 7 {
             bail!("Retained store inventory exceeds its entry bound");
         }
         let mut by_token = BTreeMap::<RetainedToken, ReceiptNames>::new();
@@ -568,7 +588,10 @@ impl RetainedStore {
                 "json" => receipt.manifest = true,
                 "missing" => receipt.missing = true,
                 "object" => receipt.object = true,
-                "json.tmp" | "missing.tmp" => receipt.staging.push(name.to_string()),
+                "acquired" => receipt.acquired = true,
+                "json.tmp" | "missing.tmp" | "acquired.tmp" => {
+                    receipt.staging.push(name.to_string());
+                }
                 _ => bail!("Unknown retained store entry; no automatic deletion is authorized"),
             }
         }
@@ -585,6 +608,7 @@ impl RetainedStore {
                     (names.manifest, receipt_name(&token)),
                     (names.missing, missing_name(&token)),
                     (names.object, object_name(&token)),
+                    (names.acquired, acquisition_name(&token)),
                 ];
                 let bytes = declared
                     .iter()
@@ -606,6 +630,9 @@ impl RetainedStore {
         names: &ReceiptNames,
     ) -> Result<()> {
         for staged in &names.staging {
+            if names.object && staged.ends_with(".acquired.tmp") {
+                bail!("An interrupted move left an unpublished acquisition receipt");
+            }
             self.discard_unpublished(token, staged, None)?;
         }
         let manifest_name = receipt_name(token);
@@ -624,6 +651,12 @@ impl RetainedStore {
         } else {
             None
         };
+        if names.acquired {
+            let record = record
+                .as_ref()
+                .context("Acquisition has no retained intent")?;
+            self.open_acquisition(record, 0)?;
+        }
         let actual = if names.object {
             let record = record
                 .as_ref()
@@ -721,6 +754,34 @@ impl RetainedStore {
         }
     }
 
+    fn open_acquisition(&self, record: &Manifest, access: u32) -> Result<File> {
+        anyhow::ensure!(
+            record.kind == RetentionKind::Move && record.version == RETAINED_NAMESPACE_VERSION,
+            "Retained move has no supported acquisition proof"
+        );
+        let file = namespace::open_existing(
+            &self.0.directory,
+            OsStr::new(&acquisition_name(&record.token)),
+            OBJECT_ACCESS | access,
+        )
+        .context("Retained move acquisition was not durably recorded")?;
+        regular(&file)?;
+        review_journal::windows_private(&file)?;
+        anyhow::ensure!(
+            links(&file)? == 1,
+            "Retained move proof still has a staging alias"
+        );
+        let mut bytes = Vec::new();
+        (&file)
+            .take(MOVE_ACQUISITION_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes == record.checksum.as_bytes(),
+            "Retained move acquisition does not match its intent"
+        );
+        Ok(file)
+    }
+
     fn open_object(&self, record: &Manifest) -> Result<File> {
         let file = namespace::open_existing(
             &self.0.directory,
@@ -730,6 +791,9 @@ impl RetainedStore {
         regular(&file)?;
         if identity(&file)? != record.identity {
             bail!("Retained object identity differs from its durable intent");
+        }
+        if record.kind == RetentionKind::Move {
+            self.open_acquisition(record, 0)?;
         }
         Ok(file)
     }
@@ -875,6 +939,8 @@ impl RetainedStore {
                 (manifest, 1)
             }
         };
+        manifest.version = RETAINED_NAMESPACE_VERSION;
+        manifest.object_security = Some(object_security_digest(source, before.security_complete)?);
         manifest.checksum = manifest.checksum()?;
         let total = records
             .charge()?
@@ -937,10 +1003,12 @@ impl RetainedStore {
     ) -> Result<PreparedRetention> {
         self.prepare(owner, source, before, RetentionKind::Move)
     }
+    /// Consumes the exclusive, synchronous DELETE handle opened by the review
+    /// I/O factory. Do not retain clones of this opened file object.
     pub(crate) fn commit_move(
         &self,
         prepared: PreparedRetention,
-        source: &File,
+        source: File,
     ) -> Result<RetainedToken> {
         if !Arc::ptr_eq(&self.0, &prepared.store.0) || prepared.manifest.kind != RetentionKind::Move
         {
@@ -961,20 +1029,59 @@ impl RetainedStore {
             .internal_links(&prepared.manifest.identity)?
             .checked_add(1)
             .context("Retained link count overflow")?;
-        if identity(source)? != prepared.manifest.identity || links(source)? != expected_before {
+        if identity(&source)? != prepared.manifest.identity || links(&source)? != expected_before {
             bail!("Created file object changed before its retained move");
         }
-        // SAFETY: exact synchronous source name and pinned target, no replacement.
+        let manifest =
+            self.read_manifest(&prepared.manifest.token, Some(&prepared.manifest.owner))?;
+        anyhow::ensure!(
+            manifest.checksum == prepared.manifest.checksum,
+            "Retained move intent changed"
+        );
+        self.validate_binding(&manifest)?;
+        let complete = manifest.validate()?.security_complete;
+        let matches_security = || -> Result<bool> {
+            Ok(Some(object_security_digest(&source, complete)?) == manifest.object_security)
+        };
+        anyhow::ensure!(
+            matches_security()?,
+            "Created file security changed before move"
+        );
+        let name = object_name(&prepared.manifest.token);
+        // SAFETY: synchronous exclusive source and pinned target. Unlike
+        // rename, link creation must fail if the target link already exists.
         unsafe {
-            namespace::rename_existing(
-                source,
-                &self.0.directory,
-                OsStr::new(&object_name(&prepared.manifest.token)),
-            )?;
+            namespace::link_existing(&source, &self.0.directory, OsStr::new(&name))?;
         }
-        if identity(source)? != prepared.manifest.identity
-            || links(source)? != self.internal_links(&prepared.manifest.identity)?
-        {
+        let expected_linked = expected_before
+            .checked_add(1)
+            .context("Retained link count overflow")?;
+        if links(&source)? != expected_linked || !matches_security()? {
+            bail!("Retained acquisition has an unexpected link count or security descriptor");
+        }
+        source.sync_all()?;
+        // Only this successful no-replace acquisition can publish the proof.
+        // On any interruption before it, an object at the name is not authority.
+        self.publish_receipt(
+            &acquisition_name(&prepared.manifest.token),
+            prepared.manifest.checksum.as_bytes(),
+        )?;
+        let manifest =
+            self.read_manifest(&prepared.manifest.token, Some(&prepared.manifest.owner))?;
+        anyhow::ensure!(
+            manifest.checksum == prepared.manifest.checksum,
+            "Retained move intent changed"
+        );
+        self.validate_binding(&manifest)?;
+        let retained = self.open_object(&manifest)?;
+        if links(&source)? != expected_linked || !matches_security()? {
+            bail!("Retained link count or security changed before unlink");
+        }
+        // SAFETY: exact exclusive DELETE handle to the authorized public name.
+        // Drop it to complete POSIX unlink, leaving the retained alias intact.
+        unsafe { namespace::unlink_existing(&source)? };
+        drop(source);
+        if links(&retained)? != expected_before {
             bail!("Retained move has an unexpected identity or link count");
         }
         Ok(prepared.token.clone())
@@ -994,6 +1101,7 @@ impl RetainedStore {
         Ok(RetainedObject {
             file,
             before,
+            object_security: record.object_security,
             identity: record.identity,
             token: token.clone(),
             _pin: pin,
@@ -1040,12 +1148,24 @@ impl RetainedStore {
                         if identity(&file)? != record.identity {
                             bail!("Expired retained object identity changed");
                         }
+                        if record.kind == RetentionKind::Move {
+                            self.open_acquisition(record, 0)?;
+                        }
                         remove_handle(&file)?;
                     }
                     // Nt relative lookup is against the pinned directory, not a
                     // named path susceptible to a missing-path retagging ambiguity.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                     Err(error) => return Err(error.into()),
+                }
+                if record.kind == RetentionKind::Move
+                    && record.version == RETAINED_NAMESPACE_VERSION
+                    && !pinned_entries::child_missing(
+                        &self.0.directory,
+                        OsStr::new(&acquisition_name(&record.token)),
+                    )?
+                {
+                    remove_handle(&self.open_acquisition(record, DELETE_ACCESS)?)?;
                 }
                 let file = namespace::open_existing(
                     &self.0.directory,
@@ -1162,6 +1282,19 @@ mod tests {
             };
             (path, file, image)
         }
+        fn move_source(&self, name: &str, bytes: &[u8]) -> (PathBuf, File, ReviewImage) {
+            let (path, file, image) = self.source(name, bytes);
+            drop(file);
+            (path, self.open_move_source(name), image)
+        }
+        fn open_move_source(&self, name: &str) -> File {
+            namespace::open_exclusive(
+                &self.parent(),
+                OsStr::new(name),
+                OBJECT_ACCESS | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE_ACCESS,
+            )
+            .unwrap()
+        }
         fn parent(&self) -> File {
             std::fs::OpenOptions::new()
                 .access_mode(
@@ -1267,7 +1400,7 @@ mod tests {
         let marker = store
             .record_missing(&owner("created"), &ReviewImage::missing())
             .unwrap();
-        let (path, source, after) = f.source("created.txt", b"created");
+        let (path, source, after) = f.move_source("created.txt", b"created");
         let prepared = store
             .prepare_move(&owner("created"), &source, &after)
             .unwrap();
@@ -1276,9 +1409,8 @@ mod tests {
         assert!(path.exists());
         assert_eq!(links(&source).unwrap(), 1);
         assert!(store.read_manifest(&token, Some(&owner("created"))).is_ok());
-        store.commit_move(prepared, &source).unwrap();
+        store.commit_move(prepared, source).unwrap();
         assert!(!path.exists());
-        drop(source);
         let object = store.open_verified(&token, &owner("created")).unwrap();
         object.require_retained_only().unwrap();
         assert_eq!(
@@ -1306,6 +1438,33 @@ mod tests {
     }
 
     #[test]
+    fn created_file_move_and_restore_preserve_bytes_security_and_identity() {
+        use crate::review_file_io::ReviewPath;
+        let f = Fixture::new();
+        let store = f.store();
+        let owner = owner("undo-created");
+        let path = f.root.join("created.txt");
+        let policy = formless_runtime::sensitive_paths::PathPolicy::default();
+        store
+            .record_missing(&owner, &ReviewImage::missing())
+            .unwrap();
+        store.ensure_namespace_capability().unwrap();
+        std::fs::write(&path, b"created").unwrap();
+        let access = ReviewPath::open(&path, &policy).unwrap();
+        let before = access.read(&policy).unwrap();
+        let source = access.namespace_source(&before, &policy, &store).unwrap();
+        let prepared = store.prepare_move(&owner, &source, &before).unwrap();
+        let token = store.commit_move(prepared, source).unwrap();
+        assert!(!path.exists());
+
+        let object = store.open_verified(&token, &owner).unwrap();
+        access
+            .restore_retained(&object, &before, &policy, &store)
+            .unwrap();
+        assert_eq!(access.read_tracked(&policy, &store).unwrap(), before);
+    }
+
+    #[test]
     fn retained_receipt_publication_keeps_an_existing_destination() {
         let f = Fixture::new();
         let store = f.store();
@@ -1321,6 +1480,68 @@ mod tests {
             OsStr::new(&format!("{name}.tmp"))
         )
         .unwrap());
+    }
+
+    #[test]
+    fn occupied_move_destination_leaves_both_files_untouched() {
+        let f = Fixture::new();
+        let store = f.store();
+        let owner = owner("occupied-move");
+        let token = store
+            .record_missing(&owner, &ReviewImage::missing())
+            .unwrap();
+        let (path, source, image) = f.move_source("created.txt", b"created");
+        let prepared = store.prepare_move(&owner, &source, &image).unwrap();
+        let name = object_name(&token);
+        let mut occupant =
+            namespace::create_private(&store.0.directory, OsStr::new(&name)).unwrap();
+        occupant.write_all(b"occupied").unwrap();
+        drop(occupant);
+
+        let error = store.commit_move(prepared, source).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"created");
+        assert!(store.open_verified(&token, &owner).is_err());
+        drop(token);
+        assert_eq!(store.expire(u64::MAX).unwrap(), 0);
+        let mut bytes = Vec::new();
+        namespace::open_existing(&store.0.directory, OsStr::new(&name), OBJECT_ACCESS)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"occupied");
+    }
+
+    #[test]
+    fn move_without_published_acquisition_keeps_the_source_and_retained_link() {
+        let f = Fixture::new();
+        let store = f.store();
+        let owner = owner("interrupted-move");
+        let token = store
+            .record_missing(&owner, &ReviewImage::missing())
+            .unwrap();
+        let (path, source, image) = f.move_source("created.txt", b"created");
+        let prepared = store.prepare_move(&owner, &source, &image).unwrap();
+        // An unavailable publication name leaves no valid proof or authority
+        // to finish the unlink or adopt the retained object later.
+        let name = acquisition_name(&token);
+        drop(namespace::create_private(&store.0.directory, OsStr::new(&name)).unwrap());
+
+        assert!(store.commit_move(prepared, source).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"created");
+        let locator = token.unleased();
+        drop(token);
+        drop(store);
+        let reopened = f.store();
+        assert!(reopened.open_verified(&locator, &owner).is_err());
+        assert_eq!(reopened.expire(u64::MAX).unwrap(), 0);
+        let name = object_name(&locator);
+        let retained =
+            namespace::open_existing(&reopened.0.directory, OsStr::new(&name), PIN_ACCESS).unwrap();
+        assert_eq!(Some(identity(&retained).unwrap()), image.windows_identity);
     }
 
     #[test]
@@ -1510,18 +1731,13 @@ mod tests {
         assert!(object_a.require_retained_only().is_err());
         assert!(object_a.open_for_mutation().is_err());
         assert_eq!(std::fs::read(&b).unwrap(), b"changed B");
-        let source_b = std::fs::OpenOptions::new()
-            .access_mode(OBJECT_ACCESS | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE_ACCESS)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(&b)
-            .unwrap();
+        let source_b = f.open_move_source("rename-b.txt");
         let mut before_b = before_a.clone();
         before_b.bytes = Some(b"changed B".to_vec());
         let prepared_b = store
             .prepare_move(&owner("rename-b"), &source_b, &before_b)
             .unwrap();
-        let token_b = store.commit_move(prepared_b, &source_b).unwrap();
-        drop(source_b);
+        let token_b = store.commit_move(prepared_b, source_b).unwrap();
         assert!(!a.exists() && !b.exists());
         let object_b = store.open_verified(&token_b, &owner("rename-b")).unwrap();
         object_a.require_retained_only().unwrap();
@@ -1604,11 +1820,10 @@ mod tests {
         assert!(full.to_string().contains("review history is full"));
         for (index, marker) in owners.iter().enumerate().take(40) {
             let owner = owner(&format!("reserved-{index}"));
-            let (path, source, image) = f.source(&format!("created-{index}.txt"), b"created");
+            let (path, source, image) = f.move_source(&format!("created-{index}.txt"), b"created");
             let prepared = store.prepare_move(&owner, &source, &image).unwrap();
             assert_eq!(prepared.token(), marker);
-            let token = store.commit_move(prepared, &source).unwrap();
-            drop(source);
+            let token = store.commit_move(prepared, source).unwrap();
             assert!(!path.exists());
             let object = store.open_verified(&token, &owner).unwrap();
             assert_eq!(object.before().bytes.as_deref(), Some(&b"created"[..]));
@@ -1736,13 +1951,12 @@ mod tests {
         let admitted = store.inventory().unwrap().len();
         assert!(!store.0.namespace_capable.load(Ordering::Acquire));
         store.ensure_namespace_capability().unwrap();
-        let (path, source, image) = f.source("last-created.txt", b"created");
+        let (path, source, image) = f.move_source("last-created.txt", b"created");
         let prepared = store
             .prepare_move(&reserved_owner, &source, &image)
             .unwrap();
         assert_eq!(prepared.token(), &marker);
-        let token = store.commit_move(prepared, &source).unwrap();
-        drop(source);
+        let token = store.commit_move(prepared, source).unwrap();
         assert!(!path.exists());
         assert_eq!(store.inventory().unwrap().len(), admitted);
         let object = store.open_verified(&token, &reserved_owner).unwrap();

@@ -149,6 +149,7 @@ fn candidate_file(path: &Path, require_executable: bool) -> Option<PathBuf> {
     if require_executable {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: path owns a NUL-terminated string throughout this access check.
         if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
             != 0
         {
@@ -367,7 +368,6 @@ pub fn command_spec_with_extension(
         bail!("{MCP_CONFIG_ENV} is reserved for Pi adapter configuration");
     }
 
-    let extension_path = canonical_extension_path(extension_path)?;
     let command = request
         .mcp_command
         .to_str()
@@ -391,31 +391,45 @@ pub fn command_spec_with_extension(
         "rpc".into(),
         "--no-session".into(),
         "--no-extensions".into(),
-        "-e".into(),
-        "builtin:mcp".into(),
-        "-e".into(),
-        extension_path.as_os_str().to_owned(),
     ];
+    if request.has_mcp() {
+        args.extend([
+            "-e".into(),
+            "builtin:mcp".into(),
+            "-e".into(),
+            canonical_extension_path(extension_path)?.into_os_string(),
+        ]);
+    }
     if let Some(model) = &request.model {
         args.extend(["--model".into(), model.into()]);
     }
     args.extend([
         "--append-system-prompt".into(),
-        match request.access {
-            StepAccess::Write => WRITE_GUIDANCE,
-            StepAccess::ReadOnly => READ_ONLY_GUIDANCE,
+        if !request.has_mcp() {
+            "Answer in chat. Do not edit files, execute commands, or access another conversation."
+        } else {
+            match request.access {
+                StepAccess::Write => WRITE_GUIDANCE,
+                StepAccess::ReadOnly => READ_ONLY_GUIDANCE,
+            }
         }
         .into(),
     ]);
     if request.access == StepAccess::ReadOnly {
         args.extend([
             "--tools".into(),
-            format!("read,grep,find,ls,mcp__{server_name}__*").into(),
+            if request.has_mcp() {
+                format!("read,grep,find,ls,mcp__{server_name}__*").into()
+            } else {
+                "read,grep,find,ls".into()
+            },
         ]);
     }
 
     let mut environment = request.environment.clone();
-    environment.insert(OsString::from(MCP_CONFIG_ENV), OsString::from(mcp_config));
+    if request.has_mcp() {
+        environment.insert(OsString::from(MCP_CONFIG_ENV), OsString::from(mcp_config));
+    }
     let request_path = request
         .environment
         .get(OsStr::new("PATH"))
@@ -478,21 +492,30 @@ impl Drop for PiChild {
 
 #[cfg(unix)]
 fn terminate_unix_tree(root: u32) {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let Ok(root) = libc::pid_t::try_from(root) else {
+        return;
+    };
+    if root <= 1 {
+        return;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
     // Retain the waitable leader's identity until group cleanup is complete.
+    // SAFETY: root is the child PID. info provides writable, aligned storage;
+    // only the syscall result is used, even if WNOHANG reports no event.
     if unsafe {
         libc::waitid(
             libc::P_PID,
             root as libc::id_t,
-            &mut info,
+            info.as_mut_ptr(),
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         )
     } != 0
     {
         return;
     }
+    // SAFETY: the waitable child leads its own process group (process_group(0)).
     unsafe {
-        libc::killpg(root as libc::pid_t, libc::SIGSTOP);
+        libc::killpg(root, libc::SIGSTOP);
     }
     let mut stopped = vec![(root, root)];
     let mut frontier = BTreeSet::from([root]);
@@ -509,24 +532,25 @@ fn terminate_unix_tree(root: u32) {
         }
         let mut next = BTreeSet::new();
         for line in String::from_utf8_lossy(&snapshot.stdout).lines() {
-            let fields: Vec<u32> = line
-                .split_whitespace()
-                .filter_map(|field| field.parse().ok())
-                .collect();
-            let [pid, parent, group] = fields.as_slice() else {
+            let mut fields = line.split_whitespace().map(str::parse::<libc::pid_t>);
+            let (Some(Ok(pid)), Some(Ok(parent)), Some(Ok(group)), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
                 continue;
             };
-            if !frontier.contains(parent) || *pid == root {
+            if pid <= 1 || !frontier.contains(&parent) || pid == root {
                 continue;
             }
+            // SAFETY: the positive PID is a child of this frontier. A group
+            // signal uses only a PGID identical to that checked PID.
             unsafe {
-                libc::kill(*pid as libc::pid_t, libc::SIGSTOP);
+                libc::kill(pid, libc::SIGSTOP);
                 if pid == group {
-                    libc::killpg(*group as libc::pid_t, libc::SIGSTOP);
+                    libc::killpg(group, libc::SIGSTOP);
                 }
             }
-            stopped.push((*pid, *group));
-            next.insert(*pid);
+            stopped.push((pid, group));
+            next.insert(pid);
         }
         if next.is_empty() {
             break;
@@ -535,11 +559,13 @@ fn terminate_unix_tree(root: u32) {
     }
     // Kill leaves first while their stopped parents still retain their PID identities.
     for (pid, group) in stopped.into_iter().rev() {
+        // SAFETY: every entry has a checked positive PID. Only a recorded
+        // group leader selects a process group.
         unsafe {
             if pid == group {
-                libc::killpg(group as libc::pid_t, libc::SIGKILL);
+                libc::killpg(group, libc::SIGKILL);
             }
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
         }
     }
 }
@@ -587,12 +613,20 @@ where
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let mut command = tokio::process::Command::from(spec.command());
+    if !request.has_mcp() {
+        command
+            .env_remove(MCP_CONFIG_ENV)
+            .env_remove(super::TOPIC_CAPABILITY_ENV);
+    }
     #[cfg(unix)]
     {
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) } != 0 {
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: a null action queries the handler; the output slot is writable and aligned.
+        if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: the successful query initialized the previous signal disposition.
+        let action = unsafe { action.assume_init() };
         if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
             bail!("Pi process supervision requires waitable children");
         }
@@ -645,7 +679,7 @@ where
         stdout,
         input,
         errors,
-        &request.prompt,
+        request,
         handler,
         cancel,
         capability.as_deref(),
@@ -810,14 +844,14 @@ async fn rpc_session(
     stdout: tokio::process::ChildStdout,
     input: mpsc::UnboundedSender<Value>,
     mut writer_errors: watch::Receiver<bool>,
-    prompt: &str,
+    request: &HarnessRequest,
     handler: &dyn InteractionHandler,
     cancel: &CancellationToken,
     capability: Option<&str>,
 ) -> Result<HarnessResult> {
     let send = |value| input.send(value).context("Pi RPC stdin closed");
     send(json!({"id": "state-1", "type": "get_state"}))?;
-    send(json!({"id": "prompt-1", "type": "prompt", "message": prompt}))?;
+    send(json!({"id": "prompt-1", "type": "prompt", "message": request.prompt}))?;
     let mut lines = BoundedLineReader::new(BufReader::new(stdout));
     let mut events = Vec::new();
     let mut history_bytes = 0;
@@ -927,7 +961,7 @@ async fn rpc_session(
                     for id in &open {
                         send(json!({"type": "extension_ui_response", "id": id, "cancelled": true}))?;
                     }
-                    let mut result = parse_events(events)?;
+                    let mut result = parse_events_with_bridge_requirement(events, request.has_mcp())?;
                     result.session_id = session_id;
                     return Ok(result);
                 }
@@ -1137,6 +1171,13 @@ pub fn parse_output(stdout: &str) -> Result<HarnessResult> {
 }
 
 fn parse_events(events: Vec<Value>) -> Result<HarnessResult> {
+    parse_events_with_bridge_requirement(events, true)
+}
+
+fn parse_events_with_bridge_requirement(
+    events: Vec<Value>,
+    requires_bridge: bool,
+) -> Result<HarnessResult> {
     let mut session_id = None;
     let mut bridge_registered = false;
     let mut settled = None;
@@ -1202,7 +1243,7 @@ fn parse_events(events: Vec<Value>) -> Result<HarnessResult> {
     if events.is_empty() {
         bail!("Pi CLI returned empty JSONL output");
     }
-    if !bridge_registered {
+    if requires_bridge && !bridge_registered {
         bail!("Pi CLI output did not confirm Formless MCP bridge registration; check Pi compatibility and extension-loading diagnostics");
     }
     let (will_retry, agent_end_position) =
@@ -1610,6 +1651,36 @@ while IFS= read -r remaining; do :; done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn fake_rpc_without_mcp_finishes_without_bridge_registration() {
+        let _guard = FAKE_PROCESS_LOCK.lock().await;
+        let start = START
+            .lines()
+            .filter(|line| !line.contains("formless-pi-bridge"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!(
+            "[ \"$4\" = --no-extensions ] || exit 1\n[ \"$8\" = read,grep,find,ls ] || exit 1\n{start}\n{FINISH}"
+        );
+        let (dir, _, mut request) = fake_pi(&body);
+        request.access = StepAccess::ReadOnly;
+        request.model = None;
+        request.mcp_command = PathBuf::new();
+        request.mcp_args.clear();
+        request.mcp_env_vars.clear();
+        let handler = RecordingHandler::new(true, false);
+        let result = timeout(
+            Duration::from_secs(10),
+            run(&request, Path::new(""), &handler, &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.message, "done");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn fake_rpc_succeeds_when_update_handler_always_errors() {
         let _guard = FAKE_PROCESS_LOCK.lock().await;
         let body = format!("{START}\nprintf '%s\\n' '{{\"type\":\"extension_ui_request\",\"id\":\"notice\",\"method\":\"notify\",\"message\":\"notification\"}}'\n{FINISH}");
@@ -1866,6 +1937,7 @@ exec sleep 30
     fn detached_sleep_fixture() {
         use std::os::unix::process::CommandExt;
         let path = std::env::var_os("PI_DETACHED_PID_FILE").expect("PI_DETACHED_PID_FILE");
+        // SAFETY: this argument-free call changes only the isolated fixture process.
         assert!(unsafe { libc::setsid() } >= 0);
         fs::write(path, std::process::id().to_string()).unwrap();
         panic!("{}", std::process::Command::new("sleep").arg("60").exec());
@@ -1905,6 +1977,8 @@ wait
                 .unwrap()
                 .parse()
                 .unwrap();
+            assert!(pid > 1);
+            // SAFETY: query the single positive PID written by the detached fixture.
             assert_eq!(unsafe { libc::getpgid(pid) }, pid);
             if drop_run {
                 drop(execution);

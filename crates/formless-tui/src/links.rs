@@ -483,20 +483,7 @@ pub fn enabled(setting: &str) -> bool {
 
 /// Open a URL or file with the system's opener.
 pub fn open_external(target: &str) -> std::io::Result<()> {
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    cmd.arg(target)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+    formless_core::url_opener::open_external(target)
 }
 
 #[cfg(test)]

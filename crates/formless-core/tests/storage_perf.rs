@@ -7,7 +7,119 @@
 use formless_core::storage::SCHEMA_VERSION;
 use formless_core::Store;
 use rusqlite::{params, Connection};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static SEARCH_ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct SearchAllocator;
+
+fn record_search_allocation(bytes: usize) {
+    let _ = SEARCH_ALLOCATED.try_with(|allocated| {
+        if let Some(total) = allocated.get() {
+            allocated.set(Some(total.saturating_add(bytes)));
+        }
+    });
+}
+
+// SAFETY: all allocations and releases use System. The counters use only
+// constant-initialized thread-local Cells and saturating integer arithmetic.
+unsafe impl GlobalAlloc for SearchAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_search_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_search_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout and System zeroes the result.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record_search_allocation(size);
+        // SAFETY: ptr belongs to System with this layout and the caller supplies the new size.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr and layout are the original allocation pair from System.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static SEARCH_ALLOCATOR: SearchAllocator = SearchAllocator;
+
+fn large_hit_search(messages: usize, large_hits: usize, budget: Duration) {
+    let db = temp_db("large-search");
+    let store = Store::open(&db).unwrap();
+    let session = store.create_session(None).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    if messages > large_hits {
+        conn.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?2)
+             INSERT INTO messages(id, session_id, seq, role, content, created_at)
+             SELECT 'large-search-fixture-'||n, ?1, n, 'assistant', 'ordinary transcript', '2026' FROM seq",
+            params![session.id, messages - large_hits],
+        ).unwrap();
+    }
+    let marker = " before needle here ";
+    let body = format!("{}{marker}", "x".repeat((1024 * 1024) - marker.len()));
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 0..large_hits {
+        tx.execute(
+            "INSERT INTO messages(id, session_id, seq, role, content, created_at)
+             VALUES (?1, ?2, ?3, 'assistant', ?4, '2026')",
+            params![
+                format!("large-hit-{i}"),
+                session.id,
+                messages - large_hits + i + 1,
+                body
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(body);
+    drop(conn);
+
+    let started = Instant::now();
+    SEARCH_ALLOCATED.with(|allocated| allocated.set(Some(0)));
+    let result = store.search_sessions("needle", large_hits);
+    let allocated = SEARCH_ALLOCATED.with(|allocated| allocated.replace(None).unwrap());
+    let elapsed = started.elapsed();
+    let hits = result.unwrap();
+    assert_eq!(hits.len(), large_hits);
+    assert!(hits.iter().all(|hit| hit.snippet.contains(marker)));
+    assert!(hits.iter().all(|hit| hit.snippet.chars().count() <= 102));
+    // Gross Rust heap allocation is an upper bound on peak live allocations
+    // caused by the query. The budget scales with result count, not body length.
+    assert!(
+        allocated < (64 * 1024) + large_hits * 4096,
+        "{allocated} bytes"
+    );
+    assert!(
+        elapsed < budget,
+        "search took {elapsed:?}, budget {budget:?}"
+    );
+    println!("{messages} messages, {large_hits} MiB-sized hits: {elapsed:?}, {allocated} Rust heap bytes");
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn search_allocation_does_not_scale_with_megabyte_hits() {
+    large_hit_search(3, 3, Duration::from_secs(10));
+}
+
+#[test]
+#[ignore = "run in release mode: builds a one-million-message database"]
+fn million_message_search_fits_its_allocation_and_latency_budget() {
+    large_hit_search(1_000_000, 100, Duration::from_secs(30));
+}
 
 fn temp_db(tag: &str) -> PathBuf {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
@@ -534,6 +646,106 @@ fn tool_definitions_exclude_tools_without_a_current_version() {
     }));
     drop(store);
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn current_tools_skip_tools_with_a_missing_current_version() {
+    let db = temp_db("current-tools-missing-version");
+    let store = Store::open(&db).unwrap();
+    let caps = formless_runtime::Capabilities::parse(&[]).unwrap();
+    let (valid, _) = store
+        .create_tool_version(
+            "valid_current_tools_fixture",
+            "valid current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let (dangling, _) = store
+        .create_tool_version(
+            "dangling_current_tools_fixture",
+            "dangling current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            params![&dangling.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&db).unwrap();
+    assert!(store.get_tool_current(&dangling.id).unwrap().is_none());
+    assert!(store.set_approval(&dangling.id, &caps, 64).is_err());
+    let current = store.current_tools().unwrap();
+    assert!(current.iter().any(|(tool, _)| tool.id == valid.id));
+    assert!(!current.iter().any(|(tool, _)| tool.id == dangling.id));
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_tool_commit_rolls_back_and_releases_the_writer() {
+    let db = temp_db("tool-commit-rollback");
+    let store = Store::open(&db).unwrap();
+    let second_writer = Connection::open(&db).unwrap();
+    second_writer
+        .execute_batch(
+            "PRAGMA busy_timeout=0;
+             CREATE TABLE tool_commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE tool_commit_child(
+                 parent_id INTEGER REFERENCES tool_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_tool_commit AFTER INSERT ON tool_versions
+             BEGIN INSERT INTO tool_commit_child VALUES(1); END;",
+        )
+        .unwrap();
+
+    let name = "tool_commit_rollback_fixture";
+    let error = store
+        .create_tool_version(
+            name,
+            "commit error fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &formless_runtime::Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+
+    // Check both properties while the original writer connection is still open.
+    let leftover = store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == name);
+    let second_write = second_writer.execute_batch("BEGIN IMMEDIATE; COMMIT;");
+
+    drop(second_writer);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+
+    assert!(
+        !leftover && second_write.is_ok(),
+        "failed COMMIT left a partial Tool: {leftover}; second writer: {second_write:?}"
+    );
 }
 
 #[test]

@@ -20,9 +20,18 @@ struct Mock {
     hold: bool,
     failover: bool,
     loop_steps: bool,
+    reported_model: Option<String>,
 }
 impl Mock {
     fn new(hold: bool, failover: bool) -> Arc<Self> {
+        Self::with_reported_model(hold, failover, None)
+    }
+
+    fn with_reported_model(
+        hold: bool,
+        failover: bool,
+        reported_model: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             posts: AtomicUsize::new(0),
             arrived: Notify::new(),
@@ -30,6 +39,7 @@ impl Mock {
             hold,
             failover,
             loop_steps: false,
+            reported_model,
         })
     }
 }
@@ -72,7 +82,11 @@ async fn setup(
                     .chain(std::iter::once(Ok(axum::response::sse::Event::default().data("[DONE]"))));
                 axum::response::Sse::new(futures_util::stream::iter(events)).into_response()
             } else {
-                axum::Json(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":usage})).into_response()
+                let mut response = json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":usage});
+                if let Some(model) = &mock.reported_model {
+                    response["model"] = json!(model);
+                }
+                axum::Json(response).into_response()
             }
         }
     }));
@@ -751,6 +765,102 @@ async fn nested_and_agent_fallback_usage_and_parent_cost_use_serving_model() {
             .unwrap()
             .cost,
         Some(4.0)
+    );
+    drop(db);
+    teardown(daemon, server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_tool_cost_uses_reported_model_without_changing_dispatch_identity() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mock = Mock::with_reported_model(false, false, Some("reported-model".into()));
+    let (_root, paths, mut cfg, daemon, server) = setup(&env, mock, None, false).await;
+    cfg.provider.prices.insert(
+        "reported-model".into(),
+        crate::config::ModelPrice {
+            input: 5_000.0,
+            output: 10_000.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        },
+    );
+    cfg.save(&paths).unwrap();
+
+    let provider = daemon.provider(&cfg).await.unwrap();
+    let completion = provider
+        .complete_result(
+            &[json!({"role":"user","content":"identity fixture"})],
+            "primary",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(completion.model_used, "primary");
+    assert_eq!(completion.accounting_model, "reported-model");
+
+    let sid = daemon.with_store(|st| st.create_session(None)).unwrap().id;
+    create(
+        &daemon,
+        &sid,
+        "reported_cost",
+        "function run(){return {text:llm.complete('work')};}",
+        &["llm"],
+    )
+    .await;
+    let (_, invocation) = daemon
+        .clone()
+        .execute_tool_at(
+            sid,
+            "reported-cost-run".into(),
+            "reported_cost".into(),
+            json!({}),
+            0,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            CancellationToken::new(),
+            cfg.clone(),
+            true,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let dispatched_cost = cfg
+        .cost_of_known_physical("default", "primary", 10, 10, 0, 0, None, false)
+        .unwrap();
+    let reported_cost = cfg
+        .cost_of_known_physical("default", "reported-model", 10, 10, 0, 0, None, false)
+        .unwrap();
+    assert_ne!(dispatched_cost, reported_cost);
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let (tokens, cost, unpriced): (i64, f64, i64) = db
+        .query_row(
+            "SELECT model_tokens,model_cost,model_unpriced FROM invocations WHERE id=?1",
+            [invocation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(tokens, 20);
+    assert!(
+        (cost - reported_cost).abs() < 1e-10,
+        "{cost} != {reported_cost}"
+    );
+    assert_eq!(unpriced, 0);
+    let rows: Vec<(String, String, String)> = db
+        .prepare("SELECT source,provider,model FROM run_usage WHERE run_id=?1")
+        .unwrap()
+        .query_map(["reported-cost-run"], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("llm".into(), "default".into(), "reported-model".into())]
     );
     drop(db);
     teardown(daemon, server).await;

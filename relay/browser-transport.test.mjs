@@ -1,9 +1,11 @@
+import createClient from './web/app.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import * as transport from "./web/transport.mjs";
+const client = createClient();
 const source=readFileSync(new URL('./web/app.js',import.meta.url),'utf8');
 const fn=name=>{const start=source.search(new RegExp('  (?:async )?function '+name+'\\('));assert.ok(start>=0,name);return source.slice(start,source.indexOf('\n  }',start)+4);};
 const generation='a'.repeat(32);
@@ -21,6 +23,7 @@ test('authenticated browser requests reach the daemon send path within the plain
       S.pending.get(request.id).resolve('pong');S.pending.delete(request.id);
     }}};
     const c=vm.createContext({S,PROTOCOL:1,FRAME_VERSION:2,crypto:webcrypto,Uint8Array,btoa,enc:s=>new TextEncoder().encode(s),aad:(direction,seq)=>new TextEncoder().encode('formless-relay/2 '+direction+' '+seq),setTimeout(){return 1;},clearTimeout(){}});
+    c.encodeRequest = client.encodeRequest;
     vm.runInContext(['request','encrypt','bytesToB64'].map(fn).join('\n'),c);
     const request={type:'ping'};
     if(size){request.padding='';request.padding='x'.repeat(size-JSON.stringify({id:1,protocol:1,request}).length);}
@@ -36,7 +39,7 @@ test('authenticated browser requests reach the daemon send path within the plain
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return{promise,resolve};};
 async function until(predicate){const end=Date.now()+2000;while(!predicate()){assert.ok(Date.now()<end,'bounded browser fixture');await new Promise(r=>setTimeout(r,2));}}
 async function browser(keyGate=null,decryptGate=null){
-  const sent=[],closes=[],readyAcks=[],messages=[],elements=new Map();let loaded=0,flushed=0;
+  const sent=[],closes=[],readyAcks=[],messages=[],elements=new Map();let loaded=0,flushed=0,reconnects=0;
   const S={ws:null,channel:null,daemonOnline:false,room:'room',pending:new Map(),sendChain:Promise.resolve(),nextId:1,relayModule:transport,relayMemory:new transport.MemoryBudget(512*1024*1024),userClosed:false};
   class Socket{
     constructor(){this.readyState=1;}
@@ -47,15 +50,23 @@ async function browser(keyGate=null,decryptGate=null){
   const c=vm.createContext({S,WebSocket:Socket,location:{protocol:'https:',host:'fixture.invalid'},crypto,Uint8Array,TextEncoder,TextDecoder,btoa,atob,
     enc:s=>new TextEncoder().encode(s),aad:(direction,seq)=>new TextEncoder().encode('formless-relay/2 '+direction+' '+seq),FRAME_VERSION:2,HANDSHAKE_MS:8000,HANDSHAKE_TRIES:3,
     $:id=>{if(!elements.has(id))elements.set(id,{textContent:'',classList:{add(){},remove(){},contains(){return true;}}});return elements.get(id);},
-    setTimeout(){return 1;},clearTimeout(){},renderAll(){},renderChrome(){},renderHistory(){},clearLiveState(){},scheduleReconnect(){},note(){},markStable(){},restorePushSubscription(){},loadAll(){loaded++;},refreshOutbox(){},flushOutbox(){flushed++;},onMessage(message){messages.push(message);},
+    setTimeout(){return 1;},clearTimeout(){},renderAll(){},renderChrome(){},renderHistory(){},clearLiveState(){},scheduleReconnect(){reconnects++;},note(){},markStable(){},restorePushSubscription(){},loadAll(){loaded++;},refreshOutbox(){},flushOutbox(){flushed++;},onMessage(message){messages.push(message);},
   });
-  vm.runInContext(['openRelay','finishRelayReady','startHandshake','sendHello','confirmTag','finishHandshake','bytesToB64','b64ToBytes','decrypt','pushRefused'].map(fn).join('\n'),c);
+  vm.runInContext(['openRelay','reportVersionMismatchFrame','resetRelayConnection','finishRelayReady','startHandshake','sendHello','confirmTag','finishHandshake','bytesToB64','b64ToBytes','decrypt','pushRefused'].map(fn).join('\n'),c);
   S.key=await webcrypto.subtle.importKey('raw',new Uint8Array(32).fill(7),'HKDF',false,['deriveBits','deriveKey']);
   c.openRelay();const ws=S.ws;ws.onopen();
   const control=(body,receipt)=>ws.onmessage({data:JSON.stringify({relay:'control',g:generation,receipt,f:JSON.stringify(body)})});
   control({relay:'transport',v:1,g:generation,cid:'private-client'},'A'.repeat(22));
   await until(()=>sent.length===1);
-  return{c,S,ws,sent,closes,readyAcks,messages,control,loaded:()=>loaded,flushed:()=>flushed};
+  return{c,S,ws,sent,closes,readyAcks,messages,control,loaded:()=>loaded,flushed:()=>flushed,reconnects:()=>reconnects};
+}
+async function readyBrowser(b){
+  b.control({relay:'daemon_online'},'B'.repeat(22));
+  await until(()=>b.sent.some(frame=>frame.v===2&&frame.hello));
+  const daemonHello=new Uint8Array(16).fill(9),proof=await b.c.confirmTag(daemonHello,'d2b');
+  b.control({v:2,hello:b.c.bytesToB64(daemonHello),confirm:b.c.bytesToB64(proof)},'C'.repeat(22));
+  b.control({relay:'ready',g:generation},'D'.repeat(22));
+  await until(()=>b.S.relayReady);
 }
 test('shipped browser waits for local E2E proof and consumed room readiness before bulk/grants',async()=>{
   const b=await browser();b.control({relay:'daemon_online'},'B'.repeat(22));
@@ -81,7 +92,8 @@ test('an expired queued browser request is never encrypted/transmitted after flo
   const ws={readyState:1,send:frame=>sent.push(frame),close(){}};
   const S={ws,channel:{},local:false,relayReady:true,relayModule:transport,relayMemory:new transport.MemoryBudget(8*1024*1024),pending:new Map(),sendChain:gate.promise,nextId:1,relayLink:{ws,endpoint:{start:async frame=>sent.push(frame)}}};
   const c=vm.createContext({S,PROTOCOL:1,setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){},encrypt:async text=>{encrypted++;return text;}});
-  vm.runInContext(fn('request'),c);
+  c.encodeRequest = client.encodeRequest;
+  vm.runInContext(fn('request'), c);
   const request=c.request({type:'fixture'});const rejected=assert.rejects(request,/did not answer/);
   timers[0]();await rejected;gate.resolve();await S.sendChain;
   assert.equal(encrypted,0);assert.equal(sent.length,0);assert.equal(S.relayMemory.used,0);
@@ -89,11 +101,15 @@ test('an expired queued browser request is never encrypted/transmitted after flo
 test('service worker install actually precaches the shared browser transport',async()=>{
   const handlers=new Map(),cached=[];let pending;
   const self={addEventListener:(event,handler)=>handlers.set(event,handler),skipWaiting:async()=>{},registration:{},clients:{claim:async()=>{}}};
-  vm.runInNewContext(readFileSync(new URL('./web/sw.js',import.meta.url),'utf8'),{self,caches:{open:async()=>({addAll:async files=>cached.push(...files)})}});
+  vm.runInNewContext(readFileSync(new URL('./web/sw.js',import.meta.url),'utf8'),{
+    self,
+    fetch:async path=>new Response(path,{headers:{'x-formless-build-id':'__FORMLESS_BUILD_ID__'}}),
+    caches:{open:async()=>({put:async path=>cached.push(path)})},
+  });
   handlers.get('install')({waitUntil:promise=>{pending=promise;}});await pending;
-  assert.ok(cached.includes('/transport.mjs'),'offline app must have its dynamic import');
-  assert.ok(cached.includes('/icon-maskable-192.png'),'offline app must have its 192px maskable icon');
-  assert.ok(cached.includes('/icon-maskable-512.png'),'offline app must have its 512px maskable icon');
+  assert.ok(cached.some(path=>path.startsWith('/transport.mjs?v=')),'offline app must have its versioned dynamic import');
+  assert.ok(cached.some(path=>path.startsWith('/icon-maskable-192.png?v=')),'offline app must have its versioned 192px maskable icon');
+  assert.ok(cached.some(path=>path.startsWith('/icon-maskable-512.png?v=')),'offline app must have its versioned 512px maskable icon');
 });
 
 test('push registration receipts do not impersonate daemon offline controls',async()=>{
@@ -120,10 +136,14 @@ test('push refusals settle only the matching operation and leave the socket open
   b.S.pushRegistration={finish:(socket,outcome)=>registration.push({socket,outcome})};
   b.S.pushRemovalAck=(socket,id,confirmed)=>removal.push({socket,id,confirmed});
   const id='f0ae9f18-2a8b-45c9-a338-53dfdc62c127';
-  b.control({relay:'push_refused',operation:'subscribe',reason:'capacity'},'B'.repeat(22));
+  b.control({relay:'push_error',operation:'subscribe',reason:'capacity'},'B'.repeat(22));
+  b.control({relay:'push_refused',operation:'subscribe',reason:'invalid'},'D'.repeat(22));
   b.control({relay:'push_refused',operation:'unsubscribe',reason:'busy',id},'C'.repeat(22));
   await until(()=>b.sent.some(frame=>frame.relay==='ack_control'&&frame.receipt==='C'.repeat(22)));
-  assert.deepEqual(registration,[{socket:b.ws,outcome:'The relay has reached its notification device limit.'}]);
+  assert.deepEqual(registration,[
+    {socket:b.ws,outcome:"The relay has reached its 10-device notification limit. This subscription wasn't added, and no other device was removed. If this browser just rotated its subscription, the previous subscription could not be identified for safe replacement. Turn off notifications on an unused device, then retry."},
+    {socket:b.ws,outcome:"The relay refused this browser's notification subscription because it is invalid."},
+  ]);
   assert.deepEqual(removal,[{socket:b.ws,id,confirmed:false}]);
   assert.equal(b.S.channel,channel);
   assert.equal(b.S.daemonOnline,true);
@@ -157,6 +177,20 @@ test('duplicate handshake replies around readiness never send a late confirm or 
   assert.deepEqual(b.closes,[]);await until(()=>b.S.relayMemory.used===0);b.ws.close(1000);
 });
 
+test('a dropped encrypted frame closes the channel and schedules a state-resync connection',async()=>{
+  const b=await browser();
+  await readyBrowser(b);
+  const channel=b.S.channel;
+  const gap='{"v":2,"seq":2}';
+  const [fragment]=transport.fragments(gap,'c'.repeat(32));
+  b.ws.onmessage({data:JSON.stringify({relay:'delivery',g:generation,receipt:'H'.repeat(22),fragment})});
+  await until(()=>b.closes.includes(4002));
+  assert.equal(channel.received,0);
+  assert.equal(b.S.channel,null);
+  assert.equal(b.reconnects(),1);
+  await until(()=>b.S.relayMemory.used===0);
+});
+
 
 test('an old handshake deriving its key cannot overwrite a replacement connection',async()=>{
   const keyGate={entered:deferred(),release:deferred()},b=await browser(keyGate);
@@ -188,7 +222,8 @@ test('full-size queued RPC reduces its encryption peak before a full-size respon
     response.release();S.pending.get(1).resolve({pong:true});
   }}};
   const c=vm.createContext({S,PROTOCOL:1,setTimeout:()=>1,clearTimeout(){},encrypt:async()=> 'A'.repeat(transport.LIMITS.encrypted)});
-  vm.runInContext(fn('request'),c);
+  c.encodeRequest = client.encodeRequest;
+  vm.runInContext(fn('request'), c);
   const req={type:'fixture',value:''},overhead=JSON.stringify({id:1,protocol:1,request:req}).length;
   req.value='x'.repeat(transport.LIMITS.plaintext-overhead);
   const result=await c.request(req);assert.equal(result.pong,true);await S.sendChain;
