@@ -19,7 +19,7 @@ async fn suggests_a_name_from_recent_messages_without_renaming() {
     cfg.provider.base_url = "http://127.0.0.1:9".into();
     cfg.provider.model = "m".into();
     // No naming model: the heuristic names it.
-    cfg.naming.model = "none".into();
+    cfg.naming.model.clear();
     cfg.naming.auto_download = false;
     cfg.save(&paths).unwrap();
     let store = Store::open(&paths.db_file()).unwrap();

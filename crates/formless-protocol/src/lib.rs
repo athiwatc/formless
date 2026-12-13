@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared daemon <-> client protocol (SPEC §9.3). NDJSON framing: one JSON
 //! value per line.
 //!
@@ -39,7 +41,9 @@ pub const DURABLE_OUTBOX_FEATURE: &str = "durable_outbox_v1";
 /// A Steer review identifies one active Run and dispatch checks that identity.
 pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
+pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +56,139 @@ pub enum HarnessKind {
     Antigravity,
     Acp,
     Muse,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MainChatBackend {
+    #[default]
+    Inherit,
+    Provider {
+        name: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Harness {
+        harness: HarnessKind,
+        acp_agent: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainChatProvider {
+    pub name: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainChatBackends {
+    pub selected: MainChatBackend,
+    pub providers: Vec<MainChatProvider>,
+    pub harnesses: Vec<HarnessAvailability>,
+}
+
+#[cfg(test)]
+mod main_chat_backend_wire_tests {
+    use super::*;
+
+    #[test]
+    fn main_chat_backend_requests_round_trip() {
+        for wire in [
+            serde_json::json!({"type":"get_main_chat_backend"}),
+            serde_json::json!({"type":"list_main_chat_backends"}),
+            serde_json::json!({"type":"subscribe_main_chat_backend"}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"inherit"}}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"provider","name":"local","model":"model","effort":"high"}}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"harness","harness":"acp","acp_agent":"gemini"}}),
+        ] {
+            let request: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        }
+    }
+}
+
+impl MainChatBackend {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Inherit => "Inherit session model".into(),
+            Self::Provider {
+                name,
+                model,
+                effort,
+            } => {
+                let mut label = format!("Provider: {name}");
+                if let Some(model) = model {
+                    label.push_str(&format!(" · {model}"));
+                }
+                if let Some(effort) = effort {
+                    label.push_str(&format!(" · {effort}"));
+                }
+                label
+            }
+            Self::Harness { harness, acp_agent } => match acp_agent {
+                Some(agent) => format!("Harness: ACP ({agent})"),
+                None => format!("Harness: {harness:?}"),
+            },
+        }
+    }
+
+    pub fn same_choice(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Provider { name: a, .. }, Self::Provider { name: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
+impl MainChatBackends {
+    pub fn choices(&self) -> Vec<(MainChatBackend, String)> {
+        let mut choices = vec![(
+            MainChatBackend::Inherit,
+            "Existing model and Role settings".into(),
+        )];
+        choices.extend(self.providers.iter().map(|p| {
+            (
+                MainChatBackend::Provider {
+                    name: p.name.clone(),
+                    model: None,
+                    effort: None,
+                },
+                format!(
+                    "Configured model: {}",
+                    if p.model.is_empty() {
+                        "(enter a model)"
+                    } else {
+                        &p.model
+                    }
+                ),
+            )
+        }));
+        choices.extend(self.harnesses.iter().map(|h| {
+            let state = if !h.installed {
+                "Not installed"
+            } else if h.signed_in == Some(false) {
+                "Sign in required"
+            } else if (h.kind == HarnessKind::Acp && h.signed_in.is_none())
+                || (h.kind != HarnessKind::Acp && h.version.is_none())
+            {
+                "Readiness not verified"
+            } else if h.signed_in.is_none() {
+                "Installed; sign-in unknown"
+            } else {
+                "Ready"
+            };
+            (
+                MainChatBackend::Harness {
+                    harness: h.kind,
+                    acp_agent: h.acp_agent.clone(),
+                },
+                h.detail
+                    .as_ref()
+                    .map_or_else(|| state.into(), |detail| format!("{state} · {detail}")),
+            )
+        }));
+        choices
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,19 +611,22 @@ pub const FEATURES: &[&str] = &[
     "setting_env_override",
     "setting_map_merge",
     "subscribe_filter",
-    "ask_user",
+    ASK_USER_FEATURE,
     "approval_batches",
     "approval_context",
     "explicit_net_subdomains",
     "unsupported_error",
     "dropped_event_kinds",
     "future_transcript_attempts_v1",
+    "comparison_ack_v1",
     "pending_attachment_inventory_v1",
+    "attachment_budget_v1",
     DURABLE_OUTBOX_FEATURE,
     "reviewed_attachment_send_v1",
     REVIEWED_SEND_MODE_FEATURE,
     REVIEWED_STEER_RUN_FEATURE,
     TOPIC_ORCHESTRATION_FEATURE,
+    MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     "reviewed_reference_detach_v1",
@@ -513,6 +653,46 @@ pub const SESSION_EFFORT_MAX_BYTES: usize = 64;
 /// Complete pending-attachment metadata inventory limits. No file bodies are read.
 pub const PENDING_ATTACHMENT_MAX_ENTRIES: usize = 64;
 pub const PENDING_ATTACHMENT_METADATA_BYTES: usize = 64 * 1024;
+
+/// Daemon-advertised attachment intake limits (SPEC §5.6).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentLimits {
+    pub max_count: usize,
+    pub max_total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub inline_image_bytes: u64,
+}
+
+impl AttachmentLimits {
+    pub fn exceeds_budget(
+        &self,
+        current_count: usize,
+        current_bytes: u64,
+        additional_count: usize,
+        additional_bytes: u64,
+    ) -> bool {
+        current_count
+            .checked_add(additional_count)
+            .is_none_or(|count| count > self.max_count)
+            || current_bytes
+                .checked_add(additional_bytes)
+                .is_none_or(|bytes| bytes > self.max_total_bytes)
+    }
+
+    pub fn budget_error(&self) -> String {
+        format!(
+            "attachment budget exceeded: a message may contain at most {} attachments and {} bytes total",
+            self.max_count, self.max_total_bytes
+        )
+    }
+
+    pub fn image_reference_warning(&self) -> String {
+        format!(
+            "This image exceeds the {}-byte inline limit and will be sent as a reference, not inline.",
+            self.inline_image_bytes
+        )
+    }
+}
 
 /// A daemon-lifetime producer boundary, sampled AFTER a canonical snapshot.
 /// This admits future attempt starts only; it cannot replay an active prefix
@@ -563,8 +743,14 @@ pub enum TranscriptAttemptClose {
 
 /// The highest version both peers speak, if any.
 pub fn negotiate(their_min: u32, their_max: u32) -> Option<u32> {
-    let v = their_max.min(PROTOCOL_VERSION);
-    (v >= their_min.max(MIN_PROTOCOL_VERSION)).then_some(v)
+    negotiate_ranges(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, their_min, their_max)
+}
+
+/// The highest version shared by two inclusive protocol ranges.
+pub fn negotiate_ranges(our_min: u32, our_max: u32, their_min: u32, their_max: u32) -> Option<u32> {
+    let min = our_min.max(their_min);
+    let max = our_max.min(their_max);
+    (min <= max).then_some(max)
 }
 
 /// The envelope id of a request line that failed to parse, when it is
@@ -816,6 +1002,13 @@ pub struct SearchHit {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searched_latest: Option<usize>,
+}
+
 /// [`Request::SecurityStatus`]'s answer as text, for the CLI and TUI.
 pub fn security_report(v: &serde_json::Value) -> String {
     let mut out = Vec::new();
@@ -958,6 +1151,73 @@ pub struct MessageInfo {
     pub meta: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanvasVersionInfo {
+    pub version_id: String,
+    pub canvas_id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub version: u64,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_version_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServedModelInfo {
+    pub name: String,
+    pub via: String,
+    pub requested: String,
+}
+
+#[cfg(test)]
+mod canvas_wire_tests {
+    use super::Request;
+    use serde_json::json;
+
+    #[test]
+    fn canvas_requests_round_trip_with_snake_case_tags() {
+        let requests = [
+            Request::ListCanvases {
+                session_id: "s".into(),
+            },
+            Request::CanvasHistory {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+            },
+            Request::ReadCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                version_id: "v".into(),
+            },
+            Request::SaveCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                expected_head_version_id: "v".into(),
+                content: "harmless".into(),
+                restore_from_version_id: Some("old".into()),
+            },
+        ];
+        let names = [
+            "list_canvases",
+            "canvas_history",
+            "read_canvas_version",
+            "save_canvas_version",
+        ];
+        for (request, name) in requests.into_iter().zip(names) {
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["type"], json!(name));
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+    }
+}
+
 #[cfg(test)]
 mod generated_message_wire_tests {
     use super::*;
@@ -971,6 +1231,66 @@ mod generated_message_wire_tests {
             serde_json::to_value(message).unwrap()["generated_by"],
             "topic_kickoff"
         );
+    }
+}
+
+#[cfg(test)]
+mod comparison_model_wire_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_delivery_is_opt_in_and_old_payloads_round_trip() {
+        let request = serde_json::json!({
+            "type":"compare_models", "session_id":"s", "models":["a","b"],"prompt":null
+        });
+        let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::CompareModels {
+                ack_notice: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        let event = serde_json::json!({
+            "type":"comparison_ready", "session_id":"s", "comparison_id":"id","results":[]
+        });
+        let decoded: Event = serde_json::from_value(event.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::ComparisonReady {
+                ack_required: false,
+                error: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+        for request in [
+            serde_json::json!({"type":"watch_comparison_notices","session_id":"s"}),
+            serde_json::json!({"type":"ack_comparison_notice","comparison_id":"id"}),
+        ] {
+            let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn comparison_result_adds_served_model_without_breaking_old_events() {
+        let old = serde_json::json!({
+            "model": "requested", "session_id": "s", "status": "completed",
+            "answer": "answer", "duration_ms": 1, "tokens": 2, "cost": null, "steps": 1
+        });
+        let mut result: ComparisonResult = serde_json::from_value(old).unwrap();
+        assert!(result.served_model.is_none());
+        result.served_model = Some(ServedModelInfo {
+            name: "served".into(),
+            via: "fallback".into(),
+            requested: "requested".into(),
+        });
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["served_model"]["name"], "served");
+        assert_eq!(value["served_model"]["via"], "fallback");
+        assert_eq!(value["served_model"]["requested"], "requested");
     }
 }
 
@@ -1118,6 +1438,69 @@ pub struct ErrorExplained {
     pub action: Option<String>,
     /// The raw error.
     pub details: String,
+}
+
+/// Version projection for registry detail requests. New clients always send
+/// a selector. A missing wire field identifies a pre-selector client.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryVersions {
+    /// Current source and its metrics only.
+    #[default]
+    Current,
+    /// Current source plus lightweight history for an interactive view.
+    History,
+    /// History without any code bodies.
+    Summaries,
+    /// Exactly this version, never a fallback to the current version.
+    Version(i64),
+    /// Explicit full export, also used for old clients.
+    All,
+}
+
+impl RegistryVersions {
+    fn legacy() -> Self {
+        Self::All
+    }
+}
+
+/// Code-free history. The optional Tool counts are aggregated in one query;
+/// full percentiles and other metrics are only returned for selected bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegistryVersionSummary {
+    pub version: i64,
+    pub author: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+}
+
+// An older daemon ignores the selector and returns the full history. Keep
+// that response usable without copying any source, even on the TUI path.
+fn version_history<'a>(
+    summaries: &'a [RegistryVersionSummary],
+    bodies: impl Iterator<Item = (i64, &'a str, &'a str, usize)>,
+) -> std::borrow::Cow<'a, [RegistryVersionSummary]> {
+    if !summaries.is_empty() {
+        return std::borrow::Cow::Borrowed(summaries);
+    }
+    std::borrow::Cow::Owned(
+        bodies
+            .map(
+                |(version, author, created_at, size)| RegistryVersionSummary {
+                    version,
+                    author: author.to_owned(),
+                    created_at: created_at.to_owned(),
+                    size_bytes: size as u64,
+                    calls: None,
+                    success_rate: None,
+                },
+            )
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1619,8 +2002,27 @@ pub struct ModuleDetail {
     pub module: ModuleInfo,
     /// Oldest first.
     pub versions: Vec<ModuleVersionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_summaries: Vec<RegistryVersionSummary>,
     /// Active Tools whose current code loads it, sorted.
     pub used_by: Vec<String>,
+}
+
+impl ModuleDetail {
+    /// Use the server projection when present and adapt legacy full responses.
+    pub fn history(&self) -> std::borrow::Cow<'_, [RegistryVersionSummary]> {
+        version_history(
+            &self.version_summaries,
+            self.versions.iter().map(|v| {
+                (
+                    v.version,
+                    v.author.as_str(),
+                    v.created_at.as_str(),
+                    v.code.len(),
+                )
+            }),
+        )
+    }
 }
 
 /// One audit-log entry (SPEC §14).
@@ -1642,6 +2044,8 @@ pub struct JobInfo {
     pub prompt: String,
     /// Run in this Session; None starts a new Session each time.
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub source_session_id: Option<String>,
     /// Recurring schedule (5-field cron, local time); None is one-shot.
     pub cron: Option<String>,
     pub next_run: Option<String>,
@@ -1842,6 +2246,9 @@ pub struct ForecastComparable {
 pub struct RunForecast {
     pub fingerprint: String,
     pub basis: ForecastBasis,
+    /// The model selected by automatic routing, if this request was routed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_pick: Option<String>,
     pub comparable_runs: usize,
     #[serde(default)]
     pub comparables: Vec<ForecastComparable>,
@@ -1910,9 +2317,11 @@ pub struct RunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ComparisonResult {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
-    /// completed, paused or interrupted.
+    /// The admitted Run’s terminal status, or unavailable if the fork was removed.
     pub status: String,
     pub answer: String,
     pub duration_ms: i64,
@@ -2140,10 +2549,25 @@ pub struct ApprovalSource {
     pub kind: String,
     pub origin: String,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalEnvironment {
+    #[serde(default)]
+    pub declared_keys: Vec<String>,
+    #[serde(default)]
+    pub invocation_keys: Vec<String>,
+    #[serde(default)]
+    pub invocation_keys_incomplete: bool,
+    #[serde(default)]
+    pub runtime_unknown: bool,
+    #[serde(default)]
+    pub missing_grants: Vec<String>,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApprovalContext {
     pub run_id: Option<String>,
     pub call: Option<ApprovalCallPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Box<ApprovalEnvironment>>,
     #[serde(default)]
     pub sources: Vec<ApprovalSource>,
     #[serde(default)]
@@ -2165,6 +2589,9 @@ pub fn approval_context_lines(context: &ApprovalContext) -> Vec<String> {
                 source.tool, source.kind, source.origin
             ));
         }
+    }
+    if let Some(environment) = &context.environment {
+        lines.extend(approval_environment_lines(environment));
     }
     if let Some(call) = &context.call {
         lines.push("Resolved call arguments (redacted):".into());
@@ -2199,6 +2626,38 @@ pub fn approval_context_lines(context: &ApprovalContext) -> Vec<String> {
     lines
 }
 
+pub fn approval_environment_lines(environment: &ApprovalEnvironment) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !environment.declared_keys.is_empty() {
+        lines.push(format!(
+            "Environment names declared for this Tool (values hidden): {}",
+            environment.declared_keys.join(", ")
+        ));
+    }
+    if !environment.invocation_keys.is_empty() {
+        lines.push(format!(
+            "Environment names in this invocation preview (values hidden): {}",
+            environment.invocation_keys.join(", ")
+        ));
+    }
+    if environment.invocation_keys_incomplete {
+        lines.push("⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.".into());
+    }
+    for key in &environment.missing_grants {
+        lines.push(format!(
+            "⚠ If passed to a child process, {key} requires env:{key}; otherwise that process call is denied."
+        ));
+    }
+    if environment.runtime_unknown {
+        lines.push("This Tool may set child environment variables at run time.".into());
+        lines.push("Names computed by its code are not known before execution.".into());
+        lines.push(
+            "When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.".into(),
+        );
+    }
+    lines
+}
+
 /// A bounded single-line third-party description and its review warnings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DescriptionMetadata {
@@ -2220,6 +2679,13 @@ pub struct DescriptionReview {
     pub created_at: String,
 }
 
+/// Why a bundled Skill file was flagged during executable-content review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillScriptFlag {
+    pub path: String,
+    pub reasons: Vec<String>,
+}
+
 /// An installed skill (SPEC §7.10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
@@ -2235,8 +2701,14 @@ pub struct SkillInfo {
     pub source: String,
     /// "user", "import" or "auto".
     pub author: String,
-    /// Bundles scripts (which never run on the host).
+    /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
+    /// Bundled files flagged as executable or script-like, with the reason.
+    #[serde(default)]
+    pub script_flags: Vec<SkillScriptFlag>,
+    /// Why executable-content classification could not be completed.
+    #[serde(default)]
+    pub script_classification_error: Option<String>,
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,
@@ -2266,10 +2738,20 @@ pub struct McpServerInfo {
     /// Active registry tools from this server.
     pub tool_count: usize,
     pub last_error: Option<String>,
-    /// http: whether OAuth tokens are stored.
+    /// Unix timestamp (seconds) of `last_error`, when present.
+    #[serde(default)]
+    pub last_error_at: Option<u64>,
+    /// HTTP response status captured when the last failure was recorded.
+    #[serde(default)]
+    pub last_error_http_status: Option<u16>,
+    /// The last failure was marked as requiring authentication.
+    #[serde(default)]
+    pub last_error_requires_auth: bool,
+    /// http: whether OAuth tokens are stored, independent of server state.
     pub logged_in: bool,
-    /// "disabled", "ready" (running), "idle" (starts on first use),
-    /// "failed" or "auth needed".
+    /// "disabled", "ready" (running without a recorded error), "idle",
+    /// "failed" or "auth needed" (an HTTP structured auth-required failure;
+    /// absence of a stored login alone does not require auth).
     #[serde(default)]
     pub state: String,
     /// The server's own tool names left out (`disabled_tools`).
@@ -2290,6 +2772,9 @@ pub struct SubagentInfo {
     /// The role and model it ran on ("explorer · qwen3", or just a model).
     #[serde(default)]
     pub model: String,
+    /// Attribution for its last response when the provider used another model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<ServedModelInfo>,
     pub status: String,
     pub steps: i64,
     pub result: Option<String>,
@@ -2341,6 +2826,8 @@ pub struct ToolDetail {
     pub description_reviews: Vec<DescriptionReview>,
     pub tool: ToolInfo,
     pub versions: Vec<ToolVersionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_summaries: Vec<RegistryVersionSummary>,
     pub metrics: ToolMetricsInfo,
     #[serde(default)]
     pub optimiser_attempts: Vec<OptimiserAttemptInfo>,
@@ -2375,6 +2862,23 @@ pub struct ToolDetail {
     pub used_by: Vec<String>,
 }
 
+impl ToolDetail {
+    /// Use the server projection when present and adapt legacy full responses.
+    pub fn history(&self) -> std::borrow::Cow<'_, [RegistryVersionSummary]> {
+        version_history(
+            &self.version_summaries,
+            self.versions.iter().map(|v| {
+                (
+                    v.version,
+                    v.author.as_str(),
+                    v.created_at.as_str(),
+                    v.code.len(),
+                )
+            }),
+        )
+    }
+}
+
 /// One concrete call of a Tool: its (redacted) input and output, as
 /// recorded. Each field is a UTF-8 prefix of at most 4,000 bytes plus a cut
 /// marker when oversized: an illustrative preview, not necessarily valid JSON
@@ -2400,6 +2904,8 @@ pub struct ToolCallInfo {
     pub error: String,
     pub duration_ms: i64,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub served_models: Vec<ServedModelInfo>,
 }
 
 /// What the user has allowed a Tool, accumulated across approvals.
@@ -2615,6 +3121,12 @@ pub enum Request {
     },
     /// Persistent singleton identity for the user's primary chat conversation.
     GetMainChat,
+    GetMainChatBackend,
+    ListMainChatBackends,
+    SubscribeMainChatBackend,
+    SetMainChatBackend {
+        backend: MainChatBackend,
+    },
     /// Persist a pending topic proposal; this never relocates messages or starts a harness.
     ProposeTopic {
         proposal: TopicProposalRequest,
@@ -2705,6 +3217,11 @@ pub enum Request {
         candidate_hash: String,
     },
     SearchSessions {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    SearchSessionsWithScope {
         query: String,
         #[serde(default)]
         limit: Option<usize>,
@@ -2999,16 +3516,38 @@ pub enum Request {
         model: String,
     },
     /// Run the same prompt on two or more models, each in a fork of the
-    /// Session (`/compare A B [prompt]`, SPEC §5.10): `prompt`, or the
+    /// Session (`/compare-models A B [prompt]`, SPEC §5.10): `prompt`, or the
     /// Session's last message re-asked. `ComparisonReady` reports back.
     CompareModels {
         session_id: String,
         models: Vec<String>,
         #[serde(default)]
         prompt: Option<String>,
+        /// Retain the notice until an opted-in client acknowledges presentation.
+        /// Omitted by legacy callers, which retain queue-handoff semantics.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_notice: bool,
     },
-    /// Step mode (`/step`): pause before each Tool call of this Session's
-    /// Runs until the user decides (SPEC §5.9).
+    /// Opt in after Subscribe advertises comparison_ack_v1. Valid only for
+    /// this connection's single active Session. A new Subscribe resets it.
+    WatchComparisonNotices {
+        session_id: String,
+    },
+    /// Acknowledge a ComparisonReady that this connection presented.
+    AckComparisonNotice {
+        comparison_id: String,
+    },
+    /// Retrieve an accepted model comparison by its opaque group ID.
+    GetComparison {
+        comparison_id: String,
+    },
+    /// Read a comparison member by its original Run, including sibling Run IDs,
+    /// current Run status and the frozen result when completion was recorded.
+    GetComparisonFork {
+        run_id: String,
+    },
+    /// Step mode (`/step`): pause before each Tool call from the main Run;
+    /// calls made within a Tool are not separately paused (SPEC §5.9).
     SetStepMode {
         session_id: String,
         on: bool,
@@ -3058,12 +3597,18 @@ pub enum Request {
         #[serde(default)]
         lines: Option<usize>,
     },
-    /// A server's tools with whether each is enabled and its approximate
-    /// token cost in the tool list (starts the server).
+    /// A server's tools with whether each is enabled, listed in a fresh
+    /// Session prefix, or reachable through `find_tools`, and its estimated
+    /// definition cost (starts the server). Costs use the stored registry
+    /// definition when available, otherwise the live definition. Membership
+    /// reflects the registry, not unsynced live metadata. `enabled_tokens`
+    /// counts only listed definitions; `find_tools_tokens` counts reachable
+    /// tools omitted from that prefix.
     ListMcpTools {
         name: String,
     },
-    /// Turn one of a server's tools on or off (`disabled_tools`).
+    /// Turn one of a server's tools on or off (`disabled_tools`). Disabling
+    /// also reports pending sync and affected Sessions' pinned costs.
     SetMcpToolEnabled {
         name: String,
         tool: String,
@@ -3080,6 +3625,10 @@ pub enum Request {
     ImportMcpCandidate {
         candidate_id: String,
         skip_secrets: bool,
+        #[serde(default)]
+        allow_unresolved: bool,
+        #[serde(default)]
+        replace: bool,
     },
     /// Add a catalog server: `params` fill its placeholders (e.g. `path`);
     /// `name` defaults to the catalog id.
@@ -3091,10 +3640,14 @@ pub enum Request {
         params: serde_json::Map<String, serde_json::Value>,
     },
     /// Servers configured in Claude Desktop, Cursor or VS Code (`cwd` adds
-    /// that project's `.cursor` / `.vscode`), to review and add.
+    /// that project's `.cursor` / `.vscode`), to review and add. With
+    /// `include_errors`, the response includes candidates, per-source errors,
+    /// and searched source/file pairs; otherwise it returns the legacy array.
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        include_errors: bool,
     },
     /// Screen a description without saving or running anything.
     PreviewDescription {
@@ -3379,6 +3932,36 @@ pub enum Request {
         #[serde(default)]
         length: Option<usize>,
     },
+    /// Read a bounded binary slice of an attachment recorded by this Session.
+    /// The daemon verifies the message reference and never returns its path.
+    GetAttachment {
+        session_id: String,
+        id: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        length: Option<usize>,
+    },
+    ListCanvases {
+        session_id: String,
+    },
+    CanvasHistory {
+        session_id: String,
+        canvas_id: String,
+    },
+    ReadCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        version_id: String,
+    },
+    SaveCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        expected_head_version_id: String,
+        content: String,
+        #[serde(default)]
+        restore_from_version_id: Option<String>,
+    },
     /// Providers and Roles (SPEC §4.5): `{"providers": [...], "roles": {...}}`
     /// (never API keys; `has_key` says whether one is stored).
     ListProviders,
@@ -3571,6 +4154,8 @@ pub enum Request {
     /// A module by id or name, with versions and the Tools using it.
     GetModule {
         id: String,
+        #[serde(default = "RegistryVersions::legacy")]
+        versions: RegistryVersions,
     },
     /// Save new module code as a new version (author `user`), through the
     /// same syntax and load check as `create_module`.
@@ -3589,6 +4174,8 @@ pub enum Request {
     },
     GetTool {
         id: String,
+        #[serde(default = "RegistryVersions::legacy")]
+        versions: RegistryVersions,
     },
     /// Run a Tool by hand with `input` (SPEC §10.4), through the usual
     /// approval path, as part of `session_id` (approvals and the
@@ -3783,6 +4370,22 @@ pub enum ApprovalScope {
     Always,
 }
 
+impl Request {
+    pub fn get_tool(id: String) -> Self {
+        Self::GetTool {
+            id,
+            versions: RegistryVersions::default(),
+        }
+    }
+
+    pub fn get_module(id: String) -> Self {
+        Self::GetModule {
+            id,
+            versions: RegistryVersions::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestEnvelope {
     pub id: u64,
@@ -3848,6 +4451,9 @@ pub enum DroppedEventKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    MainChatBackendChanged {
+        backend: MainChatBackend,
+    },
     TopicChanged {
         topic_id: String,
     },
@@ -3941,6 +4547,12 @@ pub enum Event {
         session_id: String,
         comparison_id: String,
         results: Vec<ComparisonResult>,
+        /// Present once per comparison_id, then acknowledge even on replay.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_required: bool,
+        /// A group too large to display is still an acknowledgeable notice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Step mode: the Run is about to call `tool_name` with `arguments`
     /// (call `index` of `count` in this step) and waits for StepDecision.
@@ -3965,12 +4577,22 @@ pub enum Event {
         queued: Vec<QueuedMessage>,
     },
     /// A provider request failed with a retryable error (429, 5xx, a
-    /// dropped connection) and is re-sent after `wait_secs`; `attempt` of
-    /// `max_attempts` retries. Esc (Interrupt) gives up.
+    /// dropped connection) and waits until `retry_at_ms`; `wait_secs` is
+    /// retained for older clients. `model` names the failed model, not
+    /// necessarily the next target because the next request may re-enter
+    /// failover. HTTP retries are counted per candidate model; streaming
+    /// retries use a separate counter. These values are not a call-wide total.
+    /// Esc (Interrupt) gives up.
     ProviderRetrying {
         session_id: String,
         run_id: String,
         reason: String,
+        /// Model whose failed attempt triggered this wait.
+        #[serde(default)]
+        model: String,
+        /// Absolute retry deadline as Unix epoch milliseconds.
+        #[serde(default)]
+        retry_at_ms: u64,
         wait_secs: u64,
         attempt: u32,
         max_attempts: u32,
@@ -3997,6 +4619,10 @@ pub enum Event {
     },
     CompactionNotice {
         session_id: String,
+        /// Run whose retry-enabled daemon-side summarizer just succeeded.
+        /// Absent for detached/manual or server-side compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         summary_preview: String,
     },
     Note {
@@ -4319,6 +4945,7 @@ impl Event {
             Event::SessionUpdated { session } => Some(&session.id),
             Event::SessionDeleted { id } => Some(id),
             Event::SettingsChanged
+            | Event::MainChatBackendChanged { .. }
             | Event::TopicChanged { .. }
             | Event::McpServersChanged
             | Event::ModelPullProgress { .. }
@@ -4458,6 +5085,42 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registry_versions_use_a_bounded_default_but_keep_old_wire_clients_working() {
+        use super::{RegistryVersions, Request};
+        use serde_json::{from_value, json, to_value};
+        for (kind, request) in [
+            ("get_tool", Request::get_tool("x".into())),
+            ("get_module", Request::get_module("x".into())),
+        ] {
+            assert_eq!(
+                to_value(request).unwrap(),
+                json!({"type":kind,"id":"x","versions":"current"})
+            );
+            for (selector, expected) in [
+                (None, RegistryVersions::All),
+                (Some(json!("all")), RegistryVersions::All),
+                (Some(json!("history")), RegistryVersions::History),
+                (Some(json!("summaries")), RegistryVersions::Summaries),
+                (Some(json!({"version":7})), RegistryVersions::Version(7)),
+            ] {
+                let mut wire = json!({"type":kind,"id":"x"});
+                if let Some(s) = selector {
+                    wire["versions"] = s;
+                }
+                match from_value::<Request>(wire).unwrap() {
+                    Request::GetTool { versions, .. } | Request::GetModule { versions, .. } => {
+                        assert_eq!(versions, expected)
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+            assert!(
+                from_value::<Request>(json!({"type":kind,"id":"x","versions":"bogus"})).is_err()
+            );
+        }
+    }
+
     #[test]
     fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
         let legacy = serde_json::json!({
@@ -5196,6 +5859,51 @@ mod tests {
     }
 
     #[test]
+    fn one_version_skew_round_trips_in_both_directions() {
+        let old = PROTOCOL_VERSION;
+        let new = old.saturating_add(1);
+        for (id, client, daemon) in [(41, (old, old), (old, new)), (42, (old, new), (old, old))] {
+            let protocol = negotiate_ranges(client.0, client.1, daemon.0, daemon.1)
+                .expect("overlapping ranges");
+            let request = RequestEnvelope {
+                id,
+                protocol,
+                request: Request::Ping,
+            };
+            let wire = serde_json::to_string(&request).unwrap();
+            let daemon_request: RequestEnvelope = serde_json::from_str(&wire).unwrap();
+            assert_eq!(daemon_request.protocol, protocol);
+            assert!(matches!(daemon_request.request, Request::Ping));
+
+            let response = serde_json::json!({
+                "kind": "response",
+                "id": id,
+                "ok": true,
+                "result": {
+                    "protocol": daemon.1,
+                    "min_protocol": daemon.0,
+                    "max_protocol": daemon.1,
+                    "features": [ASK_USER_FEATURE],
+                    "newer_field": true
+                }
+            });
+            let client_response: ServerMessage = serde_json::from_value(response).unwrap();
+            let ServerMessage::Response {
+                id: response_id,
+                ok,
+                result: Some(result),
+                ..
+            } = client_response
+            else {
+                panic!("expected response")
+            };
+            assert_eq!(response_id, id);
+            assert!(ok);
+            assert_eq!(result["max_protocol"], daemon.1);
+        }
+    }
+
+    #[test]
     fn older_and_newer_envelopes_still_parse() {
         // One version behind: a Subscribe from before `client` existed.
         let old: RequestEnvelope = serde_json::from_str(
@@ -5218,6 +5926,19 @@ mod tests {
         assert!(matches!(newer.request, Request::Ping));
         let round = serde_json::to_string(&newer).unwrap();
         assert!(serde_json::from_str::<RequestEnvelope>(&round).is_ok());
+    }
+
+    #[test]
+    fn get_attachment_ranges_default_to_the_first_page() {
+        let envelope: RequestEnvelope = serde_json::from_value(serde_json::json!({
+            "id": 6,
+            "protocol": 1,
+            "request": {"type": "get_attachment", "session_id": "s1", "id": "a1"}
+        }))
+        .unwrap();
+        assert!(matches!(envelope.request, Request::GetAttachment {
+            session_id, id, offset: None, length: None
+        } if session_id == "s1" && id == "a1"));
     }
 
     #[test]
@@ -5291,6 +6012,38 @@ mod tests {
         assert_eq!(note.session_id(), None);
         let global = Event::ToolDeleted { id: "t".into() };
         assert_eq!(global.session_id(), None);
+    }
+
+    #[test]
+    fn approval_context_names_environment_keys_without_values_and_explains_runtime_grants() {
+        let context = ApprovalContext {
+            environment: Some(Box::new(ApprovalEnvironment {
+                declared_keys: vec!["HOME".into()],
+                invocation_keys: vec!["FOO".into(), "PATH".into()],
+                invocation_keys_incomplete: true,
+                runtime_unknown: true,
+                missing_grants: vec!["PATH".into()],
+            })),
+            ..Default::default()
+        };
+        let lines = approval_context_lines(&context).join("\n");
+        assert!(lines.contains("HOME") && lines.contains("FOO") && lines.contains("PATH"));
+        assert!(lines.contains("Invocation environment-name preview is incomplete"));
+        assert!(lines.contains("additional keys may be omitted"));
+        assert!(lines.contains("If passed to a child process, PATH requires env:PATH"));
+        assert!(lines.contains("otherwise that process call is denied"));
+        assert!(lines.contains(
+            "When passed to a child process, steering keys need matching env:<KEY> grants"
+        ));
+        assert!(lines.contains("not known before execution"));
+        assert!(lines.contains("values hidden"));
+        assert!(!lines.contains("private-value"));
+
+        let old_payload: ApprovalEnvironment = serde_json::from_value(serde_json::json!({
+            "invocation_keys": ["PATH"]
+        }))
+        .unwrap();
+        assert!(!old_payload.invocation_keys_incomplete);
     }
 
     #[test]
@@ -5534,6 +6287,42 @@ mod future_attempt_wire_tests {
         assert!(FEATURES.contains(&"future_transcript_attempts_v1"));
         assert!(FEATURES.contains(&DURABLE_OUTBOX_FEATURE));
     }
+
+    #[test]
+    fn scoped_search_round_trips_without_changing_the_legacy_request() {
+        for (wire, expected) in [
+            (
+                json!({"type":"search_sessions","query":"??","limit":10}),
+                Request::SearchSessions {
+                    query: "??".into(),
+                    limit: Some(10),
+                },
+            ),
+            (
+                json!({"type":"search_sessions_with_scope","query":"??","limit":10}),
+                Request::SearchSessionsWithScope {
+                    query: "??".into(),
+                    limit: Some(10),
+                },
+            ),
+        ] {
+            let decoded = serde_json::from_value::<Request>(wire.clone()).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&decoded),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        let scoped = json!({"hits":[],"searched_latest":10000});
+        let results: SearchResults = serde_json::from_value(scoped.clone()).unwrap();
+        assert!(results.hits.is_empty());
+        assert_eq!(results.searched_latest, Some(10_000));
+        assert_eq!(serde_json::to_value(results).unwrap(), scoped);
+        assert!(serde_json::from_value::<Vec<SearchHit>>(json!([]))
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn attempts_have_explicit_scope_identity_offset_and_terminal_semantics() {
         for change in [
@@ -5566,6 +6355,48 @@ mod future_attempt_wire_tests {
                 value
             );
             assert_eq!(value["type"], "transcript_attempt");
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_retry_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_retry_metadata_round_trips_and_defaults_for_legacy_events() {
+        let value = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5,
+            "model": "alternate-model",
+            "retry_at_ms": 12345
+        });
+        let event = serde_json::from_value::<Event>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), value);
+
+        let legacy = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5
+        });
+        match serde_json::from_value::<Event>(legacy).unwrap() {
+            Event::ProviderRetrying {
+                model, retry_at_ms, ..
+            } => {
+                assert!(model.is_empty());
+                assert_eq!(retry_at_ms, 0);
+            }
+            other => panic!("expected provider_retrying, got {other:?}"),
         }
     }
 }
@@ -5606,6 +6437,32 @@ mod pending_attachment_inventory_wire_tests {
         );
         assert!(FEATURES.contains(&"pending_attachment_inventory_v1"));
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod attachment_budget_tests {
+    use super::AttachmentLimits;
+
+    #[test]
+    fn limits_report_count_and_total_overages_with_one_message() {
+        let limits = AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 10,
+            max_file_bytes: 8,
+            inline_image_bytes: 4,
+        };
+        assert!(!limits.exceeds_budget(1, 5, 1, 5));
+        assert!(limits.exceeds_budget(2, 1, 1, 1));
+        assert!(limits.exceeds_budget(1, 6, 1, 5));
+        assert_eq!(
+            limits.budget_error(),
+            "attachment budget exceeded: a message may contain at most 2 attachments and 10 bytes total"
+        );
+        assert_eq!(
+            limits.image_reference_warning(),
+            "This image exceeds the 4-byte inline limit and will be sent as a reference, not inline."
+        );
     }
 }
 

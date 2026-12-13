@@ -10,7 +10,6 @@ use regex::Regex;
 use std::sync::{OnceLock, RwLock};
 
 const PREFIXES: &[(&str, &str)] = &[
-    ("sk-", "API key"),
     ("sk_live_", "API key"),
     ("sk_test_", "API key"),
     ("rk_test_", "API key"),
@@ -23,6 +22,9 @@ const PREFIXES: &[(&str, &str)] = &[
     ("ghr_", "GitHub token"),
     ("github_pat_", "GitHub token"),
     ("npm_", "npm token"),
+    ("hf_", "Hugging Face token"),
+    ("pypi-", "PyPI token"),
+    ("AGE-SECRET-KEY-1", "age secret key"),
     ("glpat-", "GitLab token"),
     ("gldt-", "GitLab token"),
     ("glrt-", "GitLab token"),
@@ -64,22 +66,28 @@ fn urls() -> &'static Regex {
 
 /// `password = hunter2`, `api_key: …`, `token=…` in a URL, `"secret": "…"`,
 /// `my password is hunter2`.
-fn assignment() -> &'static Regex {
+fn assignment_header() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie|credentials?)"?(\s*[:=]\s*|\s+is\s+)(["']?))([^\s"',;&<>]{4,})"#,
+            r#"(?i)\b((?P<name>[a-z0-9_-]*(?:_key|token(?:[_-][a-z0-9_-]+)?|secret[a-z0-9_-]*|password[a-z0-9_-]*)|password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie|credentials?)"?(\s*[:=]\s*|\s+is\s+)(["']?))"#,
         )
         .expect("valid")
     })
 }
 
+fn assignment_value() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#"^[^\s"',;&<>]{4,}"#).expect("valid"))
+}
+
 /// Unquoted `is` also introduces ordinary English prose. Require a secret
 /// shape there; explicit delimiters and quotes retain conservative masking.
-/// A leading capital alone is ordinary sentence case.
+/// Keep the full generic `sk-` rule in this credential context.
 fn prose_secret(value: &str) -> bool {
     value.chars().any(char::is_numeric)
         || (value.chars().any(char::is_lowercase) && value.chars().skip(1).any(char::is_uppercase))
+        || generic_sk_payload(value).is_some()
         || word_kind(value).is_some()
 }
 
@@ -178,7 +186,25 @@ pub fn looks_random(w: &str) -> bool {
         && !(w.len() == 36 && uuid::Uuid::parse_str(w).is_ok())
 }
 
+fn generic_sk_payload(w: &str) -> Option<&str> {
+    w.strip_prefix("sk-").filter(|payload| payload.len() >= 16)
+}
+
+fn looks_like_sk_name(payload: &str) -> bool {
+    let Some((first, rest)) = payload.split_once('-') else {
+        return false;
+    };
+    // Keep provider namespaces and opaque runs on the conservative path.
+    !matches!(first, "proj" | "svcacct" | "admin" | "ant")
+        && std::iter::once(first).chain(rest.split('-')).all(|part| {
+            (3..=12).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
 fn known_word_kind(w: &str) -> Option<&'static str> {
+    if generic_sk_payload(w).is_some_and(|payload| !looks_like_sk_name(payload)) {
+        return Some("API key");
+    }
     for (prefix, what) in PREFIXES {
         if w.starts_with(prefix) && w.len() >= prefix.len() + 16 {
             return Some(what);
@@ -190,9 +216,49 @@ fn known_word_kind(w: &str) -> Option<&'static str> {
     None
 }
 
+fn embedded_token() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let prefixes = PREFIXES
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .chain(["sk-", "eyJ"])
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join("|");
+        Regex::new(&format!(
+            r"[^\p{{L}}\p{{N}}]((?:{prefixes})[a-zA-Z0-9_.+-]+)"
+        ))
+        .expect("valid embedded credential pattern")
+    })
+}
+
 /// What kind of secret a single word is, if it is one.
 fn word_kind(w: &str) -> Option<&'static str> {
+    if w.strip_suffix(['.', ':', '!'])
+        .and_then(generic_sk_payload)
+        .is_some_and(looks_like_sk_name)
+    {
+        return None;
+    }
+    // AWS secret access keys are 40 base64 characters and may contain slashes.
+    let aws_shape = w.len() == 40
+        && w.contains('/')
+        && w.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'+'))
+        && w.bytes().any(|c| c.is_ascii_lowercase())
+        && w.bytes().any(|c| c.is_ascii_uppercase())
+        && w.bytes().any(|c| c.is_ascii_digit());
+    if aws_shape {
+        return Some("possible AWS secret access key");
+    }
     known_word_kind(w)
+        .or_else(|| {
+            // A pasted credential can follow punctuation inside an otherwise ordinary word.
+            embedded_token()
+                .captures_iter(w)
+                .find_map(|capture| known_word_kind(capture[1].trim_end_matches('.')))
+        })
         .or_else(|| looks_random(w.trim_end_matches(['.', ':'])).then_some("random-looking token"))
 }
 
@@ -275,22 +341,35 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
     {
         out = clean;
     }
-    if assignment().is_match(&out) {
-        let mut any = false;
-        out = assignment()
-            .replace_all(&out, |c: &regex::Captures| {
-                let value = &c[4];
-                let explicit = c[2].contains([':', '=']) || !c[3].is_empty();
-                if value.starts_with('[') || (!explicit && !prose_secret(value)) {
-                    return c[0].to_string();
-                }
-                any = true;
-                format!("{}{MARK}", &c[1])
-            })
-            .into_owned();
-        if any {
-            found("credential");
+    let mut clean = String::new();
+    let mut copied = 0;
+    let mut cursor = 0;
+    while let Some(header) = assignment_header().captures_at(&out, cursor) {
+        cursor = header.get(0).expect("matched assignment header").end();
+        // These settings can contain a URL or another assignment. Resume at
+        // the start of the value so its own credential fields are inspected.
+        if ["token_budget", "cache_key", "prompt_cache_key", "token_url"]
+            .iter()
+            .any(|setting| header["name"].eq_ignore_ascii_case(setting))
+        {
+            continue;
         }
+        let Some(value) = assignment_value().find(&out[cursor..]) else {
+            continue;
+        };
+        let explicit = header[3].contains([':', '=']) || !header[4].is_empty();
+        if value.as_str().starts_with('[') || (!explicit && !prose_secret(value.as_str())) {
+            continue;
+        }
+        clean.push_str(&out[copied..cursor]);
+        clean.push_str(MARK);
+        cursor += value.end();
+        copied = cursor;
+    }
+    if copied > 0 {
+        found("credential");
+        clean.push_str(&out[copied..]);
+        out = clean;
     }
     // Word by word: provider key prefixes, JWTs, random-looking tokens.
     let is_delim = |c: char| c.is_whitespace() || "\"'`,;()[]{}<>=&?".contains(c);
@@ -348,6 +427,65 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn ordinary_sk_names_survive_scanning_in_text_and_url_paths() {
+        for text in [
+            "sk-learn",
+            "Use sk-projection-matrix.",
+            "For sk-vertex-shader-code: see the docs.",
+            "Compile `sk-projection-matrix` with (sk-vertex-shader-code).",
+            "https://example.test/assets/sk-projection-matrix/sk-vertex-shader-code",
+        ] {
+            assert_eq!(redact(text), (text.into(), None));
+            assert_eq!(scan(text), None);
+        }
+    }
+
+    #[test]
+    fn ambiguous_sk_values_still_match_the_api_key_rule() {
+        for value in [
+            "sk-abcdefghijklmnopqrstuvwxyz",
+            "sk-0123456789abcdef",
+            "sk-ABCDEFGHijklmnop",
+            "sk-proj-abcdefghijklmnopqrstuvwxyz0123",
+            "sk-proj-synthetic-fixture",
+            "sk_live_abcdefghijklmnop",
+            "sk_test_abcdefghijklmnop",
+        ] {
+            assert_eq!(redact(value), (MARK.into(), Some("API key")), "{value}");
+        }
+    }
+
+    #[test]
+    fn sk_names_are_still_masked_when_used_as_credentials() {
+        let name = "sk-projection-matrix";
+        for (text, expected, kind) in [
+            (
+                format!("api_key={name}"),
+                "api_key=[REDACTED]",
+                "credential",
+            ),
+            (
+                format!("token is {name}"),
+                "token is [REDACTED]",
+                "credential",
+            ),
+            (
+                format!("Bearer {name}"),
+                "Bearer [REDACTED]",
+                "bearer token",
+            ),
+            (
+                format!("https://{name}@example.test/"),
+                "https://[REDACTED]@example.test/",
+                "URL credentials",
+            ),
+        ] {
+            assert_eq!(redact(&text), (expected.into(), Some(kind)));
+        }
+        assert_eq!(redact_known(name, &[name]), MARK);
+    }
 
     #[test]
     fn sendgrid_keys_are_redacted_as_one_dotted_value() {
@@ -411,6 +549,31 @@ mod tests {
 
         let notes = format!("examples: dop_v1_short dop_{suffix}");
         assert_eq!(redact(&notes), (notes, None));
+    }
+
+    #[test]
+    fn ordinary_config_assignments_preserve_values_and_still_scan_for_tokens() {
+        for setting in [
+            "optimiser.token_budget = 4096",
+            r#"provider.cache_key = "session""#,
+            r#"{"PROMPT_CACHE_KEY":"session"}"#,
+            "token_url = https://example.org/token",
+        ] {
+            assert_eq!(redact(setting), (setting.into(), None));
+        }
+        for name in ["token_url", "prompt_cache_key", "TOKEN_BUDGET", "cache_key"] {
+            let value = format!(
+                r#"{name} = "https://example.test/token?client_secret=fixture123&keep=yes""#
+            );
+            let expected = value.replace("fixture123", MARK);
+            assert_eq!(redact(&value), (expected.clone(), Some("credential")));
+            assert_eq!(redact(&expected), (expected, None));
+        }
+        let text = "cache_key = ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(
+            redact(text),
+            ("cache_key = [REDACTED]".into(), Some("GitHub token"))
+        );
     }
 
     #[test]

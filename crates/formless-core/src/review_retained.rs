@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_RECORD_BYTES: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RECORDS: usize = 64;
 const MAX_MARKER_BYTES: usize = 4096;
+const RETAINED_NAMESPACE_VERSION: u8 = 2;
+const MOVE_ACQUISITION_BYTES: usize = 64;
 const MAX_OBJECT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -144,6 +146,8 @@ struct Manifest {
     before_metadata: String,
     before_base64: String,
     missing_capture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_security: Option<[u8; 32]>,
 }
 impl Manifest {
     fn new(
@@ -178,6 +182,7 @@ impl Manifest {
             before_metadata: encode_before_metadata(image)?,
             before_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             missing_capture: None,
+            object_security: None,
         };
         record.checksum = record.checksum()?;
         record.validate()?;
@@ -187,7 +192,8 @@ impl Manifest {
         if self.checksum != self.checksum()? {
             bail!("Retained manifest checksum mismatch");
         }
-        if self.version != 1
+        if !(self.version == 1 && self.object_security.is_none()
+            || self.version == RETAINED_NAMESPACE_VERSION && self.object_security.is_some())
             || self.expires_at.checked_sub(self.created_at) != Some(RETENTION_SECONDS)
         {
             bail!("Unsupported or corrupt retained-object manifest");
@@ -245,6 +251,18 @@ impl Manifest {
         };
         receipt
             .checked_add(actual_bytes.max(reserved as u64))
+            .and_then(|bytes| {
+                // Reserve both the acquisition receipt and its transient staging name.
+                bytes.checked_add(
+                    if self.version == RETAINED_NAMESPACE_VERSION
+                        && self.kind == RetentionKind::Move
+                    {
+                        2 * MOVE_ACQUISITION_BYTES as u64
+                    } else {
+                        0
+                    },
+                )
+            })
             .context("Retained receipt and object byte charge overflow")
     }
 }

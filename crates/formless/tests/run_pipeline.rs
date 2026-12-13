@@ -306,13 +306,21 @@ impl Fixture {
         self.start_with_env(&[]);
     }
     fn start_with_env(&mut self, overrides: &[(&str, &str)]) {
+        self.start_profile_with_env("p", overrides);
+    }
+    fn start_profile_with_env(&mut self, profile: &str, overrides: &[(&str, &str)]) {
         let stderr = std::fs::File::create(self.root.join("daemon.stderr")).unwrap();
-        let mut command = self.command(&["daemon", "serve", "--stay"]);
+        let mut command = self.command_profile(profile, &["daemon", "serve", "--stay"]);
         command.envs(overrides.iter().copied());
         command.stdout(Stdio::null()).stderr(stderr);
         self.daemon = Some(Owned(Some(command.spawn().unwrap())));
+        let paths = Paths {
+            data_dir: self.root.join("d").join(profile),
+            config_dir: self.root.join("c").join(profile),
+            profile: profile.into(),
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !formless_core::daemon::daemon_reachable(&self.paths) {
+        while !formless_core::daemon::daemon_reachable(&paths) {
             let child = self.daemon.as_mut().unwrap().0.as_mut().unwrap();
             assert!(
                 child.try_wait().unwrap().is_none(),
@@ -637,9 +645,14 @@ fn unconfigured_run_names_the_profile_and_offers_saved_setup_elsewhere() {
             "{message}"
         );
         assert!(
-            message.contains("formless --profile p") && message.contains("formless profiles list"),
+            message.contains(&formless_core::profile_setup::setup_command(active))
+                && message.contains("Open it with `formless --profile p`.")
+                && message.contains("formless profiles list"),
             "{message}"
         );
+        for variable in ["FORMLESS_BASE_URL", "FORMLESS_MODEL", "FORMLESS_API_KEY"] {
+            assert!(message.contains(variable), "{message}");
+        }
     }
     assert_eq!(
         f.provider.count(),
@@ -651,6 +664,229 @@ fn unconfigured_run_names_the_profile_and_offers_saved_setup_elsewhere() {
 }
 
 #[test]
+fn plain_and_chat_refuse_missing_setup_with_nonzero_status_and_accessible_guidance() {
+    let f = Fixture::new();
+    for args in [&["--plain"][..], &["chat"][..]] {
+        let output = f.run_profile("scratch", args, None);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.contains("formless --profile scratch setup"),
+            "{message}"
+        );
+        for variable in ["FORMLESS_BASE_URL", "FORMLESS_MODEL", "FORMLESS_API_KEY"] {
+            assert!(message.contains(variable), "{message}");
+        }
+    }
+
+    let paths = Paths {
+        data_dir: f.root.join("d/scratch"),
+        config_dir: f.root.join("c/scratch"),
+        profile: "scratch".into(),
+    };
+    let mut cfg = formless_core::Config::load_file_only(&paths).unwrap();
+    cfg.tui.screen_reader = true;
+    cfg.save(&paths).unwrap();
+    let output = f.run_profile("scratch", &[], None);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("formless --profile scratch setup"),
+        "{message}"
+    );
+    for variable in ["FORMLESS_BASE_URL", "FORMLESS_MODEL", "FORMLESS_API_KEY"] {
+        assert!(message.contains(variable), "{message}");
+    }
+}
+
+#[test]
+fn documented_environment_variables_run_headless_without_saved_setup() {
+    let mut f = Fixture::new();
+    let base_url = f.provider.url.to_string();
+    let environment = [
+        ("FORMLESS_BASE_URL", base_url.as_str()),
+        ("FORMLESS_MODEL", "model"),
+        ("FORMLESS_API_KEY", "private-environment-run-key"),
+    ];
+    let paths = Paths {
+        data_dir: f.root.join("d/scratch"),
+        config_dir: f.root.join("c/scratch"),
+        profile: "scratch".into(),
+    };
+    assert!(!paths.config_file().exists());
+    f.provider.queue("environment configured answer");
+    f.start_profile_with_env("scratch", &environment);
+    let output = f.run_profile_env(
+        "scratch",
+        &["run", "task", "--output", "final", "--quiet"],
+        None,
+        &environment,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("environment configured answer"));
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("formless setup"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        f.provider.count() > 0,
+        "Run did not contact the configured endpoint"
+    );
+}
+
+#[test]
+fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
+    check_plain_chat_approval("y folder", true);
+}
+
+#[test]
+fn shipped_plain_chat_persists_a_tool_denial_and_reports_it() {
+    check_plain_chat_approval("always deny", false);
+}
+
+fn check_plain_chat_approval(answer: &str, approved: bool) {
+    use formless_protocol::Request;
+    use formless_runtime::Capabilities;
+    use formless_tui::client::DaemonClient;
+    use std::io::{BufRead, BufReader};
+
+    let mut f = Fixture::new();
+    let folder = f.root.join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("one.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let store = Store::open(&f.paths.db_file()).unwrap();
+    let session = store
+        .create_session(Some("Plain approval fixture".into()))
+        .unwrap()
+        .id;
+    let spec = format!("fs:write:{}", file.canonicalize().unwrap().display());
+    let (tool, _) = store
+        .create_tool_version(
+            "plain_scope",
+            "Write fixture",
+            "{}",
+            "{}",
+            "function run(){return {};}",
+            &Capabilities::parse(std::slice::from_ref(&spec)).unwrap(),
+            32,
+            "user",
+        )
+        .unwrap();
+    drop(store);
+    f.start();
+    let mut command = f.command(&["chat", "--session", &session]);
+    command.stdin(Stdio::piped());
+    let mut child = Owned(Some(command.spawn().unwrap()));
+    let child_process = child.0.as_mut().unwrap();
+    let mut input = child_process.stdin.take().unwrap();
+    let output = child_process.stdout.take().unwrap();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let line = lines_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("waiting for {needle}: {error}"));
+            if line.contains(needle) {
+                break line;
+            }
+        }
+    };
+    wait_for("Formless, chat.");
+    let (client, events) = DaemonClient::connect(&f.paths).unwrap();
+    let response = |request: u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let formless_protocol::ServerMessage::Response {
+                id, error, result, ..
+            } = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                if id == request {
+                    assert!(error.is_none(), "{error:?}");
+                    break result.expect("daemon response");
+                }
+            }
+        }
+    };
+    // The first round trip also makes sure chat is subscribed before the Tool call.
+    let check_report = |input: &mut std::process::ChildStdin, expected_denials: u64| {
+        let status = response(client.send(Request::SecurityStatus));
+        assert_eq!(status["denials"], expected_denials);
+        writeln!(input, "/security").unwrap();
+        for line in formless_protocol::security_report(&status).lines() {
+            assert_eq!(wait_for(line), line);
+        }
+    };
+    check_report(&mut input, 0);
+    let request = client.send(Request::RunTool {
+        id: tool.id.clone(),
+        input: json!({}),
+        session_id: session,
+    });
+    wait_for("offers folder scope");
+    writeln!(input, "{answer}").unwrap();
+    let result = response(request);
+    assert_eq!(result["ok"], approved, "{result}");
+    wait_for(if approved { "Approved." } else { "Denied." });
+    let store = Store::open(&f.paths.db_file()).unwrap();
+    let grant = store.get_approval(&tool.id).unwrap();
+    let denials = store.list_denials().unwrap();
+    if approved {
+        assert!(denials.is_empty());
+        assert_eq!(
+            grant.unwrap().0.to_specs(),
+            [format!(
+                "fs:write:{}",
+                folder.canonicalize().unwrap().display()
+            )]
+        );
+    } else {
+        assert!(grant.is_none());
+        assert_eq!(denials.len(), 1);
+        assert_eq!(denials[0].capability, spec);
+        assert_eq!(denials[0].tool_name, "plain_scope");
+        assert_eq!(
+            store
+                .list_audit(Some("tool.deny_always"), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    drop(store);
+    check_report(&mut input, u64::from(!approved));
+    writeln!(input, "/quit").unwrap();
+}
+
+#[test]
 fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics() {
     let mut f = Fixture::new();
     let project = f.root.join("template-project");
@@ -659,7 +895,7 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
     std::fs::create_dir_all(f.paths.config_dir.join("commands")).unwrap();
     std::fs::write(
         f.paths.config_dir.join("commands/workflow.md"),
-        "Global review",
+        "---\ndescription: My review template\n---\nReview $ARGUMENTS",
     )
     .unwrap();
     std::fs::write(
@@ -669,7 +905,7 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
     .unwrap();
     std::fs::write(
         local.join("literal.md"),
-        "---\ndescription: Literal slash body\n---\n/quit",
+        "---\ndescription: Literal slash body\n---\n/quit\nreview\u{001b}\rtext",
     )
     .unwrap();
     std::fs::write(local.join("quit.md"), "Never shadow the builtin").unwrap();
@@ -722,7 +958,7 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
     let help = wait_for("Shadowed /workflow");
     assert!(
         help.contains("Yours")
-            && help.contains("Project review template")
+            && help.contains("My review template")
             && help.contains("Shadowed /workflow"),
         "{help}"
     );
@@ -742,9 +978,13 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
         0,
         "help/errors are local and never sent to a model"
     );
+    input.write_all(b"/literal\n").unwrap();
+    wait_for("Send this project command? [y/N]");
+    assert_eq!(f.provider.count(), 0);
+    input.write_all(b"n\n").unwrap();
     for (line, response) in [
         ("/workflow Alpha  Beta\n", "REVIEW-DELIVERED"),
-        ("/literal\n", "LITERAL-DELIVERED"),
+        ("/literal\nyes\n", "LITERAL-DELIVERED"),
         ("//quit\n", "ESCAPED-DELIVERED"),
     ] {
         f.provider.queue(response);
@@ -786,7 +1026,12 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
         .filter(|message| message.role == "user")
         .map(|message| message.content.as_str())
         .collect();
-    assert_eq!(users, ["Review Alpha  Beta", "/quit", "/quit"]);
+    let preview = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(preview.contains("Project command draft:\n/quit\nreview\\u{1b}\\rtext"));
+    assert_eq!(
+        users,
+        ["Review Alpha  Beta", "/quit\nreview\u{001b}\rtext", "/quit"]
+    );
 }
 
 #[test]
@@ -1168,7 +1413,7 @@ fn shipped_pipeline_model_override_never_auto_probes_or_changes_the_session() {
         "only the positive Run dispatches, without probe or restore requests"
     );
     assert_eq!(
-        seen[0]["model"], "model",
+        seen[0]["model"], "wrong-second-resolution",
         "the admitted resolved alias is not resolved a second time"
     );
     assert_eq!(seen[0]["reasoning_effort"], "low");
@@ -1179,7 +1424,7 @@ fn shipped_pipeline_model_override_never_auto_probes_or_changes_the_session() {
     let forecasts = st.recorded_forecasts().unwrap();
     assert_eq!(forecasts.len(), 2);
     for (_, quote) in forecasts {
-        assert_eq!(quote.basis.model, "model");
+        assert_eq!(quote.basis.model, "wrong-second-resolution");
         assert_eq!(quote.basis.reasoning_effort.as_deref(), Some("low"));
     }
     assert_eq!(std::fs::read(f.paths.config_file()).unwrap(), old_cfg);

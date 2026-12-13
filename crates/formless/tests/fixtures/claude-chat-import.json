@@ -1,0 +1,29 @@
+[
+  {
+    "name": "Invented Cloud Observatory",
+    "created_at": "2026-01-01T13:00:00Z",
+    "updated_at": "2026-01-01T13:10:00Z",
+    "chat_messages": [
+      {
+        "sender": "human",
+        "created_at": "2026-01-01T13:01:00Z",
+        "text": "Let's count clouds.",
+        "content": [],
+        "attachments": [{"file_name": "fiction.txt", "extracted_content": "Unsupportedfilepayload"}],
+        "files": [{"file_name": "fiction.png"}]
+      },
+      {
+        "sender": "assistant",
+        "created_at": "2026-01-01T13:02:00Z",
+        "text": "Duplicate fall-back text.",
+        "content": [
+          {"type": "text", "text": "Cirrusfox is the code word."},
+          {"type": "tool_use", "name": "artifacts", "input": {"content": "Unsupportedcanvaspayload"}},
+          {"type": "image"},
+          {"type": "future_part"}
+        ]
+      },
+      {"sender": "human", "text": "  "}
+    ]
+  }
+]

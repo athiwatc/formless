@@ -2,6 +2,19 @@
 //! ambient authority. Every privileged effect goes through one native
 //! `__host(op, argsJson)` bridge, checked against declared Capabilities.
 
+//!
+//! # Unsafe code inventory
+//!
+//! - `process_executable` checks Unix executable access with `faccessat`, reads
+//!   the default search path with `confstr`, and queries Windows directory paths.
+//! - `process_group` checks SIGCHLD policy, inspects waitable children and kills
+//!   their Unix process groups. On Windows it owns job, snapshot and thread
+//!   handles, configures and terminates jobs, and resumes suspended children.
+//! - `run_capture_until` signals a Unix helper's process group at timeout.
+//! - The process-group unit test probes descendant PIDs. The process-streaming
+//!   fixture sets and restores SIGCHLD policy, probes process liveness on Unix
+//!   and Windows, and checks that Unix children were reaped.
+
 pub mod caps;
 mod clipboard_diagnostics;
 mod desktop_notification;
@@ -10,6 +23,8 @@ pub use desktop_notification::desktop_notify;
 #[cfg(any(target_os = "macos", test))]
 pub use desktop_notification::macos_notification_script;
 mod process_executable;
+
+pub use process_executable::resolve_host_program;
 pub mod process_group;
 mod processes;
 mod read_size;
@@ -325,6 +340,7 @@ pub struct ExecRequest {
 pub struct ExecOutcome {
     pub output: Value,
     pub logs: Vec<String>,
+    pub after_stub: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1258,7 +1274,7 @@ fn send_request_with_dependencies(
 /// ordinary programs need to locate binaries, temp dirs and the locale.
 /// An environment variable that changes which program runs or what it
 /// loads: a Tool sets one for a child only with that `env:` grant (#1098).
-fn steers_execution(key: &str) -> bool {
+pub fn steers_execution(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
     const EXACT: &[&str] = &[
         "PATH",
@@ -3030,7 +3046,8 @@ fn run_capture_until(
                     Err(_) => {
                         #[cfg(unix)]
                         if let Some(pid) = child.id() {
-                            // The leader is still owned until wait succeeds.
+                            // SAFETY: process_group(0) made this child its group leader.
+                            // kill takes the negated child PID and signal by value.
                             unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
                         }
                         let _ = tokio::time::timeout(
@@ -3690,7 +3707,11 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         )));
     }
     let logs = state.logs.lock().map(|l| l.snapshot()).unwrap_or_default();
-    Ok(ExecOutcome { output, logs })
+    Ok(ExecOutcome {
+        output,
+        logs,
+        after_stub: state.stubbed.load(Ordering::SeqCst),
+    })
 }
 
 /// Convenience for callers that only need a Result.
@@ -5473,6 +5494,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+            let (return_tx, return_rx) = std::sync::mpsc::channel();
             let caller = std::thread::spawn(move || {
                 cancellable_work(&flag, move || {
                     let result = send_prepared_timeout_request(req, addr, &client).and_then(
@@ -5486,6 +5508,9 @@ mod tests {
                     // A completion signal from inside the abandoned worker, not
                     // merely the caller returning or a sleep that hopes it stopped.
                     completed_tx.send(result.clone()).unwrap();
+                    // Keep the real I/O deadline, but don't race delivering its
+                    // result against scheduling the cancellation observer.
+                    let _ = return_rx.recv_timeout(std::time::Duration::from_secs(5));
                     result
                 })
             });
@@ -5494,6 +5519,7 @@ mod tests {
                 .unwrap();
             cancel.store(true, Ordering::SeqCst);
             assert_eq!(caller.join().unwrap().unwrap_err(), "interrupted");
+            return_tx.send(()).unwrap();
             let error = completed_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap()

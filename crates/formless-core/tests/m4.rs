@@ -2335,7 +2335,7 @@ async fn enabled_skills_are_indexed_in_the_system_prompt() {
     use formless_protocol::{Request, SendMode};
     _env.set("FORMLESS_API_KEY", "test-key");
     let paths = temp_paths("m4skills");
-    let src = paths.data_dir.join("src/tidy");
+    let src = paths.data_dir.join("src/tidy-csv");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(
         src.join("SKILL.md"),
@@ -3107,7 +3107,455 @@ async fn step_mode_pauses_edits_and_skips_calls() {
     server.abort();
 }
 
-/// `/compare A B` (SPEC §5.10): the same prompt on each model in its own
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_step_edit_stays_pending_and_is_not_persisted_or_dispatched() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Event, Request, SendMode, ServerMessage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4invalidstep");
+    seed_sleeper(&paths);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            sse_tool("s1", "echo_fast", json!({"x": 1}))
+                        } else {
+                            sse_text("done")
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let id = c.rpc(Request::CreateSession { name: None }).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.rpc(Request::SetStepMode {
+        session_id: id.clone(),
+        on: true,
+    })
+    .await;
+    c.send(Request::SendMessage {
+        session_id: id.clone(),
+        content: "go".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let step_id = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::StepPending { step_id, .. })) =
+            serde_json::from_str::<ServerMessage>(&line)
+        {
+            break step_id;
+        }
+    };
+    let error = c
+        .rpc_result(Request::StepDecision {
+            step_id: step_id.clone(),
+            action: "edit".into(),
+            arguments: Some(r#"{"x":"not-an-integer"}"#.into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.contains("input failed schema validation"), "{error}");
+    let pending_messages = c.rpc(Request::GetSession { id: id.clone() }).await["messages"].clone();
+    assert!(
+        !pending_messages.to_string().contains("s1"),
+        "the tool call was persisted before the step was accepted: {pending_messages}"
+    );
+    c.send(Request::StepDecision {
+        step_id,
+        action: "edit".into(),
+        arguments: Some(r#"{"x":5}"#.into()),
+    })
+    .await;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::RunFinished { status, .. })) =
+            serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(status, "completed");
+            break;
+        }
+    }
+    let msgs = c.rpc(Request::GetSession { id }).await["messages"].clone();
+    assert!(!msgs.to_string().contains("not-an-integer"), "{msgs}");
+    let tools: Vec<_> = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert!(
+        tools[0]["content"].as_str().unwrap().contains('5'),
+        "{tools:?}"
+    );
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn edited_relative_capability_requires_approval_and_denial_prevents_execution() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{ApprovalScope, Event, Request, SendMode, ServerMessage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4stepcap");
+    let work = paths.data_dir.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    let existing_path = work.join("existing.txt");
+    let edited_path = work.join("edited.txt");
+    std::fs::write(&existing_path, "existing").unwrap();
+    {
+        let store = Store::open(&paths.db_file()).unwrap();
+        let schema = r#"{"type":"object","properties":{"path":{"type":"string","pattern":"^/"}},"required":["path"]}"#;
+        let caps = Capabilities::parse(&["fs:write:$input.path".into()]).unwrap();
+        let (info, _) = store
+            .create_tool_version(
+                "step_writer",
+                "writes to the input path",
+                schema,
+                "{}",
+                "function run(i){ fs.write(i.path, 'executed'); return {ok:true}; }",
+                &caps,
+                64,
+                "agent",
+            )
+            .unwrap();
+        let existing_cap =
+            Capabilities::parse(&[format!("fs:write:{}", existing_path.display())]).unwrap();
+        store.set_approval(&info.id, &existing_cap, 64).unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                let path = existing_path.display().to_string();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let path = path.clone();
+                    async move {
+                        if n == 0 {
+                            sse_tool("s1", "step_writer", json!({"path": path}))
+                        } else {
+                            sse_text("done")
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let mut cfg = formless_core::Config::load(&paths).unwrap();
+    cfg.security.trusted_paths.clear();
+    cfg.save(&paths).unwrap();
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let id = c.rpc(Request::CreateSession { name: None }).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    Store::open(&paths.db_file())
+        .unwrap()
+        .set_session_cwd(&id, Some(work.to_str().unwrap()))
+        .unwrap();
+    c.rpc(Request::SetStepMode {
+        session_id: id.clone(),
+        on: true,
+    })
+    .await;
+    c.send(Request::SendMessage {
+        session_id: id.clone(),
+        content: "edit the output path".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let step_id = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::StepPending {
+            step_id, tool_name, ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(tool_name, "step_writer");
+            break step_id;
+        }
+    };
+    c.rpc(Request::StepDecision {
+        step_id,
+        action: "edit".into(),
+        arguments: Some(json!({"path": "edited.txt"}).to_string()),
+    })
+    .await;
+    let (approval_id, capabilities, already_allowed) = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::ApprovalRequested {
+            approval_id,
+            tool_name,
+            capabilities,
+            already_allowed,
+            ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(tool_name, "step_writer");
+            break (approval_id, capabilities, already_allowed);
+        }
+    };
+    assert_eq!(
+        capabilities,
+        vec![format!("fs:write:{}", edited_path.display())]
+    );
+    assert_eq!(
+        already_allowed,
+        vec![format!("fs:write:{}", existing_path.display())]
+    );
+    c.send(Request::ApprovalDecision {
+        remember_denial: Default::default(),
+        paths: Default::default(),
+        approval_id,
+        approved: false,
+        scope: ApprovalScope::Once,
+    })
+    .await;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::RunFinished { status, .. })) =
+            serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(status, "completed");
+            break;
+        }
+    }
+    assert!(!edited_path.exists(), "denied call must not execute");
+    let session = c.rpc(Request::GetSession { id }).await.to_string();
+    assert!(
+        session.contains(&edited_path.display().to_string()),
+        "the accepted edit stores the normalized path it was validated with"
+    );
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn step_edits_fail_closed_for_missing_tools_and_malformed_schemas() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Event, Request, SendMode, ServerMessage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4stepclosed");
+    let broken_schema_tool_id = {
+        let store = Store::open(&paths.db_file()).unwrap();
+        store
+            .create_tool_version(
+                "broken_schema",
+                "fixture",
+                r#"{"type":"object"}"#,
+                "{}",
+                "function run(i){ return {}; }",
+                &Capabilities::default(),
+                64,
+                "agent",
+            )
+            .unwrap()
+            .0
+            .id
+    };
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let changed = connection
+        .execute(
+            "UPDATE tool_versions SET input_schema=?1 WHERE tool_id=?2 AND version=1",
+            rusqlite::params!["not-json", broken_schema_tool_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(connection);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match n {
+                            0 => sse_tool("missing-call", "missing_step_tool", json!({})),
+                            1 => sse_tool("broken-call", "broken_schema", json!({})),
+                            _ => sse_text("done"),
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let id = c.rpc(Request::CreateSession { name: None }).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.rpc(Request::SetStepMode {
+        session_id: id.clone(),
+        on: true,
+    })
+    .await;
+    c.send(Request::SendMessage {
+        session_id: id.clone(),
+        content: "run both calls".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let (step_id, first_call) = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::StepPending {
+            step_id, tool_name, ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            break (step_id, tool_name);
+        }
+    };
+    assert_eq!(first_call, "missing_step_tool");
+    let error = c
+        .rpc_result(Request::StepDecision {
+            step_id: step_id.clone(),
+            action: "edit".into(),
+            arguments: Some("{}".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("tool 'missing_step_tool' no longer exists"),
+        "{error}"
+    );
+    let messages = c.rpc(Request::GetSession { id: id.clone() }).await["messages"].clone();
+    assert!(!messages.to_string().contains("missing-call"), "{messages}");
+    c.rpc(Request::StepDecision {
+        step_id,
+        action: "skip".into(),
+        arguments: None,
+    })
+    .await;
+    let (step_id, second_call) = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::StepPending {
+            step_id, tool_name, ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            break (step_id, tool_name);
+        }
+    };
+    assert_eq!(second_call, "broken_schema");
+    let error = c
+        .rpc_result(Request::StepDecision {
+            step_id: step_id.clone(),
+            action: "edit".into(),
+            arguments: Some("{}".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.contains("tool has invalid input schema"), "{error}");
+    let messages = c.rpc(Request::GetSession { id: id.clone() }).await["messages"].clone();
+    assert!(!messages.to_string().contains("broken-call"), "{messages}");
+    c.rpc(Request::StepDecision {
+        step_id,
+        action: "skip".into(),
+        arguments: None,
+    })
+    .await;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::RunFinished { status, .. })) =
+            serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(status, "completed");
+            break;
+        }
+    }
+    server.abort();
+}
+
+/// `/compare-models A B` (SPEC §5.10): the same prompt on each model in its own
 /// fork; the answers come back together to the original Session.
 #[cfg(unix)]
 #[tokio::test]
@@ -3120,6 +3568,10 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     use formless_protocol::{Event, Request, ServerMessage};
     _env.set("FORMLESS_API_KEY", "test-key");
     let paths = temp_paths("m4cmp");
+    let slow_model = Arc::new(tokio::sync::Notify::new());
+    let release_beta = slow_model.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_calls = calls.clone();
     let app = Router::new()
         .route(
             "/models",
@@ -3127,15 +3579,36 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         )
         .route(
             "/chat/completions",
-            post(|Json(body): Json<Value>| async move {
-                let m = body["model"].as_str().unwrap_or_default().to_string();
-                sse_text(&format!("answer from {m}"))
+            post(move |Json(body): Json<Value>| {
+                observed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let release = release_beta.clone();
+                async move {
+                    let m = body["model"].as_str().unwrap_or_default();
+                    if m == "beta"
+                        && body["messages"].as_array().is_some_and(|messages| {
+                            messages
+                                .iter()
+                                .any(|message| message["content"] == "which is best?")
+                        })
+                    {
+                        release.notified().await;
+                    }
+                    sse_text(&format!("answer from {m}"))
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    let mut config = formless_core::Config::load_file_only(&paths).unwrap();
+    config.limits.run_usd = Some(2.0);
+    config
+        .provider
+        .aliases
+        .insert("fast".into(), "alpha".into());
+    config.provider.routing_models = vec!["alpha".into()];
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c
@@ -3148,13 +3621,52 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         .to_string();
     let bad = c
         .rpc_result(Request::CompareModels {
+            ack_notice: false,
             session_id: id.clone(),
             models: vec!["alpha".into()],
             prompt: Some("hi".into()),
         })
         .await;
     assert!(bad.is_err(), "needs two models");
+    let store = formless_core::Store::open(&paths.db_file()).unwrap();
+    let before = store.list_sessions().unwrap();
+    // The alias is known locally. The auto route resolves to alpha during
+    // admission, after the first fork's Run has been staged.
+    for duplicate in ["fast", "auto"] {
+        let error = c
+            .rpc_result(Request::CompareModels {
+                ack_notice: false,
+                session_id: id.clone(),
+                models: vec!["alpha".into(), duplicate.into()],
+                prompt: Some("do not charge twice".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(duplicate) && error.contains("alpha") && error.contains("default"),
+            "{error}"
+        );
+        assert_eq!(store.list_sessions().unwrap(), before);
+        assert!(store.run_metrics(100).unwrap().is_empty());
+        assert!(store.usage_rows(None, None).unwrap().0.is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    let unknown = c
+        .rpc_result(Request::CompareModels {
+            ack_notice: false,
+            session_id: id.clone(),
+            models: vec!["alpha".into(), "unlisted".into()],
+            prompt: Some("compare".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.contains("unlisted") && unknown.contains("alpha") && unknown.contains("beta"),
+        "{unknown}"
+    );
+    assert_eq!(store.list_sessions().unwrap(), before);
     let compare = |prompt| Request::CompareModels {
+        ack_notice: false,
         session_id: id.clone(),
         models: vec!["alpha".into(), "beta".into()],
         prompt,
@@ -3162,7 +3674,40 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     let missing = c.rpc_result(compare(None)).await.unwrap_err();
     assert!(missing.contains("nothing to compare"), "{missing}");
 
-    let store = formless_core::Store::open(&paths.db_file()).unwrap();
+    // Reject the last fork late in admission, after its sibling already has a
+    // Run and receipt. Neither the tentative rows nor the controls may escape.
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_second_comparison BEFORE UPDATE OF meta ON messages
+         WHEN json_valid(NEW.meta) AND json_extract(NEW.meta,'$.comparison.run_id') =
+              json_extract(NEW.meta,'$.comparison.forks[1].run_id')
+         BEGIN SELECT RAISE(ABORT,'test comparison start refused'); END;",
+    )
+    .unwrap();
+    let refused = c
+        .rpc_result(compare(Some("reject this batch".into())))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("test comparison start refused"),
+        "{refused}"
+    );
+    assert_eq!(store.list_sessions().unwrap(), before);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail_second_comparison")
+        .unwrap();
+    drop(db);
+
+    c.rpc(Request::SetStepLimit {
+        session_id: id.clone(),
+        max_steps: Some(7),
+    })
+    .await;
+    let mut saved_reports = Vec::new();
     for prompt in [Some("which is best?".to_owned()), None] {
         let expected = if let Some(text) = &prompt {
             text.clone()
@@ -3176,6 +3721,8 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         };
         let original = serde_json::to_value(store.list_messages(&id).unwrap()).unwrap();
         c.send(compare(prompt)).await;
+        let mut saw_limits = false;
+        let mut followed_up = false;
         let results = loop {
             let line =
                 tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
@@ -3183,6 +3730,65 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                     .expect("timed out")
                     .unwrap()
                     .unwrap();
+            if let Ok(ServerMessage::Event(Event::Note {
+                session_id: Some(ref origin),
+                ref text,
+            })) = serde_json::from_str::<ServerMessage>(&line)
+            {
+                if origin == &id && text.starts_with("Starting comparison") {
+                    assert!(
+                        text.contains("2 Runs")
+                            && text.contains("$4 across")
+                            && text.contains("7 steps per Run"),
+                        "{text}"
+                    );
+                    saw_limits = true;
+                }
+            }
+            if expected == "which is best?" && !followed_up {
+                if let Ok(ServerMessage::Event(Event::RunFinished { session_id, .. })) =
+                    serde_json::from_str::<ServerMessage>(&line)
+                {
+                    // The first fork can be used again before its sibling finishes.
+                    // Its later answer and Run metrics belong to the follow-up only.
+                    let prompt = store
+                        .list_messages(&session_id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|m| m.role == "user" && m.content == expected)
+                        .unwrap();
+                    let meta: Value =
+                        serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+                    let interrupted_paths = temp_paths("m4cmp-crash");
+                    store.backup_into(&interrupted_paths.db_file()).unwrap();
+                    let restarted =
+                        Arc::new(formless_core::daemon::Daemon::new(interrupted_paths).unwrap());
+                    let interrupted = restarted
+                        .handle(Request::GetComparison {
+                            comparison_id: meta["comparison"]["comparison_id"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(interrupted["forks"][1]["model"], "beta");
+                    assert_eq!(interrupted["forks"][1]["run_status"], "interrupted");
+                    assert_eq!(interrupted["forks"][1]["result"]["status"], "interrupted");
+                    assert_eq!(interrupted["forks"][1]["result"]["answer"], "");
+                    assert_eq!(
+                        interrupted["forks"][0]["result"]["answer"],
+                        "answer from alpha"
+                    );
+                    let later = store.create_run(&session_id).unwrap();
+                    store
+                        .append_message(&session_id, "assistant", "unrelated later answer")
+                        .unwrap();
+                    store.set_run_status(&later, "interrupted").unwrap();
+                    followed_up = true;
+                    slow_model.notify_one();
+                }
+            }
             if let Ok(ServerMessage::Event(Event::ComparisonReady {
                 session_id,
                 results,
@@ -3193,13 +3799,63 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                 break results;
             }
         };
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        for table in ["routing_tasks", "routing_calls"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "comparison Runs should not train the router");
+        }
+        assert!(saw_limits);
+        assert_eq!(followed_up, expected == "which is best?");
         assert_eq!(results.len(), 2);
         for model in ["alpha", "beta"] {
             let result = results.iter().find(|r| r.model == model).unwrap();
             assert_eq!(result.answer, format!("answer from {model}"));
+            assert_eq!(result.status, "completed");
             assert_ne!(result.session_id, id, "each in its own fork");
+            let fork = store.get_session(&result.session_id).unwrap().unwrap();
+            assert_eq!(fork.forked_from.as_ref(), Some(&id));
+            assert!(fork.tags.iter().any(|tag| tag.starts_with("comparison:")));
+            let retagged = store
+                .set_session_tags(&fork.id, &["review".into()])
+                .unwrap()
+                .unwrap();
+            assert!(retagged
+                .tags
+                .iter()
+                .any(|tag| tag.starts_with("comparison:")));
+            let search = |query| {
+                store
+                    .search_sessions(query, 50)
+                    .unwrap()
+                    .into_iter()
+                    .any(|hit| hit.session_id == fork.id)
+            };
+            assert!(!search("answer from"));
+            assert!(search("in:comparisons answer from"));
             let messages = store.list_messages(&result.session_id).unwrap();
             let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
+            let prompt = users.last().unwrap();
+            let metadata: Value = serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+            let receipt = c
+                .rpc_result(Request::GetComparisonFork {
+                    run_id: metadata["comparison"]["run_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(receipt["origin"], id);
+            let marker = format!("comparison:{}", receipt["comparison_id"].as_str().unwrap());
+            assert!(fork.tags.contains(&marker));
+            assert!(retagged.tags.contains(&marker));
+            assert_eq!(receipt["forks"].as_array().unwrap().len(), 2);
+            assert_eq!(receipt["result"], serde_json::to_value(result).unwrap());
+            saved_reports.push(receipt);
             assert_eq!(users.last().unwrap().content, expected);
             assert!(!messages.iter().any(|m| m.content == "after latest user"));
         }
@@ -3208,6 +3864,309 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             original
         );
     }
+
+    let standalone = store
+        .append_message(&id, "user", "standalone question")
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "user",
+            "steer instruction",
+            Some(json!({"steer":{"run_id":"fixture-run"}}).to_string()),
+        )
+        .unwrap();
+    c.send(compare(None)).await;
+    let results = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::ComparisonReady {
+            session_id,
+            results,
+            ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(session_id, id);
+            break results;
+        }
+    };
+    for result in results {
+        let messages = store.list_messages(&result.session_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content,
+            standalone.content
+        );
+        assert!(!messages
+            .iter()
+            .any(|message| message.content == "steer instruction"));
+    }
+
+    store
+        .append_message_meta(
+            &id,
+            "assistant",
+            "unfinished tool-call turn",
+            Some(
+                json!({"tool_calls":[
+                    {"id":"cmp-finished-call","type":"function","function":{"name":"reader","arguments":"{}"}},
+                    {"id":"cmp-dangling-call","type":"function","function":{"name":"writer","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "tool",
+            "first tool result",
+            Some(json!({"tool_call_id":"cmp-finished-call"}).to_string()),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "assistant",
+            "later completed tool-call batch",
+            Some(
+                json!({"tool_calls":[
+                    {"id":"cmp-later-call","type":"function","function":{"name":"reader","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "tool",
+            "later tool result",
+            Some(json!({"tool_call_id":"cmp-later-call"}).to_string()),
+        )
+        .unwrap();
+    store
+        .append_message(&id, "assistant", "later completed answer")
+        .unwrap();
+    c.send(compare(Some("explicit prompt".into()))).await;
+    let results = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::ComparisonReady {
+            session_id,
+            results,
+            ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(session_id, id);
+            break results;
+        }
+    };
+    for result in results {
+        let messages = store.list_messages(&result.session_id).unwrap();
+        assert!(!messages.iter().any(|message| {
+            matches!(
+                message.content.as_str(),
+                "standalone question"
+                    | "unfinished tool-call turn"
+                    | "first tool result"
+                    | "later completed tool-call batch"
+                    | "later tool result"
+                    | "later completed answer"
+            )
+        }));
+        assert_eq!(
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content,
+            "explicit prompt"
+        );
+    }
+
+    store
+        .append_message(&id, "user", "after dangling batch")
+        .unwrap();
+    // Exercise the first-party path on the wire: a passive subscriber must
+    // not consume a report, and the next owner must see the same ID.
+    async fn subscribe(c: &mut Client, origin: &str) {
+        let reply = c
+            .rpc(Request::Subscribe {
+                sessions: Some(vec![origin.to_owned()]),
+                deltas: true,
+                client: Some("TUI".into()),
+            })
+            .await;
+        assert_eq!(reply["comparison_ack_v1"], true);
+        c.send(Request::WatchComparisonNotices {
+            session_id: origin.to_owned(),
+        })
+        .await;
+    }
+    async fn read_notice(
+        c: &mut Client,
+        origin: &str,
+    ) -> (String, Vec<formless_protocol::ComparisonResult>) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let line = c
+                    .lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("daemon disconnected");
+                if let Ok(ServerMessage::Event(Event::ComparisonReady {
+                    session_id,
+                    comparison_id,
+                    results,
+                    ack_required,
+                    error,
+                })) = serde_json::from_str::<ServerMessage>(&line)
+                {
+                    assert_eq!(session_id, origin);
+                    assert!(ack_required && error.is_none());
+                    assert_eq!(results.len(), 2);
+                    return (comparison_id, results);
+                }
+            }
+        })
+        .await
+        .expect("missing acknowledged comparison")
+    }
+    subscribe(&mut c, &id).await;
+    let mut paid = compare(None);
+    if let Request::CompareModels { ack_notice, .. } = &mut paid {
+        *ack_notice = true;
+    }
+    c.send(paid).await;
+    let (group_id, results) = read_notice(&mut c, &id).await;
+    let ack = || Request::AckComparisonNotice {
+        comparison_id: group_id.clone(),
+    };
+    let mut next = Client::connect(&paths).await;
+    assert_eq!(next.rpc(ack()).await["acknowledged"], false);
+    subscribe(&mut next, &id).await;
+    drop(c);
+    let mut c = next;
+    let (retry_id, retry) = read_notice(&mut c, &id).await;
+    assert_eq!(retry_id, group_id);
+    assert_eq!(
+        serde_json::to_value(&retry).unwrap(),
+        serde_json::to_value(&results).unwrap()
+    );
+    // Capture the durable state before this client's ACK commits.
+    let restart = temp_paths("m4cmp-ack");
+    write_cfg(&restart, &base, 30, false, 128_000);
+    store.backup_into(&restart.db_file()).unwrap();
+    assert_eq!(c.rpc(ack()).await["acknowledged"], true);
+    assert_eq!(c.rpc(ack()).await["acknowledged"], false);
+    let restarted = start_daemon(&restart).await;
+    let mut recovered = Client::connect(&restart).await;
+    subscribe(&mut recovered, &id).await;
+    let (replay_id, replay) = read_notice(&mut recovered, &id).await;
+    assert_eq!(replay_id, group_id);
+    assert_eq!(
+        serde_json::to_value(&replay).unwrap(),
+        serde_json::to_value(&results).unwrap()
+    );
+    assert_eq!(recovered.rpc(ack()).await["acknowledged"], true);
+    let report = recovered
+        .rpc(Request::GetComparison {
+            comparison_id: group_id.clone(),
+        })
+        .await;
+    assert_eq!(report["comparison_id"], group_id);
+    assert_eq!(report["forks"][0]["result"]["answer"], results[0].answer);
+    drop(recovered);
+    restarted.abort();
+    for result in results {
+        let messages = store.list_messages(&result.session_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content,
+            "after dangling batch"
+        );
+        assert!(!messages.iter().any(|message| {
+            matches!(
+                message.content.as_str(),
+                "standalone question"
+                    | "unfinished tool-call turn"
+                    | "first tool result"
+                    | "later completed tool-call batch"
+                    | "later tool result"
+                    | "later completed answer"
+            )
+        }));
+    }
+    // Reopen the durable snapshot in a new daemon after deleting the origin.
+    // The new process has neither the comparison map nor its broadcast history.
+    assert!(store.delete_session(&id).unwrap());
+    let restored = temp_paths("m4cmp-restart");
+    store.backup_into(&restored.db_file()).unwrap();
+    let reopened = Arc::new(formless_core::daemon::Daemon::new(restored).unwrap());
+    for reports in saved_reports.chunks_exact(2) {
+        let comparison_id = reports[0]["comparison_id"].as_str().unwrap().to_owned();
+        let group = reopened
+            .handle(Request::GetComparison {
+                comparison_id: comparison_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(group["origin"], id);
+        for (member, report) in group["forks"].as_array().unwrap().iter().zip(reports) {
+            assert_eq!(member["run_id"], report["run_id"]);
+            assert_eq!(member["result"], report["result"]);
+        }
+    }
+    for receipt in &saved_reports {
+        let run_id = receipt["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reopened
+                .handle(Request::GetComparisonFork { run_id })
+                .await
+                .unwrap(),
+            *receipt
+        );
+    }
+    let first = &saved_reports[0];
+    let first_run = first["forks"][0]["run_id"].as_str().unwrap();
+    let second_run = first["forks"][1]["run_id"].as_str().unwrap();
+    // Reordered or cross-group keys cannot join unrelated comparison members.
+    let other_run = saved_reports[2]["run_id"].as_str().unwrap();
+    for key in [
+        format!("cmp1:{second_run}.{first_run}"),
+        format!("cmp1:{first_run}.{other_run}"),
+    ] {
+        assert!(reopened
+            .handle(Request::GetComparison { comparison_id: key })
+            .await
+            .is_err());
+    }
+    let deleted = first["forks"][0]["session_id"].as_str().unwrap();
+    assert!(store.delete_session(deleted).unwrap());
+    let group = c
+        .rpc(Request::GetComparison {
+            comparison_id: first["comparison_id"].as_str().unwrap().into(),
+        })
+        .await;
+    assert_eq!(group["forks"][0]["run_status"], "unavailable");
+    assert_eq!(group["forks"][1]["run_status"], "completed");
     server.abort();
 }
 
@@ -3228,13 +4187,40 @@ async fn a_panicking_run_frees_its_session() {
     let app = Router::new()
         .route(
             "/models",
-            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+            get(|| async {
+                Json(json!({"data": [{"id": "mock-1"}, {"id":"alpha"}, {"id":"beta"}]}))
+            }),
         )
         .route("/chat/completions", post(|| async { sse_text("fine") }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    // Hold the failed Run's end hook open while its queued message runs.
+    let started = paths.data_dir.join("started-hook");
+    let release = paths.data_dir.join("release-hook");
+    let mut config = formless_core::Config::load(&paths).unwrap();
+    config.hooks.push(formless_core::config::HookCfg {
+        event: "run_end".into(),
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            r#"case "$(cat)" in
+                *'"status":"paused"'*)
+                    printf started > "$2"
+                    while [ ! -f "$1" ]; do sleep 0.05; done
+                    exit 1 ;;
+            esac"#
+                .into(),
+            "fixture".into(),
+            release.to_string_lossy().into_owned(),
+            started.to_string_lossy().into_owned(),
+        ],
+        trusted: true,
+        timeout_secs: Some(30),
+        ..Default::default()
+    });
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c.rpc(Request::CreateSession { name: None }).await["id"]
@@ -3255,7 +4241,7 @@ async fn a_panicking_run_frees_its_session() {
     })
     .await;
     let mut paused = None;
-    loop {
+    let paused_run = loop {
         let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
             .await
             .expect("timed out")
@@ -3263,15 +4249,43 @@ async fn a_panicking_run_frees_its_session() {
             .unwrap();
         match serde_json::from_str::<ServerMessage>(&line) {
             Ok(ServerMessage::Event(Event::RunPaused { error, .. })) => paused = Some(error),
-            Ok(ServerMessage::Event(Event::RunFinished { status, .. })) => {
+            Ok(ServerMessage::Event(Event::RunFinished { status, run_id, .. })) => {
                 assert_eq!(status, "paused");
-                break;
+                break run_id;
             }
             _ => {}
         }
-    }
+    };
     assert!(paused.unwrap().contains("internal error"));
-    assert_eq!(c.run_to_finish().await, "fine", "the queued message ran");
+    // A missing or skipped hook must not make the queue assertion pass.
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        c.run_to_finish().await
+    })
+    .await;
+    std::fs::write(release, b"done").unwrap();
+    assert_eq!(
+        queued.expect("run_end hook did not start or held the queue"),
+        "fine"
+    );
+    let store = Store::open(&paths.db_file()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let failures = store.list_audit(Some("hook.failed"), None, 20).unwrap();
+            if failures.iter().any(|entry| {
+                let row: Value = serde_json::from_str(&entry.detail).unwrap();
+                row["event"] == "run_end" && row["run_id"] == paused_run && row["session_id"] == id
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failed run_end hook was not attributed to the paused Run");
+    drop(store);
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "hello again".into(),
@@ -3282,6 +4296,7 @@ async fn a_panicking_run_frees_its_session() {
     assert_eq!(c.run_to_finish().await, "fine", "the Session works again");
 
     c.send(Request::CompareModels {
+        ack_notice: false,
         session_id: id.clone(),
         models: vec!["alpha".into(), "beta".into()],
         prompt: Some("compare panic-now-7c1".into()),

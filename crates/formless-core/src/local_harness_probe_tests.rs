@@ -160,6 +160,32 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     ] {
         let target = root.0.join(kind_name(kind));
         std::fs::copy(&ctx.executable, &target).unwrap();
+        // Version-only adapters should not spend their 3s / 5s deadlines
+        // importing Python modules while the ACP fixtures are starting.
+        match kind {
+            HarnessKind::Pi => {
+                std::fs::write(&target, "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.6.0\n")
+                    .unwrap();
+            }
+            HarnessKind::OpenCode => {
+                // Keep the real delay longer than the former test-only 2s budget.
+                std::fs::write(
+                    &target,
+                    r#"#!/bin/sh
+set -eu
+[ "$1" = --version ]
+sleep 2.2
+echo ready > "$PROBE_GATE/opencode.ready"
+while [ ! -f "$PROBE_GATE/claude.ready" ] || [ ! -f "$PROBE_GATE/codex.ready" ]; do
+    sleep 0.01
+done
+echo 'opencode v2.3.2'
+"#,
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
         ctx.environment.insert(
             format!(
                 "FORMLESS_TOPIC_{}_EXE",
@@ -177,6 +203,7 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
         "PROBE_ACP_STARTS".into(),
         acp_starts.clone().into_os_string(),
     );
+    let started = tokio::time::Instant::now();
     let values = list_environment(ctx.environment, Duration::from_secs(10)).await;
     let acp_ids = super::super::acp_agents::agent_ids();
     assert_eq!(values.len(), 6 + acp_ids.len());
@@ -193,15 +220,17 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
         .iter()
         .all(|value| value.version.as_deref() == Some("fixture 1.0")
             && value.signed_in == Some(true)));
-    assert!(root.0.join("opencode.ready").is_file());
+    let opencode = &values[3];
+    assert!(root.0.join("opencode.ready").is_file(), "{opencode:?}");
+    assert!(started.elapsed() >= Duration::from_millis(2200));
     let pi = &values[2];
     assert_eq!(pi.kind, HarnessKind::Pi);
-    assert_eq!(pi.version.as_deref(), Some("1.6.0"));
+    assert_eq!(pi.version.as_deref(), Some("1.6.0"), "{pi:?}");
     assert_eq!(pi.signed_in, None);
     assert!(pi.detail.as_deref().unwrap().contains("Sign-in unknown"));
-    let opencode = &values[3];
     assert_eq!(opencode.kind, HarnessKind::OpenCode);
-    assert_eq!(opencode.version.as_deref(), Some("2.3.2"));
+    assert!(opencode.installed);
+    assert_eq!(opencode.version.as_deref(), Some("2.3.2"), "{opencode:?}");
     assert_eq!(opencode.signed_in, None);
     assert!(opencode
         .detail
@@ -490,6 +519,29 @@ async fn opencode_version_failure_and_muse_timeout_keep_auth_unknown_and_kill_ch
         }
         panic!("fallback probe left a live child");
     }
+}
+
+#[tokio::test]
+async fn opencode_version_hang_is_bounded() {
+    let (root, mut ctx) = fixture();
+    ctx.environment
+        .insert("PROBE_VERSION_HANG".into(), "1".into());
+    let started = tokio::time::Instant::now();
+    let value = tokio::time::timeout(
+        Duration::from_secs(8),
+        dispatch(HarnessKind::OpenCode, &ctx, None),
+    )
+    .await
+    .expect("OpenCode version hang should be bounded");
+    assert!(root.0.join("pid").is_file());
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(value.installed);
+    assert_eq!(value.version, None);
+    assert_eq!(value.signed_in, None);
+    assert!(value.detail.as_deref().is_some_and(|detail| {
+        detail.contains("OpenCode version probe timed out or disconnected")
+            && detail.contains("Credential status is unknown")
+    }));
 }
 
 #[tokio::test]

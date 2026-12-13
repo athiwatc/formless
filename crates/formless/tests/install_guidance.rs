@@ -62,6 +62,7 @@ chmod 755 "$root/bin/formless"
             r#"#!/bin/sh
 printf '%s %s\n' "$1" "${2:-}" >> "$BINARY_CALLS"
 case "$1" in
+  --version) printf 'formless 9.8.7\n' ;;
   man) printf '.TH FORMLESS 1\n' ;;
   completions) printf '# fixture completion\n' ;;
   *) exit 84 ;;
@@ -396,6 +397,10 @@ case "$url" in *.sha256) cp "$MOCK_ARCHIVE.sha256" "$output";; *) cp "$MOCK_ARCH
         assert!(stderr.contains("note:"), "{stderr}");
         assert!(fixture.prefix.join("bin/formless").is_file());
         assert_eq!(std::fs::read_to_string(block).unwrap(), "not a directory");
+        if !source {
+            let calls = std::fs::read_to_string(fixture.dir.join("binary-calls")).unwrap();
+            assert!(calls.lines().any(|line| line == "--version "), "{calls}");
+        }
     }
 }
 

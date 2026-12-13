@@ -101,6 +101,25 @@ impl<'a> ExpiryMatcher<'a> {
 
 impl Store {
     pub fn mark_attachments_expired(&self, ids: &[String]) -> Result<usize> {
+        self.mark_attachments_expired_inner(ids, None)
+    }
+
+    pub(crate) fn mark_attachments_expired_with_sessions(
+        &self,
+        ids: &[String],
+    ) -> Result<(usize, Vec<String>)> {
+        let mut sessions = HashSet::new();
+        let changed = self.mark_attachments_expired_inner(ids, Some(&mut sessions))?;
+        let mut sessions: Vec<_> = sessions.into_iter().collect();
+        sessions.sort_unstable();
+        Ok((changed, sessions))
+    }
+
+    fn mark_attachments_expired_inner(
+        &self,
+        ids: &[String],
+        mut sessions: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         let can_batch = ids.len() > 1
             && ids.iter().all(|id| {
                 !id.is_empty()
@@ -117,8 +136,8 @@ impl Store {
             None
         };
         let changed = match matcher {
-            Some(matcher) => self.mark_attachment_pages(&matcher)?,
-            None => self.mark_attachment_ids(ids)?,
+            Some(matcher) => self.mark_attachment_pages(&matcher, sessions.as_deref_mut())?,
+            None => self.mark_attachment_ids_with_sessions(ids, sessions.as_deref_mut())?,
         };
         if changed > 0 {
             self.note_rewrite();
@@ -126,11 +145,15 @@ impl Store {
         Ok(changed)
     }
 
-    fn mark_attachment_pages(&self, matcher: &ExpiryMatcher<'_>) -> Result<usize> {
+    fn mark_attachment_pages(
+        &self,
+        matcher: &ExpiryMatcher<'_>,
+        mut sessions: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         let mut changed = 0;
         let mut first = i64::MIN;
         let mut select = self.ps(
-            "SELECT rowid,id,meta FROM messages WHERE rowid >= ?1 AND role='user' AND meta IS NOT NULL ORDER BY rowid LIMIT ?2",
+            "SELECT rowid,session_id,id,meta FROM messages WHERE rowid >= ?1 AND role='user' AND meta IS NOT NULL ORDER BY rowid LIMIT ?2",
         )?;
         loop {
             let mut updates = Vec::new();
@@ -139,16 +162,24 @@ impl Store {
                 let mut rows = select.query(params![first, PAGE_SIZE])?;
                 while let Some(row) = rows.next()? {
                     last = Some(row.get::<_, i64>(0)?);
-                    if let ValueRef::Text(raw) = row.get_ref(2)? {
+                    if let ValueRef::Text(raw) = row.get_ref(3)? {
                         if let Some((meta, count)) = matcher.mark(raw)? {
-                            updates.push((row.get::<_, String>(1)?, meta, count));
+                            updates.push((
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(1)?,
+                                meta,
+                                count,
+                            ));
                         }
                     }
                 }
             }
-            for (id, meta, count) in updates {
+            for (id, session_id, meta, count) in updates {
                 self.ex("UPDATE messages SET meta=?1 WHERE id=?2", params![meta, id])?;
                 changed += count;
+                if let Some(sessions) = sessions.as_deref_mut() {
+                    sessions.insert(session_id);
+                }
             }
             let Some(next) = last.and_then(|last| last.checked_add(1)) else {
                 return Ok(changed);
@@ -160,17 +191,28 @@ impl Store {
     // Keep SQLite's pattern semantics for unusual imported IDs and the
     // single-ID fast path. The batched matcher handles ordinary artifact IDs.
     fn mark_attachment_ids(&self, ids: &[String]) -> Result<usize> {
+        self.mark_attachment_ids_with_sessions(ids, None)
+    }
+
+    fn mark_attachment_ids_with_sessions(
+        &self,
+        ids: &[String],
+        mut sessions: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         let mut changed = 0;
         for id in ids {
-            let rows: Vec<(String, String)> = {
-                let mut stmt =
-                    self.ps("SELECT id, meta FROM messages WHERE role='user' AND meta LIKE ?1")?;
+            let rows: Vec<(String, String, String)> = {
+                let mut stmt = self.ps(
+                    "SELECT id, session_id, meta FROM messages WHERE role='user' AND meta LIKE ?1",
+                )?;
                 let rows = stmt
-                    .query_map(params![format!("%{id}%")], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![format!("%{id}%")], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
                     .collect::<rusqlite::Result<_>>()?;
                 rows
             };
-            for (msg_id, meta) in rows {
+            for (msg_id, session_id, meta) in rows {
                 let Ok(mut v) = serde_json::from_str::<Value>(&meta) else {
                     continue;
                 };
@@ -192,6 +234,9 @@ impl Store {
                         params![v.to_string(), msg_id],
                     )?;
                     changed += 1;
+                    if let Some(sessions) = sessions.as_deref_mut() {
+                        sessions.insert(session_id);
+                    }
                 }
             }
         }
@@ -287,11 +332,6 @@ mod tests {
 
     #[test]
     fn attachment_expiry_updates_overlapping_rows_once_in_bounded_pages() {
-        use rusqlite::ffi;
-        use std::{
-            cell::Cell,
-            ffi::{c_int, c_uint, c_void, CStr},
-        };
         let store = Store::open_in_memory().unwrap();
         let session = store.create_session(None).unwrap().id;
         let messages = PAGE_SIZE * 2 + 7;
@@ -305,64 +345,29 @@ mod tests {
         }
         let old = store.preview_copy().unwrap();
 
-        #[derive(Default)]
-        struct Operations {
-            reads: Cell<usize>,
-            writes: Cell<usize>,
-        }
-        unsafe extern "C" fn count_statements(
-            _: c_uint,
-            data: *mut c_void,
-            _: *mut c_void,
-            sql: *mut c_void,
-        ) -> c_int {
-            // SAFETY: SQLite supplies the SQL as a C string. The caller
-            // holds this Operations value until after the trace is removed.
-            let sql = unsafe { CStr::from_ptr(sql.cast()) }.to_bytes();
-            let counts = unsafe { &*data.cast::<Operations>() };
-            if sql.starts_with(b"SELECT id, meta FROM messages")
-                || sql.starts_with(b"SELECT rowid,id,meta FROM messages")
-            {
-                counts.reads.set(counts.reads.get() + 1);
-            }
-            if sql.starts_with(b"UPDATE messages SET meta=") {
-                counts.writes.set(counts.writes.get() + 1);
-            }
-            0
-        }
-
         let measure = |store: &Store, batch: bool| {
-            let counts = Operations::default();
-            // SAFETY: the connection and callback data live throughout
-            // SQLite's synchronous trace and we unregister before returning.
-            let handle = unsafe { store.conn.handle() };
-            assert_eq!(
-                unsafe {
-                    ffi::sqlite3_trace_v2(
-                        handle,
-                        ffi::SQLITE_TRACE_STMT as c_uint,
-                        Some(count_statements),
-                        (&counts as *const Operations).cast_mut().cast(),
-                    )
+            let reads: &[&[u8]] = &[
+                b"SELECT id, meta FROM messages",
+                b"SELECT id, session_id, meta FROM messages",
+                b"SELECT rowid,id,meta FROM messages",
+                b"SELECT rowid,session_id,id,meta FROM messages",
+            ];
+            let ((result, elapsed), [reads, writes]) = crate::storage::statement_counts::measure(
+                &store.conn,
+                [reads, &[b"UPDATE messages SET meta="]],
+                || {
+                    let start = std::time::Instant::now();
+                    let result = store.transaction(|st| {
+                        if batch {
+                            st.mark_attachments_expired(&ids)
+                        } else {
+                            st.mark_attachment_ids(&ids)
+                        }
+                    });
+                    (result, start.elapsed())
                 },
-                ffi::SQLITE_OK
             );
-            let start = std::time::Instant::now();
-            let result = store.transaction(|st| {
-                if batch {
-                    st.mark_attachments_expired(&ids)
-                } else {
-                    st.mark_attachment_ids(&ids)
-                }
-            });
-            let elapsed = start.elapsed();
-            unsafe { ffi::sqlite3_trace_v2(handle, 0, None, std::ptr::null_mut()) };
-            (
-                result.unwrap(),
-                counts.reads.get(),
-                counts.writes.get(),
-                elapsed,
-            )
+            (result.unwrap(), reads, writes, elapsed)
         };
 
         let previous = measure(&old, false);

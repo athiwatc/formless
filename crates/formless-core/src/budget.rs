@@ -117,7 +117,9 @@ impl Admission {
             let cost: Spend = rows
                 .iter()
                 .map(|(provider, model, p, c, cache, write, reported, unknown)| {
-                    cfg.cost_of_known(provider, model, *p, *c, *cache, *write, *reported, *unknown)
+                    cfg.cost_of_known_physical(
+                        provider, model, *p, *c, *cache, *write, *reported, *unknown,
+                    )
                 })
                 .collect();
             if limits.explicit && !cost.complete {
@@ -135,7 +137,7 @@ impl Admission {
                 .iter()
                 .map(
                     |(_, provider, model, p, c, cache, write, reported, unknown)| {
-                        cfg.cost_of_known(
+                        cfg.cost_of_known_physical(
                             provider, model, *p, *c, *cache, *write, *reported, *unknown,
                         )
                     },
@@ -205,5 +207,60 @@ mod tests {
         assert!(!invalid.complete);
         let overflow: Spend = [Some(f64::MAX), Some(f64::MAX), None].into_iter().collect();
         assert_eq!(overflow.known, f64::MAX);
+    }
+
+    #[test]
+    fn historical_budget_rows_use_physical_prices_not_retargeted_alias_prices() {
+        let mut cfg = Config::default();
+        cfg.provider
+            .aliases
+            .insert("retired-model".into(), "current-model".into());
+        cfg.provider.prices.insert(
+            "retired-model".into(),
+            crate::config::ModelPrice {
+                input: 1.0,
+                ..Default::default()
+            },
+        );
+        cfg.provider.prices.insert(
+            "current-model".into(),
+            crate::config::ModelPrice {
+                input: 10.0,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            cfg.cost_of_known_physical("default", "retired-model", 1_000_000, 0, 0, 0, None, false),
+            Some(1.0)
+        );
+        assert_eq!(
+            cfg.cost_of_known("default", "retired-model", 1_000_000, 0, 0, 0, None, false),
+            Some(10.0)
+        );
+        cfg.provider
+            .aliases
+            .insert("price-alias".into(), "legacy-model".into());
+        cfg.provider.prices.insert(
+            "price-alias".into(),
+            crate::config::ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        let alias_priced =
+            cfg.cost_of_known_physical("default", "legacy-model", 1_000_000, 0, 0, 0, None, false);
+        assert_eq!(alias_priced, Some(2.0));
+        cfg.provider.prices.insert(
+            "openrouter/prefix-model".into(),
+            crate::config::ModelPrice {
+                input: 3.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            cfg.cost_of_known_physical("default", "prefix-model", 1_000_000, 0, 0, 0, None, false,),
+            Some(3.0)
+        );
     }
 }

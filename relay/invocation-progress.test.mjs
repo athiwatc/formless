@@ -56,6 +56,21 @@ test('shipped events keep two identical parallel progress bars and finish the ex
   c.onEvent(event('tool_call_started','b'));
   assert.equal(c.S.liveTools.length,2,'duplicate start cannot make identity ambiguous');
 });
+test('subagent step events retain raw status separately from tool names', () => {
+  const {c} = setup();
+  const node = {subagent:'child',status:'running'};
+  c.S.liveTools.push(node);
+  c.setActivity = (label,isAnswering) => { c.S.activity = {label,isAnswering}; };
+  c.onEvent(event('subagent_step',null,{subagent_id:'child',step:2,tool_calls:[]}));
+  assert.equal(node.step.number,2);
+  assert.equal(node.step.answering,true);
+  assert.equal(node.step.toolCalls.length,0);
+  assert.deepEqual(c.S.activity,{label:'sub-agent step 2: answering',isAnswering:true});
+  c.onEvent(event('subagent_step',null,{subagent_id:'child',step:3,tool_calls:['answering']}));
+  assert.equal(node.step.answering,false);
+  assert.equal(node.step.toolCalls[0],'answering');
+  assert.deepEqual(c.S.activity,{label:'sub-agent step 3: answering',isAnswering:false});
+});
 test('pending handles, stall diagnostics, resumed activity and completion stay on their ID', () => {
   const {c,notes} = setup();
   for (const id of ['a','b']) {

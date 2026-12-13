@@ -1,5 +1,6 @@
 //! Executable acceptance for isolated approval batches, bounded daemon
 //! corrections and request-scoped retries. All provider traffic is loopback.
+//! Uses shell process fixtures with Unix executable modes.
 #![cfg(unix)]
 #[path = "support/env.rs"]
 mod credential_env;

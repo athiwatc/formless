@@ -164,7 +164,7 @@ QuickJS-NG runs in-process. Bare JS has no ambient authority: the daemon provide
 | `fs.mkdir` / `fs.remove(path, {recursive})` / `fs.rename(from, to)` | `fs:write` | Tree changes |
 | `fs.readChunks(path, size, cb, {encoding})` / `fs.readLines(path, cb)` | `fs:read` | Streaming reads — never load large data whole |
 | `env.get(key)` | `env` | Read one declared key |
-| `process.run(cmd, args, {cwd, env, stdin, stdinEncoding, encoding, timeout_ms})` → `{code, signal, stdout, stderr, timed_out, killed, truncated, stdout_cap_truncated, stderr_cap_truncated}` | `process` | Execute a declared binary without a shell. An optional timeout kills its group. The cap flags identify which streams exceeded the capture cap. |
+| `process.run(cmd, args, {cwd, env, stdin, stdinEncoding, encoding, timeout_ms})` → `{code, signal, stdout, stderr, timed_out, killed, truncated, stdout_cap_truncated, stderr_cap_truncated, dry_run?}` | `process` | Execute a declared binary without a shell. An optional timeout kills its group. The cap flags identify which streams exceeded the capture cap. |
 | `process.spawn(cmd, args, opts)` → `{read, wait, kill, close}` | `process` | Read bounded `{stream, data, eof}` chunks; `wait` discards unread output; handles are reaped when the Invocation ends |
 | `tools.call(name, input)` → Promise | — | Composition; await every call, and `Promise.all` runs several in parallel (nested Invocations are recorded and measured) |
 | `clipboard.read()` / `clipboard.write(text)` | `clipboard:read` / `clipboard:write` | v2; OS clipboard |
@@ -174,6 +174,14 @@ QuickJS-NG runs in-process. Bare JS has no ambient authority: the daemon provide
 | `requireModule(name)` | — | v2; load a shared module created with `create_module` |
 | `emit(chunk)` | — | Stream large output to an artifact file |
 | `console.log`, `sleep`, `setTimeout`/`setInterval`/`clearTimeout`, `JSON`, `cryptoRandom()`, `randomBytes(n)` | — | Logging, timing and entropy |
+
+If a Tool returns the full `process.run` result and its `output_schema` sets
+`additionalProperties: false`, declare every field that result can include as
+a property, including both cap flags as booleans and `dry_run` as a boolean on
+stubbed results.
+`additionalProperties: false` rejects undeclared fields; it does not require
+declared fields. Add a property to `required` only if missing it should fail
+validation.
 
 Windows Job and Tool notifications use the BurntToast module in Windows
 PowerShell and require an interactive login for the daemon account.
@@ -302,7 +310,7 @@ formless memory rm m1a2b3c4
 * **Steer** — a user message sent while a Run is active, injected at the next step boundary.
 * **Auto-naming** — when a Run finishes, the daemon can give an eligible Session with a provisional title a short name. Naming runs in the background, never replaces a name you set, and uses no provider tokens. The configured naming model runs locally on the CPU.
   Automatic naming is enabled by default, but model downloads are opt-in. In a build with `embedded-llm`, enabling `naming.auto_download` lets an eligible Session with naming text fetch its missing configured catalogue model and tokenizer from Hugging Face. These are pinned assets verified with SHA-256 and stored under `<data dir>/models/`. If the model is unavailable, fails, or exceeds `naming.timeout_secs`, the daemon can use a first-words title instead. Older saved configs are migrated with `naming.auto_download = false`. Set `naming.enabled = false` to turn off automatic naming. These settings do not delete installed assets or disable the explicit `formless naming pull` command.
-  Downloads time out after 60 seconds without data or two hours per file. After a failed automatic download, a later naming attempt can retry once five minutes have passed. Builds without the default `embedded-llm` Cargo feature use first-words titles.
+  Downloads time out after 60 seconds without data or two hours per file. After a failed automatic download, a later naming attempt can retry once five minutes have passed. Builds without the optional `embedded-llm` Cargo feature use first-words titles.
 * **Compaction** — a persisted summary checkpoint that replaces old history and Tool output as context grows, so long Sessions keep going without losing the trail.
 * **Artifacts** — large Tool output is written to an artifact file; only a bounded preview enters model context.
 * **Tracked path changes** — `/files` lists paths captured by live host filesystem operations, including directories created with `fs.mkdir`. `/rewind` attempts safe restoration and reports skipped paths with reasons. Programs launched by Tools and MCP tools can write outside this tracking; when those capabilities are invoked, file notes and recaps warn that untracked writes are possible, including when no paths were captured. Counts describe tracked paths only. Paths whose recovery images expired remain listed with the reason; rewind never substitutes an older Run silently. Windows restoration also requires retained original objects and live object or directory proofs where applicable. Lost or expired proofs, including process-local proofs lost on restart, leave those paths read-only rather than reconstructing authority from stored hashes.

@@ -1,13 +1,19 @@
 //! Daemon log rotation (SPEC §9.4): `daemon.log` is rotated to
 //! `daemon.log.1` … `daemon.log.<keep>` once it exceeds `log_max_bytes`.
+//! Native calls in `reopen_stdio` replace the detached daemon’s standard output
+//! and error descriptors (Unix) or standard handles (Windows) after rotation.
+//! Windows zero-retention rotation uses `SetFileInformationByHandle` on the
+//! opened log link: `delete_log_link_posix` requests extended disposition,
+//! `move_and_delete_log_link_with` renames without replacement, and
+//! `delete_log_link_on_release` marks the renamed link for deletion on close.
 
 use crate::Paths;
 use std::path::PathBuf;
 
-/// Set (to any value) in a detached daemon's environment by
-/// `spawn_daemon`: its stdout/stderr are `daemon.log`, so it may rotate and
-/// reopen them. An in-process daemon (tests, `daemon serve` in a terminal)
-/// never touches its own stdio.
+/// Set by `spawn_daemon` or by the Windows service's `serve --stay --own-log`
+/// after it opens its own log. Only a daemon whose stdout/stderr are
+/// `daemon.log` should rotate and reopen them; normal foreground service
+/// and in-process tests do not change their standard streams.
 pub const DAEMON_LOG_ENV: &str = "FORMLESS_DAEMON_LOG";
 
 pub(crate) fn open_daemon_log(paths: &Paths) -> std::io::Result<std::fs::File> {
@@ -468,6 +474,47 @@ mod windows_rotation_fallback {
     }
 
     #[test]
+    fn preserved_pending_slot_blocks_until_operator_archives_then_retry_succeeds() {
+        let f = TempLog::new();
+        let profile = f.0.join("profile");
+        fs::create_dir(&profile).unwrap();
+        let live = profile.join("daemon.log");
+        let pending = profile.join(PENDING_LOG_NAME);
+        let archive = f.0.join("identified-old-log");
+        let preserved = b"unmarked log after a failed disposition\0end";
+        fs::write(&pending, preserved).unwrap();
+        fs::write(&live, b"current live").unwrap();
+
+        // Each attempt opens the file afresh, as after a restart. An
+        // unmarked entry is not ours to recycle, even if it looks old.
+        for _ in 0..2 {
+            let error = discard_live_log_with(&live, unsupported).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&live).unwrap(), b"current live");
+            assert_eq!(fs::read(&pending).unwrap(), preserved);
+        }
+
+        // Only the fixture operator archives the known file outside this
+        // profile. No daemon or viewer is holding it and no target exists.
+        assert!(!archive.try_exists().unwrap());
+        fs::rename(&pending, &archive).unwrap();
+        discard_live_log_with(&live, unsupported).unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&live)
+            .unwrap()
+            .write_all(b"after recovery")
+            .unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"after recovery");
+        assert_eq!(fs::read(&archive).unwrap(), preserved);
+        assert_eq!(
+            fs::symlink_metadata(&pending).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
     fn deletion_failure_after_move_still_allows_reopen_and_preserves_pending() {
         let f = TempLog::new();
         let live = f.live();
@@ -591,7 +638,8 @@ pub fn reopen_stdio(paths: &Paths) -> std::io::Result<()> {
     }
     let file = open_daemon_log(paths)?;
     for fd in [1, 2] {
-        // SAFETY: plain syscall on descriptors this process owns.
+        // SAFETY: file owns the source descriptor throughout dup2. The destination
+        // is one of this daemon’s standard streams, which we intend to replace.
         if unsafe { dup2(file.as_raw_fd(), fd) } < 0 {
             return Err(std::io::Error::last_os_error());
         }

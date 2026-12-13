@@ -5,7 +5,7 @@ mod plain_cli_fixture_workers;
 #[path = "support/unix_fixture_io.rs"]
 mod unix_fixture_io;
 use formless_core::Paths;
-use formless_protocol::{Request, RequestEnvelope};
+use formless_protocol::{RegistryVersions, Request, RequestEnvelope};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -109,8 +109,13 @@ impl Fixture {
         let fail_invocations = invocation_error.clone();
         let tool_run_reply = Arc::new(Mutex::new(None::<ToolRunReply>));
         let tool_result = tool_run_reply.clone();
+        let request_connection_ids = Arc::new(AtomicUsize::new(0));
+        let next_request_connection_id = request_connection_ids.clone();
+        let pending_pings = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let per_connection_pings = pending_pings.clone();
         let thread = std::thread::spawn(move || {
             let serve = |socket| {
+                let connection_id = next_request_connection_id.fetch_add(1, Ordering::SeqCst);
                 let mut socket = FixtureStream::new(
                     socket,
                     stopped.clone(),
@@ -123,6 +128,24 @@ impl Fixture {
                 let mut awaiting_tool_approval = None;
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
                     let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+                    {
+                        let mut pending = per_connection_pings.lock().unwrap();
+                        let mut requests = seen.lock().unwrap();
+                        if matches!(&envelope.request, Request::Ping) {
+                            let index = requests.len();
+                            requests.push(Request::Ping);
+                            pending.insert(connection_id, index);
+                        } else if let Some(index) = pending.remove(&connection_id) {
+                            if matches!(requests.get(index), Some(Request::Ping)) {
+                                requests.remove(index);
+                                for pending_index in pending.values_mut() {
+                                    if *pending_index > index {
+                                        *pending_index -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if fail_organization.load(Ordering::SeqCst)
                         && matches!(
                             &envelope.request,
@@ -247,7 +270,7 @@ impl Fixture {
                             detail_tool("tool-no-newline", "reader-no-newline", 2),
                             detail_tool("tool-missing-current", "reader-missing", 99)
                         ]),
-                        Request::GetTool { id } if tool_details => detail_report(id),
+                        Request::GetTool { id, .. } if tool_details => detail_report(id),
                         Request::ListToolMetrics { since: None } if tool_details => {
                             tool_success_rate_rows()
                         }
@@ -294,6 +317,48 @@ impl Fixture {
                         Request::GetMcpPrompt { arguments, .. } => {
                             json!({"text":arguments.get("text").and_then(Value::as_str).unwrap_or("rendered 日本語\n\n"),"future":"preserved"})
                         }
+                        Request::McpCatalog => json!([
+                            {"id":"synthetic-catalog","target":"synthetic-command","future":{"preserved":true}}
+                        ]),
+                        Request::McpImportCandidates { cwd, .. } => json!({
+                            "safe_import": true,
+                            "candidates": [{
+                                "candidate_id": "synthetic-candidate-ref",
+                                "name": "synthetic-server",
+                                "source": "synthetic source",
+                                "target": "synthetic-command",
+                                "env": [],
+                                "headers": [],
+                                "unresolved": [],
+                                "exists": false,
+                                "future_candidate_field": {"preserved": true}
+                            }],
+                            "errors": [],
+                            "searched": [{"source":"fixture","file":cwd.as_deref().unwrap_or("/synthetic/mcp.json")}],
+                            "future": {"preserved": true}
+                        }),
+                        Request::McpServerLog { name, lines } => json!({
+                            "name": name,
+                            "lines": ["synthetic line one", "synthetic line two"],
+                            "requested_lines": lines,
+                            "future": {"preserved": true}
+                        }),
+                        Request::ListMcpTools { name } => json!({
+                            "name": name,
+                            "enabled_tokens": 17,
+                            "tools": [{"name":"synthetic-tool","enabled":true}],
+                            "future": {"preserved": true}
+                        }),
+                        Request::SetMcpToolEnabled {
+                            name,
+                            tool,
+                            enabled,
+                        } => json!({
+                            "name": name,
+                            "tool": tool,
+                            "enabled": enabled,
+                            "future": {"preserved": true}
+                        }),
                         Request::RunMetrics {
                             limit: Some(4),
                             session_id: None,
@@ -335,6 +400,9 @@ impl Fixture {
                             }
                         }
                         Request::SearchSessions { .. } => timestamp_search_hits(),
+                        Request::SearchSessionsWithScope { .. } => {
+                            json!({"hits": timestamp_search_hits()})
+                        }
                         Request::ListApprovals => timestamp_grants(),
                         Request::ListDenials => timestamp_denials(),
                         Request::ForgetDenial { capability } => {
@@ -381,6 +449,9 @@ impl Fixture {
                         Request::CancelRunId { run_id } => cancellation_reply(run_id),
                         Request::Ping => json!({
                             "pong":true,
+                            "protocol":formless_protocol::PROTOCOL_VERSION,
+                            "min_protocol":formless_protocol::MIN_PROTOCOL_VERSION,
+                            "max_protocol":formless_protocol::PROTOCOL_VERSION,
                             "features":[formless_protocol::USAGE_BY_DAY_UTC_OFFSET_FEATURE]
                         }),
                         Request::UsageByDay { .. } => grouped_usage(),
@@ -433,7 +504,8 @@ impl Fixture {
                             "fixture usage read failure".into(),
                         ))
                         .unwrap()
-                    } else if matches!(&envelope.request,Request::GetModule{id} if id=="missing") {
+                    } else if matches!(&envelope.request,Request::GetModule{id,..} if id=="missing")
+                    {
                         serde_json::to_value(formless_protocol::ServerMessage::err_code(
                             envelope.id,
                             formless_protocol::codes::NOT_FOUND,
@@ -459,12 +531,15 @@ impl Fixture {
                     } else {
                         json!({"kind":"response", "id":envelope.id, "ok":true, "result":result})
                     };
-                    seen.lock().unwrap().push(envelope.request);
+                    if !matches!(&envelope.request, Request::Ping) {
+                        seen.lock().unwrap().push(envelope.request);
+                    }
                     if writeln!(socket, "{reply}").is_err() {
                         break;
                     }
                     line.clear();
                 }
+                per_connection_pings.lock().unwrap().remove(&connection_id);
             };
             plain_cli_fixture_workers::serve(&listener, &stopped, &connected, serve);
         });
@@ -764,13 +839,22 @@ fn shipped_module_reports_preserve_json_exact_source_and_read_only_requests() {
                 }
                 assert!(!text.contains("// source"));
             }
+            let expected = if json {
+                RegistryVersions::All
+            } else {
+                RegistryVersions::Summaries
+            };
             assert!(
-                matches!(&fixture.requests.lock().unwrap()[..],[Request::GetModule{id}] if id==selector)
+                matches!(&fixture.requests.lock().unwrap()[..],[Request::GetModule{id,versions}] if id==selector && *versions==expected)
             );
         }
     }
     for (version, expected) in [("1", "// source 日本語\n"), ("2", "// source ไทย")] {
+        fixture.requests.lock().unwrap().clear();
         let out = fixture.run(&["modules", "show", "full-module-id", "--version", version]);
+        assert!(
+            matches!(&fixture.requests.lock().unwrap()[..], [Request::GetModule{versions: RegistryVersions::Version(v), ..}] if *v == version.parse::<i64>().unwrap())
+        );
         assert!(
             out.status.success(),
             "{}",
@@ -871,7 +955,7 @@ fn shipped_sessions_explain_archive_emptiness_and_present_stored_metadata() {
         for expected in [
             "Unicode transcript 日本語\nsecond line",
             "tool result: tool first",
-            "Run paused\nResume this Session in the TUI or web after reviewing the cause.",
+            "Run paused\nResume this Session by pressing Enter on an empty line in plain mode, or in the TUI/web, after reviewing the cause.",
         ] {
             assert!(text.contains(expected), "{text}");
         }
@@ -1422,7 +1506,7 @@ fn schedule_preview_fixture(schedule: &str) -> anyhow::Result<Value> {
             "2026-11-25T09:00:00+07:00",
         ],
         "0 0 29 2 *" => &["2096-02-29T00:00:00+07:00"],
-        "0 0 31 2 *" => &[],
+        "0 0 31 2 *" => anyhow::bail!("cron never matches"),
         _ => panic!("unexpected preview cron: {cron}"),
     };
     Ok(json!({"cron":cron,"next":next,"future":"日本語 · เวลา"}))
@@ -1435,7 +1519,6 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
         ("every weekday at 9am", 3),
         ("0 9 * * 1-5", 3),
         ("0 0 29 2 *", 1),
-        ("0 0 31 2 *", 0),
     ] {
         let expected = schedule_preview_fixture(schedule).unwrap();
         let next = expected["next"].as_array().unwrap();
@@ -1460,21 +1543,16 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
                 let mut lines = stdout.lines();
                 let cron = expected["cron"].as_str().unwrap();
                 assert_eq!(lines.next(), Some(format!("Cron: {cron}").as_str()));
-                if count == 0 {
-                    assert_eq!(lines.next(), Some("No upcoming times were returned."));
-                    assert!(lines.next().is_none());
-                } else {
-                    assert_eq!(
-                        lines.next(),
-                        Some("Projected from the daemon's current local time:")
-                    );
-                    assert_eq!(
-                        lines.map(str::trim).collect::<Vec<_>>(),
-                        next.iter()
-                            .map(|time| time.as_str().unwrap())
-                            .collect::<Vec<_>>()
-                    );
-                }
+                assert_eq!(
+                    lines.next(),
+                    Some("Projected from the daemon's current local time:")
+                );
+                assert_eq!(
+                    lines.map(str::trim).collect::<Vec<_>>(),
+                    next.iter()
+                        .map(|time| time.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
             }
             assert!(matches!(
                 &fixture.requests.lock().unwrap()[..],
@@ -1485,7 +1563,7 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
 }
 
 #[test]
-fn shipped_jobs_preview_help_and_parser_errors_leave_jobs_untouched() {
+fn shipped_jobs_preview_help_and_schedule_errors_leave_jobs_untouched() {
     let fixture = Fixture::new();
     let help = fixture.run(&["jobs", "preview", "--help"]);
     assert!(help.status.success());
@@ -1502,10 +1580,14 @@ fn shipped_jobs_preview_help_and_parser_errors_leave_jobs_untouched() {
     assert!(!invalid_flag.status.success() && invalid_flag.stdout.is_empty());
     assert!(fixture.requests.lock().unwrap().is_empty());
 
-    for schedule in ["60 9 * * *", "in 30m"] {
-        let expected_error = formless_core::jobs::to_cron(schedule)
-            .unwrap_err()
-            .to_string();
+    for schedule in ["60 9 * * *", "in 30m", "0 0 31 2 *"] {
+        let expected_error = if schedule == "0 0 31 2 *" {
+            "cron never matches".to_string()
+        } else {
+            formless_core::jobs::to_cron(schedule)
+                .unwrap_err()
+                .to_string()
+        };
         for extra in [&[][..], &["--json"]] {
             fixture.requests.lock().unwrap().clear();
             let mut args = vec!["jobs", "preview", schedule];
@@ -2016,13 +2098,30 @@ fn shipped_tool_detail_source_mode_is_exact_and_human_history_is_readable() {
         assert_eq!(out.stdout, expected.as_bytes());
         assert!(matches!(
             &fixture.requests.lock().unwrap()[..],
-            [Request::ListTools, Request::GetTool { .. }]
+            [
+                Request::ListTools,
+                Request::GetTool {
+                    versions: RegistryVersions::Current,
+                    ..
+                }
+            ]
         ));
     }
     let missing = fixture.run(&["tools", "show", "reader-missing", "--code"]);
     assert_eq!(missing.status.code(), Some(2));
     assert!(missing.stdout.is_empty());
+    fixture.requests.lock().unwrap().clear();
     let human = fixture.run(&["tools", "show", "reader"]);
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [
+            Request::ListTools,
+            Request::GetTool {
+                versions: RegistryVersions::History,
+                ..
+            }
+        ]
+    ));
     assert!(human.status.success());
     let text = String::from_utf8(human.stdout).unwrap();
     for expected in [
@@ -2041,7 +2140,18 @@ fn shipped_tool_detail_source_mode_is_exact_and_human_history_is_readable() {
     ] {
         assert!(!text.contains(private));
     }
+    fixture.requests.lock().unwrap().clear();
     let json = fixture.run(&["tools", "show", "reader", "--json"]);
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [
+            Request::ListTools,
+            Request::GetTool {
+                versions: RegistryVersions::All,
+                ..
+            }
+        ]
+    ));
     assert!(json.status.success());
     let expected: formless_protocol::ToolDetail =
         serde_json::from_value(detail_report("tool-newline")).unwrap();
@@ -3131,6 +3241,129 @@ fn shipped_mcp_prompt_commands_preserve_text_json_named_args_and_errors() {
             }
         }
     }
+}
+
+#[test]
+fn shipped_mcp_json_commands_dispatch_and_preserve_fake_daemon_replies() {
+    let fixture = Fixture::new();
+
+    let output = fixture.run(&["mcp", "catalog", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([{"id":"synthetic-catalog","target":"synthetic-command","future":{"preserved":true}}])
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::McpCatalog]
+    ));
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&["mcp", "import", "--yes", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["safe_import"], true);
+    assert_eq!(
+        reply["candidates"][0]["candidate_id"],
+        "synthetic-candidate-ref"
+    );
+    assert_eq!(
+        reply["candidates"][0]["future_candidate_field"],
+        json!({"preserved": true})
+    );
+    assert_eq!(reply["errors"], json!([]));
+    assert_eq!(reply["future"], json!({"preserved":true}));
+    let requests = fixture.requests.lock().unwrap();
+    assert!(matches!(
+        requests.as_slice(),
+        [Request::McpImportCandidates {
+            cwd: Some(_),
+            include_errors: true
+        }]
+    ));
+    if let Request::McpImportCandidates { cwd, .. } = &requests[0] {
+        assert_eq!(reply["searched"][0]["file"], cwd.as_deref().unwrap());
+    }
+    drop(requests);
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&["mcp", "log", "synthetic-server", "--lines", "2", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "name":"synthetic-server",
+            "lines":["synthetic line one", "synthetic line two"],
+            "requested_lines":2,
+            "future":{"preserved":true}
+        })
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::McpServerLog { name, lines: Some(2) }] if name == "synthetic-server"
+    ));
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&["mcp", "tools", "synthetic-server", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "name":"synthetic-server",
+            "enabled_tokens":17,
+            "tools":[{"name":"synthetic-tool","enabled":true}],
+            "future":{"preserved":true}
+        })
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::ListMcpTools { name }] if name == "synthetic-server"
+    ));
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&[
+        "mcp",
+        "tool",
+        "synthetic-server",
+        "synthetic-tool",
+        "--on",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "name":"synthetic-server",
+            "tool":"synthetic-tool",
+            "enabled":true,
+            "future":{"preserved":true}
+        })
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::SetMcpToolEnabled { name, tool, enabled: true }]
+            if name == "synthetic-server" && tool == "synthetic-tool"
+    ));
 }
 
 #[test]

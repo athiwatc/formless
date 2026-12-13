@@ -37,6 +37,7 @@ struct Reply {
     text: String,
     usage: bool,
     hold: bool,
+    not_found: bool,
     cost: f64,
     stop_reason: &'static str,
 }
@@ -46,6 +47,7 @@ impl Reply {
             text: text.into(),
             usage: true,
             hold: false,
+            not_found: false,
             cost: 0.02,
             stop_reason: "stop",
         }
@@ -81,6 +83,7 @@ impl Fixture {
                 async move {
                     seen.locked().push(body.clone()); entered.notify_one();
                     let Some(reply)=replies.locked().pop_front() else { return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,"unexpected private fixture request").into_response(); };
+                    if reply.not_found { return (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"error":{"code":"model_not_found","message":"model not found"}}))).into_response(); }
                     if reply.hold { let Ok(permit)=release.acquire().await else { return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(); }; permit.forget(); }
                     let usage=if reply.usage { json!({"prompt_tokens":9,"completion_tokens":3,"cost":reply.cost}) } else { Value::Null };
                     if body["stream"] == true {
@@ -416,6 +419,50 @@ async fn pipeline_repairs_once_accounts_both_calls_and_keeps_system_out_of_sessi
         .as_str()
         .unwrap()
         .contains("one-Run-only"));
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn pipeline_schema_repair_preserves_fallback_provenance() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    f.cfg(|cfg| cfg.provider.fallback_models = vec!["backup".into()]);
+    f.queue(Reply::text("not json"));
+    f.queue(Reply {
+        not_found: true,
+        ..Reply::text("")
+    });
+    f.queue(Reply::text(r#"{"n":7}"#));
+
+    let mut options = schema_options();
+    options.max_usd = None;
+    let run = f.start(options, "repair-fallback").await;
+    let status = f.settled(&run).await;
+    assert_eq!(
+        status,
+        "completed",
+        "error={:?}, requests={:?}",
+        f.d().with_reader(|st| st.run_error(&run)).unwrap(),
+        f.seen.locked()
+    );
+    let seen = f.seen.locked().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0]["model"], "model");
+    assert_eq!(seen[1]["model"], "model");
+    assert_eq!(seen[2]["model"], "backup");
+    let answer = f
+        .d()
+        .with_reader(|st| st.list_messages(&f.session))
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|message| message.role == "assistant" && !message.content.is_empty())
+        .unwrap();
+    assert_eq!(answer.content, r#"{"n":7}"#);
+    let metadata: Value = serde_json::from_str(answer.meta.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["model"]["name"], "backup");
+    assert_eq!(metadata["model"]["via"], "fallback");
+    assert_eq!(metadata["model"]["requested"], "model");
     f.shutdown().await;
 }
 #[tokio::test]
@@ -848,7 +895,7 @@ async fn pipeline_model_and_effort_are_frozen_run_only_without_auto_test_or_rest
         })
         .await
         .unwrap();
-    assert_eq!(quote["basis"]["model"], "model");
+    assert_eq!(quote["basis"]["model"], "wrong-second-resolution");
     assert_eq!(quote["basis"]["reasoning_effort"], "low");
     assert_eq!(
         f.count(),
@@ -880,7 +927,7 @@ async fn pipeline_model_and_effort_are_frozen_run_only_without_auto_test_or_rest
         "only the requested Run makes a provider call"
     );
     assert_eq!(
-        seen[0]["model"], "model",
+        seen[0]["model"], "wrong-second-resolution",
         "resolved admitted identity must not be aliased again"
     );
     assert_eq!(seen[0]["reasoning_effort"], "low");
@@ -896,7 +943,7 @@ async fn pipeline_model_and_effort_are_frozen_run_only_without_auto_test_or_rest
     assert_eq!(current.model, original.model);
     assert_eq!(current.reasoning_effort, original.reasoning_effort);
     let frozen = forecasts.iter().find(|(id, _)| id == &run).unwrap();
-    assert_eq!(frozen.1.basis.model, "model");
+    assert_eq!(frozen.1.basis.model, "wrong-second-resolution");
     assert_eq!(frozen.1.basis.reasoning_effort.as_deref(), Some("low"));
     f.shutdown().await;
 }
@@ -1275,4 +1322,121 @@ async fn pipeline_approval_summary_spawn_retains_policy_and_cannot_escape_the_or
         );
         f.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_completion() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let (run, owner) = f.manual(1.0);
+    let mut cfg = f.d().config().unwrap();
+    cfg.tools.pending_threshold_secs = 0;
+    cfg.hooks.push(crate::config::HookCfg {
+        event: "post_tool".into(),
+        tool: Some("held_reader".into()),
+        run_tool: Some("after_reader".into()),
+        ..Default::default()
+    });
+    f.d()
+        .with_store(|st| {
+            let caps = Capabilities::parse(&["llm".into()]).unwrap();
+            for name in ["held_reader", "after_reader"] {
+                let (tool, _) = st.create_tool_version(
+                    name,
+                    "Fixture",
+                    "{}",
+                    "{}",
+                    "function run(){return llm.complete('private fixture');}",
+                    &caps,
+                    64,
+                    "user",
+                )?;
+                st.set_approval(&tool.id, &caps, 64)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for output in ["error: worker result", "hook result"] {
+        let mut reply = Reply::text(output);
+        reply.hold = true;
+        f.queue(reply);
+    }
+    let (tx, mut records) = mpsc::unbounded_channel();
+    let task = crate::routing_task_observation::Task::new(
+        "pending-hook",
+        None,
+        Arc::new(move |event| {
+            if let crate::routing_task_observation::Event::Closed(record) = event {
+                tx.send(record).unwrap();
+            }
+        }),
+    )
+    .unwrap();
+    let call = ToolCall {
+        id: "fixture".into(),
+        name: "held_reader".into(),
+        arguments: "{}".into(),
+    };
+    let (answer, failed) = crate::routing_task_observation::scope(
+        Some(task.clone()),
+        f.d().dispatch_call(
+            &f.session,
+            &run,
+            &call,
+            &cfg,
+            &Arc::new(AtomicBool::new(false)),
+            &CancellationToken::new(),
+            &HashMap::new(),
+        ),
+    )
+    .await;
+    assert!(!failed);
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["status"], "pending");
+    tokio::time::timeout(Duration::from_secs(5), f.entered.notified())
+        .await
+        .unwrap();
+    drop(owner);
+    f.d()
+        .with_store(|st| st.set_run_status(&run, "completed"))
+        .unwrap();
+    f.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), f.entered.notified())
+        .await
+        .expect("the hook can still call the pipeline provider after the worker completes");
+    f.d()
+        .forget_pending(answer["invocation_id"].as_str().unwrap());
+    assert!(
+        !f.d().nothing_in_flight(),
+        "the held hook prevents idle shutdown without a Run or handle"
+    );
+    f.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.d().nothing_in_flight() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.d().pipeline_policies.locked().lookup(&run).is_none());
+    task.finish(crate::routing_task_observation::TaskOutcome::Completed);
+    let record = records.try_recv().unwrap();
+    assert_eq!(record.id, task.id());
+    assert_eq!(
+        record.expected_calls, 2,
+        "both worker and hook belong to the original task"
+    );
+    // The task has drained, so there cannot be a second callback racing
+    // the assertion. Inspect the real hook input, not just its call count.
+    let rows = f.d().with_reader(|st| st.run_invocations(&run)).unwrap();
+    let mut callbacks = rows.iter().filter(|(name, _, _)| name == "after_reader");
+    let (_, input, status) = callbacks.next().unwrap();
+    assert!(callbacks.next().is_none());
+    assert_eq!(status, "success");
+    let payload: Value = serde_json::from_str(input).unwrap();
+    assert_eq!(payload["event"], "post_tool");
+    assert_eq!(payload["tool"], "held_reader");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["result"], "error: worker result");
+    f.shutdown().await;
 }

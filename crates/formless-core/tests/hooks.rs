@@ -93,6 +93,13 @@ async fn pre_and_post_hooks_around_tool_calls() {
             HookCfg {
                 event: "post_tool".into(),
                 tool: Some("echo".into()),
+                command: vec!["false".into()],
+                trusted: true,
+                ..Default::default()
+            },
+            HookCfg {
+                event: "post_tool".into(),
+                tool: Some("echo".into()),
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -105,6 +112,7 @@ async fn pre_and_post_hooks_around_tool_calls() {
         ..Default::default()
     };
     // The fail-closed case below needs prompts on (§9.8).
+    cfg.tools.pending_threshold_secs = 1;
     cfg.security.secure = true;
     cfg.save(&paths).unwrap();
     let store = Store::open(&paths.db_file()).unwrap();
@@ -118,7 +126,7 @@ async fn pre_and_post_hooks_around_tool_calls() {
         ("blocked_tool", "function run(i){ return {ran: true}; }"),
         ("guarded", "function run(i){ return {ran: true}; }"),
         ("needs_ok", "function run(i){ return {ran: true}; }"),
-        ("echo", "function run(i){ return {echo: i.v}; }"),
+        ("echo", "async function run(i){ if (i.slow) await sleep(1500); return {echo: i.v}; }"),
         ("policy", "function run(e){ return ((e.arguments || {}).n || 0) > 5 ? {deny: true, reason: 'n too large'} : {}; }"),
     ] {
         let out = daemon.call_tool_direct(&sid, "create_tool", mk(n, js)).await;
@@ -140,11 +148,43 @@ async fn pre_and_post_hooks_around_tool_calls() {
     // post_tool sees the result.
     let r = call("echo", serde_json::json!({"v": "hi"})).await;
     assert!(r.contains("\"echo\":\"hi\""), "{r}");
+    let failures = store.list_audit(Some("hook.failed"), None, 20).unwrap();
+    let post = failures
+        .iter()
+        .filter_map(|entry| serde_json::from_str::<serde_json::Value>(&entry.detail).ok())
+        .find(|detail| detail["event"] == "post_tool")
+        .expect("failed post hook was audited");
+    assert_eq!(post["tool"], "echo");
+    assert_eq!(post["session_id"], sid);
+    assert_eq!(post["hook_index"], 3);
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(
         logged.contains("\"event\":\"post_tool\"") && logged.contains("echo"),
         "{logged}"
     );
+    // Crossing the soft threshold sends a handle to the caller. The same hook
+    // still receives exactly one event, with the actual completion payload.
+    let r = call("echo", serde_json::json!({"slow":true, "v":"late"})).await;
+    let handle: serde_json::Value = serde_json::from_str(&r).unwrap();
+    assert_eq!(handle["status"], "pending");
+    let payload = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let records = std::fs::read_to_string(&log).unwrap();
+            let mut events =
+                serde_json::Deserializer::from_str(&records).into_iter::<serde_json::Value>();
+            let _inline = events.next().unwrap().unwrap();
+            if let Some(Ok(event)) = events.next() {
+                assert!(events.next().is_none());
+                break event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["arguments"]["v"], "late");
+    assert_eq!(payload["result"], r#"{"echo":"late"}"#);
 }
 
 #[tokio::test]

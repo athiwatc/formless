@@ -24,6 +24,47 @@ struct Client {
     memory: Arc<ClientMemory>,
     tx: mpsc::Sender<Input>,
 }
+
+const PUSH_GAP: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct PushCoalescer {
+    last: Option<tokio::time::Instant>,
+    trailing: Option<tokio::time::Instant>,
+}
+
+impl PushCoalescer {
+    fn attention(&mut self, now: tokio::time::Instant) -> bool {
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            return true;
+        };
+        let due = last + PUSH_GAP;
+        if now >= due {
+            self.last = Some(now);
+            self.trailing = None;
+            true
+        } else {
+            self.trailing = Some(due);
+            false
+        }
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.trailing
+    }
+
+    fn flush(&mut self, now: tokio::time::Instant) -> bool {
+        if self.trailing.is_some_and(|due| now >= due) {
+            self.last = Some(now);
+            self.trailing = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Forget {
     daemon: Arc<Daemon>,
     cancel: CancellationToken,
@@ -130,7 +171,7 @@ pub(super) async fn connect(
     let mut clients = HashMap::<String, Client>::new();
     let mut actors = JoinSet::new();
     let mut native = None::<String>;
-    let mut last_push = None::<tokio::time::Instant>;
+    let mut push_coalescer = PushCoalescer::default();
     let welcome_deadline = tokio::time::Instant::now() + transport::HANDSHAKE_TIMEOUT;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut writer_exit = None;
@@ -163,10 +204,11 @@ pub(super) async fn connect(
                 Some(cid)=kick_rx.recv()=>{
                     if clients.contains_key(&cid){retire(&mut clients,&daemon,&out,&cid);disconnect(&out,&cid,4001)?;}
                 },
+                _=tokio::time::sleep_until(push_coalescer.deadline().unwrap_or_else(||tokio::time::Instant::now()+PUSH_GAP)),if push_coalescer.deadline().is_some()=>{
+                    if push_coalescer.flush(tokio::time::Instant::now()){out.control(r#"{"relay":"push"}"#.to_owned())?;}
+                },
                 Ok(())=attention.recv()=>{
-                    if last_push.is_none_or(|at|at.elapsed()>=Duration::from_secs(30)){
-                        last_push=Some(tokio::time::Instant::now());out.control(r#"{"relay":"push"}"#.to_owned())?;
-                    }
+                    if push_coalescer.attention(tokio::time::Instant::now()){out.control(r#"{"relay":"push"}"#.to_owned())?;}
                 },
                 message=read.next()=>{
                     let text=match message {
@@ -272,6 +314,28 @@ pub(super) async fn connect(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::{PushCoalescer, PUSH_GAP};
+    use std::time::Duration;
+
+    #[test]
+    fn attention_during_push_gap_schedules_one_trailing_push() {
+        let start = tokio::time::Instant::now();
+        let mut pushes = PushCoalescer::default();
+
+        assert!(pushes.attention(start));
+        assert!(!pushes.attention(start + Duration::from_secs(5)));
+        assert!(!pushes.attention(start + Duration::from_secs(12)));
+        assert_eq!(pushes.deadline(), Some(start + PUSH_GAP));
+        assert!(!pushes.flush(start + PUSH_GAP - Duration::from_millis(1)));
+        assert!(pushes.flush(start + PUSH_GAP));
+        assert!(!pushes.flush(start + PUSH_GAP + Duration::from_secs(1)));
+        assert!(!pushes.attention(start + PUSH_GAP + Duration::from_secs(1)));
+        assert_eq!(pushes.deadline(), Some(start + PUSH_GAP * 2));
+    }
 }
 
 #[cfg(test)]

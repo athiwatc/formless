@@ -127,11 +127,20 @@ the path length alongside the directory or database error. A shorter
 
 ## Recover a pending log rotation
 
-With `daemon.log_keep = 0`, Windows volumes without extended file disposition
-use a temporary `daemon.log.discard-pending` file in the profile's data
-directory. Formless normally removes it when the last handle to the old log
-closes. If it reports that the slot remains occupied or inaccessible, later
-rotations may leave the live log above the configured size.
+With `daemon.log_keep = 0`, Formless keeps no numbered history. If Windows
+reports that extended deletion is unsupported, Formless tries to move the
+live name to `daemon.log.discard-pending` in the same data directory without
+replacing an existing entry. If the rename fails the live log stays in place.
+If the rename succeeds the daemon can reopen a fresh live log. A successful
+deletion mark removes the pending name when the last old handle closes.
+If marking fails, the pending file remains on disk across restarts.
+
+An occupied or inaccessible slot blocks later fallback rotations, so the live
+log may exceed its size threshold. The pending name is not numbered history
+and is not included in `formless logs` or the live-plus-history log size.
+The Windows regression tests force the unsupported-operation response and
+exercise real file operations on the runner's volume. They do not establish
+compatibility with every filesystem.
 
 Stop the affected profile's daemon and close any viewers or writers still
 holding its old log. If the warning persists on restart, stop the daemon again

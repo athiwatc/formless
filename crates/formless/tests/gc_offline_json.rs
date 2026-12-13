@@ -1,5 +1,5 @@
 //! Exercise offline GC against owned files without starting a daemon.
-use formless_core::{Config, Paths, Store};
+use formless_core::{profile_lock::ProfileLock, Config, Paths, Store};
 use serde_json::Value;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -99,6 +99,26 @@ fn offline_gc_json_reports_owned_cleanup_and_dry_run_preserves_bytes() {
     assert_eq!(report["dry_run"], false);
     assert_eq!(std::fs::metadata(&log).unwrap().len(), 1_000_000);
     assert!(!paths.socket_path().exists());
+}
+
+#[test]
+fn offline_gc_and_backup_refuse_when_profile_owner_lock_is_held() {
+    let fixture = Fixture(std::env::temp_dir().join(format!("fl-offline-owner-{}", uuid_id())));
+    let paths = Paths::from_dirs(fixture.0.join("d/p"), fixture.0.join("c/p")).unwrap();
+    Config::default().save(&paths).unwrap();
+    drop(Store::open(&paths.db_file()).unwrap());
+    let _owner = ProfileLock::owner(&paths).unwrap();
+
+    for args in [vec!["gc", "--dry-run", "--json"], vec!["backup"]] {
+        let output = fixture.run(&args);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("profile is owned by a daemon or maintenance operation"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 fn uuid_id() -> String {

@@ -27,8 +27,8 @@ impl Daemon {
         provider: &str,
         complex: bool,
     ) -> Result<String> {
-        // Callers resolve aliases once when constructing their target. Do not
-        // turn chained aliases into a different model here.
+        // Callers resolve aliases to a fixed point when constructing their
+        // target. Do not resolve an already-canonical model again here.
         if !ProviderCfg::is_auto_model(requested) {
             return Ok(requested.to_string());
         }
@@ -113,6 +113,12 @@ impl Daemon {
         session_id: &str,
         run_id: &str,
     ) -> Option<Arc<crate::routing_task_observation::Task>> {
+        if self
+            .with_reader(|st| st.is_comparison_fork(session_id))
+            .unwrap_or(true)
+        {
+            return crate::routing_task_observation::Task::comparison();
+        }
         let admitted = { self.run_admissions.locked().get(run_id).cloned() };
         let cfg = admitted
             .as_ref()

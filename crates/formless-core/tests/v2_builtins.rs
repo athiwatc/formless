@@ -4,6 +4,9 @@
 
 #[path = "support/env.rs"]
 mod credential_env;
+#[cfg(unix)]
+#[path = "support/unprivileged.rs"]
+mod unprivileged;
 
 use formless_core::daemon::Daemon;
 use formless_core::storage::Store;
@@ -676,6 +679,47 @@ fn temp_paths(tag: &str) -> Paths {
     Paths::from_dirs(base.join("d"), base.join("c")).unwrap()
 }
 
+#[cfg(unix)]
+struct ReadOnlyPermissions {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl ReadOnlyPermissions {
+    fn new(path: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222)).unwrap();
+        Self {
+            path: path.to_path_buf(),
+            mode,
+        }
+    }
+
+    fn restore_at(&self, path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyPermissions {
+    fn drop(&mut self) {
+        self.restore_at(&self.path);
+    }
+}
+
+#[cfg(unix)]
+struct TestEmitGateCleanup(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for TestEmitGateCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "continue");
+    }
+}
+
 fn seed(store: &Store, name: &str, desc: &str, code: &str, caps: &[&str]) {
     store
         .create_tool_version(
@@ -879,6 +923,247 @@ async fn read_tool_and_test_tool() {
     assert_eq!(t["output"], 3);
     assert_eq!(t["logs"], json!(["len"]));
     assert!(store.get_tool_by_name("draft_len").unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tool_preserves_first_emit_limit_errors_and_caught_fallbacks() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("emitcap");
+    let mut cfg = Config::default();
+    cfg.tools.max_emit_bytes = 0;
+    cfg.save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let draft = |implementation_js: &str| {
+        json!({
+            "name": "emit_cap_test",
+            "description": "Test emit size errors",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "implementation_js": implementation_js,
+            "capabilities": []
+        })
+    };
+
+    let caught: Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "test_tool",
+                draft("function run(){ try { emit('too large'); } catch (_) { return {fallback:true}; } }"),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(caught["ok"], true, "{caught}");
+    assert_eq!(caught["output"]["fallback"], true);
+
+    let uncaught: Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "test_tool",
+                draft("function run(){ emit('too large'); return {}; }"),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(uncaught["ok"], false, "{uncaught}");
+    assert!(uncaught["error"]
+        .as_str()
+        .unwrap()
+        .contains("tools.max_emit_bytes"));
+    assert!(!paths.data_dir.join("artifacts/emitting").exists());
+
+    drop(daemon);
+    drop(store);
+    let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks() {
+    unprivileged::run(
+        "test_tool_preserves_first_emit_open_errors_and_caught_fallbacks",
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test_tool_preserves_first_emit_open_errors_and_caught_fallbacks_body());
+        },
+    );
+}
+
+#[cfg(unix)]
+async fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks_body() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("emitopen");
+    let mut cfg = Config::default();
+    cfg.tools.max_emit_bytes = 1024;
+    cfg.save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let emitting_dir = paths.data_dir.join("artifacts/emitting");
+    std::fs::create_dir_all(&emitting_dir).unwrap();
+    let readonly = ReadOnlyPermissions::new(&emitting_dir);
+    std::fs::create_dir_all(&emitting_dir).unwrap();
+    let probe_error = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(emitting_dir.join("permission-probe"))
+        .unwrap_err();
+    assert_eq!(probe_error.kind(), std::io::ErrorKind::PermissionDenied);
+    let draft = |implementation_js: &str| {
+        json!({
+            "name": "emit_open_test",
+            "description": "Test emit file creation errors",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "implementation_js": implementation_js,
+            "capabilities": []
+        })
+    };
+
+    let caught: Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "test_tool",
+                draft("function run(){ try { emit('first'); } catch (_) { return {fallback:true}; } }"),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(caught["ok"], true, "{caught}");
+    assert_eq!(caught["output"]["fallback"], true);
+    assert!(caught.get("emitted").is_none(), "{caught}");
+
+    let uncaught: Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "test_tool",
+                draft("function run(){ emit('first'); return {}; }"),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(uncaught["ok"], false, "{uncaught}");
+    assert_eq!(uncaught["stage"], "run", "{uncaught}");
+    let error = uncaught["error"].as_str().unwrap();
+    assert!(error.contains("Permission denied"), "{uncaught}");
+    assert!(
+        !error.contains("could not settle emitted artifact"),
+        "{uncaught}"
+    );
+    assert!(std::fs::read_dir(&emitting_dir).unwrap().next().is_none());
+
+    drop(readonly);
+    drop(daemon);
+    drop(store);
+    let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_tool_preserves_prior_output_after_later_emit_open_failure() {
+    unprivileged::run(
+        "test_tool_preserves_prior_output_after_later_emit_open_failure",
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test_tool_preserves_prior_output_after_later_emit_open_failure_body());
+        },
+    );
+}
+
+#[cfg(unix)]
+async fn test_tool_preserves_prior_output_after_later_emit_open_failure_body() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("emitlater");
+    Config::default().save(&paths).unwrap();
+    let base = paths.data_dir.parent().unwrap().to_path_buf();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let gate = base.join("continue");
+    let gate_js = serde_json::to_string(gate.to_str().unwrap()).unwrap();
+    let code = format!(
+        "async function run() {{ emit('first'); let attempts=0; while (!fs.exists({gate_js}) && attempts < 3000) {{ await sleep(10); attempts++; }} if (!fs.exists({gate_js})) throw new Error('test gate timeout'); try {{ emit('later'); }} catch (e) {{ return {{fallback:true,emit_error:String(e)}}; }} return {{fallback:false}}; }}"
+    );
+    let draft = json!({
+        "name": "emit_later_test",
+        "description": "Test preserving prior emitted output",
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "implementation_js": code,
+        "capabilities": [format!("fs:read:{}", base.display())]
+    });
+    let gate_cleanup = TestEmitGateCleanup(gate.clone());
+    let daemon_for_call = daemon.clone();
+    let session_for_call = session.clone();
+    let invocation = tokio::spawn(async move {
+        daemon_for_call
+            .call_tool_direct(&session_for_call, "test_tool", draft)
+            .await
+    });
+    let emitting_dir = paths.data_dir.join("artifacts/emitting");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let emitted_file = loop {
+        let file = std::fs::read_dir(&emitting_dir).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .find(|path| matches!(std::fs::read_to_string(path).as_deref(), Ok("first")))
+        });
+        if let Some(file) = file {
+            break file;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for first emitted file"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let first_output = std::fs::read_to_string(&emitted_file).unwrap();
+    let readonly = ReadOnlyPermissions::new(&emitted_file);
+    let append_error = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&emitted_file)
+        .unwrap_err();
+    assert_eq!(append_error.kind(), std::io::ErrorKind::PermissionDenied);
+    std::fs::write(&gate, "continue").unwrap();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), invocation)
+        .await
+        .expect("test_tool invocation timed out")
+        .expect("test_tool task panicked");
+    let response: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(first_output, "first");
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["output"]["fallback"], true, "{response}");
+    assert!(
+        response["output"]["emit_error"]
+            .as_str()
+            .unwrap()
+            .contains("Permission denied"),
+        "{response}"
+    );
+    assert_eq!(response["emitted"]["bytes"], 5, "{response}");
+    let artifact = std::path::PathBuf::from(response["emitted"]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "first");
+    readonly.restore_at(&artifact);
+
+    drop(readonly);
+    drop(gate_cleanup);
+    drop(daemon);
+    drop(store);
+    let _ = std::fs::remove_dir_all(base);
 }
 
 #[tokio::test(flavor = "multi_thread")]

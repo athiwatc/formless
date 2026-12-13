@@ -184,7 +184,7 @@ impl Store {
             let price = reported
                 .or_else(|| {
                     cfg.provider_cfg(Some(&provider)).ok()?;
-                    cfg.cost_of_known(
+                    cfg.cost_of_known_physical(
                         &provider,
                         &model,
                         p as i64,
