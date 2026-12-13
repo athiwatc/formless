@@ -126,6 +126,53 @@ def check_live_diagrams(page, vendor):
     print("Live final-fence diagrams: fast completion/append auto; slow and Save-Data source")
 
 
+def check_parked_diagrams(page, vendor):
+    # A saved reply outside the window is not a live render on a later visit.
+    for kind in ("message_complete", "message_appended"):
+        page.reload()
+        vendor.clear()
+        page.evaluate("prepareFixture(false); fixtureSwapDiagram(); openFixtureHistory(); fixtureStartRun()")
+        page.wait_for_selector('[data-message-id="fixture-499"] .diagram-src', state="visible")
+        if kind == "message_complete":
+            keyboard_paging(page)
+            page.wait_for_selector('[data-message-id="fixture-499"]', state="detached")
+        page.evaluate("fixtureStreamDiagram()")
+        page.wait_for_function('document.querySelector("#live .stream-tail")?.textContent.endsWith("```")')
+        if kind == "message_complete":
+            assert not page.evaluate("fixtureFollowing()")
+            page.evaluate("fixtureCommitDiagram('message_complete')")
+        else:
+            # The reader pages away after the event but before its queued paint.
+            assert page.evaluate("fixtureFollowing()")
+            page.get_by_role("button", name="Show earlier messages").evaluate("""button => {
+                fixtureCommitDiagram("message_appended");
+                button.click();
+            }""")
+        page.wait_for_function("fixtureCommitted()")
+        row = page.locator('[data-message-id="fixture-500"]')
+        assert not row.count() and not page.evaluate("fixtureFollowing()")
+        assert not vendor, vendor
+        if kind == "message_complete":
+            page.locator("#jump").tap()
+        else:
+            later = page.get_by_role("button", name="Show later messages")
+            for _ in range(2):
+                if not row.count():
+                    later.press("Enter")
+        row.locator(".diagram").wait_for(state="attached")
+        assert row.locator(".diagram-src").is_visible(), kind
+        assert not vendor and page.evaluate("!window.mermaid && !document.querySelector('script[src*=mermaid]')")
+        assert_window(page)
+        render = row.get_by_role("button", name="Render diagram", exact=True)
+        if kind == "message_complete":
+            render.tap()
+        else:
+            render.press("Enter")
+        check_diagram_image(row)
+        assert len(vendor) == 1, vendor
+    print("Parked final-fence diagrams: cold source on Jump and paging until explicit render")
+
+
 def check_visible_disclosure(page):
     page.evaluate("fixtureFollow(); fixtureUpdateTool('First sample')")
     chip = page.locator('[data-message-id="fixture-499"] details.result')
@@ -545,6 +592,7 @@ try:
         page.wait_for_selector('[data-message-id="print-79"] .md', state="attached")
         keyboard_paging(page)
         check_live_diagrams(page, vendor)
+        check_parked_diagrams(page, vendor)
         # On an unrestricted connection the same mounted, distant diagram
         # should not even build its Markdown until it approaches the viewport.
         page.reload()
