@@ -49,6 +49,13 @@ pub fn run(test_name: &str, body: impl FnOnce()) {
         std::env::var_os("FORMLESS_PERMISSION_FIXTURE_CHILD").is_none(),
         "permission child still has uid 0; refusing recursive spawn"
     );
+    // A sibling fork can inherit the writable copy until exec, causing
+    // ETXTBSY. Serialize only copy through spawn within this fixture module;
+    // the children can still run concurrently.
+    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let launch = LAUNCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let executable = fixture.0.join("permission-test");
     std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -75,6 +82,7 @@ pub fn run(test_name: &str, body: impl FnOnce()) {
             .spawn()
             .unwrap(),
     );
+    drop(launch);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
