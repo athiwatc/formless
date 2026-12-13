@@ -110,7 +110,7 @@ impl Origin {
     fn extension(&self) -> &'static str {
         match self.target {
             Target::Tool {
-                mode: EditMode::Code | EditMode::Module,
+                mode: EditMode::Code | EditMode::Module | EditMode::RecoverModule(_),
                 ..
             } => "js",
             Target::Tool {
@@ -278,8 +278,15 @@ impl App {
             Target::Composer { .. } => {
                 let mode = self.vim_input.mode;
                 let literal = self.input.is_literal();
+                let mcp_preview = self.input.is_mcp_preview();
+                let review_pending = self.input.project_review_pending;
                 self.input.set(text);
-                self.input.set_literal(literal);
+                self.input.project_review_pending = review_pending;
+                if mcp_preview && !text.is_empty() {
+                    self.input.mark_mcp_preview();
+                } else {
+                    self.input.set_literal(literal);
+                }
                 self.vim_input.reset();
                 self.vim_input.mode = mode;
                 self.palette_hidden = None;
@@ -901,6 +908,28 @@ mod tests {
                 .last()
                 .unwrap()
                 .contains("editor returned no changes"));
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_external_edit_keeps_origin_but_not_confirmation() {
+        for mcp in [true, false] {
+            let mut app = crate::tests::test_app();
+            app.current = Some("main".into());
+            app.input.set("original");
+            if mcp {
+                app.input.mark_mcp_preview();
+                app.submit_chat(false);
+                assert_eq!(app.input.mcp_submit, Some((SendMode::Send, false)));
+            } else {
+                app.input.set_literal(true);
+            }
+            let origin = Origin::capture(&app).unwrap();
+            app.apply_external_edit(&origin, r"C:\work\");
+            assert_eq!(app.input.expanded(), r"C:\work\");
+            assert_eq!(app.input.is_mcp_preview(), mcp);
+            assert!(app.input.is_literal());
+            assert_eq!(app.input.mcp_submit, None);
         }
     }
 

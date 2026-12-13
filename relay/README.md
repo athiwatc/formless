@@ -112,7 +112,9 @@ See [room-budget-design.md](room-budget-design.md) and
 |---|---|
 | `worker.js` | Worker entry: `/relay/<room>` → Durable Object room, `/health`, assets + `SECURITY_HEADERS` |
 | `web/` | The browser app (no build step; one vendored file, `web/vendor/mermaid.min.js`) |
-| `dev.mjs`, `dev-storage.mjs` | Local native-socket adapter and real Node SQLite storage |
+| `dev.mjs`, `persistent-storage.mjs` | Node adapter, Docker entrypoint, and per-room SQLite storage; default local database is in-memory |
+| `Dockerfile` | Standalone Node relay image |
+| `recover-room.mjs` | Offline, copy-only recovery for a known interrupted room and its rollback journal |
 | `room-budget.mjs` | Bounded durable metadata-only lifecycle and credit authority |
 | `room-budget.test.mjs`, `room-bounds.test.mjs`, `room-bounds-wire.test.mjs` | SQLite/Worker state transitions and actual private dev-socket resource proofs |
 | `push.mjs` | Payload-free Web Push signed with VAPID (shared by the Worker and `dev.mjs`) |
@@ -212,6 +214,20 @@ Chromium and the same supported Playwright WebKit runtime. The check separates
 native browser resizing and touch input from simulated visual-viewport/keyboard
 geometry. Simulations are not physical iOS/Android keyboard or device evidence.
 
+Phone touch targets, drawer swipes, message long-press, and keyboard/mouse
+regressions run with `python relay/web-touch.browser-test.py`. It uses local
+disposable fixtures in Chromium; its mobile viewport and touch input emulation
+do not replace a physical-device test.
+On touch screens, long-press the blank action strip above a message to open its
+action menu; bubble text remains native-selectable. Session rows can be swiped
+to close the drawer without activating the row, and vertical list movement
+continues to scroll natively.
+The fixture hit-tests the intended text, checks that touch does not cancel it,
+and verifies that an explicitly created selection is preserved. Chromium on
+Linux does not create native text selection from touch hold-and-drag (even for
+plain HTML text), so the fixture does not claim that the touch gesture created
+a selection; verify native gesture selection on a supported device/browser.
+
 Live reduced-motion settings and OS preference changes run in Chromium and
 WebKit with `python relay/web-motion.browser-test.py /tmp/formless-motion-check`.
 It checks repeated settings events, animation/transition restoration, static
@@ -245,49 +261,178 @@ code, diff, and Mermaid flowchart/sequence/pie).
 node relay/dev.mjs --port 8797 --mock-provider
 ```
 
+The local dev server binds only to `127.0.0.1` and keeps its database in memory
+by default; use `--database /path/to/relay.sqlite` for restart persistence. Use
+`--allow-local-push` only with synthetic subscriptions served on `127.0.0.1`.
+
 Point a throwaway profile at it (`provider.base_url =
 "http://127.0.0.1:8797/mock/v1"`, `relay.enabled = true`, `relay.url =
 "ws://127.0.0.1:8797"`), start its daemon with `FORMLESS_API_KEY=mock`
 and `FORMLESS_RELAY_SECRET=<32 random bytes, base64url>`, and open
 `http://127.0.0.1:8797/#k=<that secret>`.
 
-## Deploy changes
+## Self-hosting
+
+Both deployment options serve the web app and WebSocket relay from one origin.
+The daemon and browser therefore use the same host, and the browser URL's
+`#k=` pairing secret stays in the fragment. `GET /health` reports `version: 2`,
+`mux: 1`, and push readiness; `formless relay enable --url` checks this local
+or self-hosted endpoint before saving it. Missing or invalid VAPID setup is a
+warning, not a blocker for relay use.
+
+### Cloudflare Worker
+
+The default Worker uses your account’s `workers.dev` subdomain. It does not
+claim a custom domain. Run these setup commands once from the repository root;
+`npm ci` installs the locked Wrangler version. If you have not yet registered
+a `workers.dev` subdomain, choose one for your account during setup.
 
 ```sh
-cd relay
-npx wrangler deploy
+(cd relay && npm ci && npm audit && npx --no-install wrangler login)
 ```
 
-Requires `npx wrangler login` once. The custom domain, Durable Object
-binding, and migration are all declared in `wrangler.toml`.
+Deploy from the repository root:
+
+```sh
+(cd relay && npx --no-install wrangler deploy)
+```
+
+To configure notifications on the same deployment, append
+`--secrets-file "$HOME/formless-relay-secrets.json"` to `wrangler deploy`
+inside the parentheses, using the JSON created below. To add or retain a
+custom domain, include `--domain relay.example.com` on **each** deployment,
+substituting a hostname in your Cloudflare zone. No source edits are needed.
+Use the chosen origin, for example
+`formless relay enable --url wss://<worker>.<account>.workers.dev`.
+
+The Durable Object binding and migration live in `relay/wrangler.toml`.
+The Worker uses ES modules. The nested `web/package.json` keeps the browser
+script importable as CommonJS by the Node rendering tests; `web/.assetsignore`
+excludes that Node metadata from deployed static assets.
+
+### Node container behind a TLS reverse proxy
+
+The Node adapter runs the Worker's `RelayRoom` and HTTP handler over a
+persistent SQLite file per room. It admits up to 1024 persistent rooms by
+default (`--max-persistent-rooms` adjusts the limit); full storage rejects new
+rooms without evicting existing subscriptions. At the cap, it reclaims orphaned
+room databases only when they have no stored data or unexpired transport/alarm
+state. Orphan scans run at most once every second to prevent repeated
+rejected upgrades from repeatedly sweeping every room database. Empty rooms are
+also removed after their last socket and transport state
+are gone.
+
+Use a **dedicated local `/data` volume and exactly one process**. Keep the
+volume across upgrades, but stop the old container before starting its
+replacement. Do not overlap replicas, share a volume with another relay or
+application, or edit or copy databases while the process is running.
+
+A room file is bound to its filename, format version and schema. The adapter
+will not adopt or automatically remove older unmarked development databases,
+unreadable or unexpected files, or rooms with ambiguous SQLite sidecars.
+Such files may count toward the room cap; a join to an unsupported room
+returns 503. Stop the relay and back up the complete directory, including
+any journal, WAL and SHM files, before offline recovery. Do not delete
+sidecars or rename individual room files to force a migration. For a new
+installation, start with a separate empty volume.
+
+The relay binds inside the container, while the published host port is
+loopback-only:
+
+```sh
+docker build -f relay/Dockerfile -t formless-relay .
+docker run -d --name formless-relay --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 -v formless-relay-data:/data \
+  --env-file "$HOME/formless-relay.env" formless-relay
+```
+
+For a host-installed Caddy, terminate TLS and proxy the same hostname to the
+local container port:
+
+```caddyfile
+relay.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+Caddy handles WebSocket upgrades. Do not expose the container's plain HTTP
+port publicly; configure Formless with
+`formless relay enable --url wss://relay.example.com`.
+
+### Orderly replacement and interrupted writes
+
+On Linux use `docker stop formless-relay` (or send SIGTERM/SIGINT to the
+standalone Node process) and wait for a successful exit. Persistent mode
+stops new admission and drains queued SQLite writes before exiting. Confirm
+the old process has stopped before starting its replacement. Do not use
+a forced kill for a routine upgrade.
+
+A crash or power loss can still leave a rollback journal. A matching filename
+does not establish journal ownership: the online adapter preserves the files
+and refuses that room with HTTP 503 rather than replaying an unknown journal.
+If you can establish that the room and journal are from **one interrupted
+write on your own stopped relay**, make a complete backup of the stopped
+volume. Keep the original untouched. With Node 24 and this repository on
+the host, run the following on that backup. Set `BACKUP_ROOM` to the full
+path of the `relay-<64 hex digits>.sqlite` file beside its `-journal` file.
+Only a standalone, single-database transaction is supported. Do not use this
+on a multi-database transaction (`ATTACH`) or an untrusted backup. The tool
+rejects possible [super-journal](https://www.sqlite.org/lockingv3.html)
+trailers before opening SQLite. Use a private, exclusive output parent with
+no other writers. The output directory must not already exist.
+
+```sh
+node relay/recover-room.mjs "$BACKUP_ROOM" "$HOME/formless-recovered-room"
+```
+
+This tool uses SQLite to recover a **private copy**, checks integrity and
+the relay format, then publishes the verified directory by same-volume
+rename. The standalone database retains its original room filename. It never installs the result. For a replacement volume, copy the
+other unaffected rooms from the backup and use only the recovered file for
+this room, not its old journal. Check that the relay user owns the files,
+then verify rejoining and subscriptions on the replacement before retiring
+the backup. This procedure cannot recover uncommitted changes. If the pair
+is uncertain, WAL/SHM files are present, or recovery is refused, keep the
+whole backup for offline investigation instead of deleting any sidecar.
 
 ### Notifications (Web Push)
 
-Optional. Without keys, `/push/key` answers 404 and the web app says the
-relay hasn't set up notifications. To turn it on:
+Optional. Without VAPID keys, `/push/key` answers 404 and `/health` reports
+push as `off`. Generate **one pair per relay**. Keep it for future deployments;
+changing the key pair invalidates existing push registrations.
+
+For a Node container, prepare a private env file before the `docker run`
+above. Replace the example address with your contact information. Omit
+`--env-file` when running without push.
 
 ```sh
-# Generate once so both secrets belong to the same pair.
 umask 077
-node relay/vapid-keys.mjs --json > vapid-keys.json
-node relay/vapid-keys.mjs --public vapid-keys.json | npx wrangler secret put VAPID_PUBLIC_KEY
-node relay/vapid-keys.mjs --private vapid-keys.json | npx wrangler secret put VAPID_PRIVATE_JWK
-rm vapid-keys.json
-npx wrangler secret put VAPID_SUBJECT   # optional, e.g. mailto:you@example.com
+node relay/vapid-keys.mjs > "$HOME/formless-relay.env"
+printf 'VAPID_SUBJECT=mailto:relay-admin@example.com\n' >> "$HOME/formless-relay.env"
 ```
 
-The saved JSON contains the private key; keep it private and out of version
-control, then delete it after setup. The default `node relay/vapid-keys.mjs`
-output remains `NAME=value` for `dev.mjs` environment variables. When copying
-into a Wrangler prompt by hand, paste **only the part after the first `=`**,
-without `VAPID_PUBLIC_KEY=` or `VAPID_PRIVATE_JWK=`. Do not generate a new pair
-between setting the public and private secrets.
+For a Cloudflare Worker, generate a JSON file instead:
+
+```sh
+umask 077
+node relay/vapid-keys.mjs --json > "$HOME/formless-relay-secrets.json"
+```
+
+Add `"VAPID_SUBJECT": "mailto:relay-admin@example.com"` to the JSON object
+using your own `mailto:` or `https:` contact, then deploy with
+`--secrets-file` as shown above. To set the keys separately on an existing
+Worker, pipe `node vapid-keys.mjs --public FILE` and
+`node vapid-keys.mjs --private FILE` from the relay directory into
+`npx --no-install wrangler secret put VAPID_PUBLIC_KEY` and
+`npx --no-install wrangler secret put VAPID_PRIVATE_JWK`, respectively.
+Use the same JSON file for both. Keep secrets outside version control.
+Only enter bare values, not the `NAME=` prefixes, in Wrangler prompts.
 
 Browsers opt in from Settings → This browser. The room keeps their
 subscriptions (at most 10). Pushes carry no payload at all, so the relay
 and the push service learn nothing about any Session; the notification
 just says something is waiting. `dev.mjs` reads the same variables from
-its environment.
+its environment. Use the container recipe above for a long-running host.
 
 #### Push endpoint allowlist
 
@@ -317,13 +462,12 @@ For local development, pass it in the process environment:
 PUSH_HOSTS='push.example.com,.push.example.com' node relay/dev.mjs --port 8797
 ```
 
-The Worker also recognizes `ALLOW_LOCAL_PUSH=1`, which permits HTTP endpoints
-only when the parsed hostname is the literal `127.0.0.1`; `localhost` and
-`[::1]` do not qualify. This exception bypasses the host allowlist for that
-loopback HTTP endpoint. Reserve it for local fixtures/development and leave it
-unset in production. `dev.mjs` already sets `ALLOW_LOCAL_PUSH` to `"1"` for its
-local test push service, regardless of the process environment. Subscription
-key validation and size limits still apply.
+The Worker recognizes `ALLOW_LOCAL_PUSH=1` only for HTTP endpoints whose
+hostname is the literal `127.0.0.1`; `localhost` and `[::1]` do not qualify.
+`dev.mjs` keeps this disabled unless the explicit `--allow-local-push` flag is
+used, and refuses that flag unless it binds to `127.0.0.1`. This exception is
+for isolated local push fixtures only; leave it disabled in production.
+Subscription key validation and size limits still apply.
 
 ## Vendored Mermaid
 

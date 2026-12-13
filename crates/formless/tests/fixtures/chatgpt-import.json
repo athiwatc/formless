@@ -1,0 +1,45 @@
+[
+  {
+    "title": "Invented Moon Garden",
+    "create_time": 1704067200,
+    "update_time": 1704067299,
+    "current_node": "canvas",
+    "mapping": {
+      "root": {"parent": null, "message": null},
+      "system": {
+        "parent": "root",
+        "message": {"author": {"role": "system"}, "content": {"content_type": "text", "parts": ["A synthetic transcript note."]}}
+      },
+      "question": {
+        "parent": "system",
+        "message": {"author": {"role": "user"}, "create_time": 1704067201.25, "content": {
+          "content_type": "multimodal_text",
+          "parts": ["Can moon basil grow?", {"content_type": "image_asset_pointer", "asset_pointer": "fixture-image"}]
+        }}
+      },
+      "unused": {
+        "parent": "question",
+        "message": {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": ["Abandonedkestrel"]}}
+      },
+      "unused-leaf-1": {
+        "parent": "unused",
+        "message": {"author": {"role": "user"}, "content": {"content_type": "text", "parts": ["Abandonedotter"]}}
+      },
+      "unused-leaf-2": {
+        "parent": "unused",
+        "message": {"author": {"role": "user"}, "content": {"content_type": "text", "parts": ["Abandonedibis"]}}
+      },
+      "answer": {
+        "parent": "question",
+        "message": {"author": {"role": "assistant"}, "content": {"content_type": "text", "parts": ["Moonbasil likes warm soil."]}}
+      },
+      "canvas": {
+        "parent": "answer",
+        "message": {"author": {"role": "assistant"}, "recipient": "canmore.create_textdoc", "content": {
+          "content_type": "code", "text": "Unsupportedcanvaspayload"
+        }}
+      }
+    }
+  },
+  {"title": "Empty Orbit", "current_node": "root", "mapping": {"root": {"parent": null, "message": null}}}
+]

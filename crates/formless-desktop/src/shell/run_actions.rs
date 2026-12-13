@@ -462,26 +462,97 @@ impl Shell {
             return;
         }
         match event {
-            Event::ProviderStalled { run_id, idle_secs, .. } => self.run_actions.activity = Some((owner, run_id, format!("Provider stalled · silent for {idle_secs}s. Retry provider request continues this Run."))),
-            Event::ProviderRetrying { run_id, attempt, max_attempts, wait_secs, reason, .. } => self.run_actions.activity = Some((owner, run_id, format!("Provider retrying · {attempt}/{max_attempts} · wait {wait_secs}s · {}", crate::questions::preview(&reason, 300)))),
-            Event::CompactionNotice { summary_preview, .. } => {
+            Event::ProviderStalled {
+                run_id, idle_secs, ..
+            } => {
+                self.run_actions.activity = Some((owner, run_id, format!("Provider stalled · silent for {idle_secs}s. Retry provider request continues this Run.")));
+            }
+            Event::ProviderRetrying {
+                run_id,
+                attempt,
+                max_attempts,
+                wait_secs,
+                reason,
+                model,
+                ..
+            } => {
+                let model = if model.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · failed model {model}")
+                };
+                self.run_actions.activity = Some((owner, run_id, format!("Provider retrying · {attempt}/{max_attempts}{model} · wait {wait_secs}s · {}", crate::questions::preview(&reason, 300))));
+            }
+            Event::CompactionNotice {
+                run_id,
+                summary_preview,
+                ..
+            } => {
+                if let Some(run_id) = run_id.as_deref() {
+                    if self
+                        .run_actions
+                        .activity
+                        .as_ref()
+                        .is_some_and(|(_, active_run, text)| {
+                            active_run == run_id && text.starts_with("Provider retrying ·")
+                        })
+                    {
+                        self.run_actions.activity = None;
+                    }
+                }
                 self.run_actions.context = None;
-                self.run_actions.notice = Some((owner, format!("Compaction complete · {}", crate::questions::preview(&summary_preview, 500))));
-            },
-            Event::Note { text, .. } if text.starts_with("compaction failed:") => self.run_actions.notice = Some((owner, crate::questions::preview(&text, 500))),
+                self.run_actions.notice = Some((
+                    owner,
+                    format!(
+                        "Compaction complete · {}",
+                        crate::questions::preview(&summary_preview, 500)
+                    ),
+                ));
+            }
+            Event::Note { text, .. } if text.starts_with("compaction failed:") => {
+                self.run_actions.notice = Some((owner, crate::questions::preview(&text, 500)))
+            }
             Event::RunUsage { run_id, usage, .. } => {
                 if usage.context_used >= 0 && usage.context_tokens > 0 {
-                    self.run_actions.context = Some((owner.clone(), ContextUsage { used: usage.context_used as u64, limit: usage.context_tokens as u64, measured: true }));
+                    self.run_actions.context = Some((
+                        owner.clone(),
+                        ContextUsage {
+                            used: usage.context_used as u64,
+                            limit: usage.context_tokens as u64,
+                            measured: true,
+                        },
+                    ));
                 }
-                self.run_actions.notice = Some((owner, format!("Run usage · {} prompt / {} completion tokens · {} steps · {}", usage.prompt_tokens, usage.completion_tokens, usage.steps, usage.cost.map_or_else(|| "cost unavailable".into(), |v| format!("${v:.4}")))));
-                if self.run_actions.activity.as_ref().is_some_and(|(_, r, _)| *r == run_id) { self.run_actions.activity = None; }
+                self.run_actions.notice = Some((
+                    owner,
+                    format!(
+                        "Run usage · {} prompt / {} completion tokens · {} steps · {}",
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage.steps,
+                        usage
+                            .cost
+                            .map_or_else(|| "cost unavailable".into(), |v| format!("${v:.4}"))
+                    ),
+                ));
+                if self
+                    .run_actions
+                    .activity
+                    .as_ref()
+                    .is_some_and(|(_, r, _)| *r == run_id)
+                {
+                    self.run_actions.activity = None;
+                }
             }
             Event::RunStarted { .. } => {
                 self.run_actions.context = None;
                 self.run_actions.activity = None;
-            },
-            Event::RunFinished { .. } | Event::RunPaused { .. } | Event::MessageComplete { .. } | Event::StreamRestarted { .. } => self.run_actions.activity = None,
-            _ => {},
+            }
+            Event::RunFinished { .. }
+            | Event::RunPaused { .. }
+            | Event::MessageComplete { .. }
+            | Event::StreamRestarted { .. } => self.run_actions.activity = None,
+            _ => {}
         }
         cx.notify();
     }

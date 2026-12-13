@@ -1,6 +1,6 @@
-//! Read-only wrappers over the existing all-version module reports.
+//! Read-only module reports; only an explicit JSON export asks for every body.
 use super::*;
-use formless_protocol::{ModuleDetail, ModuleInfo};
+use formless_protocol::{ModuleDetail, ModuleInfo, RegistryVersions};
 
 #[derive(Subcommand)]
 pub(super) enum Action {
@@ -31,7 +31,16 @@ pub(super) fn run(paths: &Paths, action: Action) -> Result<()> {
             name,
             json,
             version,
-        } => (Request::GetModule { id: name }, json, version),
+        } => {
+            let versions = if json {
+                RegistryVersions::All
+            } else if let Some(v) = version {
+                RegistryVersions::Version(v)
+            } else {
+                RegistryVersions::Summaries
+            };
+            (Request::GetModule { id: name, versions }, json, version)
+        }
     };
     let list = matches!(&request, Request::ListModules);
     let value = formless_tui::client::request_once(paths, request)?;
@@ -86,10 +95,19 @@ fn describe(detail: &ModuleDetail) -> String {
     use std::fmt::Write;
     let module = &detail.module;
     let mut out=format!("Module: {}\nID: {}\nCurrent version: {}\nState: {}\nDescription: {}\nCreated: {}\nUpdated: {}\nVersions (oldest first):\n",comparison_terminal_text(&module.name),comparison_terminal_text(&module.id),module.current_version,if module.retired {"retired"} else {"active"},comparison_terminal_text(&module.description),comparison_terminal_text(&module.created_at),comparison_terminal_text(&module.updated_at));
-    if detail.versions.is_empty() {
+    let history = detail.history();
+    if detail.current_source_missing {
+        writeln!(
+            out,
+            "  Warning: current v{} source is missing.",
+            module.current_version
+        )
+        .unwrap();
+    }
+    if history.is_empty() {
         out.push_str("  (none)\n");
     }
-    for version in &detail.versions {
+    for version in history.iter() {
         writeln!(
             out,
             "  v{} · {} · {}",
@@ -112,6 +130,21 @@ fn describe(detail: &ModuleDetail) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn module_summary_only_warns_when_current_source_is_marked_missing() {
+        let mut detail: ModuleDetail = serde_json::from_value(serde_json::json!({
+            "module": { "id":"m1", "name":"helper", "description":"", "current_version":2,
+                        "retired":false, "created_at":"", "updated_at":"" },
+            "versions":[], "used_by":[],
+            "version_summaries":[{"version":2, "author":"user", "size_bytes":10, "created_at":""}]
+        }))
+        .unwrap();
+        assert!(!describe(&detail).contains("missing"));
+        detail.version_summaries.clear();
+        detail.current_source_missing = true;
+        assert!(describe(&detail).contains("current v2 source is missing"));
+    }
+
     #[test]
     fn module_flags_reject_conflicts_and_invalid_versions_during_parsing() {
         for args in [

@@ -222,6 +222,71 @@ async fn job_state_creation_checks_both_entry_points_and_current_target() {
 }
 
 #[tokio::test]
+async fn preview_schedule_reports_the_same_error_as_adding_a_never_matching_cron() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let schedule = "0 0 31 2 *";
+    let add_error = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "fixture".into(),
+            session_id: None,
+            cron: Some(schedule.into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap_err();
+    let preview_error = f
+        .daemon()
+        .handle(Request::PreviewSchedule {
+            schedule: schedule.into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(add_error.to_string(), "cron never matches");
+    assert_eq!(preview_error.to_string(), add_error.to_string());
+    assert!(f
+        .daemon()
+        .with_store(|st| st.list_jobs())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn added_job_persists_the_next_run_returned_by_schedule_preview() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let schedule = "0 0 29 2 *";
+    let added = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "fixture".into(),
+            session_id: None,
+            cron: Some(schedule.into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    let id = added["id"].as_str().unwrap();
+    let stored = f.daemon().with_store(|st| st.get_job(id)).unwrap().unwrap();
+    let stored_next_run = stored.next_run.as_deref().unwrap();
+    assert_eq!(added["next_run"].as_str(), Some(stored_next_run));
+
+    let preview = f
+        .daemon()
+        .handle(Request::PreviewSchedule {
+            schedule: schedule.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview["next"][0].as_str(), Some(stored_next_run));
+}
+
+#[tokio::test]
 async fn job_state_deleted_target_never_falls_back_on_repeated_scheduled_or_manual_fire() {
     let env = crate::credential_env::EnvGuard::isolated();
     let mut f = Fixture::new(&env);
@@ -473,4 +538,88 @@ async fn history_distinguishes_unknown_jobs_from_empty_and_populated_jobs() {
         .unwrap();
     assert!(!unchanged.enabled);
     assert!(unchanged.last_run.is_none());
+}
+
+#[tokio::test]
+async fn set_job_options_replaces_delivery_targets() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let job = f.due(None, None);
+    f.daemon()
+        .with_store(|st| {
+            st.set_job_options(
+                &job.id,
+                None,
+                Some(&json!({
+                    "notify": true,
+                    "webhook": "https://example.invalid/original"
+                })),
+            )
+        })
+        .unwrap();
+
+    f.daemon()
+        .handle(Request::SetJobOptions {
+            id: job.id.clone(),
+            overlap: None,
+            deliver: Some(json!({"file": "/tmp/replacement.md"})),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.job(&job.id).deliver,
+        Some(json!({"file": "/tmp/replacement.md"}))
+    );
+
+    f.daemon()
+        .handle(Request::SetJobOptions {
+            id: job.id.clone(),
+            overlap: None,
+            deliver: Some(json!({})),
+        })
+        .await
+        .unwrap();
+    assert!(f.job(&job.id).deliver.is_none());
+}
+
+#[tokio::test]
+async fn concurrent_job_delivery_patches_do_not_restore_cleared_targets() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let job = f.due(None, None);
+    f.daemon()
+        .with_store(|st| {
+            st.set_job_options(
+                &job.id,
+                None,
+                Some(&json!({"webhook": "https://example.invalid/hook"})),
+            )
+        })
+        .unwrap();
+
+    let clear_webhook = f.daemon().handle(Request::PatchJobOptions {
+        id: job.id.clone(),
+        overlap: None,
+        deliver: json!({"webhook": null}),
+    });
+    let enable_notify = f.daemon().handle(Request::PatchJobOptions {
+        id: job.id.clone(),
+        overlap: None,
+        deliver: json!({"notify": true}),
+    });
+    let (clear_webhook, enable_notify) = tokio::join!(clear_webhook, enable_notify);
+    clear_webhook.unwrap();
+    enable_notify.unwrap();
+
+    assert_eq!(f.job(&job.id).deliver, Some(json!({"notify": true})));
+
+    f.daemon()
+        .handle(Request::PatchJobOptions {
+            id: job.id.clone(),
+            overlap: None,
+            deliver: json!({}),
+        })
+        .await
+        .unwrap();
+    assert!(f.job(&job.id).deliver.is_none());
 }

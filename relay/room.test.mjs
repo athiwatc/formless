@@ -18,22 +18,25 @@ try{
  await f.room.webSocketMessage(d2,JSON.stringify({relay:'disconnect',cid:b3.att.cid,code:4002}));await f.room.webSocketMessage(d2,JSON.stringify({relay:'disconnect',cid:b4.att.cid,code:4001}));
  assert.equal(b3.closed.code,4002);assert.equal(b4.closed.code,4001);
  assert.match(SECURITY_HEADERS['content-security-policy'],/connect-src 'self';/);
+ assert.match(SECURITY_HEADERS['content-security-policy'],/media-src blob:;/);
+ assert.match(SECURITY_HEADERS['content-security-policy'],/img-src 'self' data: blob:;/);
  console.log('room ok');
 }finally{f.close();}
 
 function assertFrontendHeaders(response, https = true) {
   assert.equal(response.headers.get('strict-transport-security'), https ? 'max-age=31536000; includeSubDomains' : null);
-  assert.equal(response.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  assert.equal(response.headers.get('permissions-policy'), 'camera=(self), microphone=(self), geolocation=(), payment=(), usb=()');
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.match(response.headers.get('content-security-policy'), /connect-src 'self';/);
+  assert.match(response.headers.get('content-security-policy'), /media-src blob:;/);
 }
 
 const healthResponse = await worker.fetch(new Request('https://relay.test/health'), {VAPID_PUBLIC_KEY: 'x', VAPID_PRIVATE_JWK: '{bad'});
 assertFrontendHeaders(healthResponse);
 assert.match(healthResponse.headers.get('content-type'), /^application\/json/);
 const health = await healthResponse.json();
-assert.equal(health.push, 'misconfigured');
+assert.deepEqual([health.ok, health.service, health.version, health.mux, health.push], [true, 'formless-relay', 2, 1, 'misconfigured']);
 assert.ok(!JSON.stringify(health).includes('{bad'));
 const noPush = await worker.fetch(new Request('https://relay.test/push/key'), {});
 assert.equal(noPush.status, 404);

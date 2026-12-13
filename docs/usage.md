@@ -6,6 +6,7 @@
 |---|---|
 | A Rust stable toolchain (`rustup` recommended) — **source builds only** | the app is one Rust workspace, edition 2021 |
 | A C compiler (`cc` / `clang` / `gcc`) — **source builds only** | the QuickJS sandbox (`rquickjs`) is compiled from source |
+| `pkg-config` and the D-Bus development headers — **Linux source builds only** | On Debian or Ubuntu, install `build-essential`, `pkg-config` and `libdbus-1-dev` so the compiler can build QuickJS and find D-Bus. |
 | A model endpoint that **supports tool calling** | Formless supports OpenAI-compatible Chat Completions or Responses, and native Anthropic Messages. The Anthropic preset selects Messages. Other built-in presets and custom OpenAI-compatible URLs start with Chat Completions. |
 | A real terminal | the default client is a full-screen TUI |
 
@@ -34,10 +35,14 @@ you need a provider API key or a local model endpoint.
 
 ```bash
 git clone https://github.com/athiwatc/formless && cd formless
-cargo build --release          # binary at ./target/release/formless
+cargo build --release --locked -p formless-bin --features embedded-llm  # ./target/release/formless
 ```
 
-`cargo run` (debug) and `cargo test --workspace` work the same way if you are working on the code. You can also `cargo install --git https://github.com/athiwatc/formless --locked formless-bin`.
+For development, `cargo run` and `cargo test --workspace` use first-words
+Session titles by default, even with cached model files. To install the CLI
+with the same naming support as a release, run
+`cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin`.
+This enables inference, not automatic model downloads.
 
 **Linux packages.** The installer supports checksum-verified x86_64 and ARM64 archives. Each release also has a `.deb` (`sudo apt install ./formless_<version>_amd64.deb`) and an `.rpm` (`sudo dnf install ./formless-<version>.x86_64.rpm`); Arch users can install `formless-bin` from the AUR once it is published.
 
@@ -151,8 +156,9 @@ expansion with the filename, missing position and escape guidance before send;
 the message is not sent with text silently removed.
 
 New files and edits appear without restarting the TUI or plain client. `/help` lists them under
-**Yours**; project files override global files with the same name. Builtin
+**Yours**; global files take precedence over project files with the same name. Builtin
 commands always win, and shadowed files and malformed templates are reported.
+The TUI labels each template’s source in the palette. Project commands expand into an editable draft for review before sending; press Enter again to submit it. Plain mode asks for confirmation after displaying the expansion.
 Expansion substitutes arguments into prompt text; the full TUI then uses its
 existing `@path` attachment flow. Template text does not execute shell commands
 or Tools by itself.
@@ -192,10 +198,11 @@ or run `formless config set tui.language th` for Thai. Use
 `formless config set tui.language en` for English or
 `formless config set tui.language auto` to follow the locale. Auto uses the
 first nonempty `LC_ALL`, `LC_MESSAGES`, then `LANG` value in the TUI, and the
-browser language on the web; Thai locales select Thai, otherwise English.
-Supported interface text and date/number formatting follow that choice, but
-catalog coverage is partial: untranslated strings and some daemon messages
-remain English. Web dates retain the Gregorian calendar and Latin digits.
+browser language on the web. Thai locales select Thai; German locales use
+German numbers, USD amounts, and name sorting with English interface text. Other locales
+fall back to US English. Catalog coverage is partial: untranslated strings and
+some daemon messages remain English. Dates retain the Gregorian calendar and
+Latin digits; displayed costs stay in USD.
 This setting does not translate agent answers; asking for answers in Thai is
 a separate preference. See [SPEC §10.8](../SPEC.md#108-language) for details.
 
@@ -214,6 +221,8 @@ order, and approvals and questions are answered on the next line. See the
 [plain-client commands](plain.md), or type `/help` in that client.
 
 ### Headless runs (no TUI)
+
+For CI, see [Run Formless in GitHub Actions](github-action.md) for a pinned composite action, approval handling and three workflow examples.
 
 `formless run` is the scriptable entry point: it starts the daemon if needed, streams the answer to stdout, and exits.
 
@@ -303,6 +312,57 @@ retains private recovery files, the error identifies their directory for
 inspection before retrying; no destructive replacement fallback is used.
 Existing symbolic links keep writing through to their targets,
 and descriptor/device streams retain their existing direct-write behavior.
+
+#### Bring chats from another app
+
+Use an already-exported file on disk. These imports never start a daemon,
+sign in, call a provider, or fetch attachments. If Formless is running, use
+`formless daemon stop` before saving the import. Omit `--from` to import a
+native Formless Session bundle as before.
+
+```bash
+formless sessions import --from chatgpt --dry-run conversations.json
+formless sessions import --from chatgpt conversations.json
+formless sessions import --from claude ./unpacked-claude-export
+formless sessions import --from jsonl chats.jsonl
+formless sessions list --tag import:chatgpt
+```
+
+ChatGPT and Claude accept a conversation object or an array of conversations
+in a JSON file. For a directory, unpack the export first: Formless reads
+`conversations.json` and `conversations-*.json` / `conversations_*.json` in
+filename order if present (ignoring account and project files). Otherwise it
+reads all top-level JSON files. JSONL directories use top-level `.jsonl`
+files. JSONL takes one conversation per nonblank line, for example:
+
+```jsonl
+{"title":"Garden plan","messages":[{"role":"user","content":"Plant mint?"},{"role":"assistant","content":"Use a pot.","created_at":"2026-01-01T12:00:00Z"}]}
+```
+
+JSONL messages accept plain text or typed content parts (for example,
+`{"type":"text","text":"Use a pot."}`). Each format keeps the original title
+and available conversation/message timestamps in message `meta.import`
+(the stored message timestamp itself is the time of import). New Sessions are
+tagged `import:chatgpt`, `import:claude` or `import:jsonl` and their text is
+immediately searchable. A later import creates new Sessions; it does not
+overwrite an earlier import.
+Terminal controls in imported text and visible titles are escaped, not run.
+
+Human/user and ordinary assistant turns stay conversational. System,
+developer, tool/function and unknown roles, and ChatGPT assistant tool
+calls, are stored as labeled notes rather than instructions or executable
+calls. Unsupported parts, including images, files, and canvas artifacts,
+appear as bracketed notes in the transcript. ChatGPT preserves only the
+path ending at `current_node`; the report counts abandoned branch tips and
+their discarded messages separately.
+
+`--dry-run` counts conversations and messages that would be imported and
+those skipped, without creating a profile or changing any files. Empty
+conversations and blank messages with no note are skipped; messages on
+abandoned branches are included in the skipped-message count. Errors name
+the filename and 1-based conversation index (plus the physical line for
+JSONL). The whole input is validated before saving any Sessions.
+A conversation too large to open in one Session must be split before import.
 
 ### Reporting a bug
 
@@ -477,7 +537,7 @@ Tokens are kept in the keychain (plus a `0600` fallback file) and refreshed auto
 
 ### Profiles and environment variables
 
-`--profile <name>` is a global flag: it gives an isolated daemon, data dir and config dir, which is the safe way to try dangerous Tools.
+`--profile <name>` is a global flag: it gives an isolated daemon, data dir and config dir, which is the safe way to try dangerous Tools. `profiles list` reports each profile's owned data and config size in bytes, including in JSON as `size_bytes`; the default profile's size excludes discovered named-profile directories.
 
 Names use 1–64 ASCII letters, digits, `-` or `_`, starting with a letter or digit.
 Default-owned names such as `commands`, `artifacts`, `backups`, `mcp`, `models`,
@@ -489,9 +549,27 @@ roots and recover them manually before reset/uninstall; no legacy folder is
 automatically moved or deleted. Your ordinary `commands/*.md` templates remain
 part of the default profile, never a removable profile named `commands`.
 
+Clone a profile to experiment without hand-copying its state. The source daemon
+is stopped and allowed to release its profile before data is copied. Stored
+default and named-provider API keys and OAuth tokens are saved under the new
+profile's keychain name; environment-provided credentials are not copied. The
+clone receives a new relay pairing secret, and cloning the default profile does
+not include discovered named profiles. `--config-only` omits profile data;
+`--without-sessions` keeps profile data such as Tools but removes Sessions from
+the copied database. Artifact and skill paths under the profile's data tree are
+rebased for the clone or rename; paths to external files are preserved. Renaming
+moves a profile's data and config and re-keys its
+stored API, named-provider, OAuth and relay credentials; the profile daemon must
+already be stopped.
+
 ```bash
 formless --profile sandbox
-formless profiles list           # every profile, whether its daemon runs, where its data is
+formless profiles list           # every profile, daemon status, data size and location
+formless profiles list --json    # includes size_bytes for each profile
+formless profiles clone default scratch
+formless profiles clone scratch config-copy --config-only
+formless profiles clone scratch tools-copy --without-sessions
+formless profiles rename work2 work
 formless profiles rm sandbox     # stops its daemon, deletes its data, config and secrets
 ```
 

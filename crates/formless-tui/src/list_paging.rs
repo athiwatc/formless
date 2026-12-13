@@ -306,12 +306,88 @@ mod session_list_page_tests {
                     sessions,
                     total,
                     next_cursor: next_cursor.map(str::to_owned),
+                    resume_id: None,
                 })
                 .unwrap(),
             ),
             error: None,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn latest_outside_a_pinned_first_page_is_opened_without_scanning_more_pages() {
+        for (mode, reconnect) in [
+            ("last", false),
+            ("last", true),
+            ("picker", false),
+            ("new", false),
+        ] {
+            let mut app = crate::tests::test_app();
+            app.current = None;
+            app.on_start = mode.into();
+            if reconnect {
+                app.offline = Some((Instant::now(), Instant::now()));
+            }
+            let (client, sent) = DaemonClient::recording();
+            let (tx, rx) = mpsc::channel();
+            app.client = Some(client);
+            app.inbox = Some(rx);
+            app.refresh_session_list();
+            let req: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let mut pinned = session(0);
+            pinned.pinned = true;
+            tx.send(ServerMessage::ok(
+                req.id,
+                serde_json::json!({
+                    "sessions": [pinned], "total": 2, "next_cursor": "opaque", "resume_id": "latest"
+                }),
+            ))
+            .unwrap();
+            app.drain_daemon();
+            let requests: Vec<_> = sent
+                .try_iter()
+                .map(|s| serde_json::from_str::<RequestEnvelope>(&s).unwrap().request)
+                .collect();
+            assert!(!requests
+                .iter()
+                .any(|r| matches!(r, Request::ListSessionsPage { .. } | Request::ListSessions)));
+            if mode == "new" {
+                assert!(app.current.is_none());
+                assert!(requests
+                    .iter()
+                    .any(|r| matches!(r, Request::CreateSession { .. })));
+            } else {
+                assert_eq!(app.current.as_deref(), Some("latest"));
+                assert!(requests
+                    .iter()
+                    .any(|r| matches!(r,Request::GetSession{id} if id=="latest")));
+                assert_eq!(app.reconnect_request.is_some(), reconnect);
+                if mode == "picker" {
+                    assert!(app.view == View::Sessions);
+                }
+            }
+            assert_eq!(app.sessions.len(), 1);
+            assert_eq!(app.session_page_cursor.as_deref(), Some("opaque"));
+        }
+    }
+
+    #[test]
+    fn only_the_matching_page_timeout_releases_the_loading_flag() {
+        let mut app = crate::tests::test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.refresh_session_list();
+        app.refresh_session_list();
+        let first: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let second: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let late = Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1);
+        app.pending_since.insert(first.id, late);
+        app.expire_pending();
+        assert!(app.session_page_loading);
+        app.pending_since.insert(second.id, late);
+        app.expire_pending();
+        assert!(!app.session_page_loading);
     }
 
     #[test]

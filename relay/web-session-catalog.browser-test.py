@@ -39,7 +39,8 @@ HOOK = r"""
     };
     act = async r => {
       if (r.type === "create_session") calls.push(r);
-      if (r.type === "get_session") return {session: rows.find(s => s.id === r.id), messages: []};
+      if (r.type === "get_session") return {session: rows.find(s => s.id === r.id),
+        messages: [{id: r.id + "-msg", seq: 3, role: "assistant", content: "Linked response"}]};
       return null;
     };
     window.catalogState = () => [S.sessions.length, S.catalog.cursor, S.current];
@@ -85,8 +86,9 @@ def run():
             query.press("Enter")
             page.wait_for_function("id => catalogState()[2] === id", arg=target)
             assert page.evaluate("catalogState()") == [101, "100", target]
-            page.evaluate("id => location.hash = 's=' + id", linked)
+            page.evaluate("id => location.hash = 's=' + id + '&m=3&i=' + id + '-msg'", linked)
             page.wait_for_function("id => catalogState()[2] === id", arg=linked)
+            expect(page.locator(".message-target")).to_have_attribute("data-message-id", linked + "-msg")
             assert page.evaluate("catalogState()") == [102, "100", linked]
             calls = page.evaluate("catalogCalls")
             assert [call.get("query") for call in calls] == [None, None, prefix, linked], calls

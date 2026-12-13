@@ -1,5 +1,6 @@
 //! Actual provider/IPC acceptance for steering, approval interruption and
 //! answer/cancel ordering. Every wait is tied to an observed event or barrier.
+//! Uses shell process fixtures with Unix executable modes.
 #![cfg(unix)]
 #[path = "support/env.rs"]
 mod credential_env;

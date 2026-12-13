@@ -26,20 +26,26 @@ fn record_search_allocation(bytes: usize) {
     });
 }
 
+// SAFETY: all allocations and releases use System. The counters use only
+// constant-initialized thread-local Cells and saturating integer arithmetic.
 unsafe impl GlobalAlloc for SearchAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_search_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_search_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout and System zeroes the result.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record_search_allocation(size);
+        // SAFETY: ptr belongs to System with this layout and the caller supplies the new size.
         unsafe { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr and layout are the original allocation pair from System.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -117,7 +123,9 @@ fn million_message_search_fits_its_allocation_and_latency_budget() {
 
 fn temp_db(tag: &str) -> PathBuf {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let db = PathBuf::from(format!("/tmp/fl-perf-{tag}-{short}/f.db"));
+    let db = std::env::temp_dir()
+        .join(format!("fl-perf-{tag}-{short}"))
+        .join("f.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     db
 }
@@ -176,12 +184,12 @@ fn session_list_pages_bound_10k_fixture_and_use_the_order_index() {
     let first = store
         .list_sessions_page(Some(200), None, None, None)
         .unwrap();
-    let elapsed = started.elapsed();
     let bytes = serde_json::to_vec(&first).unwrap().len();
+    let elapsed = started.elapsed();
     assert_eq!(first.total, 9_975);
     assert_eq!(first.sessions.len(), 200);
     assert!(first.next_cursor.is_some());
-    assert!(bytes < 1024 * 1024, "page serialized to {bytes} bytes");
+    assert!(bytes < 1_000_000, "page serialized to {bytes} bytes");
     assert!(elapsed < Duration::from_millis(50), "page took {elapsed:?}");
 
     let second = store
@@ -225,11 +233,7 @@ fn session_list_pages_bound_10k_fixture_and_use_the_order_index() {
     println!("10k sessions: first page {elapsed:?}, {bytes} bytes; plan: {details}");
 
     drop(plan);
-    assert_eq!(store.session_count().unwrap(), 9_975);
-    assert_eq!(
-        store.session_count().unwrap() as usize,
-        store.list_sessions().unwrap().len()
-    );
+    assert_eq!(store.list_sessions().unwrap().len(), first.total as usize);
     drop(conn);
     drop(store);
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
@@ -274,49 +278,132 @@ fn session_pages_order_equal_keys_by_id_and_reject_bad_cursors() {
 }
 
 #[test]
-fn v85_catalog_index_migrates_without_changing_session_rows() {
-    let db = temp_db("session-catalog-v85");
+fn truncated_catalog_reports_the_same_resume_target_as_the_unfiltered_list() {
+    let db = temp_db("session-resume");
+    let store = Store::open(&db).unwrap();
+    let raw = Connection::open(&db).unwrap();
+    raw.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<200)
+         INSERT INTO sessions(id, name, pinned, created_at, updated_at)
+         SELECT printf('pin-%03d', n), 'fixture', 1, '0', '1' FROM seq;
+         INSERT INTO sessions(id, name, pinned, archived, deleted_at, created_at, updated_at) VALUES
+         ('recent-a','fixture',0,0,NULL,'0','2'),
+         ('recent-z','fixture',0,0,NULL,'0','2'),
+         ('archived','fixture',1,1,NULL,'0','3'),
+         ('trashed','fixture',1,0,'4','0','4');",
+    )
+    .unwrap();
+    let check = |expected: &str| {
+        let page = store.list_sessions_page(None, None, None, None).unwrap();
+        assert_eq!(page.sessions.len(), 200);
+        assert!(page.sessions.iter().all(|s| s.pinned && !s.archived));
+        assert_eq!(page.resume_id.as_deref(), Some(expected));
+        let list = store.list_sessions().unwrap();
+        assert_eq!(
+            list.iter()
+                .filter(|s| !s.archived)
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                .unwrap()
+                .id,
+            expected
+        );
+        let next = store
+            .list_sessions_page(None, page.next_cursor.as_deref(), None, None)
+            .unwrap();
+        assert!(next.resume_id.is_none());
+        assert!(next.next_cursor.is_none());
+    };
+    check("recent-z");
+    raw.execute_batch("UPDATE sessions SET updated_at='2' WHERE id LIKE 'pin-%'")
+        .unwrap();
+    check("recent-z");
+    raw.execute_batch("UPDATE sessions SET updated_at='5' WHERE id LIKE 'pin-%'")
+        .unwrap();
+    check("pin-200");
+    for (query, archived) in [(Some("fixture"), None), (None, Some(false))] {
+        let page = store
+            .list_sessions_page(Some(1), None, query, archived)
+            .unwrap();
+        assert!(page.next_cursor.is_some());
+        assert!(page.resume_id.is_none());
+    }
+    raw.execute_batch("UPDATE sessions SET archived=1").unwrap();
+    let archived_only = store.list_sessions_page(Some(1), None, None, None).unwrap();
+    assert!(archived_only.next_cursor.is_some());
+    assert!(archived_only.resume_id.is_none());
+    drop(raw);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn catalog_index_is_derived_only_on_writable_opens() {
+    let db = temp_db("session-catalog-index");
     let store = Store::open(&db).unwrap();
     let first = store.create_session(Some("first".into())).unwrap().id;
     let second = store.create_session(Some("second".into())).unwrap().id;
     drop(store);
 
-    let raw = Connection::open(&db).unwrap();
-    raw.execute_batch("DROP INDEX idx_sessions_catalog_order; PRAGMA user_version=84;")
-        .unwrap();
-    let mut before = raw
-        .prepare("SELECT id, name FROM sessions ORDER BY id")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    before.sort_by(|a, b| a.0.cmp(&b.0));
-    drop(raw);
-
-    let migrated = Store::open(&db).unwrap();
-    let mut after = migrated
-        .list_sessions()
-        .unwrap()
-        .into_iter()
-        .map(|session| (session.id, session.name))
-        .collect::<Vec<_>>();
-    after.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(after, before);
-    assert!(after.iter().any(|(id, _)| id == &first));
-    assert!(after.iter().any(|(id, _)| id == &second));
-    let index_count: i64 = Connection::open(&db)
-        .unwrap()
-        .query_row(
+    let check_schema = |expected_indexes: i64| {
+        let raw =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let version: i64 = raw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let indexes: i64 = raw.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sessions_catalog_order'",
             [],
             |row| row.get(0),
-        )
+        ).unwrap();
+        assert_eq!(indexes, expected_indexes);
+        let usage_tables: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tool_store_profile_usage'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(usage_tables, 1);
+    };
+    check_schema(1);
+    // Simulate a current profile created before this derived index existed.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP INDEX idx_sessions_catalog_order;")
         .unwrap();
-    assert_eq!(index_count, 1);
-    drop(migrated);
+    check_schema(0);
+    let reader = Store::open_reader(&db).unwrap();
+    let page = reader.list_sessions_page(None, None, None, None).unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page
+        .sessions
+        .iter()
+        .any(|s| s.id == first && s.name == "first"));
+    assert!(page
+        .sessions
+        .iter()
+        .any(|s| s.id == second && s.name == "second"));
+    let truncated = reader
+        .list_sessions_page(Some(1), None, None, None)
+        .unwrap();
+    assert!(truncated.next_cursor.is_some());
+    assert_eq!(
+        truncated.resume_id.as_deref(),
+        page.sessions
+            .iter()
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .map(|s| s.id.as_str())
+    );
+    drop(reader);
+    check_schema(0);
+    for _ in 0..2 {
+        let reopened = Store::open(&db).unwrap();
+        assert_eq!(
+            reopened.list_sessions_page(None, None, None, None).unwrap(),
+            page
+        );
+        drop(reopened);
+        check_schema(1);
+    }
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
 }
 
@@ -806,6 +893,106 @@ fn tool_definitions_exclude_tools_without_a_current_version() {
     }));
     drop(store);
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn current_tools_skip_tools_with_a_missing_current_version() {
+    let db = temp_db("current-tools-missing-version");
+    let store = Store::open(&db).unwrap();
+    let caps = formless_runtime::Capabilities::parse(&[]).unwrap();
+    let (valid, _) = store
+        .create_tool_version(
+            "valid_current_tools_fixture",
+            "valid current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let (dangling, _) = store
+        .create_tool_version(
+            "dangling_current_tools_fixture",
+            "dangling current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            params![&dangling.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&db).unwrap();
+    assert!(store.get_tool_current(&dangling.id).unwrap().is_none());
+    assert!(store.set_approval(&dangling.id, &caps, 64).is_err());
+    let current = store.current_tools().unwrap();
+    assert!(current.iter().any(|(tool, _)| tool.id == valid.id));
+    assert!(!current.iter().any(|(tool, _)| tool.id == dangling.id));
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_tool_commit_rolls_back_and_releases_the_writer() {
+    let db = temp_db("tool-commit-rollback");
+    let store = Store::open(&db).unwrap();
+    let second_writer = Connection::open(&db).unwrap();
+    second_writer
+        .execute_batch(
+            "PRAGMA busy_timeout=0;
+             CREATE TABLE tool_commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE tool_commit_child(
+                 parent_id INTEGER REFERENCES tool_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_tool_commit AFTER INSERT ON tool_versions
+             BEGIN INSERT INTO tool_commit_child VALUES(1); END;",
+        )
+        .unwrap();
+
+    let name = "tool_commit_rollback_fixture";
+    let error = store
+        .create_tool_version(
+            name,
+            "commit error fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &formless_runtime::Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+
+    // Check both properties while the original writer connection is still open.
+    let leftover = store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == name);
+    let second_write = second_writer.execute_batch("BEGIN IMMEDIATE; COMMIT;");
+
+    drop(second_writer);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+
+    assert!(
+        !leftover && second_write.is_ok(),
+        "failed COMMIT left a partial Tool: {leftover}; second writer: {second_write:?}"
+    );
 }
 
 #[test]

@@ -17,6 +17,10 @@ fn builder(connect: Duration, total: Duration) -> ClientBuilder {
 }
 
 pub(super) fn get_releases() -> Result<String> {
+    #[cfg(test)]
+    if let Some(response) = tests::CLI_RESPONSE.get() {
+        return collect_pages(|_, _| tests::fixture(response).0);
+    }
     let client = builder(Duration::from_secs(5), LOOKUP_TIMEOUT).build()?;
     collect_pages(|page, remaining| {
         fetch(
@@ -146,6 +150,117 @@ mod tests {
     const READ_TIMEOUT: Duration = Duration::from_secs(1);
     const FIXTURE_DEADLINE: Duration = Duration::from_secs(3);
     const REQUEST: &[u8] = b"GET /releases HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+
+    // Only the isolated CLI child installs a response. The shipped binary has
+    // neither a fixture selector nor a configurable release endpoint.
+    pub(super) static CLI_RESPONSE: std::sync::OnceLock<&[u8]> = std::sync::OnceLock::new();
+
+    #[test]
+    fn update_check_json_cli() {
+        use std::process::{Command, Stdio};
+
+        const CASE: &str = "FORMLESS_TEST_RELEASE_CASE";
+        const START: &str = "--- begin CLI stdout ---";
+        const CHILD: [&str; 3] = [
+            "--exact",
+            "update_http::tests::update_check_json_cli",
+            "--nocapture",
+        ];
+        if let Ok(case) = std::env::var(CASE) {
+            assert!(
+                std::env::args().skip(1).eq(CHILD),
+                "not an isolated CLI child"
+            );
+            let response: &[u8] = match case.as_str() {
+                "update_available" => b"HTTP/1.1 200 OK\r\nContent-Length: 62\r\n\r\n[{\"tag_name\":\"v9999.0.0\",\"html_url\":\"fixture\",\"body\":\"notes\"}]",
+                "up_to_date" => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]",
+                "release_check_unavailable" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                "quota" => b"HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 4102444800\r\nContent-Length: 0\r\n\r\n",
+                "retry" => b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 60\r\nContent-Length: 0\r\n\r\n",
+                _ => panic!("unknown release fixture"),
+            };
+            CLI_RESPONSE.set(response).unwrap();
+            // Keep libtest's banner separate from the actual CLI output.
+            println!("{START}");
+            std::process::exit(crate::cli_entry(["formless", "update", "check", "--json"]));
+        }
+        for case in [
+            "update_available",
+            "up_to_date",
+            "release_check_unavailable",
+            "quota",
+            "retry",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            // No pipe can fill while the parent is waiting for the child.
+            let stdout = root.path().join("stdout");
+            let stderr = root.path().join("stderr");
+            let read = |path: &std::path::Path| {
+                let file = std::fs::File::open(path).unwrap();
+                assert!(
+                    file.metadata().unwrap().len() <= 8192,
+                    "{case}: excessive output"
+                );
+                std::io::read_to_string(file).unwrap()
+            };
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(CHILD)
+                .env(CASE, case)
+                .env("FORMLESS_DATA_DIR", root.path().join("data"))
+                .env("FORMLESS_CONFIG_DIR", root.path().join("config"))
+                .env_remove("RUST_LOG")
+                .stdin(Stdio::null())
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    state => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "CLI child {case} did not complete: {state:?}: {}",
+                            read(&stderr)
+                        );
+                    }
+                }
+            };
+            let stdout = read(&stdout);
+            let stderr = read(&stderr);
+            let report = stdout
+                .split_once(START)
+                .unwrap_or_else(|| panic!("CLI child {case} did not run: {status}: {stderr}"))
+                .1
+                .trim();
+            if matches!(case, "quota" | "retry") {
+                assert_eq!(status.code(), Some(1), "{case}: {stderr}");
+                assert!(report.is_empty(), "{case}: {report}");
+                assert!(
+                    stderr.contains("GitHub API rate limit reached")
+                        && stderr.contains("try again after"),
+                    "{case}: {stderr}"
+                );
+            } else {
+                assert!(status.success(), "{case}: {stderr}");
+                assert!(stderr.is_empty(), "{case}: {stderr}");
+                let newer = if case == "update_available" {
+                    serde_json::json!([{"tag":"v9999.0.0", "url":"fixture", "notes":"notes"}])
+                } else {
+                    serde_json::json!([])
+                };
+                assert_eq!(
+                    serde_json::from_str::<Value>(report).unwrap(),
+                    serde_json::json!({"installed":env!("CARGO_PKG_VERSION"), "status":case, "newer_releases":newer})
+                );
+            }
+        }
+    }
 
     #[test]
     fn stable_release_is_reported_after_a_page_of_previews() {

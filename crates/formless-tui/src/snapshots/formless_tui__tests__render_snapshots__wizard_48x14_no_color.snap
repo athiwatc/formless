@@ -1,0 +1,34 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 48, height: 14 },
+    content: [
+        "╭ ◇ Formless setup · profile: default ─────────╮",
+        "│● ○ ○ ○ ○   step 1 of 5 · Provider            │",
+        "│                                              │",
+        "│Welcome to Formless. Choose your model        │",
+        "│provider.                                     │",
+        "│                                              │",
+        "│› 1. OpenAI                                   │",
+        "│  2. Anthropic (native Messages API)          │",
+        "│  3. OpenRouter                               │",
+        "│  (1/8)                                       │",
+        "│                                              │",
+        "│Enter continue · Esc back · Ctrl+C quit       │",
+        "╰──────────────────────────────────────────────╯",
+        "                                                ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 10, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 35, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 6, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 12, y: 6, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 9, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 8, y: 9, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 11, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 40, y: 11, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+    ]
+}
