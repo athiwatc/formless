@@ -5430,13 +5430,24 @@ impl App {
                                 .filter_map(|l| l.as_str().map(str::to_string))
                                 .collect();
                             self.pager = Some(Pager {
-                                title: format!(
-                                    "MCP {} · {}",
-                                    result["name"].as_str().unwrap_or_default(),
-                                    result["file"].as_str().unwrap_or_default()
-                                ),
+                                title: {
+                                    let mut title = format!(
+                                        "MCP {}",
+                                        result["name"].as_str().unwrap_or_default()
+                                    );
+                                    if let Some(file) = result["file"].as_str() {
+                                        title.push_str(&format!(" · {file}"));
+                                        if let Some(bytes) = result["bytes"].as_u64() {
+                                            title.push_str(&format!(" ({bytes} bytes)"));
+                                        }
+                                    }
+                                    title
+                                },
                                 lines: if lines.is_empty() {
-                                    vec!["(no output yet)".into()]
+                                    vec![result["message"]
+                                        .as_str()
+                                        .unwrap_or("(no output yet)")
+                                        .into()]
                                 } else {
                                     lines
                                 },
