@@ -11420,10 +11420,8 @@ impl Daemon {
                 }
             }
         }
-        if cancel.is_cancelled() {
-            return (false, "interrupted".into());
-        }
-        crate::hooks::run_resolved_command(cmd, &program, args, payload, timeout).await
+        crate::hooks::run_command_until_cancelled(cmd, &program, args, payload, timeout, cancel)
+            .await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
