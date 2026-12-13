@@ -6735,6 +6735,21 @@ previous headless Run's Session.
   direct runs and transfer.
   - `show NAME [--json]` prints the description, Capabilities, memory,
     stats, attention reasons, versions and schemas.
+  - `data list NAME [--shared NS] [--cursor CURSOR] [--json]` requests
+    one page of key names, key and serialized JSON byte sizes (UTF-8) and
+    last-write times. Use an exact name or full Tool ID. The default is
+    the Tool's private namespace; `--shared NS` selects one current
+    `store:NS` declaration, not evidence of who wrote those keys.
+    `ListToolData` (`tool_data_metadata_v1`) requires owner IPC, not a
+    client label. The authenticated local web bridge also uses this IPC;
+    the hosted relay and agent store API do not provide this operation.
+    Each page returns up to 100 keys in key order. Repeat with the same
+    Tool and namespace and the returned `next_cursor` for later keys.
+    This is a live view, not a snapshot across requests. Key names may
+    be sensitive. A cursor encodes the last key; it is neither encrypted
+    nor a grant of permission. Shell history may retain a supplied cursor.
+    The only write is a required `tool.data.list` audit
+    (Tool ID, shared/private flag and count). No values are returned.
   - `run NAME --input JSON [--yes] [--session ID]` runs the Tool through
     `RunTool`. Approval requests are answered by the command: once with
     `--yes`, otherwise denied (fail closed), and nothing is remembered.

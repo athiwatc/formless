@@ -6954,6 +6954,26 @@ impl Daemon {
             Request::ListTools => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_tool_summaries(true))?,
             )?),
+            Request::ListToolData { id, shared, cursor } => {
+                // Only the daemon's owner IPC path. Connection labels are
+                // supplied by clients and do not grant inspection rights.
+                let owner = current_client().is_some_and(|(conn, _)| {
+                    self.subs.locked().iter().any(|sub| {
+                        sub.conn == conn
+                            && !sub.kick.is_cancelled()
+                            && matches!(&sub.tx, crate::relay_buffers::ConnectionSender::Raw(_))
+                    })
+                });
+                if !owner {
+                    bail!(RequestFailure::invalid(
+                        "Tool data requires a local owner connection"
+                    ));
+                }
+                let page = self.with_store(|st| {
+                    st.tool_data_page(&id, shared.as_deref(), cursor.as_deref())
+                })?;
+                Ok(serde_json::to_value(page)?)
+            }
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),

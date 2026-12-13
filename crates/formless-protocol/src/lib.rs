@@ -44,6 +44,7 @@ pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
 pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
+pub const TOOL_DATA_METADATA_FEATURE: &str = "tool_data_metadata_v1";
 pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,6 +632,7 @@ pub const FEATURES: &[&str] = &[
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     JOB_OPTIONS_PATCH_FEATURE,
+    TOOL_DATA_METADATA_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
 ];
@@ -1336,6 +1338,25 @@ pub struct ToolInfo {
     /// Who wrote the current version: agent, user, optimiser, import.
     #[serde(default)]
     pub author: String,
+}
+
+/// One stored key. Sizes are UTF-8 bytes, not SQLite allocation sizes.
+/// Intentionally no value, preview or other Tool state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDataEntry {
+    pub key: String,
+    pub key_bytes: usize,
+    pub value_bytes: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDataPage {
+    pub tool_id: String,
+    pub namespace: String,
+    pub entries: Vec<ToolDataEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -4252,6 +4273,15 @@ pub enum Request {
         session_id: String,
     },
     ListTools,
+    /// Explicit owner-side metadata lookup by full Tool ID. Omit shared
+    /// for private data, or name one current store:<name> declaration.
+    ListToolData {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     ListModules,
     /// Read-only impact summary before a registry lifecycle operation.
     PreviewRegistryImpact {

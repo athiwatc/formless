@@ -35,6 +35,9 @@ mod run_id_lookup_tests;
 #[path = "storage_registry_versions.rs"]
 mod registry_versions;
 
+#[path = "tool_data_metadata.rs"]
+mod tool_data_metadata;
+
 #[path = "short_ids.rs"]
 mod short_ids;
 use short_ids::insert_short_id;
