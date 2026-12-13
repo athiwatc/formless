@@ -336,6 +336,148 @@ fn contains(body: &Value, text: &str) -> bool {
 fn raw_call(name: &str, args: &str) -> Value {
     json!({"tool_calls":[{"index":0,"id":"correction-call","type":"function","function":{"name":name,"arguments":args}}]})
 }
+/// Drop the only IPC client while Step review is in progress. Observe the
+/// terminal state without attaching a second client until the wait is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn last_step_client_disconnect_pauses_until_an_explicit_fresh_resume() {
+    let env = credential_env::EnvGuard::isolated();
+    for decided in [0, 2] {
+        let (mut fixture, mut client) = Fixture::new(&env, true, false).await;
+        fixture.tool("step_record", &[], "function run(i) { return i; }");
+        let session = fixture.session.clone();
+        let snapshot = || Request::GetSession {
+            id: session.clone(),
+        };
+        client
+            .rpc(Request::Subscribe {
+                sessions: Some(vec![session.clone()]),
+                deltas: true,
+                client: Some("race-acceptance".into()),
+            })
+            .await;
+        client
+            .rpc(Request::SetStepMode {
+                session_id: session.clone(),
+                on: true,
+            })
+            .await;
+        let original = fixture.start(&mut client).await;
+        fixture.next_call().await.answer(calls(&[
+            ("step_record", json!({"n": 1})),
+            ("step_record", json!({"n": 2})),
+            ("step_record", json!({"n": 3})),
+        ]));
+        for expected in 0..=decided {
+            let Event::StepPending {
+                run_id,
+                step_id,
+                index,
+                count,
+                ..
+            } = client
+                .event(|e| matches!(e, Event::StepPending { .. }))
+                .await
+            else {
+                unreachable!()
+            };
+            assert_eq!(run_id, original);
+            assert_eq!((index, count), (expected, 3));
+            if expected < decided {
+                client
+                    .rpc(Request::StepDecision {
+                        step_id,
+                        action: ["continue", "skip"][expected].into(),
+                        arguments: None,
+                    })
+                    .await;
+            }
+        }
+        drop(client);
+
+        // Direct read, not another subscriber: reconnecting before teardown
+        // could legitimately leave the original Step alive.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fixture.daemon.handle(snapshot()).await.unwrap()["running"] == true {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("orphaned Step did not retire");
+        let paths = Paths::from_dirs(fixture.root.join("d"), fixture.root.join("c")).unwrap();
+        let mut reattached = Client::connect(&paths).await;
+        let state = reattached.rpc(snapshot()).await;
+        assert_eq!(state["unfinished_run"]["run_id"], original);
+        assert_eq!(state["unfinished_run"]["status"], "paused");
+        assert!(state["unfinished_run"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("last client disconnected"));
+        assert_eq!(state["step_mode"], true);
+        assert_eq!(state["pending_steps"]["prompts"], json!([]));
+        assert_eq!(fixture.provider_count.load(Ordering::SeqCst), 1);
+        assert!(fixture.store.run_invocations(&original).unwrap().is_empty());
+        let results: Vec<_> = fixture
+            .store
+            .list_messages(&session)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| {
+                serde_json::from_str::<Value>(&m.meta.unwrap()).unwrap()["result_status"].clone()
+            })
+            .collect();
+        if decided == 0 {
+            assert!(results.is_empty());
+        } else {
+            assert_eq!(
+                results,
+                [
+                    "not_run_interrupted",
+                    "skipped",
+                    "interrupted_before_decision"
+                ]
+            );
+        }
+
+        let ack = reattached
+            .rpc(Request::ResumeRun {
+                session_id: session.clone(),
+            })
+            .await;
+        assert_eq!(ack["started"], true);
+        let Event::RunStarted {
+            run_id: fresh,
+            session_id,
+        } = reattached
+            .event(|e| matches!(e, Event::RunStarted { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(session_id, session);
+        assert_ne!(fresh, original);
+        let resumed = fixture.next_call().await;
+        assert!(contains(&resumed.body, "The previous run was paused"));
+        resumed.answer(json!({"content": "continued from saved transcript"}));
+        reattached.finished(&fresh, "completed").await;
+        assert_eq!(
+            fixture.store.run_status(&original).unwrap().as_deref(),
+            Some("resumed")
+        );
+        assert_eq!(
+            fixture.store.last_run(&session).unwrap(),
+            Some((fresh.clone(), "completed".into()))
+        );
+        assert!(fixture.store.run_invocations(&fresh).unwrap().is_empty());
+        assert!(!reattached
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::StepPending { .. } | Event::ToolCallStarted { .. })));
+        assert_eq!(fixture.provider_count.load(Ordering::SeqCst), 2);
+        fixture.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_daemon_corrections_pause_at_three_and_attach_retains_reason() {
     let env = credential_env::EnvGuard::isolated();
