@@ -21,6 +21,9 @@ try:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=chromium_executable(playwright))
         page = browser.new_page(**playwright.devices["Pixel 5"], permissions=["clipboard-read","clipboard-write"], service_workers="block")
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(6000)
         source = (root / "app.js").read_text()
         end = source.rindex("\n})();")
         hook = r"""
@@ -34,17 +37,67 @@ try:
                 seq===85 ? "ข่าว" : seq===86 ? "ข้าว" : "Message "+seq,
               meta:seq===5 ? JSON.stringify({name:"fixture"}) : null
             }))]));
+            Object.assign(data.A[30], {role:"tool", content:"output line\n".repeat(400)+"lowerhit"});
+            data.A[31].meta = JSON.stringify({tool_calls:[{function:{name:"fixture",
+              arguments:JSON.stringify({items:Array(200).fill("padding"), end:"lowerhit lowerhit"}, null, 2)}}]});
+            Object.assign(data.A[32], {role:"user", generated_by:"topic_kickoff", content:"inside generated instructions"});
+            data.A[37].content=Array.from({length:120},(_,i)=>"Long paragraph "+i).join("\n\n");
             S.current="A"; S.messages=data.A; S.sessionLoad={id:"A",status:"loaded"};
             request=async r=>r.type==="session_usage" ? {runs:0,total:{steps:0}} : {};
             act=async r=>r.type==="get_session" ? {session:S.sessions.find(s=>s.id===r.id),messages:data[r.id]} : null;
             window.showHits=(session="B")=>renderSearch([{session_id:session,session_name:session==="B"?"Second":"First",seq:5,snippet:"searchable",role:"tool"}],"searchable");
-            window.fixtureModal=()=>modal("Test modal","Body");
+            window.fixtureModal=(title="Test modal")=>modal(title,"Body");
+            window.fixtureRelay = local => {
+              S.local=local;
+              rememberedSecret=()=>"fixture-only";
+              return sessionLink(S.sessions[0]);
+            };
+            window.fixtureAppend = () => {
+              const message = {id:"A-200", seq:200, role:"assistant", content:"Later answer", meta:"{}"};
+              data.A = [...data.A, message];  // Subsequent get_session returns the completion, too.
+              onEvent({type:"message_complete", session_id:"A", message});
+            };
+            window.syncOnRestore = () => {
+              // A viewport update can land after opening a disclosure but before
+              // the browser dispatches toggle and creates its scrollable payload.
+              const observer = new MutationObserver(() => {
+                const chip = document.querySelector('[data-message-id="A-30"] details[open]');
+                if (!chip || chip.querySelector("pre")) return;
+                observer.disconnect();
+                syncViewport();
+                window.syncedBeforePayload = true;
+              });
+              observer.observe($("transcript"), {subtree:true, attributes:true, attributeFilter:["open"]});
+            };
+            window.fixtureReading = () => [...document.querySelectorAll('[data-message-id="A-37"] p')]
+              .find(p=>p.textContent==="Long paragraph 83")?.getBoundingClientRect().top-$("transcript").getBoundingClientRect().top;
             renderHistory(); renderChrome(); S.navigation.changed();
           };
         """
         page.route("**/app.js*", lambda route: route.fulfill(body=source[:end]+hook+source[end:], content_type="text/javascript"))
-        page.goto(f"http://127.0.0.1:{server.server_port}/")
+        base = f"http://127.0.0.1:{server.server_port}/"
+        page.goto(base)
         page.evaluate("prepareLinks()")
+
+        def settle():
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))")
+
+        def visible_hit(row):
+            # A mark with a nonempty bounding box can still be obscured by
+            # a closed details or clipped by the Tool payload's own scrollport.
+            settle()
+            page.wait_for_function("""id => {
+              const mark = document.querySelector('[data-message-id="' + id + '"] mark.message-find-match');
+              if (!mark) return false;
+              const rect = mark.getBoundingClientRect();
+              return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === mark;
+            }""", arg=row)
+
+        def tool_position():
+            return page.locator('[data-message-id="A-30"] details[open] pre').evaluate("""pre => [
+              pre.scrollTop, pre.getBoundingClientRect().top - document.getElementById('transcript').getBoundingClientRect().top
+            ]""")
+
         page.keyboard.press("Control+f")
         query = page.get_by_role("searchbox",name="Find in Session")
         query.fill("searchable")
@@ -52,6 +105,36 @@ try:
         assert page.locator("#message-find-count").inner_text() == "1 of 2"
         query.press("Enter")
         page.wait_for_selector('[data-message-id="A-150"] mark.message-find-match')
+        query.press("Shift+Enter")
+        visible_hit("A-5")
+        query.fill("lowerhit")
+        visible_hit("A-30")
+        assert page.locator("#message-find-count").inner_text() == "1 of 3"
+        assert tool_position()[0] > 0
+        page.locator("#message-next").click()
+        visible_hit("A-31")
+        assert page.locator('[data-message-id="A-31"] pre').evaluate("pre => pre.scrollTop > 0")
+        def preceding_hits():
+            return page.locator("mark.message-find-match").evaluate("""m => {
+              const range = document.createRange();
+              range.selectNodeContents(m.closest("pre"));
+              range.setEndBefore(m);
+              return range.toString().split("lowerhit").length - 1;
+            }""")
+
+        assert preceding_hits() == 0
+        page.locator("#message-next").click()
+        visible_hit("A-31")
+        assert page.locator("#message-find-count").inner_text() == "3 of 3"
+        assert preceding_hits() == 1
+        page.locator("#message-prev").click()
+        visible_hit("A-31")
+        assert page.locator("#message-find-count").inner_text() == "2 of 3"
+        assert preceding_hits() == 0
+        query.fill("inside generated instructions")
+        visible_hit("A-32")
+        assert page.locator('[data-message-id="A-32"] details.generated-details[open]').count() == 1
+        assert page.locator('[data-message-id="A-31"] details[open]').count() == 1, "do not reset another disclosure"
         query.fill("ข้าว")
         assert page.locator("#message-find-count").inner_text() == "1 of 1", page.locator("#message-find-count").inner_text()
         page.wait_for_selector('[data-message-id="A-86"] mark.message-find-match')
@@ -64,9 +147,13 @@ try:
         page.evaluate("location.hash='s=A&m=5'")
         row = page.locator('[data-message-id="A-5"]')
         page.wait_for_selector('[data-message-id="A-5"].message-target details[open]')
+        assert page.evaluate("fixtureRelay(false)") == base + "#k=fixture-only&s=A"
+        page.evaluate("history.replaceState(history.state, '', '?fixture=1')")
         row.locator(".msg-menu").evaluate("el=>el.click()")
         page.get_by_role("menuitem", name="Copy link", exact=True).click()
-        assert page.evaluate("navigator.clipboard.readText()").endswith("/#s=A&m=5")
+        assert page.evaluate("navigator.clipboard.readText()") == base + "#s=A&m=5"
+        assert page.evaluate("fixtureRelay(true)") == base + "#s=A"
+        assert set(page.evaluate("history.state")) == {"formlessNavigation", "position"}
         # Persisted system notes have a sequence, but no edit or fork action.
         page.evaluate("location.hash='s=A&m=6'")
         note = page.locator('[data-message-id="A-6"].message-target')
@@ -74,7 +161,7 @@ try:
         note.locator(".msg-menu").evaluate("el=>el.click()", timeout=2500)
         assert page.get_by_role("menuitem", name="Fork from here").count() == 0
         page.get_by_role("menuitem", name="Copy link", exact=True).click()
-        assert page.evaluate("navigator.clipboard.readText()").endswith("/#s=A&m=6")
+        assert page.evaluate("navigator.clipboard.readText()") == base + "#s=A&m=6"
         page.get_by_role("button",name="Sessions",exact=True).click()
         page.evaluate("showHits('A')")
         page.locator("#search-results .hit").click()
@@ -84,7 +171,10 @@ try:
         page.evaluate("showHits()")
         page.locator("#search-results .hit").click()
         page.wait_for_selector('[data-message-id="B-5"] mark.message-find-match')
-        page.evaluate("() => { fixtureModal(); }")
+        page.evaluate("() => { fixtureModal(); fixtureModal('Nested'); }")
+        page.get_by_role("dialog",name="Nested").wait_for()
+        page.go_back()
+        page.get_by_role("dialog",name="Nested").wait_for(state="detached")
         page.get_by_role("dialog",name="Test modal").wait_for()
         page.go_back()
         page.get_by_role("dialog",name="Test modal").wait_for(state="detached")
@@ -94,7 +184,63 @@ try:
         page.wait_for_function("document.querySelector('#sidebar').classList.contains('open')")
         page.go_back()
         page.wait_for_function("!document.querySelector('#sidebar').classList.contains('open')")
-        print("PASS in-session find across windowed rows, deep link, copied message address, search landing, modal/drawer/Session Back")
+        # A completed answer must not move a hit or erase its unread state.
+        page.locator("#find-session").click()
+        query.fill("Long paragraph 83")
+        visible_hit("A-37")
+        page.evaluate("fixtureAppend()")
+        page.locator("#jump").wait_for()
+        settle()
+        offset = page.evaluate("fixtureReading()")
+        page.evaluate("location.hash='s=B&m=0'")
+        page.wait_for_selector('[data-message-id="B-0"].message-target')
+        assert not page.locator("#message-find").is_visible()
+        assert page.locator("#message-query").input_value() == ""
+        assert page.locator("#message-find-count").text_content() == ""
+        assert page.locator("#message-next").is_disabled()
+        page.go_back()
+        page.wait_for_function("Number.isFinite(fixtureReading())")
+        settle()
+        assert abs(page.evaluate("fixtureReading()") - offset) <= 1
+        page.locator("#jump").click()
+        page.wait_for_selector('[data-message-id="A-200"] .bubble')
+        assert not page.locator("#jump").is_visible()
+
+        # Back restores even the nested scroll offset without opening a sibling.
+        page.keyboard.press("Meta+f")
+        query.fill("lowerhit")
+        visible_hit("A-30")
+        query.press("Escape")
+        settle()
+        before = tool_position()
+        page.evaluate("location.hash='s=B&m=5'")
+        page.wait_for_selector('[data-message-id="B-5"].message-target details[open]')
+        page.evaluate("syncOnRestore()")
+        page.go_back()
+        page.wait_for_selector('[data-message-id="A-30"] details[open] pre')
+        settle()
+        after = tool_position()
+        assert page.evaluate("window.syncedBeforePayload")
+        assert all(abs(a - b) <= 1 for a, b in zip(before, after)), (before, after)
+        assert page.locator('[data-message-id="A-31"] details[open]').count() == 0
+
+        # Closing a modal manually should consume its Back entry. The next
+        # Back returns from the message, then goes directly to the prior view.
+        page.locator('#tabs [data-view="proposals"]').click()
+        page.locator('#tabs [data-view="chat"]').click()
+        page.evaluate("location.hash='s=B&m=150'")
+        page.wait_for_selector('[data-message-id="B-150"].message-target')
+        page.evaluate("() => { fixtureModal(); }")
+        page.get_by_role("dialog", name="Test modal").get_by_role("button", name="Close").click()
+        settle()
+        page.go_back()
+        page.wait_for_selector('[data-message-id="A-30"]')
+        page.go_back()
+        page.locator("#view-proposals").wait_for()
+        page.go_back()
+        page.locator("#view-chat").wait_for()
+        assert not errors, errors
+        print("PASS visible Tool inputs/results, distinct occurrences, generated details, message-only links, saved reading and layered Back")
         browser.close()
 finally:
     server.shutdown()

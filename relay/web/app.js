@@ -13,10 +13,15 @@
 // text nodes, never as HTML.
 "use strict";
 
-(function () {
+// Keep one served asset in both local and relay modes. Node imports the
+// factory, not a browser session; rendering only needs a small DOM adapter.
+(function createClient(dom) {
+  if (!dom && typeof module === "object" && module.exports && typeof window === "undefined") {
+    module.exports = adapter => createClient(adapter ?? {});
+    return;
+  }
+  const { document, Node } = dom || window;
   const PROTOCOL = 1;
-  const BUILD_ID = document.querySelector('meta[name="formless-build"]')?.content || "unknown";
-  const $ = (id) => document.getElementById(id);
 
   /** Tiny DOM builder: h("div", {class, onclick, ...attrs}, ...children). */
   function h(tag, props, ...kids) {
@@ -50,6 +55,147 @@
     if (node.tagName === "TEXTAREA" && !node.hasAttribute("enterkeyhint")) node.setAttribute("enterkeyhint", "enter");
   }
 
+  // Data-only protocol and transcript primitives.
+  function encodeRequest(id, request) {
+    return JSON.stringify({ id, protocol: PROTOCOL, request });
+  }
+
+  // A completed message replaces the provisional copy with the same id.
+  // Duplicate append frames must not revert it. Return whether to repaint.
+  function reduceMessage(messages, ev) {
+    const index = messages.findIndex((m) => m.id === ev.message.id);
+    if (index < 0) messages.push(ev.message);
+    else if (ev.type === "message_complete") messages[index] = ev.message;
+    return index < 0 || ev.type === "message_complete";
+  }
+
+  function reduceToolStart(tools, ev, started) {
+    const existing = ev.invocation_id != null && tools.find(t => t.invocationId === ev.invocation_id);
+    if (existing && (existing.status !== "running" || !existing.metadataPending)) return;
+    const metadata = {
+      metadataPending: false, name: ev.tool_name, version: ev.version,
+      arguments: ev.arguments, depth: ev.depth || 0,
+    };
+    if (existing) Object.assign(existing, metadata);
+    else tools.push({ ...metadata, invocationId: ev.invocation_id ?? null, status: "running", started });
+  }
+
+  // Keep the existing UTF-16 budget, including the ellipsis. Older engines
+  // without Segmenter retain code points, but cannot guarantee whole graphemes.
+  const summarySegments = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+
+  const SAFE_URL = /^(https?:|mailto:)/i;
+  // Asterisk emphasis consumes escapes as pairs before closing delimiters: an
+  // odd backslash run escapes the delimiter while an even run does not.
+  const INLINE = new RegExp([
+    /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/.source, // 1,2 code
+    /\*\*(?=\S)((?:\\[\s\S]|[^\\])*?(?:\\\S|[^\\\s]))\*\*/.source, // 3 strong
+    /__(?=\S)([\s\S]*?\S)__(?!\w)/.source, // 4 strong
+    /~~(?=\S)([\s\S]*?\S)~~/.source, // 5 strike
+    /\*(?=[^\s*])((?:\\[\s\S]|[^*\\]|\*\*[^*]+\*\*)*?(?:\\\S|[^\\\s*]))\*/.source, // 6 em
+    /(?<![\w\\])_(?=[^\s_])([^_]*?[^\s_])_(?!\w)/.source, // 7 em
+    /!\[([^\]]*)\]\(/.source, // 8 image label
+    /\[((?:[^\]\\]|\\.)+)\]\(/.source, // 9 link label
+    /<((?:[hH][tT][tT][pP][sS]?:\/\/|[mM][aA][iI][lL][tT][oO]:)[^>\s]+)>/.source, // 10 autolink
+    /([hH][tT][tT][pP][sS]?:\/\/[^\s<]*[^\s<.,:;"'!?*_~])/.source, // 11 bare url
+    /\$(?=\S)([^$\n]*?\S)\$(?!\d)/.source, // 12 math
+    /\\([\\`*_{}\[\]()#+\-.!~|$<>])/.source, // 13 escape
+  ].join("|"), "g");
+
+  // Keep persisted or streaming model text from creating unbounded recursive
+  // work. Excess text remains readable verbatim instead of being discarded.
+  const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;
+
+  // Tokenizer tables.
+  const W = (s) => new Set(s.split(" "));
+  const JS_REGEX_KEYWORDS = W("await case delete do else extends in instanceof new of return throw typeof void yield");
+  const JS_CONTEXTUAL_REGEX_KEYWORDS = W("await of yield");
+  const JS_IDENT_CONTINUE = /[\p{ID_Continue}$\u200c\u200d]/u;
+  const JS_LINE_END = /[\n\r\u2028\u2029]/;
+
+  const HL = {
+    rust: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W("as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct trait type unsafe use where while"), lit: W("true false self Self None Some Ok Err super") },
+    js: { lc: ["//"], bc: ["/*", "*/"], q: "\"'`", kw: W("as async await break case catch class const continue debugger default delete do else enum export extends finally for from function if implements import in instanceof interface let new of private protected public readonly return static switch throw try type typeof var void while with yield"), lit: W("true false null undefined NaN this super") },
+    py: { lc: ["#"], hashAnywhere: true, q: "\"'", kw: W("and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield"), lit: W("True False None self cls") },
+    go: { lc: ["//"], bc: ["/*", "*/"], q: "\"`'", kw: W("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"), lit: W("true false nil iota") },
+    sh: { lc: ["#"], q: "\"'", kw: W("alias case cd do done echo elif else end esac exit export fi for function if in local return set source then unset while"), lit: W("true false") },
+    c: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W("abstract auto break case catch class const continue default do else enum extends extern final for fun func goto if implements import include interface let namespace new override package private protected public return sizeof static struct switch template throw throws try typedef union using val var virtual void volatile while"), lit: W("true false null nullptr nil this self super") },
+    json: { q: "\"", kw: W(""), lit: W("true false null") },
+    jsonc: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W(""), lit: W("true false null") },
+    json5: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W(""), lit: W("true false null") },
+    config: { lc: ["#"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
+    conf: { lc: ["#", ";"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
+    sql: { lc: ["--"], bc: ["/*", "*/"], q: "'", ci: true, kw: W("add all alter and as asc begin by case commit create default delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit not offset on or order outer primary references returning right select set table then union update values when where with"), lit: W("null true false") },
+    lua: { lc: ["--"], q: "\"'", kw: W("and case class data do else elseif end for function if import in instance let local module not of or repeat return then until where while"), lit: W("true false nil True False Nothing") },
+    html: { bc: ["<!--", "-->"], q: "\"'", kw: W(""), lit: W(""), tags: true },
+    css: { bc: ["/*", "*/"], q: "\"'", kw: W("important media import supports keyframes"), lit: W("") },
+  };
+  HL.mysql = { ...HL.sql, lc: ["--", "#"], hashAnywhere: true, mysqlComments: true, q: "'\"`" };
+  HL.powershell = { ...HL.sh, bc: ["<#", "#>"], hashAnywhere: true };
+  HL.php = { ...HL.c, lc: ["//", "#"] };
+  HL.scss = { ...HL.css, lc: ["//"] };
+  const HL_ALIAS = {
+    rs: "rust", javascript: "js", jsx: "js", mjs: "js", cjs: "js", ts: "js", typescript: "js", tsx: "js",
+    python: "py", python3: "py", golang: "go", bash: "sh", zsh: "sh", fish: "sh", shell: "sh", console: "sh", ps: "powershell",
+    dockerfile: "sh", docker: "sh", make: "sh", makefile: "sh", mk: "sh", ruby: "sh", rb: "sh", perl: "sh", pl: "sh", elixir: "sh", ex: "sh", exs: "sh", r: "sh",
+    h: "c", cpp: "c", "c++": "c", cc: "c", hpp: "c", java: "c", kotlin: "c", kt: "c", swift: "c", cs: "c", csharp: "c", scala: "c", dart: "c", zig: "c",
+    "c#": "c", "f#": "c", fsharp: "c", objc: "c", haskell: "lua", hs: "lua",
+    yaml: "config", yml: "config", toml: "config", ini: "conf", env: "config", dotenv: "config", properties: "conf",
+    cfg: "conf", editorconfig: "conf", gitconfig: "conf",
+    sqlite: "sql", postgres: "sql", postgresql: "sql", xml: "html", svg: "html", vue: "html", svelte: "html", less: "scss",
+  };
+  const SHELL_ANSI_ESCAPES = {
+    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+  };
+
+  const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^\s`{,]*)/;
+  const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/;
+  const SETEXT = /^ {0,3}(=+|-+)[ \t]*$/;
+  // Reuse collected quote spans when a Setext heading returns an outer tail.
+  const quoteBuffers = new WeakMap();
+  // Message headings nest below the Session title (h2). ARIA levels preserve
+  // depths beyond HTML's h6; source-depth classes control readable styling.
+  const markdownHeading = (level, content) => h(level <= 4 ? "h" + (level + 2) : "div",
+    { class: "md-heading md-heading-" + level, role: "heading", "aria-level": level + 2, "data-heading-level": level }, content);
+  const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)(.*)$/;
+  const QUOTE = /^\s{0,3}>/;
+  const MATH_BLOCK = /^\s*\$\$/;
+  const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  const ALERTS = { NOTE: "ℹ Note", TIP: "★ Tip", IMPORTANT: "‼ Important", WARNING: "⚠ Warning", CAUTION: "✖ Caution" };
+  const indentOf = (l) => l.match(/^\s*/)[0].replace(/\t/g, "    ").length;
+  const tableStart = (lines, i) => i + 1 < lines.length && lines[i].includes("|")
+    && TABLE_SEP.test(lines[i + 1])
+    && splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
+  const startsBlock = (lines, i) => {
+    const l = lines[i];
+    return FENCE.test(l) || HEADING.test(l) || RULE.test(l) || ITEM.test(l) || QUOTE.test(l) || MATH_BLOCK.test(l)
+      || tableStart(lines, i);
+  };
+  // Shared delimiter rules keep persisted and streamed block boundaries aligned.
+  function fenceCloses(line, marker) {
+    return new RegExp("^\\s*" + marker[0] + "{" + marker.length + ",}\\s*$").test(line);
+  }
+  function mathBlockOpen(line, open = false) {
+    return open ? !line.includes("$$") : MATH_BLOCK.test(line) && !line.replace(MATH_BLOCK, "").includes("$$");
+  }
+  function splitRow(line) {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  }
+
+  if (dom) return Object.freeze({
+    encodeRequest, reduceMessage, reduceToolStart,
+    markdown, toolCallChip, splitStreaming, highlight, tableStart, startsBlock,
+  });
+
+  // Browser startup. Keep all page lookups below the headless return.
+  const BUILD_ID = document.querySelector('meta[name="formless-build"]')?.content || "unknown";
+  const $ = (id) => document.getElementById(id);
   const prefs = {
     get(k, d) {
       try {
@@ -118,8 +264,25 @@
     const marked = sharedSlashDraftValue(scope, sessionId);
     return marked !== null && normalizeTextareaValue(marked) === normalizeTextareaValue(value);
   }
+  // Scans are literal drafts, not commands, forecasts or file searches.
+  // Keep that intent across edits, Session switches and reloads.
+  function markCaptureText(scope, sessionId) {
+    const key = draftStorageKey(scope, sessionId);
+    if (!prefs.set("local-capture:" + key, true)) {
+      // Don't persist captured text without its marker if storage is full.
+      (S.memoryOnlyCaptureKeys ||= new Set()).add(key);
+    }
+  }
+  function hasCaptureText(scope, sessionId) {
+    if (!scope || !sessionId) return false;
+    const key = draftStorageKey(scope, sessionId);
+    return S.memoryOnlyCaptureKeys?.has(key) || prefs.get("local-capture:" + key, false) === true;
+  }
+  function clearCaptureText(key) {
+    S.memoryOnlyCaptureKeys?.delete(key);
+    prefs.remove?.("local-capture:" + key);
+  }
   function clearSubmittedDraft(scope, sessionId, snapshot) {
-    clearSharedSlashDraft(scope, sessionId);
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const fallbacks = S.unpersistedDrafts || (S.unpersistedDrafts = new Map());
     const sharedValues = S.unpersistedDraftSharedValues || (S.unpersistedDraftSharedValues = new Map());
@@ -133,6 +296,7 @@
     if (fallbackIsSubmitted) {
       fallbacks.delete(fallbackKey);
       sharedValues.delete(fallbackKey);
+      S.memoryOnlyCaptureKeys?.delete(key);
     }
     const sharedMatchesSnapshot = typeof shared === "string" && normalizeTextareaValue(shared) === snapshot;
     const sharedIsUnchanged = hasSharedBaseline && typeof shared === "string" && Object.is(shared, sharedBaseline);
@@ -145,6 +309,8 @@
       }
     }
     const latest = loadDraft(scope, sessionId);
+    if (!latest || !isSharedSlashDraft(scope, sessionId, latest)) clearSharedSlashDraft(scope, sessionId);
+    if (!latest && hasCaptureText(scope, sessionId)) clearCaptureText(key);
     if (scope === S.storageScope) {
       if (latest) S.drafts[sessionId] = latest;
       else delete S.drafts[sessionId];
@@ -280,9 +446,23 @@
     S.unpersistedDraftSharedValues = S.unpersistedDraftSharedValues || new Map();
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const hasFallback = S.unpersistedDrafts.has(fallbackKey);
+    if (!value && hasFallback && hasCaptureText(scope, sessionId)) {
+      // Clearing a tab-only capture must not erase a newer draft in another
+      // tab. Apply the same compare-and-clear rule as an outbox submission.
+      const snapshot = normalizeTextareaValue(S.unpersistedDrafts.get(fallbackKey));
+      const latest = clearSubmittedDraft(scope, sessionId, snapshot);
+      if (latest && scope === S.storageScope && S.current === sessionId && !S.editMessageId && !$("input").value) {
+        $("input").value = latest;
+        autosize();
+        note("The local capture was cleared. A newer draft from another tab was restored.");
+      }
+      return !S.unpersistedDrafts.has(fallbackKey);
+    }
     const sharedValue = hasFallback ? null : prefs.get(key, null);
-    const saved = value ? prefs.set(key, value) : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
+    const saved = value ? !S.memoryOnlyCaptureKeys?.has(key) && prefs.set(key, value)
+      : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
     if (saved) {
+      if (!value && hasCaptureText(scope, sessionId)) clearCaptureText(key);
       S.unpersistedDrafts.delete(fallbackKey);
       S.unpersistedDraftSharedValues.delete(fallbackKey);
     } else {
@@ -783,7 +963,7 @@
       const id = S.nextId++;
       let text, lease;
       try {
-        text = JSON.stringify({ id, protocol: PROTOCOL, request: req });
+        text = encodeRequest(id, req);
         if (!S.local) {
           const bytes = S.relayModule.wireBytes(text, S.relayModule.LIMITS.plaintext);
           // Known serialization/UTF8/GCM/base64/string copies and bounded
@@ -898,7 +1078,7 @@
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
-      "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
+      "step mode: pause before top-level Tool calls only": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น",
       "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
@@ -1013,10 +1193,6 @@
   const pct = (r) => (r == null ? "-" : uiFormat(r, { style: "percent", maximumFractionDigits: 0 }));
   // Same thresholds as the TUI: green at the optimiser trigger (90%).
   const rateClass = (r) => (r == null ? "muted" : r >= 0.9 ? "rate-good" : r >= 0.7 ? "rate-mid" : "rate-bad");
-  // Keep the existing UTF-16 budget, including the ellipsis. Older engines
-  // without Segmenter retain code points, but cannot guarantee whole graphemes.
-  const summarySegments = typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
   function truncate(s, n) {
     s = String(s || "").replace(/\s+/g, " ").trim();
     if (s.length <= n) return s;
@@ -1706,7 +1882,7 @@
     if (view === "tools") { refreshTools(); refreshModules(); }
     if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
     if (view === "proposals") refreshProposals();
-    if (view === "approvals") refreshApprovals();
+    if (view === "approvals") { refreshApprovals(); refreshDenialOverview(); }
     if (view === "settings") refreshSettings();
     renderChrome();
     renderView();
@@ -1887,6 +2063,7 @@
       const rect = popup.getBoundingClientRect();
       const top = preferAbove ? anchor.top - fontSize * .25 - rect.height : anchor.bottom + fontSize * .25;
       positionFixedBox(popup, Math.max(bounds.left, Math.min(anchor.left, bounds.right - rect.width)), Math.max(bounds.top, Math.min(top, bounds.bottom - rect.height)));
+      popup.style.visibility = "visible";
       const selected = popup.querySelector(".sel");
       if (selected) revealViewportControl(selected, popup, bounds);
     }
@@ -1970,7 +2147,11 @@
     }, { newContent: false, geometryChanged });
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
+    // Session layout can settle before a resumed stream has a live block
+    // or before a reopened Tool has mounted its payload on toggle. Preserve
+    // that bookmark rather than adopting the temporary summary in its place.
+    const waiting = reading.anchor?.candidates.some(c => ((c.live && c.stream) || c.disclosure) && !c.node?.isConnected);
+    if (!S.follow && !waiting && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
     if (!viewportFrame) viewportFrame = requestAnimationFrame(syncViewport);
@@ -2043,6 +2224,7 @@
   }
 
   function clearMessageHighlight() {
+    $("transcript").querySelector(".message-target")?.classList.remove("message-target");
     for (const mark of document.querySelectorAll("mark.message-find-match")) {
       const parent = mark.parentNode;
       mark.replaceWith(mark.textContent);
@@ -2061,15 +2243,16 @@
       chunks.push({ chunk, start: text.length });
       text += chunk.data;
     }
-    const ranges = [];
     const haystack = foldMap(text, foldSearchCharacter),
       needle = foldMap(query, foldSearchCharacter).folded;
     if (!needle) return;
-    for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length)
-      ranges.push([haystack.from[at], haystack.from[at + needle.length]]);
-    const matches = ranges.length
-      ? [ranges[Math.min(occurrence, ranges.length - 1)]]
-      : searchHighlightRanges(text, query, terms);
+    let range;
+    for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length) {
+      range = [haystack.from[at], haystack.from[at + needle.length]];
+      if (!occurrence) break;
+      occurrence--;
+    }
+    const matches = range ? [range] : searchHighlightRanges(text, query, terms);
     let first;
     for (const [start, end] of matches.reverse())
       for (const { chunk, start: base } of chunks) {
@@ -2088,7 +2271,7 @@
   async function focusMessage(target, query = "", occurrence = 0, terms = null) {
     const ticket = Symbol();
     S.messageFocusTicket = ticket;
-    if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session);
+    if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session, false, ticket);
     if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
     // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
     if ($("sidebar").classList.contains("open")) closeSidebar();
@@ -2132,7 +2315,14 @@
     }
     clearMessageHighlight();
     const match = query && markMessageMatch(node, query, occurrence, terms);
-    $("transcript").querySelector(".message-target")?.classList.remove("message-target");
+    if (match) {
+      // Generated instructions live in their own disclosure, and long Tool
+      // payloads scroll inside the message. Reveal the specific hit there
+      // before anchoring the outer transcript, not merely its parent row.
+      const details = match.closest("details");
+      if (details && !details.open) details.open = true;
+      match.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    }
     node.classList.add("message-target");
     const destination = match || node;
     writeReadingTop(
@@ -2155,6 +2345,7 @@
       query = $("message-query").value.trim(),
       hits = [];
     const needle = foldMap(query, foldSearchCharacter).folded;
+    let total = 0;
     if (needle)
       for (const m of S.messages) {
         let calls = [];
@@ -2163,32 +2354,46 @@
           if (Array.isArray(parsed)) calls = parsed;
         } catch (_) {}
         const fields = [m.content, ...calls.flatMap(call => [call?.function?.name, call?.function?.arguments])];
-        const text = foldMap(fields.filter(Boolean).join("\n"), foldSearchCharacter).folded;
-        for (let offset = 0, i = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length)
-          hits.push({ seq: m.seq, occurrence: i++ });
+        // Only the selected row needs an offset map. Count repeated matches
+        // without making an object for every character in a large payload.
+        const text = fields.filter(Boolean).join("\n").replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
+        const start = total;
+        for (let offset = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length) total++;
+        if (total > start) hits.push({ seq: m.seq, start, end: total });
       }
     const current = box.findQuery === query && box.findSession === S.current ? box.findIndex : 0;
-    box.findIndex = hits.length ? (current + step + hits.length) % hits.length : 0;
+    box.findIndex = total ? (current + step + total) % total : 0;
     box.findQuery = query;
     box.findSession = S.current;
     $("message-find-count").textContent = !query
       ? ""
-      : hits.length
-        ? box.findIndex + 1 + " of " + hits.length
+      : total
+        ? box.findIndex + 1 + " of " + total
         : "No matches";
-    $("message-prev").disabled = $("message-next").disabled = !hits.length;
-    if (hits.length) {
-      const hit = hits[box.findIndex];
-      void focusMessage({ session: S.current, seq: hit.seq }, query, hit.occurrence);
+    $("message-prev").disabled = $("message-next").disabled = !total;
+    if (total) {
+      const hit = hits.find(row => row.end > box.findIndex);
+      void focusMessage({ session: S.current, seq: hit.seq }, query, box.findIndex - hit.start);
     } else {
       S.messageFocusTicket = null;
       clearMessageHighlight();
     }
   }
-  function toggleMessageFind(open) {
+  function toggleMessageFind(open, { reset = false } = {}) {
     const box = $("message-find");
     box.hidden = !open;
     $("find-session").setAttribute("aria-expanded", String(open));
+    if (reset) {
+      // A different Session has its own results. Do not cancel an incoming
+      // link/search jump or steal focus from the new route.
+      box.findSession = null;
+      box.findIndex = 0;
+      box.findQuery = $("message-query").value = "";
+      $("message-find-count").textContent = "";
+      $("message-prev").disabled = $("message-next").disabled = true;
+      clearMessageHighlight();
+      return;
+    }
     if (open) {
       $("message-query").focus();
       $("message-query").select();
@@ -2454,8 +2659,12 @@
       ok: "Run comparison",
     }))) return;
     if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
-    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null, ack_notice: true });
+    if (r) {
+      note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish");
+      if (r.comparison_id) note("Read these results with: formless sessions comparison " + r.comparison_id);
+      refreshSessions();
+    }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -2659,7 +2868,8 @@
         const s = row.session;
         const running = S.running.has(s.id);
         const paused = !running && s.last_run_status === "paused";
-        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused"].filter(Boolean).join(", ");
+        const comparison = s.forked_from && (s.tags || []).find(t => t.startsWith("comparison:cmp1:"));
+        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused", comparison && "Comparison"].filter(Boolean).join(", ");
         const stateId = "session-state-" + s.id;
         const menu = h("button", {
           class: "icon-btn menu", type: "button", "aria-label": "Session actions", "aria-haspopup": "menu",
@@ -2678,6 +2888,7 @@
           running ? h("span", { class: "running", title: "running", "aria-hidden": "true" })
             : paused ? h("span", { class: "state", title: "paused", "aria-hidden": "true" }, "⏸") : null,
           h("span", { class: "name", title: s.name, style: "padding-inline-start:" + (row.depth * 0.75) + "rem" }, s.pinned ? "★ " : null, row.depth ? "↳ " : null, s.name,
+            comparison ? h("span", { class: "muted", title: "formless sessions comparison " + comparison.slice("comparison:".length) }, " · Comparison") : null,
             row.note ? h("span", { class: "muted lineage", title: row.note }, " · " + row.note) : null,
             s.preview ? h("span", { class: "preview", title: s.preview }, s.preview) : null),
           h("span", { class: "when", "data-updated-at": s.updated_at,
@@ -3359,24 +3570,6 @@
   // alerts, autolinks), built as DOM nodes — never innerHTML — so model
   // output cannot inject markup. Mermaid diagrams render via a vendored,
   // lazily loaded mermaid.js into <img> data URLs (see renderMermaid).
-  const SAFE_URL = /^(https?:|mailto:)/i;
-  // Asterisk emphasis consumes escapes as pairs before closing delimiters: an
-  // odd backslash run escapes the delimiter while an even run does not.
-  const INLINE = new RegExp([
-    /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/.source, // 1,2 code
-    /\*\*(?=\S)((?:\\[\s\S]|[^\\])*?(?:\\\S|[^\\\s]))\*\*/.source, // 3 strong
-    /__(?=\S)([\s\S]*?\S)__(?!\w)/.source, // 4 strong
-    /~~(?=\S)([\s\S]*?\S)~~/.source, // 5 strike
-    /\*(?=[^\s*])((?:\\[\s\S]|[^*\\]|\*\*[^*]+\*\*)*?(?:\\\S|[^\\\s*]))\*/.source, // 6 em
-    /(?<![\w\\])_(?=[^\s_])([^_]*?[^\s_])_(?!\w)/.source, // 7 em
-    /!\[([^\]]*)\]\(/.source, // 8 image label
-    /\[((?:[^\]\\]|\\.)+)\]\(/.source, // 9 link label
-    /<((?:[hH][tT][tT][pP][sS]?:\/\/|[mM][aA][iI][lL][tT][oO]:)[^>\s]+)>/.source, // 10 autolink
-    /([hH][tT][tT][pP][sS]?:\/\/[^\s<]*[^\s<.,:;"'!?*_~])/.source, // 11 bare url
-    /\$(?=\S)([^$\n]*?\S)\$(?!\d)/.source, // 12 math
-    /\\([\\`*_{}\[\]()#+\-.!~|$<>])/.source, // 13 escape
-  ].join("|"), "g");
-
   function inlineDestination(text, start) {
     let end = start, depth = 0;
     for (; end < text.length; end++) {
@@ -3419,9 +3612,6 @@
     if (!SAFE_URL.test(url)) return kids;
     return h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, kids);
   }
-  // Keep persisted or streaming model text from creating unbounded recursive
-  // work. Excess text remains readable verbatim instead of being discarded.
-  const MD_DEPTH = 32, MD_INLINE_CHARS = 4096, MD_FORMAT_CHARS = 128 * 1024;
   function inline(text, depth = 0) {
     if (depth >= MD_DEPTH || text.length > MD_INLINE_CHARS) return [text];
     const out = [];
@@ -3466,12 +3656,6 @@
   }
 
   // Tiny tokenizer-highlighter, mirroring the TUI's (crates/formless-tui/src/highlight.rs).
-  const W = (s) => new Set(s.split(" "));
-  const JS_REGEX_KEYWORDS = W("await case delete do else extends in instanceof new of return throw typeof void yield");
-  const JS_CONTEXTUAL_REGEX_KEYWORDS = W("await of yield");
-  const JS_IDENT_CONTINUE = /[\p{ID_Continue}$\u200c\u200d]/u;
-  const JS_LINE_END = /[\n\r\u2028\u2029]/;
-
   function jsxClosingTagEnd(code, start) {
     const closingTag = /(?:[\p{ID_Start}_$][\p{ID_Continue}$.:-]*)?\s*>/uy;
     closingTag.lastIndex = start + 1;
@@ -3556,42 +3740,6 @@
     return start;
   }
 
-
-  const HL = {
-    rust: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W("as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct trait type unsafe use where while"), lit: W("true false self Self None Some Ok Err super") },
-    js: { lc: ["//"], bc: ["/*", "*/"], q: "\"'`", kw: W("as async await break case catch class const continue debugger default delete do else enum export extends finally for from function if implements import in instanceof interface let new of private protected public readonly return static switch throw try type typeof var void while with yield"), lit: W("true false null undefined NaN this super") },
-    py: { lc: ["#"], hashAnywhere: true, q: "\"'", kw: W("and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield"), lit: W("True False None self cls") },
-    go: { lc: ["//"], bc: ["/*", "*/"], q: "\"`'", kw: W("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"), lit: W("true false nil iota") },
-    sh: { lc: ["#"], q: "\"'", kw: W("alias case cd do done echo elif else end esac exit export fi for function if in local return set source then unset while"), lit: W("true false") },
-    c: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W("abstract auto break case catch class const continue default do else enum extends extern final for fun func goto if implements import include interface let namespace new override package private protected public return sizeof static struct switch template throw throws try typedef union using val var virtual void volatile while"), lit: W("true false null nullptr nil this self super") },
-    json: { q: "\"", kw: W(""), lit: W("true false null") },
-    jsonc: { lc: ["//"], bc: ["/*", "*/"], q: "\"", kw: W(""), lit: W("true false null") },
-    json5: { lc: ["//"], bc: ["/*", "*/"], q: "\"'", kw: W(""), lit: W("true false null") },
-    config: { lc: ["#"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
-    conf: { lc: ["#", ";"], q: "\"'", kw: W(""), lit: W("true false null yes no on off"), key: true },
-    sql: { lc: ["--"], bc: ["/*", "*/"], q: "'", ci: true, kw: W("add all alter and as asc begin by case commit create default delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit not offset on or order outer primary references returning right select set table then union update values when where with"), lit: W("null true false") },
-    lua: { lc: ["--"], q: "\"'", kw: W("and case class data do else elseif end for function if import in instance let local module not of or repeat return then until where while"), lit: W("true false nil True False Nothing") },
-    html: { bc: ["<!--", "-->"], q: "\"'", kw: W(""), lit: W(""), tags: true },
-    css: { bc: ["/*", "*/"], q: "\"'", kw: W("important media import supports keyframes"), lit: W("") },
-  };
-  HL.mysql = { ...HL.sql, lc: ["--", "#"], hashAnywhere: true, mysqlComments: true, q: "'\"`" };
-  HL.powershell = { ...HL.sh, bc: ["<#", "#>"], hashAnywhere: true };
-  HL.php = { ...HL.c, lc: ["//", "#"] };
-  HL.scss = { ...HL.css, lc: ["//"] };
-  const HL_ALIAS = {
-    rs: "rust", javascript: "js", jsx: "js", mjs: "js", cjs: "js", ts: "js", typescript: "js", tsx: "js",
-    python: "py", python3: "py", golang: "go", bash: "sh", zsh: "sh", fish: "sh", shell: "sh", console: "sh", ps: "powershell",
-    dockerfile: "sh", docker: "sh", make: "sh", makefile: "sh", mk: "sh", ruby: "sh", rb: "sh", perl: "sh", pl: "sh", elixir: "sh", ex: "sh", exs: "sh", r: "sh",
-    h: "c", cpp: "c", "c++": "c", cc: "c", hpp: "c", java: "c", kotlin: "c", kt: "c", swift: "c", cs: "c", csharp: "c", scala: "c", dart: "c", zig: "c",
-    "c#": "c", "f#": "c", fsharp: "c", objc: "c", haskell: "lua", hs: "lua",
-    yaml: "config", yml: "config", toml: "config", ini: "conf", env: "config", dotenv: "config", properties: "conf",
-    cfg: "conf", editorconfig: "conf", gitconfig: "conf",
-    sqlite: "sql", postgres: "sql", postgresql: "sql", xml: "html", svg: "html", vue: "html", svelte: "html", less: "scss",
-  };
-  const SHELL_ANSI_ESCAPES = {
-    a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
-    "\\": "\\", "'": "'", '"': '"', "?": "?",
-  };
   function shellCommentState(code, lang) {
     // Track shell words that can contain punctuation from command separators.
     const contexts = [];
@@ -4277,6 +4425,8 @@
     return mermaidCache.get(key);
   }
   function diagramBlock(src, closed) {
+    // Mermaid requires live layout. Keep the source readable in a DOM-only renderer.
+    if (dom) return codeBlock(src, "mermaid");
     const code = h("pre", { class: "diagram-src" }, h("code", null, src));
     const view = h("div", { class: "diagram-view" }, h("span", { class: "muted" }, closed ? "Rendering diagram…" : "Waiting for the diagram to finish…"));
     const box = h("div", { class: "codeblock diagram" });
@@ -4354,44 +4504,6 @@
     if (!closed || deferred) setSource(true);
     else render();
     return box;
-  }
-
-  const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^\s`{,]*)/;
-  const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/;
-  const SETEXT = /^ {0,3}(=+|-+)[ \t]*$/;
-  // Reuse collected quote spans when a Setext heading returns an outer tail.
-  const quoteBuffers = new WeakMap();
-  // Message headings nest below the Session title (h2). ARIA levels preserve
-  // depths beyond HTML's h6; source-depth classes control readable styling.
-  const markdownHeading = (level, content) => h(level <= 4 ? "h" + (level + 2) : "div",
-    { class: "md-heading md-heading-" + level, role: "heading", "aria-level": level + 2, "data-heading-level": level }, content);
-  const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
-  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)(.*)$/;
-  const QUOTE = /^\s{0,3}>/;
-  const MATH_BLOCK = /^\s*\$\$/;
-  const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-  const ALERTS = { NOTE: "ℹ Note", TIP: "★ Tip", IMPORTANT: "‼ Important", WARNING: "⚠ Warning", CAUTION: "✖ Caution" };
-  const indentOf = (l) => l.match(/^\s*/)[0].replace(/\t/g, "    ").length;
-  const tableStart = (lines, i) => i + 1 < lines.length && lines[i].includes("|")
-    && TABLE_SEP.test(lines[i + 1])
-    && splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
-  const startsBlock = (lines, i) => {
-    const l = lines[i];
-    return FENCE.test(l) || HEADING.test(l) || RULE.test(l) || ITEM.test(l) || QUOTE.test(l) || MATH_BLOCK.test(l)
-      || tableStart(lines, i);
-  };
-  // Shared delimiter rules keep persisted and streamed block boundaries aligned.
-  function fenceCloses(line, marker) {
-    return new RegExp("^\\s*" + marker[0] + "{" + marker.length + ",}\\s*$").test(line);
-  }
-  function mathBlockOpen(line, open = false) {
-    return open ? !line.includes("$$") : MATH_BLOCK.test(line) && !line.replace(MATH_BLOCK, "").includes("$$");
-  }
-  function splitRow(line) {
-    let s = line.trim();
-    if (s.startsWith("|")) s = s.slice(1);
-    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
   }
 
   /** Append blocks and return the next line index (lazy Setext tails remain outside). */
@@ -5148,6 +5260,7 @@
     return m && !t.value.startsWith("/") ? { query: m[2], start: before.length - m[2].length - 1 } : null;
   }
   async function updateMentions() {
+    if (!S.editMessageId && hasCaptureText(S.storageScope, S.current)) return closeMentions();
     const at = mentionAtCaret();
     if (!at) return closeMentions();
     if (at.query === mention.query) return;
@@ -5224,7 +5337,7 @@
    * typed, nothing once its arguments start. */
   function paletteItems() {
     const v = $("input").value;
-    if (!v.startsWith("/") || v === palette.hidden || S.editMessageId) return [];
+    if (!v.startsWith("/") || v === palette.hidden || S.editMessageId || hasCaptureText(S.storageScope, S.current)) return [];
     const q = v.slice(1);
     if (/\s/.test(q) && !COMMANDS.some((c) => c.name.startsWith(q.trimEnd()))) return [];
     return matchCommands(q.trimEnd());
@@ -5600,10 +5713,7 @@
     if (pendingBodies.size) bodyFrame = requestAnimationFrame(drawNearMessages);
   }
   function clearRenderedMessages() {
-    if (historyRender.window) {
-      $("transcript").removeEventListener("scroll", historyRender.window.onScroll);
-      historyRender.window = null;
-    }
+    historyRender.window?.dispose();
     messageObserver?.disconnect();
     pendingBodies.clear();
     if (bodyFrame) cancelAnimationFrame(bodyFrame);
@@ -5637,6 +5747,7 @@
         if (!node.isConnected) refreshDiagrams(node);
         return;
       }
+      const revealFocus = node.observedMessage && !node.messageSignature && node.firstElementChild === document.activeElement;
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
@@ -5651,6 +5762,11 @@
       }
       node.messageSignature = signature;
       refreshDiagrams(node);
+      // Both Enter and the observer can replace the focused Show message button.
+      if (revealFocus && node.isConnected) {
+        node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+      }
     };
     const lazy = S.messages.length >= 64 && !viewportPrinting && typeof IntersectionObserver === "function";
     if (lazy && !node.observedMessage) {
@@ -5761,11 +5877,29 @@
   // Retain an overlapping portion so the reading anchor survives a shift.
   function historyWindow(box) {
     const count = S.messages.length, size = 16;
-    if (count < 64 || viewportPrinting) return { rows: S.messages };
+    if (count < 64) {
+      // Edit and re-run can shorten a Session without changing its ID.
+      historyRender.window?.dispose();
+      return { rows: S.messages };
+    }
+    if (viewportPrinting) return { rows: S.messages };
     let view = historyRender.window;
     if (!view || view.session !== S.current) {
-      const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;
-      const anchor = saved ? S.messages.findIndex(message => message.id === saved) : -1;
+      // A streamed step can finish while we are away, without a completion
+      // event. Resolve its saved signature before choosing which rows to mount.
+      let anchor = -1;
+      for (const candidate of reading.anchor?.candidates || []) {
+        if (candidate.live && candidate.stream) anchor = S.messages.findIndex(message => remapReadingStream(candidate, message));
+        else if (candidate.id) anchor = S.messages.findIndex(message => message.id === candidate.id);
+        if (anchor < 0) continue;
+        // The saved stream itself is not new output, but subsequent steps
+        // may have arrived without events. Respect earlier unread bookmarks.
+        if (candidate.stream && !reading.pendingLive) {
+          reading.afterSeq = Math.max(reading.afterSeq, S.messages[anchor].seq);
+          reading.pendingLive = S.messages[count - 1].seq > reading.afterSeq;
+        }
+        break;
+      }
       view = { session: S.current, start: anchor < 0 ? count - size : Math.max(0, anchor - size / 2) };
       historyRender.window = view;
       const changeWindow = (start) => {
@@ -5820,13 +5954,48 @@
           }
         });
       };
+      view.dispose = () => {
+        box.removeEventListener("scroll", view.onScroll);
+        if (view.frame) cancelAnimationFrame(view.frame);
+        view.below.clear();
+        view.source = view.cache = null;
+        historyRender.window = null;
+      };
       box.addEventListener("scroll", view.onScroll, { passive: true });
     }
     if (S.follow) view.start = count - size;
     view.start = Math.min(view.start, count - size);
+    // Off-window completions and corrections produce no DOM mutation. Keep
+    // only references to the omitted records below the reader, never nodes.
+    const end = view.start + size, oldEnd = view.end ?? count;
+    const previous = view.below;
+    const changedData = view.source !== S.messages || view.count !== count || reading.changed;
+    const rebuild = changedData || (reading.pendingLive && !view.pendingLive);
+    view.pendingLive = reading.pendingLive;
+    if (changedData) view.cache = {};
+    view.source = S.messages;
+    view.count = count;
+    view.end = end;
+    // A geometry-only repaint does not need to walk the history. Moving
+    // the window changes just the records that cross its lower boundary.
+    if (rebuild) view.below = new Map();
+    else if (end === count) view.below.clear();
+    else for (let i = oldEnd; i < end; i++) view.below.delete(S.messages[i].id);
+    if (!S.follow && end < count) {
+      const pending = [...reading.unseen.keys(), ...reading.deferred.keys()];
+      const until = rebuild ? count : oldEnd;
+      for (let i = end; i < until; i++) {
+        const message = S.messages[i], row = rendered.get(message.id);
+        const old = previous?.get(message.id) || row?.currentMessage;
+        const changed = reading.changed && (!old || old.content !== message.content || old.meta !== message.meta);
+        const evicted = row && pending.some(node => row.contains(node));
+        if (changed || evicted || (reading.pendingLive && message.seq > reading.afterSeq)) reading.unseenIds.add(message.id);
+        view.below.set(message.id, message);
+      }
+    }
     view.before.style.height = (view.start * 96) + "px";
     view.after.style.height = ((count - view.start - size) * 96) + "px";
-    return { rows: S.messages.slice(view.start, view.start + size), before: view.start ? view.before : null,
+    return { rows: S.messages.slice(view.start, end), start: view.start, cache: view.cache, before: view.start ? view.before : null,
       after: view.start + size < count ? view.after : null };
   }
   function renderHistory({ newContent = false } = {}) {
@@ -5864,8 +6033,13 @@
         if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
         wanted.push(historyRender.banner);
       }
-      const lastUser = [...S.messages].reverse().find((m) => m.role === "user" && m.generated_by == null);
-      const lastAnswer = [...S.messages].reverse().find((m) => m.role === "assistant" && m.content);
+      const window = historyWindow(box), cache = window.cache || {};
+      if (!("lastUser" in cache)) {
+        const newest = [...S.messages].reverse();
+        cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
+        cache.lastAnswer = newest.find((m) => m.role === "assistant" && m.content);
+      }
+      const { lastUser, lastAnswer } = cache;
       const active = new Set(), messageIds = new Set();
       // Recompute the display context on normal renders, including local
       // midnight and timezone changes, without touching stable turn nodes.
@@ -5886,15 +6060,30 @@
         const g = speaker(role);
         if (g === group && turn) return turn.items;
         group = g;
-        // A turn's first message is its stable key. Users always start a turn.
-        const key = g + ":" + currentMessage.id;
+        // A window can start inside one long assistant/Tool turn. Preserve
+        // its real key so moving the window never detaches the focused row.
+        let first = currentMessage;
+        if (window.before && currentMessage === window.rows[0] && g !== "user") {
+          let start = window.start;
+          const known = cache.leadingTurn;
+          while (start > 0) {
+            if (known && start >= known.start && start <= known.end) { start = known.start; break; }
+            const prior = S.messages[start - 1];
+            if (speaker(prior.role === "user" && prior.generated_by != null ? "assistant" : prior.role) !== g) break;
+            start--;
+          }
+          cache.leadingTurn = { start, end: window.start };
+          first = S.messages[start];
+          when = first.created_at;
+        }
+        const key = g + ":" + first.id;
         turn = historyRender.turns.get(key);
         if (!turn) {
           const who = h("div", { class: "who " + g }, WHO[g]);
           const time = h("span");
           who.append(time);
           const body = h("div");
-          turn = { el: h("div", { class: "turn " + g, "data-turn-id": currentMessage.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
+          turn = { el: h("div", { class: "turn " + g, "data-turn-id": first.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
           historyRender.turns.set(key, turn);
         }
         turn.items = [];
@@ -5917,7 +6106,6 @@
         return turn.items;
       };
       let currentMessage;
-      const window = historyWindow(box);
       if (window.before) wanted.push(window.before);
       for (const m of window.rows) {
         currentMessage = m;
@@ -6708,11 +6896,43 @@
     // A Session may have finished while it was not selected. Resolve a saved
     // live bookmark against the matching persisted step, not an empty #live.
     if (candidate.live && candidate.stream) {
-      const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
-      if (committed) remapReadingStream(candidate, committed);
+      // Replayed arrays can replace old content; ordinary live fragments
+      // should not rescan the same history while waiting for the saved block.
+      // In-place completions already remap through commitReadingStream().
+      const checked = candidate.checked ||= new WeakMap();
+      if (checked.get(S.messages) !== S.messages.length) {
+        const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
+        if (committed) remapReadingStream(candidate, committed);
+        else checked.set(S.messages, S.messages.length);
+      }
+      if (candidate.live) {
+        // Tool rows before the live text may have disappeared while away.
+        const live = box.querySelector("[data-live-root] .streaming");
+        const block = live?.querySelectorAll(anchorBlocks)[candidate.stream.block];
+        if (block) candidate.node = block;
+        return block;
+      }
     }
     const message = candidate.live ? box.querySelector("[data-live-root]")
       : [...box.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === candidate.id);
+    // A saved block can be deep inside a tall message. Its short placeholder
+    // may never intersect if we restore the old scrollTop before building it.
+    if (candidate.block >= 0 && message?.observedMessage && !message.messageSignature) message.showBody();
+    if (message && candidate.disclosure) {
+      const { index, payload, top, left } = candidate.disclosure;
+      const detail = message.querySelectorAll("details.chip, details.generated-details")[index];
+      if (detail) {
+        if (!detail.open) detail.open = true;
+        const pre = detail.querySelector("pre");
+        // Tool payloads are created on toggle. The transcript observer will
+        // restore this anchor again when the payload has been mounted.
+        if (!pre) return null;
+        pre.scrollTop = top;
+        pre.scrollLeft = left;
+        candidate.node = payload ? pre : detail.querySelector("summary");
+        return candidate.node;
+      }
+    }
     const node = message && (candidate.block < 0 ? message : message.querySelectorAll(anchorBlocks)[candidate.block]);
     if (node) candidate.node = node;
     return node;
@@ -6766,7 +6986,21 @@
         (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest("[data-live-root]"));
       reading.saved.delete(reading.session);
       reading.saved.set(reading.session, { follow: S.follow,
-        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => ({ ...candidate, node: null })) }, unseenIds,
+        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => {
+          const saved = { ...candidate, node: null };
+          // Only a disclosure containing the saved passage, never other
+          // messages, its text, or a detached DOM node, follows Back.
+          const detail = candidate.id && candidate.node?.closest?.("details.chip[open], details.generated-details[open]");
+          if (detail) {
+            const row = detail.closest("[data-message-id]");
+            const pre = detail.querySelector("pre");
+            saved.disclosure = {
+              index: [...row.querySelectorAll("details.chip, details.generated-details")].indexOf(detail),
+              payload: pre === candidate.node, top: pre?.scrollTop || 0, left: pre?.scrollLeft || 0
+            };
+          } else if (candidate.node) delete saved.disclosure;
+          return saved;
+        }) }, unseenIds,
         pendingContent: reading.pendingContent, unseenLive,
         afterSeq: reading.pendingLive ? reading.afterSeq : S.messages.reduce((seq, message) => Math.max(seq, message.seq || 0), -1) });
       // Reading bookmarks retain IDs/offsets rather than detached transcript DOM.
@@ -6850,7 +7084,9 @@
     for (const [node, start] of reading.unseen) {
       if (!node.isConnected || !box.contains(node) || outputBottom(node, start) <= bottom + 1) reading.unseen.delete(node);
     }
-    $("jump").classList.toggle("hidden", S.follow || !reading.unseen.size);
+    const omitted = historyRender.window?.after.isConnected &&
+      [...reading.unseenIds].some(id => historyRender.window.below.has(id));
+    $("jump").classList.toggle("hidden", S.follow || !(reading.unseen.size || omitted));
   }
   function observeReadingNodes(records) {
     const changed = readingGeometryChanged(records);
@@ -7202,12 +7438,14 @@
     if (!warnings.length) disclosure.open = false;
   }
   function scheduleForecast() {
-    const stamp = forecastStamp();
+    const local = !S.editMessageId && hasCaptureText(S.storageScope, S.current);
+    const stamp = local ? "local-capture" : forecastStamp();
     if (stamp === forecastStampLast) return;
     forecastStampLast = stamp;
     const sequence = ++forecastSequence;
     clearTimeout(forecastTimer);
     renderForecastPreview(null);
+    if (local) return;
     const draft = $("input").value.trim();
     if (!S.daemonOnline || !S.current || !draft || draft.startsWith("/") || isRunning() || currentTopicAttempt()) return;
     const sid = S.current;
@@ -7317,6 +7555,8 @@
     $("input").disabled = !!attempt;
     $("send-btn").disabled = !!attempt || shareSendBlocked();
     $("attach-btn").disabled = !!attempt;
+    $("capture-btn").disabled = !S.current || !!attempt || !!S.editMessageId;
+    if (S.captureDrafts) drawCaptureDrafts();
     $("fork-btn").disabled = !!attempt;
     $("status-model").disabled = !!attempt;
     $("propose-topic").hidden = !S.topicsAvailable || !S.current || !!attempt;
@@ -7493,8 +7733,28 @@
   function approvalContextCard(context) {
     if (!context) return null;
     const call = context.call;
+    const environment = context.environment;
     return h("div", { class: "approval-context" },
       (context.scope_warnings || []).map(warning => h("p", { class: "error scope-warning" }, "⚠ " + approvalText(warning))),
+      environment ? h("section", { class: "environment-preview" },
+        (environment.declared_keys || []).length ? h("p", null,
+          "Environment names declared for this Tool (values hidden): ",
+          environment.declared_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        (environment.invocation_keys || []).length ? h("p", null,
+          "Environment names in this invocation preview (values hidden): ",
+          environment.invocation_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        environment.invocation_keys_incomplete ? h("p", { class: "muted" },
+          "⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.") : null,
+        (environment.missing_grants || []).map(key => h("p", { class: "error scope-warning" },
+          "⚠ If passed to a child process, " + approvalText(key) + " requires env:" + approvalText(key) + "; otherwise that process call is denied.")),
+        environment.runtime_unknown ? h("p", { class: "muted" },
+          "This Tool may set child environment variables at run time. Names computed by its code are not known before execution. When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.") : null) : null,
       (context.sources || []).length ? h("section", { class: "attention source-taint" },
         h("strong", null, "This Run read external content:"),
         h("ul", null, context.sources.map(source => h("li", null, approvalText(source.tool + " (" + source.kind + "): " + source.origin))))) : null,
@@ -7588,6 +7848,7 @@
               scopePicker(req, c))),
         req.detail && !req.tool_id ? null : h("li", null, h("span", { class: "tag" }, "memory " + req.memory_mb + " MB"))),
       req.code ? h("details", { class: "chip" }, h("summary", null, "Code (first lines)"), h("pre", { class: "diff" }, approvalText(req.code))) : null,
+      req.tool_id && Number.isSafeInteger(req.version) && req.version > 0 ? approvalSource(req) : null,
       h("p", { class: "muted" }, tr(promo
         ? "The new version replaces the current one; rollback stays available."
         : "Approve lasts for this Tool until its capabilities widen. Allow once covers this call only."))));
@@ -7970,7 +8231,9 @@
       try { await rememberApprovalHelp(); }
       catch (error) { note("Could not save the approval help preference (" + error.message + ")", true); }
     }
-    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : ""));
+    const denialHint = !approved && rememberDenial && req.tool_id && req.kind !== "promotion"
+      ? ". To undo, open Approvals → Remembered denials and choose Forget." : "";
+    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : "") + denialHint);
     if (!S.approvals.length && isRunning()) setActivity("waiting for model");
     renderApproval();
     renderStatus();
@@ -8122,6 +8385,47 @@
     renderApprovals();
     return true;
   }
+  let denialOverviewSeq = 0;
+  async function refreshDenialOverview() {
+    const seq = ++denialOverviewSeq;
+    if (!$("denial-overview").open || S.view !== "approvals") return;
+    const scope = S.storageScope, socket = S.ws;
+    const current = () => seq === denialOverviewSeq && S.ws === socket && S.storageScope === scope
+      && S.view === "approvals" && $("denial-overview").open;
+    const list = $("remembered-denials"), overview = $("security-overview");
+    list.textContent = "Loading…";
+    overview.textContent = "Loading…";
+    const [denials, security] = await Promise.allSettled([request({ type: "list_denials" }), request({ type: "security_status" })]);
+    if (!current()) return;
+    if (security.status === "fulfilled") {
+      overview.textContent = security.value.report || JSON.stringify(security.value, null, 2);
+    } else {
+      overview.textContent = "Security overview unavailable.";
+    }
+    if (denials.status !== "fulfilled" || !Array.isArray(denials.value)) {
+      list.textContent = "Remembered denials unavailable.";
+      return;
+    }
+    list.replaceChildren();
+    if (!denials.value.length) list.textContent = "No remembered denials.";
+    for (const row of denials.value) {
+      list.append(h("div", { class: "actions" },
+        h("code", {}, row.capability),
+        h("span", { class: "muted" }, row.tool_name),
+        h("button", { type: "button", class: "btn small", onclick: async () => {
+          if (!current()) return;
+          if (!await ask({ title: "Forget remembered denial?", body: h("p", {}, row.capability), ok: "Forget" })) return;
+          if (!current()) return;
+          try {
+            await request({ type: "forget_denial", capability: row.capability });
+          } catch (error) {
+            if (current()) toast("Could not confirm removal: " + error.message, true);
+          }
+          if (current()) await refreshDenialOverview();
+        } }, "Forget")));
+    }
+  }
+  $("denial-overview").addEventListener("toggle", refreshDenialOverview);
   const grantKey = (g) => [g.tool_id, g.capability, g.scope, g.session_id || ""].join("|");
   function shownGrants() {
     const fam = $("approvals-family").value;
@@ -8224,10 +8528,73 @@
   $("revoke-selected").onclick = () => revokeGrants(shownGrants().filter((g) => S.grantsSelected.has(grantKey(g))));
   $("revoke-all").onclick = () => revokeGrants(shownGrants());
 
+  // Older daemons ignore the selector. Never present their latest source as
+  // the requested historical version, especially in a pending approval.
+  async function loadRegistrySource(kind, id, version, pre, active) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const valid = () => S.channel === channel && S.ws === ws && S.conn === conn && pre.isConnected && active();
+    if (!valid()) return false;
+    pre.textContent = "Loading v" + version + "…";
+    try {
+      const result = await request({ type: "get_" + kind, id, versions: { version } });
+      if (!valid()) return false;
+      const selected = result?.[kind]?.id === id && Array.isArray(result.versions) &&
+        result.versions.find((v) => v.version === version);
+      if (typeof selected?.code !== "string") throw new Error("No source returned for v" + version + ".");
+      pre.textContent = approvalText(selected.code);
+      return true;
+    } catch (e) {
+      if (valid()) pre.textContent = approvalText(e.message || e);
+      return false;
+    }
+  }
+  function approvalSource(req) {
+    const pre = h("pre", { class: "diff" });
+    let pending = false;
+    const details = h("details", { class: "chip", ontoggle: async () => {
+      if (!details.open || pending) return;
+      pending = true;
+      pending = await loadRegistrySource("tool", req.tool_id, req.version, pre, () => S.approvals[0] === req);
+    } }, h("summary", null, "Full code v" + req.version), pre);
+    return details;
+  }
+  function registryHistory(kind, d, rollback) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const owner = d[kind];
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
+    const select = h("select", { "aria-label": owner.name + " source version" },
+      history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
+        "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
+        (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
+        (v.size_bytes == null ? "" : " · " + uiFormat(v.size_bytes) + " B"))));
+    const action = h("div", { class: "detail-actions" });
+    let sequence = 0;
+    select.addEventListener("change", async () => {
+      const step = ++sequence, version = Number(select.value);
+      const active = () => step === sequence && select.isConnected &&
+        S.channel === channel && S.ws === ws && S.conn === conn &&
+        (kind === "module" ? S.moduleDetail === d : S.toolDetail === d && S.selectedTool === owner.id);
+      action.replaceChildren();
+      pre.textContent = "";
+      pre.hidden = version === owner.current_version;
+      if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
+      const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
+      if (loaded && active()) action.replaceChildren(h("button", {
+        type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
+      }, "Roll back to v" + version));
+    });
+    return h("div", { class: "versions" }, select, pre, action);
+  }
+
   // ----------------------------------------------------- modules (§7.7)
+  let moduleSeq = 0;
   async function openModule(id) {
+    const seq = ++moduleSeq, channel = S.channel, ws = S.ws, conn = S.conn;
     S.moduleEditing = false;
-    S.moduleDetail = id ? await act({ type: "get_module", id }) : null;
+    const detail = id ? await act({ type: "get_module", id, versions: "history" }) : null;
+    if (seq !== moduleSeq || channel !== S.channel || ws !== S.ws || conn !== S.conn) return;
+    S.moduleDetail = detail;
     renderTools();
   }
   function moduleDetail(d) {
@@ -8236,12 +8603,9 @@
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-          v.version === m.current_version
-            ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-            : h("button", { class: "version", type: "button", title: "Make v" + v.version + "'s code current again (as a new version)", onclick: async () => {
-              if (await act({ type: "rollback_module", id: m.id, version: v.version }, "Rolled " + m.name + " back to v" + v.version + "'s code")) openModule(m.id);
-            } }, "v" + v.version + " " + v.author)))),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, async (version) => {
+          if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+        })),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
     if (S.moduleEditing) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
@@ -8387,10 +8751,11 @@
     const channel = S.channel, ws = S.ws, conn = S.conn;
     const valid = () => {
       const d = S.toolDetail;
-      const idx = d && d.versions.findIndex((v) => v.version === to);
+      const history = d?.version_summaries?.length ? d.version_summaries : d?.versions;
+      const idx = history?.findIndex((v) => v.version === to);
       return S.channel === channel && S.ws === ws && S.conn === conn &&
         S.selectedTool === id && d && d.tool.id === id && d.tool.current_version === to &&
-        idx > 0 && d.versions[idx - 1].version === from;
+        idx > 0 && history[idx - 1].version === from;
     };
     const pre = h("pre", { class: "diff" }, "Open to load changes.");
     const details = h("details", { class: "chip" }, h("summary", null, "Changes v" + from + " → v" + to), pre);
@@ -8430,10 +8795,7 @@
     box.append(h("h3", null, toolLabel(t)), h("p", { class: "muted", style: "margin:0" }, t.description), descriptionReviewCard(d.description_review, d.description_reviews));
     box.append(h("dl", { class: "kv" },
       h("dt", null, "Status"), h("dd", null, h("span", { class: "status-pill " + (t.disabled ? "mid" : t.needs_attention ? "bad" : t.retired ? "" : "good") }, t.disabled ? "switched off" : t.needs_attention ? "needs attention" : t.retired ? "retired" : "active")),
-      h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-        v.version === t.current_version
-          ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-          : h("button", { class: "version", type: "button", title: "Roll back to v" + v.version, onclick: () => rollbackTool(t, v.version) }, "v" + v.version + " " + v.author)))),
+      h("dt", null, "Versions"), h("dd", null, registryHistory("tool", d, (version) => rollbackTool(t, version))),
       h("dt", null, "Tags"), h("dd", null, h("input", { class: "tags-input", type: "text", value: (t.tags || []).join(" "), placeholder: "git web …", "aria-label": "Tags, separated by spaces", title: "Enter saves",
         onkeydown: (e) => { if (e.key === "Enter") act({ type: "set_tool_tags", id: t.id, tags: e.target.value.split(/[\s,]+/).filter(Boolean) }, "Tags saved"); } })),
       h("dt", null, "Uses"), h("dd", null, dependencyLinks(d.uses), (d.modules || []).length ? h("span", { class: "muted" }, (d.uses || []).length ? " · modules " : "modules ", d.modules.join(", ")) : null, !(d.uses || []).length && !(d.modules || []).length ? h("span", { class: "muted" }, "nothing") : null),
@@ -8467,10 +8829,11 @@
         h("div", { class: "muted" }, "input"), h("pre", null, pretty(d.example.input)),
         h("div", { class: "muted" }, "output"), h("pre", null, pretty(d.example.output))));
     }
-    const idx = d.versions.findIndex((v) => v.version === t.current_version);
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const idx = history.findIndex((v) => v.version === t.current_version);
     if (idx > 0) {
       // What the current version changed (optimiser promotion or agent edit).
-      const from = d.versions[idx - 1].version;
+      const from = history[idx - 1].version;
       box.append(toolVersionChanges(t.id, from, t.current_version));
     }
     const editing = S.editingCode && S.editingCode.toolId === t.id;
@@ -8777,6 +9140,10 @@
     return value;
   }
 
+  function mcpLoginVisible(server) {
+    return server.transport === "http" && server.state === "auth needed";
+  }
+
   function renderSettings() {
     const box = $("settings");
     const focused = document.activeElement;
@@ -8853,7 +9220,7 @@
           h("td", { class: "num" }, m.tool_count + " tools" + (m.disabled_tools && m.disabled_tools.length ? " (" + m.disabled_tools.length + " off)" : "")),
           h("td", null,
             h("button", { class: "btn small", type: "button", onclick: () => act({ type: "restart_mcp_server", name: m.name }, "Restarted " + m.name).then(refreshSettings) }, "Restart"),
-            m.state === "auth needed" ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
+            mcpLoginVisible(m) ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
             m.transport === "stdio" ? h("button", { class: "btn small", type: "button", onclick: () => showMcpLog(m.name) }, "Log") : null,
             m.disabled ? null : h("button", { class: "btn small", type: "button", onclick: () => showMcpTools(m.name) }, "Tools"),
             h("button", { class: "btn small danger", type: "button", onclick: async () => {
@@ -9763,10 +10130,12 @@
     const v = await act({ type: "status" });
     if (!v) return;
     const r = v.resources || {};
+    const cpuSemantics = r.cpu_percent_semantics === "lifetime_average" ? "lifetime average" :
+      r.cpu_percent_semantics === "decaying_average" ? "decaying average" : "best-effort";
     const rows = [
       ["daemon", "pid " + v.pid + " · " + v.version],
       ["uptime", r.uptime_secs != null ? daemonUptime(r.uptime_secs) : "?"],
-      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · cpu " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
+      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · CPU " + cpuSemantics + " " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
       ["database", humanBytes(r.db_bytes) + " · artifacts " + humanBytes(r.artifacts_bytes)],
       ["work", v.sessions + " Sessions · " + (v.running_sessions || []).length + " running Runs · " + r.running_invocations + " pending Invocations"],
     ];
@@ -9788,7 +10157,11 @@
   async function showMcpLog(name) {
     const trigger = document.activeElement;
     const r = await act({ type: "mcp_server_log", name, lines: 200 });
-    if (r) modal("MCP " + name + " log", h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : "(no output yet)"), { trigger });
+    if (!r) return;
+    const metadata = r.file ? r.file + (Number.isFinite(r.bytes) ? " (" + r.bytes + " bytes)" : "") : "";
+    modal("MCP " + name + " log", h("div", null,
+      metadata ? h("p", { class: "muted" }, metadata) : null,
+      h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
     if (typeof tool.enabled !== "boolean") return "unknown";
@@ -9942,8 +10315,14 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const response = await act({ type: "mcp_import_candidates", cwd: null, include_errors: true });
-    if (!response) return;
+    const channel = S.channel, sessionId = S.current;
+    // Main Chat may not be in the sessions page after a refresh.
+    const projectCwd = () => (S.sessions.find((s) => s.id === sessionId)
+      || (S.mainChat?.id === sessionId ? S.mainChat : null))?.cwd || null;
+    const cwd = projectCwd();
+    const current = () => channel === S.channel && sessionId === S.current && cwd === projectCwd();
+    const response = await act({ type: "mcp_import_candidates", cwd, include_errors: true });
+    if (!response || !current()) return;
     const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
     const safeImport = list.safe_import === true;
     const candidates = (list.candidates || []).map(candidate => ({
@@ -9951,28 +10330,39 @@
       unresolved: candidate.unresolved || candidate.missing_env || [],
     }));
     const errors = list.errors || [];
-    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const searched = (Array.isArray(list.searched) ? list.searched : [])
+      .filter((location) => location && typeof location.source === "string")
+      .map((location) => location.file ? location.source + ": " + location.file : location.source)
+      .join(", ");
+    const emptyText = searched
+      ? "no MCP servers found. Searched: " + searched
+      : "no MCP servers found in Claude Desktop, Cursor or VS Code configs";
+    if (!candidates.length && !errors.length && !searched) return note(emptyText);
     const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
         c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
       h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
         ? h("span", { class: "error" }, "update the daemon for safe imports")
         : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
+          c.file ? h("p", null, "From ", h("code", null, c.file)) : null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
           h("label", null, skip, " Skip secrets; I'll set env/header values myself"));
         const warning = c.unresolved.length
           ? "\nUnresolved placeholders: " + c.unresolved.join(", ") + ". Confirm explicitly; this server may not work until they're resolved."
           : "";
         if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling." + warning, body, ok: "Import disabled" }))) return;
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked, allow_unresolved: c.unresolved.length > 0, replace: false }, null, 120000);
         if (!r) return;
         ev.target.replaceWith(h("span", { class: "muted" }, "imported disabled and untrusted"));
         refreshSettings();
       } }, "Add"))));
     modal("Import MCP servers", h("div", null,
-      h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      h("p", { class: "muted" }, rows.length
+        ? "Check each command before adding it: it runs on the daemon's machine." : emptyText),
       ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
       !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
       rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
@@ -10344,7 +10734,7 @@
     S.toolDetailError = null;
     renderView();
     if (!quiet && S.editingCode && S.editingCode.toolId !== id) S.editingCode = null;
-    const d = await act({ type: "get_tool", id }, null, undefined, () => selectTool(id, true));
+    const d = await act({ type: "get_tool", id, versions: "history" }, null, undefined, () => selectTool(id, true));
     if (seq !== toolSeq || S.selectedTool !== id) return;
     if (d) S.toolDetail = d;
     else S.toolDetailError = id;
@@ -10468,7 +10858,8 @@
     }
     if (S.view === "chat") renderHistory();
   }
-  async function openSession(id, stay) {
+  async function openSession(id, stay, messageTicket = null) {
+    S.messageFocusTicket = messageTicket;
     const sameSession = S.current === id;
     const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
     const editingMessageId = sameSession ? S.editMessageId : null;
@@ -10477,6 +10868,7 @@
     if (S.current !== id) invalidateBranchSummary();
     cancelEventRender();
     resetReadingSession(id);
+    if (!sameSession && $("message-find")?.findSession != null) toggleMessageFind(false, { reset: true });
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
@@ -10517,10 +10909,12 @@
     S.others = [];
     request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
       .then((r) => {
+        if (seq !== sessionSeq || S.current !== id) return;
         // The client list can arrive before this reply: drop ourselves now.
         S.conn = r && r.conn;
         S.others = (S.others || []).filter((c) => c.conn !== S.conn);
         renderStatus();
+        if (r?.comparison_ack_v1) return request({ type: "watch_comparison_notices", session_id: id });
       }).catch(() => {});
     prefs.set(sessionStorageKey(S.storageScope), id);
     S.editMessageId = editingMessageId || null;
@@ -10683,9 +11077,9 @@
     draw();
   }
   /** "+ New session": with templates saved, pick one (or blank) first. */
-  async function pickNewSession() {
+  async function pickNewSession({ confirmBlank = false } = {}) {
     const list = (await request({ type: "list_session_templates" }).catch(() => [])) || [];
-    if (!list.length) return newSession();
+    if (!list.length && !confirmBlank) return newSession();
     const opts = ["", ...list.map((t) => t.name)];
     const body = h("div", { class: "questions" }, opts.map((name, i) => h("label", { class: "q-option" },
       h("input", { type: "radio", name: "tpl", value: name, checked: i === 0 }),
@@ -10998,9 +11392,9 @@
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
     { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
-    { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
+    { name: "step", group: "Run control", desc: "step mode: pause before top-level Tool calls only", run: async () => {
       S.stepMode = !S.stepMode;
-      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
+      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused" : "step mode off");
     } },
     { name: "files", group: "Run control", desc: "the files the last Run changed, with diffs", run: () => showRunFiles() },
     { name: "rewind", args: "[PATH]", group: "Run control", desc: "put the last Run's file changes back (one file, or all)", run: async (arg) => {
@@ -11238,10 +11632,18 @@
       return;
     }
     const input = $("input");
-    const draftSnapshot = normalizeTextareaValue(input.value);
-    const text = input.value.trim();
+    const captures = !S.editMessageId && S.captureDrafts?.get(sessionCacheKey(S.storageScope, S.current));
+    if (queued && captures?.length) {
+      note("Queue cannot include local captures. Use Send or remove the captures first.", true);
+      return;
+    }
+    let draftSnapshot = normalizeTextareaValue(input.value);
+    // Files live only in this tab. Do not persist a filename as a shared
+    // draft when staging a capture that may be removed or lost on reload.
+    const text = input.value.trim() || captures?.[0]?.file.name;
     if (!text) return;
-    if (text.startsWith("/") && !S.editMessageId && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
+    if (text.startsWith("/") && !S.editMessageId && !hasCaptureText(S.storageScope, S.current)
+        && !isSharedSlashDraft(S.storageScope, S.current, input.value)) {
       input.value = "";
       saveDraft(S.current, "");
       autosize();
@@ -11284,6 +11686,19 @@
       closeMentions();
       const toolNames = new Set((S.tools || []).map((tool) => tool.name));
       const sessionKey = sessionCacheKey(scope, sid);
+      if (captures?.length) {
+        if (!await uploadCaptureDrafts(sessionKey, sid, scope, draftSnapshot)) return;
+        if (!draftSnapshot.trim()) {
+          // Only now are these pending attachments on the daemon. Preserve
+          // a retryable caption if forecast approval or outbox storage fails.
+          // A newer shared draft can land before its storage event.
+          // Never overwrite it with a generated filename.
+          const shared = prefs.get(draftStorageKey(scope, sid), null);
+          if (shared === null || normalizeTextareaValue(shared) === draftSnapshot) saveCurrentDraft(text);
+          draftSnapshot = input.value = text;
+          autosize();
+        }
+      }
       const already = mentionAttached[sessionKey] || new Set();
       const fresh = [];
       let attachmentError = "";
@@ -11878,12 +12293,7 @@
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
-        if (here) {
-          const index = S.messages.findIndex((m) => m.id === ev.message.id);
-          if (index < 0) S.messages.push(ev.message);
-          else if (ev.type === "message_complete") S.messages[index] = ev.message;
-          if (index < 0 || ev.type === "message_complete") scheduleEventRender({ history: true, newContent: true });
-        }
+        if (here && reduceMessage(S.messages, ev)) scheduleEventRender({ history: true, newContent: true });
         break;
       case "message_delta":
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
@@ -11897,14 +12307,45 @@
         return;
       case "comparison_ready":
         if (here) {
+          // Remember only recently presented IDs across connection changes.
+          // A lost ACK must trigger a new receipt, not a second dialog.
+          const id = ev.ack_required && ev.comparison_id;
+          const seen = S.presentedComparisons ||= new Set();
+          const acknowledge = () => {
+            if (!id) return;
+            seen.add(id);
+            if (seen.size > 128) seen.delete(seen.values().next().value);
+            request({ type: "ack_comparison_notice", comparison_id: id }).catch(() => {});
+          };
+          if (id && seen.has(id)) { acknowledge(); break; }
+          if (ev.error) { note(ev.error, true); acknowledge(); break; }
           const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
+          const channel = S.channel, conn = S.conn;
+          const stillHere = () => S.current === ev.session_id && S.channel === channel && S.conn === conn;
+          // An adopted report can be displayed on one of its own forks.
+          // Never offer to delete the active Session or keep a missing fork.
+          const canClean = ev.results.length > 1 && ev.results.every(r => r.session_id && r.session_id !== ev.session_id && r.status !== "unavailable");
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
-            h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
+            r.status !== "unavailable" && r.session_id ? h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session") : null,
+            canClean ? h("button", { class: "btn small", type: "button", onclick: async (e) => {
+              const dialog = e.currentTarget.closest(".backdrop");
+              if (!stillHere()) return;
+              const others = ev.results.filter(other => other.session_id !== r.session_id && other.session_id !== ev.session_id);
+              const ok = await ask({title: "Keep " + modelLabel(r) + " and delete other forks?", text: others.map(modelLabel).join(", "), ok:"Delete other forks", danger:true});
+              if (!ok || !stillHere()) return;
+              closeDialog(dialog);
+              for (const other of others) {
+                if (!stillHere()) return;
+                if (!await act({type:"delete_session", id:other.session_id})) return;
+              }
+              await refreshSessions();
+            } }, "Keep this fork and delete the others") : null));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
+          acknowledge();
         }
         break;
       case "step_pending":
@@ -11987,10 +12428,7 @@
         }
         if (here) {
           announceChat("Running " + ev.tool_name, ev.session_id);
-          const existing = ev.invocation_id != null && S.liveTools.find(t => t.invocationId === ev.invocation_id);
-          if (existing) {
-            if (existing.status === "running" && existing.metadataPending) Object.assign(existing, { metadataPending: false, name: ev.tool_name, version: ev.version, arguments: ev.arguments, depth: ev.depth || 0 });
-          } else S.liveTools.push({ metadataPending: false, invocationId: ev.invocation_id ?? null, name: ev.tool_name, version: ev.version, arguments: ev.arguments, status: "running", started: Date.now(), depth: ev.depth || 0 });
+          reduceToolStart(S.liveTools, ev, Date.now());
           setActivity("running " + ev.tool_name);
         }
         break;
@@ -12533,6 +12971,10 @@
       stripLaunchParams(["view"]);
     }
     if (shareLaunchActive) setView("chat");
+    if (launchAction === "new-session") {
+      stripLaunchParams(["action"]);
+      if (!shareToken && !launchShareError) await pickNewSession({ confirmBlank: true });
+    }
     if (launchAction === "focus-pending") {
       focusPending();
       stripLaunchParams(["action"]);
@@ -13202,6 +13644,7 @@
           : (images.length === 1 ? "Attach optimized image" : "Attach optimized images");
       } });
       children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
+      children.push(h("p", null, "The daemon strips photo metadata from JPEG, PNG and WebP by default, even when you keep the original format."));
       children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
         h("span", null, "Upload original image bytes unchanged instead (some providers may not support them).")));
     }
@@ -13215,11 +13658,15 @@
     return accepted ? { preserveOriginal } : null;
   }
   /** Upload `file` in pieces (#909), reporting acknowledged bytes after each chunk. */
-  async function uploadFile(sessionId, file, onProgress) {
+  async function uploadFile(sessionId, file, onProgress, stillPaired = () => true) {
+    const send = frame => {
+      if (!stillPaired()) throw new Error("pairing changed during the upload");
+      return request(frame);
+    };
     const name = file.name || "attachment";
     let begun;
     try {
-      begun = await request({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
+      begun = await send({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
       const step = Number(begun && begun.chunk_bytes);
       if (!Number.isFinite(step) || step < 1) throw new Error("the daemon returned an invalid upload chunk size");
       if (onProgress) onProgress(0);
@@ -13227,20 +13674,20 @@
         const piece = new Uint8Array(await file.slice(at, at + step).arrayBuffer());
         let bin = "";
         for (let i = 0; i < piece.length; i += 0x8000) bin += String.fromCharCode.apply(null, piece.subarray(i, i + 0x8000));
-        await request({ type: "attach_chunk", upload_id: begun.upload_id, index, data_b64: btoa(bin) });
+        await send({ type: "attach_chunk", upload_id: begun.upload_id, index, data_b64: btoa(bin) });
         if (onProgress) onProgress(file.size ? Math.min(100, Math.round((at + piece.length) / file.size * 100)) : 100);
       }
-      const attachment = await request({ type: "attach_finish", upload_id: begun.upload_id });
+      const attachment = await send({ type: "attach_finish", upload_id: begun.upload_id });
       if (!attachment) throw new Error("the daemon did not confirm the upload");
       if (onProgress) onProgress(100);
       return attachment;
     } catch (error) {
-      if (begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
+      if (stillPaired() && begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
       if (error.message.startsWith("attachment budget exceeded:")) throw error;
       throw new Error((name || "Attachment") + " wasn't attached: " + error.message);
     }
   }
-  async function attachFiles(files, sessionId = S.current, storageScope = S.storageScope) {
+  async function attachFiles(files, sessionId = S.current, storageScope = S.storageScope, stillPaired) {
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
@@ -13282,8 +13729,12 @@
       note("The daemon did not advertise attachment limits.", true);
       return rejectBatch();
     }
-    const pendingBytes = attachments.reduce((total, attachment) =>
-      Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+    const pendingBytes = attachments.reduce((total, attachment) => {
+      const source = attachment.source_bytes === undefined ? attachment.bytes : attachment.source_bytes;
+      if (!Number.isSafeInteger(attachment.bytes) || attachment.bytes < 0
+        || !Number.isSafeInteger(source) || source < 0) return NaN;
+      return total + Math.max(attachment.bytes, source);
+    }, 0);
     if (!Number.isSafeInteger(pendingBytes)
       || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
       note("Could not determine attachment sizes.", true);
@@ -13387,7 +13838,7 @@
         const attachment = await uploadFile(sid, prepared, (progress) => {
           transfer.progress = progress;
           if (S.current === sid) renderChips();
-        });
+        }, stillPaired);
         (S.chips[sid] = S.chips[sid] || []).push(attachment);
         if (attachment.warning) note(file.name + ": " + attachment.warning);
         if (attachment.inline_warning) note(file.name + ": " + attachment.inline_warning);
@@ -13505,6 +13956,7 @@
         previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
         h("span", { class: "attach-name" }, name, warning ? " · ⚠ name and size only" : ""),
+        a.metadata_notice === "photo metadata stripped" ? h("span", { class: "attach-metadata muted", role: "status" }, "photo metadata stripped") : null,
         uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
         h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
           const sid = S.current;
@@ -13546,6 +13998,454 @@
       attachFiles([...e.dataTransfer.files]);
     });
   }
+  // Page images are already JPEGs. PDF offsets count bytes, including the
+  // binary image streams, so file size and page order survive serialization.
+  async function scanPdf(pages, limit) {
+    if (!pages.length) throw new Error("Add a page before creating the scan.");
+    const chunks = [],
+      offsets = [0],
+      encoder = new TextEncoder();
+    let length = 0;
+    const append = part => {
+      const bytes = typeof part === "string" ? encoder.encode(part) : part;
+      length += bytes.byteLength;
+      if (length > limit)
+        throw new Error("The scan exceeds the attachment size limit. Remove a page and try again.");
+      chunks.push(bytes);
+    };
+    const object = (id, ...parts) => {
+      offsets[id] = length;
+      append(id + " 0 obj\n");
+      for (const part of parts) append(part);
+      append("\nendobj\n");
+    };
+    append("%PDF-1.4\n");
+    object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    object(
+      2,
+      "<< /Type /Pages /Count " +
+        pages.length +
+        " /Kids [" +
+        pages.map((_, i) => 3 + 3 * i + " 0 R").join(" ") +
+        "] >>"
+    );
+    for (const [i, page] of pages.entries()) {
+      const id = 3 + 3 * i,
+        width = page.width,
+        height = page.height;
+      const commands = "q " + width + " 0 0 " + height + " 0 0 cm /Image Do Q";
+      const jpg = new Uint8Array(await page.file.arrayBuffer());
+      object(
+        id,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " +
+          width +
+          " " +
+          height +
+          "] /Resources << /XObject << /Image " +
+          (id + 1) +
+          " 0 R >> >> /Contents " +
+          (id + 2) +
+          " 0 R >>"
+      );
+      object(
+        id + 1,
+        "<< /Type /XObject /Subtype /Image /Width " +
+          width +
+          " /Height " +
+          height +
+          " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " +
+          jpg.length +
+          " >>\nstream\n",
+        jpg,
+        "\nendstream"
+      );
+      object(id + 2, "<< /Length " + commands.length + " >>\nstream\n" + commands + "\nendstream");
+    }
+    const xref = length;
+    append("xref\n0 " + offsets.length + "\n0000000000 65535 f \n");
+    for (const offset of offsets.slice(1)) append(String(offset).padStart(10, "0") + " 00000 n \n");
+    append("trailer\n<< /Size " + offsets.length + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
+    return new File(chunks, "scan.pdf", { type: "application/pdf" });
+  }
+
+  // Providers accept WAV. Convert the browser recorder's native container
+  // locally to 16 kHz mono PCM, including on devices that record only AAC.
+  async function voiceWav(blob, limit) {
+    const audio = new AudioContext();
+    let decoded;
+    try {
+      decoded = await audio.decodeAudioData(await blob.arrayBuffer());
+    } finally {
+      await audio.close();
+    }
+    const rate = 16000,
+      count = Math.ceil(decoded.duration * rate);
+    if (!count || 44 + count * 2 > limit)
+      throw new Error("Voice note exceeds the attachment size limit or has no audio.");
+    const offline = new OfflineAudioContext(1, count, rate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const samples = (await offline.startRendering()).getChannelData(0);
+    const buffer = new ArrayBuffer(44 + count * 2),
+      view = new DataView(buffer);
+    const tag = (offset, value) => [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+    tag(0, "RIFF");
+    view.setUint32(4, buffer.byteLength - 8, true);
+    tag(8, "WAVE");
+    tag(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    tag(36, "data");
+    view.setUint32(40, count * 2, true);
+    for (let i = 0; i < count; i++) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(44 + i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+    }
+    return { file: new File([buffer], "voice-note.wav", { type: "audio/wav" }), duration: decoded.duration };
+  }
+
+  function drawCaptureDrafts() {
+    const box = $("capture-drafts");
+    const key = sessionCacheKey(S.storageScope, S.current);
+    const items = S.editMessageId ? null : S.captureDrafts?.get(key);
+    if (box.captureKey === key && box.captureItems === items) return;
+    box.captureKey = key;
+    box.captureItems = items;
+    box.replaceChildren();
+    if (items?.length) box.append(h("div", { class: "muted" }, "Optional caption: Send uses the first file name if left blank."));
+    for (const item of items || []) {
+      const label = item.file.name + (item.duration ? " · " + Math.ceil(item.duration) + "s" : "");
+      box.append(
+        h(
+          "div",
+          { class: "capture-draft" },
+          h("span", null, label),
+          item.url ? h("audio", { controls: true, src: item.url, "aria-label": "Play voice note" }) : null,
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn ghost small",
+              "aria-label": "Remove " + label,
+              onclick: () => {
+                if (S.submitting.size) return;
+                const index = items.indexOf(item);
+                discardCaptureDraft(key, item);
+                drawCaptureDrafts();
+                const remaining = box.querySelectorAll("button");
+                (remaining[Math.min(index, remaining.length - 1)] || $("input")).focus();
+              }
+            },
+            "Remove"
+          )
+        )
+      );
+    }
+    box.hidden = !box.childElementCount;
+  }
+  function discardCaptureDraft(key, item) {
+    const entries = S.captureDrafts.get(key) || [];
+    if (item.url) URL.revokeObjectURL(item.url);
+    const rest = entries.filter(other => other !== item);
+    if (rest.length) S.captureDrafts.set(key, rest);
+    else S.captureDrafts.delete(key);
+  }
+  async function uploadCaptureDrafts(key, sid, scope, draftSnapshot) {
+    const entries = [...S.captureDrafts.get(key)];
+    if (!S.daemonOnline || !S.channel) {
+      note("Reconnect to send the captured files. They are still in this tab.", true);
+      return false;
+    }
+    const channel = S.channel;
+    const failed = await attachFiles(
+      entries.map(item => item.file),
+      sid,
+      scope,
+      () => scope === S.storageScope && channel === S.channel
+    );
+    discardAttachmentTransfers(sid, failed);
+    if (sid === S.current) renderChips();
+    for (const item of entries) if (!failed.includes(item.file)) discardCaptureDraft(key, item);
+    drawCaptureDrafts();
+    if (failed.length) {
+      note("Some captures were not attached. Review the draft before sending.", true);
+      return false;
+    }
+    return scope === S.storageScope && channel === S.channel && sid === S.current && !S.editMessageId
+      && normalizeTextareaValue($("input").value) === draftSnapshot;
+  }
+
+  function openCaptureSheet() {
+    const sid = S.current,
+      scope = S.storageScope,
+      key = sessionCacheKey(scope, sid);
+    if (S.submitting.size) return note("Wait for the current message before adding a capture.", true);
+    if (!sid || currentTopicAttempt() || S.editMessageId) {
+      note("Open an editable Session composer first.", true);
+      return;
+    }
+    const pages = [],
+      input = $("input");
+    const cursor = [input.selectionStart, input.selectionEnd],
+      draft = input.value;
+    let closed = false,
+      recording = null,
+      stream = null,
+      timer = null,
+      busy = false;
+    const limit = MAX_HISTORY_ATTACHMENT_BYTES;
+    const status = h("p", { role: "status" }, "Captures stay in this tab until you send the message.");
+    const message = value => {
+      if (!closed) status.textContent = value;
+    };
+    const button = (name, run) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: "btn small",
+          onclick: () => {
+            Promise.resolve()
+              .then(run)
+              .catch(error =>
+                message(
+                  error.name === "NotAllowedError"
+                    ? "Permission denied. Allow microphone or camera access in this site's browser settings."
+                    : error.message
+                )
+              );
+          }
+        },
+        name
+      );
+    const stillHere = () =>
+      !closed && sid === S.current && scope === S.storageScope && !currentTopicAttempt() && !S.editMessageId;
+    const cleanup = () => {
+      closed = true;
+      clearTimeout(timer);
+      if (recording?.state === "recording") recording.stop();
+      stream?.getTracks().forEach(track => track.stop());
+      for (const page of pages) URL.revokeObjectURL(page.url);
+      closeDialog(dialog);
+    };
+    const stage = (file, duration) => {
+      if (!stillHere()) return;
+      S.captureDrafts ||= new Map();
+      const items = S.captureDrafts.get(key) || [];
+      S.captureDrafts.set(key, [
+        ...items,
+        { file, duration, url: duration ? URL.createObjectURL(file) : null }
+      ]);
+      drawCaptureDrafts();
+      cleanup();
+    };
+    const microphone = button("Record voice note", async () => {
+      if (recording?.state === "recording") {
+        recording.stop();
+        return;
+      }
+      if (busy) return;
+      if (
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof MediaRecorder !== "function" ||
+        typeof AudioContext !== "function" ||
+        typeof OfflineAudioContext !== "function"
+      ) {
+        message("Voice recording is unavailable in this browser. Attach an existing WAV or MP3 file.");
+        return;
+      }
+      busy = true;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!stillHere()) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        const parts = [];
+        recording = new MediaRecorder(stream);
+        recording.ondataavailable = event => {
+          if (event.data.size) parts.push(event.data);
+        };
+        recording.onstop = async () => {
+          clearTimeout(timer);
+          stream.getTracks().forEach(track => track.stop());
+          microphone.textContent = "Record voice note";
+          if (!stillHere()) return;
+          message("Preparing voice note…");
+          try {
+            const voice = await voiceWav(new Blob(parts, { type: recording.mimeType }), limit);
+            stage(voice.file, voice.duration);
+          } catch (error) {
+            message(error.message);
+          } finally {
+            busy = false;
+          }
+        };
+        recording.start();
+        microphone.textContent = "Stop recording";
+        message("Recording voice note. Press Stop recording to review it.");
+        timer = setTimeout(
+          () => {
+            if (recording.state === "recording") recording.stop();
+          },
+          (1000 * (limit - 44)) / 32000 - 1000
+        );
+      } catch (error) {
+        stream?.getTracks().forEach(track => track.stop());
+        busy = false;
+        throw error;
+      }
+    });
+    const list = h("ol", { "aria-label": "Scan page order" });
+    const drawPages = (focusIndex, focusAction) => {
+      list.replaceChildren(
+        ...pages.map((page, i) => {
+          const move = delta => {
+            const j = i + delta;
+            if (j >= 0 && j < pages.length) {
+              [pages[i], pages[j]] = [pages[j], pages[i]];
+              drawPages(j, delta < 0 ? 0 : 1);
+              message("Moved page to position " + (j + 1) + " of " + pages.length + ".");
+            }
+          };
+          return h(
+            "li",
+            { "aria-label": "Page " + (i + 1) + ": " + page.name },
+            h("img", { src: page.url, alt: "Page " + (i + 1), width: 48 }),
+            h("span", null, page.name),
+            button("Move up", () => move(-1)),
+            button("Move down", () => move(1)),
+            button("Remove page", () => {
+              URL.revokeObjectURL(page.url);
+              pages.splice(i, 1);
+              drawPages(Math.min(i, pages.length - 1), 2);
+              message("Removed page. " + pages.length + " remaining.");
+            })
+          );
+        })
+      );
+      if (focusIndex !== undefined) {
+        const action = list.children[focusIndex]?.querySelectorAll("button")[focusAction];
+        (action || scan).focus();
+      }
+    };
+    const picker = (multiple, read) =>
+      h("input", {
+        type: "file",
+        accept: "image/*",
+        capture: "environment",
+        multiple,
+        onchange: async event => {
+          const files = [...event.currentTarget.files];
+          event.currentTarget.value = "";
+          if (busy || !stillHere()) return;
+          busy = true;
+          try {
+            for (const file of files) {
+              if (!stillHere()) break;
+              if (file.size > limit) throw new Error("This image exceeds the attachment size limit.");
+              await read(file);
+            }
+          } catch (error) {
+            message(error.message);
+          } finally {
+            busy = false;
+          }
+        }
+      });
+    const scan = picker(true, async file => {
+      const jpeg = await prepareImageAttachment(file);
+      if (pages.reduce((sum, page) => sum + page.file.size, jpeg.size) > limit)
+        throw new Error("The scan exceeds the attachment size limit.");
+      const image = await decodeAttachmentImage(jpeg);
+      if (stillHere())
+        pages.push({
+          file: jpeg,
+          name: file.name,
+          width: image.width,
+          height: image.height,
+          url: URL.createObjectURL(jpeg)
+        });
+      image.close?.();
+      drawPages();
+    });
+    const codes = h("div", { "aria-live": "polite" });
+    const barcode = picker(false, async file => {
+      if (typeof BarcodeDetector !== "function")
+        throw new Error("Barcode scanning is unavailable in this browser.");
+      const image = await decodeAttachmentImage(file);
+      let results;
+      try {
+        results = await new BarcodeDetector().detect(image);
+      } finally {
+        image.close?.();
+      }
+      if (!stillHere()) return;
+      codes.replaceChildren();
+      if (!results.length) {
+        message("No barcode found. Try another photo.");
+        return;
+      }
+      for (const { rawValue } of results)
+        if (rawValue)
+          codes.append(
+            h(
+              "div",
+              null,
+              h("code", null, rawValue),
+              button("Insert barcode", () => {
+                if (!stillHere()) return;
+                if (input.value !== draft) {
+                  message("The draft changed. Reopen Capture to choose the insertion point.");
+                  return;
+                }
+                input.setRangeText(rawValue, ...cursor, "end");
+                // A barcode is captured text, including when it starts with a slash.
+                markCaptureText(scope, sid);
+                input.dispatchEvent(new Event("input", { bubbles: true }));
+                cleanup();
+                input.focus();
+              }),
+              button("Attach as note", () => stage(new File([rawValue], "barcode.txt", { type: "text/plain" })))
+            )
+          );
+    });
+    const close = button("Close", cleanup);
+    const body = h(
+      "div",
+      { class: "modal help capture-sheet" },
+      h("h2", null, "Capture"),
+      status,
+      microphone,
+      h("h3", null, "Document scan"),
+      h("label", null, "Add page photos ", scan),
+      list,
+      button("Attach ordered PDF", async () => {
+        if (!busy) stage(await scanPdf([...pages], limit));
+      }),
+      h("h3", null, "Barcode or QR"),
+      typeof BarcodeDetector === "function"
+        ? h("label", null, "Scan a code from a photo ", barcode)
+        : h("p", null, "Barcode scanning is unavailable in this browser."),
+      codes,
+      close
+    );
+    const dialog = h(
+      "div",
+      { class: "backdrop", role: "dialog", "aria-modal": "true", "aria-label": "Capture" },
+      body
+    );
+    openDialog(dialog, { trigger: $("capture-btn"), initialFocus: microphone, onDismiss: cleanup });
+  }
+
+  $("capture-btn").addEventListener("click", openCaptureSheet);
   // A real button so Tab, Enter and Space reach it (#1740); its click is
   // the user gesture that opens the hidden file picker.
   $("attach-btn").addEventListener("click", () => $("attach-input").click());
@@ -13706,7 +14606,7 @@
     }
     const local = document.querySelector('meta[name="formless-local"]');
     if (frag.s && !frag.local && (S.channel || local)) {
-      history.replaceState(S.navigation?.currentState() || null, "", location.pathname);
+      history.replaceState(S.navigation?.fragment() || null, "", location.pathname);
       const destination = frag.m ? messageDestination(frag) : null;
       if (!S.channel) { S.linkedSession = frag.s; S.linkedMessage = destination; }
       else if (S.sessions.some(s => s.id === frag.s)) {
@@ -13732,7 +14632,7 @@
       tag,
       scheduled = false,
       restoring = false;
-    let returningTo = null;
+    let returningTo = null, fragmentEntry = false;
     const snapshot = () => ({
       session: S.current,
       view: S.view,
@@ -13744,6 +14644,8 @@
     const state = i => ({ formlessNavigation: tag, position: i });
     const record = () => {
       scheduled = false;
+      let replace = fragmentEntry;
+      fragmentEntry = false;
       if (!S.storageScope || !S.current || restoring || returningTo !== null) return;
       const next = snapshot();
       if (scope !== S.storageScope || position < 0) {
@@ -13778,8 +14680,17 @@
           return;
         }
       }
-      trail.splice(++position, Infinity, next);
-      history.pushState(state(position), "", location.pathname + location.search);
+      // A pasted fragment already pushed an entry. Reuse it instead of
+      // making Back stop twice on the same Session.
+      const push = route => {
+        trail.splice(++position, Infinity, route);
+        if (replace) history.replaceState(state(position), "", location.pathname + location.search);
+        else history.pushState(state(position), "", location.pathname + location.search);
+        replace = false;
+      };
+      // Two dialogs can open within the same microtask. Keep one step per layer.
+      for (let count = previous.dialogs + 1; count < next.dialogs; count++) push({ ...next, dialogs: count });
+      push(next);
     };
     const changed = () => {
       if (!scheduled && !restoring) {
@@ -13814,7 +14725,11 @@
         changed();
       }
     });
-    return { changed, currentState: () => position >= 0 ? state(position) : null };
+    return { changed, fragment() {
+      fragmentEntry = true;
+      changed();
+      return position >= 0 ? state(position) : null;
+    } };
   }
   S.navigation = installAppHistory();
 
