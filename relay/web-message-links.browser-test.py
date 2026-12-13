@@ -441,6 +441,27 @@ try:
         page.set_viewport_size(playwright.devices["Pixel 5"]["viewport"])
         settle()
 
+        # Activity follows a mobile tab switch. Close or Back must uncover
+        # exactly one bare destination, never reopen the drawer on either tab.
+        for close_by_button in (True, False):
+            start = page.evaluate("history.state.position")
+            page.locator("#notes-btn").click()
+            page.locator('#tabs [data-view="proposals"]').click()
+            page.locator("#view-proposals").wait_for()
+            assert page.locator("#notes-panel").is_visible()
+            if close_by_button:
+                page.locator("#notes-close").click()
+            else:
+                page.go_back()
+            page.locator("#notes-panel").wait_for(state="hidden")
+            page.wait_for_function("start => history.state.position === start + 1", arg=start)
+            assert page.locator("#view-proposals").is_visible()
+            for move, view in [(page.go_back, "chat"), (page.go_forward, "proposals"), (page.go_back, "chat")]:
+                move()
+                page.locator("#view-" + view).wait_for()
+                assert not page.locator("#notes-panel").is_visible()
+                assert page.evaluate("loaded('A')")
+
         # Forward must skip the already dismissed switcher, not return to A.
         page.keyboard.press("Control+k")
         picker = page.get_by_role("textbox", name="Find a Session")

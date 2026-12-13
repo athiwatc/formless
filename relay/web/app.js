@@ -14761,6 +14761,18 @@
         else history.pushState(state(position), "", location.pathname + location.search);
         replace = false;
       };
+      if (previous.activity && next.activity && (previous.view !== next.view || previous.session !== next.session)) {
+        // Activity floats above the tabs. Move its history layer with it so
+        // closing it by button or Back reveals the new tab, not another copy
+        // of the drawer. Browser state holds slot numbers, never the routes.
+        const underneath = { ...next, activity: false, dialogs: 0 };
+        for (let i = position - 1; i > 0 && trail[i].activity; i--) trail[i].dismissed = true;
+        if (position > 0) trail[position] = underneath;
+        else {
+          trail[0] = { ...previous, activity: false };
+          push(underneath);
+        }
+      }
       // Two dialogs can open within the same microtask. Keep one step per layer.
       for (let count = previous.dialogs + 1; count < next.dialogs; count++) push({ ...next, dialogs: count });
       push(next);
