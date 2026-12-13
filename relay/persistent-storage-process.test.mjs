@@ -94,7 +94,7 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
 
   // Production defaults do not opt in to fixture-only HTTP endpoints, even
   // when the surrounding process has a development variable set.
-  const production = await server({ env: { ...env, NODE_ENV: "production", ALLOW_LOCAL_PUSH: "1" } });
+  const production = await server({ startupPhase: "production defaults", env: { ...env, NODE_ENV: "production", ALLOW_LOCAL_PUSH: "1" } });
   try {
     const { browser } = await endpoints(production);
     browser.peer.send(JSON.stringify({ relay: "push_subscribe", sub: {
@@ -106,7 +106,7 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
     assert.deepEqual(deliveries, []);
   } finally { await production.close(); }
 
-  let relay = await server({ env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
+  let relay = await server({ startupPhase: "register first", env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
   try {
     await subscribe(relay, {
       endpoint: endpoint("/push/one"),
@@ -119,7 +119,7 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
   const priorRoom = roomDatabase(database, new URL(relay.base).pathname.split("/").pop());
   assert.ok(existsSync(priorRoom));
   assert.ok(!existsSync(priorRoom + "-journal"), "orderly shutdown left a rollback journal");
-  relay = await server({ env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
+  relay = await server({ startupPhase: "register second", env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
   try {
     await subscribe(relay, {
       endpoint: endpoint("/push/two"),
@@ -130,14 +130,14 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
     await relay.close();
   }
 
-  relay = await server({ env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
+  relay = await server({ startupPhase: "restore first", env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
   try {
     await pushOnce(relay, "/push/one");
   } finally {
     await relay.close();
   }
 
-  relay = await server({ env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
+  relay = await server({ startupPhase: "restore second", env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
   try {
     await pushOnce(relay, "/push/two");
   } finally {
