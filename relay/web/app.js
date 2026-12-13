@@ -1078,7 +1078,7 @@
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
-      "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
+      "step mode: pause before top-level Tool calls only": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น",
       "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
@@ -2420,7 +2420,7 @@
       ok: "Run comparison",
     }))) return;
     if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
-    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null, ack_notice: true });
     if (r) {
       note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish");
       if (r.comparison_id) note("Read these results with: formless sessions comparison " + r.comparison_id);
@@ -9506,7 +9506,11 @@
   async function showMcpLog(name) {
     const trigger = document.activeElement;
     const r = await act({ type: "mcp_server_log", name, lines: 200 });
-    if (r) modal("MCP " + name + " log", h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : "(no output yet)"), { trigger });
+    if (!r) return;
+    const metadata = r.file ? r.file + (Number.isFinite(r.bytes) ? " (" + r.bytes + " bytes)" : "") : "";
+    modal("MCP " + name + " log", h("div", null,
+      metadata ? h("p", { class: "muted" }, metadata) : null,
+      h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
     if (typeof tool.enabled !== "boolean") return "unknown";
@@ -10235,10 +10239,12 @@
     S.others = [];
     request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
       .then((r) => {
+        if (seq !== sessionSeq || S.current !== id) return;
         // The client list can arrive before this reply: drop ourselves now.
         S.conn = r && r.conn;
         S.others = (S.others || []).filter((c) => c.conn !== S.conn);
         renderStatus();
+        if (r?.comparison_ack_v1) return request({ type: "watch_comparison_notices", session_id: id });
       }).catch(() => {});
     prefs.set(sessionStorageKey(S.storageScope), id);
     S.editMessageId = editingMessageId || null;
@@ -10716,9 +10722,9 @@
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
     { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
-    { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
+    { name: "step", group: "Run control", desc: "step mode: pause before top-level Tool calls only", run: async () => {
       S.stepMode = !S.stepMode;
-      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
+      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused" : "step mode off");
     } },
     { name: "files", group: "Run control", desc: "the files the last Run changed, with diffs", run: () => showRunFiles() },
     { name: "rewind", args: "[PATH]", group: "Run control", desc: "put the last Run's file changes back (one file, or all)", run: async (arg) => {
@@ -11630,6 +11636,18 @@
         return;
       case "comparison_ready":
         if (here) {
+          // Remember only recently presented IDs across connection changes.
+          // A lost ACK must trigger a new receipt, not a second dialog.
+          const id = ev.ack_required && ev.comparison_id;
+          const seen = S.presentedComparisons ||= new Set();
+          const acknowledge = () => {
+            if (!id) return;
+            seen.add(id);
+            if (seen.size > 128) seen.delete(seen.values().next().value);
+            request({ type: "ack_comparison_notice", comparison_id: id }).catch(() => {});
+          };
+          if (id && seen.has(id)) { acknowledge(); break; }
+          if (ev.error) { note(ev.error, true); acknowledge(); break; }
           const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
           const channel = S.channel, conn = S.conn;
@@ -11656,6 +11674,7 @@
               await refreshSessions();
             } }, "Keep this fork and delete the others") : null));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
+          acknowledge();
         }
         break;
       case "step_pending":

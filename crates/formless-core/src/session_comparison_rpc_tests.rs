@@ -179,6 +179,7 @@ async fn compare_models_refuses_an_active_origin_run_without_creating_forks() {
         .unwrap();
     let error = daemon
         .handle(Request::CompareModels {
+            ack_notice: false,
             session_id: session.id.clone(),
             models: vec!["alpha".into(), "beta".into()],
             prompt: Some("compare now".into()),
@@ -362,7 +363,7 @@ fn comparison_subscriber(tx: mpsc::Sender<ServerMessage>) -> Subscriber {
     }
 }
 
-fn admitted_comparison(store: &Store) -> (String, PendingComparison) {
+fn admitted_comparison(store: &Store, ack_required: bool) -> (String, PendingComparison) {
     let origin = store.create_session(Some("Origin".into())).unwrap();
     let fork = || {
         let session = store.fork_session(&origin.id, None, None).unwrap().unwrap();
@@ -384,15 +385,14 @@ fn admitted_comparison(store: &Store) -> (String, PendingComparison) {
         (&second, &mut prompt2, &run2),
     ] {
         store.mark_comparison_fork(&session.id, &id).unwrap();
-        store
-            .record_comparison_prompt(
-                prompt,
-                &json!({
-                    "comparison_id":id, "origin":origin.id, "run_id":run,"forks":members,
-                    "result":null,"notice_pending":true
-                }),
-            )
-            .unwrap();
+        let mut receipt = json!({
+            "comparison_id":id, "origin":origin.id, "run_id":run,"forks":members,
+            "result":null,"notice_pending":true
+        });
+        if ack_required {
+            receipt["notice_ack"] = json!(true);
+        }
+        store.record_comparison_prompt(prompt, &receipt).unwrap();
     }
     let forks = [
         (first, prompt1, run1, "alpha"),
@@ -413,6 +413,7 @@ fn admitted_comparison(store: &Store) -> (String, PendingComparison) {
         PendingComparison {
             origin: origin.id,
             forks,
+            ack_required,
         },
     )
 }
@@ -420,7 +421,7 @@ fn admitted_comparison(store: &Store) -> (String, PendingComparison) {
 #[test]
 fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
     let store = Store::open_in_memory().unwrap();
-    let (id, comparison) = admitted_comparison(&store);
+    let (id, comparison) = admitted_comparison(&store, false);
     let first = &comparison.forks[0];
     let second = &comparison.forks[1];
 
@@ -461,13 +462,15 @@ fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
     assert_eq!(store.mark_orphan_runs_interrupted().unwrap(), 1);
     let pending = store.recover_comparison_notices().unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending.get(&id), Some(&first.session_id));
+    assert_eq!(pending.get(&id), Some(&(first.session_id.clone(), false)));
     let group = store.comparison_group(&id).unwrap().unwrap();
     let Event::ComparisonReady {
         session_id,
         comparison_id,
         results,
-    } = Daemon::comparison_event(&first.session_id, &id, group).unwrap()
+        ack_required: false,
+        error: None,
+    } = Daemon::comparison_event(&first.session_id, &id, group, false).unwrap()
     else {
         panic!("missing recovered comparison")
     };
@@ -484,11 +487,11 @@ fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
     assert!(store.delete_session(&first.session_id).unwrap());
     assert_eq!(
         store.recover_comparison_notices().unwrap().get(&id),
-        Some(&second.session_id)
+        Some(&(second.session_id.clone(), false))
     );
     let group = store.comparison_group(&id).unwrap().unwrap();
     assert_eq!(group["forks"][0]["run_status"], "unavailable");
-    let event = Daemon::comparison_event(&second.session_id, &id, group).unwrap();
+    let event = Daemon::comparison_event(&second.session_id, &id, group, false).unwrap();
     let (tx, rx) = mpsc::channel::<ServerMessage>(1);
     let subs: Subs = Arc::new(StdMutex::new(vec![comparison_subscriber(tx)]));
     drop(rx); // disconnect between selecting the subscriber and trying to enqueue
@@ -497,7 +500,7 @@ fn comparison_recovery_adopts_surviving_fork_and_claims_one_notice() {
         .unwrap());
     assert_eq!(
         store.recover_comparison_notices().unwrap().get(&id),
-        Some(&second.session_id)
+        Some(&(second.session_id.clone(), false))
     );
     let (tx, mut rx) = mpsc::channel(1);
     subs.locked().push(comparison_subscriber(tx));
@@ -522,7 +525,9 @@ async fn comparison_recovery_retries_failed_receipt_and_rejected_handoff_before_
     Config::default().save(&paths).unwrap();
     let db = paths.db_file();
     let daemon = Daemon::new(paths).unwrap();
-    let (id, comparison) = daemon.with_store(|st| Ok(admitted_comparison(st))).unwrap();
+    let (id, comparison) = daemon
+        .with_store(|st| Ok(admitted_comparison(st, false)))
+        .unwrap();
     let first = &comparison.forks[0];
     let run1 = first.run_id.clone();
     let first_id = first.session_id.clone();
@@ -559,7 +564,7 @@ async fn comparison_recovery_retries_failed_receipt_and_rejected_handoff_before_
         .unwrap()
         .unwrap();
     assert!(group["forks"][0]["result"].is_null());
-    assert!(Daemon::comparison_event(&first_id, &id, group).is_err());
+    assert!(Daemon::comparison_event(&first_id, &id, group, false).is_err());
     assert!(daemon.comparison_notices.locked()[&id].retries[0]
         .result
         .answer
@@ -610,6 +615,146 @@ async fn comparison_recovery_retries_failed_receipt_and_rejected_handoff_before_
         .with_store(|st| st.recover_comparison_notices())
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn comparison_ack_survives_disconnect_after_enqueue_and_restart_before_commit() {
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-compare-ack-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let path = root.0.join("comparison.db");
+    let store = Store::open(&path).unwrap();
+    let (id, comparison) = admitted_comparison(&store, true);
+    let origin = comparison.origin;
+    let first = &comparison.forks[0];
+    store
+        .append_message(&first.session_id, "assistant", "frozen answer")
+        .unwrap();
+    store.set_run_status(&first.run_id, "completed").unwrap();
+    store
+        .set_run_status(&comparison.forks[1].run_id, "paused")
+        .unwrap();
+    let recover = |store: &Store| {
+        let mut pending = store.recover_comparison_notices().unwrap();
+        let (target, ack_required) = pending.remove(&id).unwrap();
+        assert_eq!(target, origin);
+        assert!(ack_required && pending.is_empty());
+        let group = store.comparison_group(&id).unwrap().unwrap();
+        let event = Daemon::comparison_event(&target, &id, group, ack_required).unwrap();
+        let notice = ComparisonNotice::recovered(target, ack_required);
+        (StdMutex::new(BTreeMap::from([(id.clone(), notice)])), event)
+    };
+    let (pending, event) = recover(&store);
+    let subscribe = |conn, session: &str| {
+        let (tx, rx) = mpsc::channel(2);
+        let mut sub = comparison_subscriber(tx);
+        sub.conn = conn;
+        let mut filter = sub.filter.locked();
+        assert!(
+            !filter.watch_comparison_notices(session),
+            "passive global feed"
+        );
+        filter.sessions = Some(HashSet::from([session.to_owned()]));
+        assert!(!filter.watch_comparison_notices("stale"));
+        filter.transcript_attempts = true;
+        assert!(
+            !filter.watch_comparison_notices(session),
+            "transcript-only feed"
+        );
+        filter.transcript_attempts = false;
+        assert!(filter.watch_comparison_notices(session));
+        drop(filter);
+        (sub, rx)
+    };
+    let (tx, mut legacy) = mpsc::channel(2);
+    let (wrong, mut wrong_rx) = subscribe(2, "other");
+    let (first_client, lost) = subscribe(3, &origin);
+    let (second_client, mut second_rx) = subscribe(4, &origin);
+    let subs: Subs = Arc::new(StdMutex::new(vec![
+        comparison_subscriber(tx),
+        wrong,
+        first_client,
+        second_client,
+    ]));
+    ComparisonNotice::offer(&pending, &subs, &id, event.clone());
+    ComparisonNotice::offer(&pending, &subs, &id, event.clone());
+    assert_eq!(
+        lost.len(),
+        1,
+        "a reconnect race cannot duplicate an outstanding offer"
+    );
+    assert!(
+        wrong_rx.try_recv().is_err() && legacy.try_recv().is_err() && second_rx.try_recv().is_err()
+    );
+    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 4).unwrap());
+    assert!(ComparisonNotice::ready(&pending, &subs).is_empty());
+    // The writer accepted the frame, but the client never read it.
+    // Leave the reader registered: a half-closed connection cannot starve
+    // a fresh subscriber. Its delayed teardown cannot revoke the new lease.
+    drop(lost);
+    assert!(ComparisonNotice::ready(&pending, &subs).contains_key(&id));
+    ComparisonNotice::offer(&pending, &subs, &id, event.clone());
+    assert!(!ComparisonNotice::release(&pending, 3));
+    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 3).unwrap());
+    let received = second_rx.try_recv().unwrap();
+    assert!(
+        matches!(&received, ServerMessage::Event(Event::ComparisonReady {
+        comparison_id, results, ack_required: true, error: None, ..
+    }) if comparison_id == &id && results[0].answer == "frozen answer" && results[1].status == "paused")
+    );
+
+    // Force failure at COMMIT, not before enqueue or during a receipt write.
+    // Both sibling updates have run when the deferred constraint is checked.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE missing_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE defer_ack(id INTEGER REFERENCES missing_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER block_ack AFTER UPDATE OF meta ON messages
+         WHEN json_extract(OLD.meta,'$.comparison.notice_pending')=1
+            AND json_extract(NEW.meta,'$.comparison.notice_pending') IS NULL
+         BEGIN INSERT INTO defer_ack VALUES (1); END;").unwrap();
+    let failure = ComparisonNotice::acknowledge(&pending, &store, &id, 4).unwrap_err();
+    assert!(failure.to_string().contains("FOREIGN KEY"), "{failure:#}");
+    assert_eq!(pending.locked()[&id].in_flight, Some(4));
+    let still_pending: i64 = db.query_row(
+        "SELECT count(*) FROM messages WHERE json_extract(meta,'$.comparison.notice_pending')=1",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(still_pending, 2);
+    db.execute_batch("DROP TRIGGER block_ack").unwrap();
+    drop((store, db, pending, subs));
+    let store = Store::open(&path).unwrap();
+    let (pending, replay) = recover(&store);
+    let (client, mut rx) = subscribe(5, &origin);
+    let subs: Subs = Arc::new(StdMutex::new(vec![client]));
+    ComparisonNotice::offer(&pending, &subs, &id, replay);
+    assert_eq!(
+        serde_json::to_value(rx.try_recv().unwrap()).unwrap(),
+        serde_json::to_value(&received).unwrap()
+    );
+    // Changing Session before ACK releases the old lease even while the
+    // queue stays open. A new Watch on the same connection may re-offer it.
+    assert!(ComparisonNotice::release(&pending, 5));
+    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 5).unwrap());
+    ComparisonNotice::offer(&pending, &subs, &id, event.clone());
+    assert_eq!(
+        serde_json::to_value(rx.try_recv().unwrap()).unwrap(),
+        serde_json::to_value(&received).unwrap()
+    );
+    assert!(ComparisonNotice::acknowledge(&pending, &store, &id, 5).unwrap());
+    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 5).unwrap());
+    ComparisonNotice::offer(&pending, &subs, &id, event);
+    assert!(
+        rx.try_recv().is_err(),
+        "a stale snapshot cannot resurrect an ACKed notice"
+    );
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.recover_comparison_notices().unwrap().is_empty());
+    let group = store.comparison_group(&id).unwrap().unwrap();
+    assert_eq!(group["forks"][0]["result"]["answer"], "frozen answer");
+    let receipt = store.comparison_fork(&first.run_id).unwrap().unwrap();
+    assert!(receipt.get("notice_ack").is_none() && receipt.get("notice_pending").is_none());
 }
 
 #[test]

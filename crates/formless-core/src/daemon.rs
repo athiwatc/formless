@@ -915,6 +915,8 @@ struct EventFilter {
     sessions: Option<std::collections::HashSet<String>>,
     deltas: bool,
     transcript_attempts: bool,
+    /// Explicit opt-in, never inferred from a client label or global feed.
+    comparison_notices: bool,
     main_chat_backend: bool,
     /// What the client calls itself, shown to the others on its Sessions.
     label: Option<String>,
@@ -926,6 +928,7 @@ impl Default for EventFilter {
             sessions: None,
             deltas: true,
             transcript_attempts: false,
+            comparison_notices: false,
             main_chat_backend: false,
             label: None,
         }
@@ -1289,6 +1292,18 @@ fn current_client() -> Option<(u64, String)> {
 }
 
 impl EventFilter {
+    fn watch_comparison_notices(&mut self, session_id: &str) -> bool {
+        let eligible = !self.transcript_attempts
+            && self
+                .sessions
+                .as_ref()
+                .is_some_and(|ids| ids.len() == 1 && ids.contains(session_id));
+        if eligible {
+            self.comparison_notices = true;
+        }
+        eligible
+    }
+
     fn wants(&self, ev: &Event) -> bool {
         match ev {
             Event::MainChatBackendChanged { .. } => self.main_chat_backend,
@@ -1652,11 +1667,113 @@ struct ComparisonReceipt {
 struct ComparisonNotice {
     origin: String,
     retries: Vec<ComparisonReceipt>,
+    ack_required: bool,
+    /// Volatile lease only. Crash/restart must not consume a notice.
+    in_flight: Option<u64>,
+}
+
+type ComparisonNotices = StdMutex<BTreeMap<String, ComparisonNotice>>;
+
+impl ComparisonNotice {
+    fn recovered(origin: String, ack_required: bool) -> Self {
+        Self {
+            origin,
+            retries: Vec::new(),
+            ack_required,
+            in_flight: None,
+        }
+    }
+
+    fn ready(pending: &ComparisonNotices, subs: &Subs) -> BTreeMap<String, Self> {
+        let mut notices = pending.locked();
+        if notices.is_empty() {
+            return BTreeMap::new();
+        }
+        // A dead writer can lose its queue before the reader observes EOF.
+        // A reconnect must not wait for that half-open connection to exit.
+        let live: HashSet<_> = subs
+            .locked()
+            .iter()
+            .filter(|sub| !sub.tx.is_closed() && !sub.kick.is_cancelled())
+            .map(|sub| sub.conn)
+            .collect();
+        notices
+            .iter_mut()
+            .filter_map(|(id, notice)| {
+                if notice.in_flight.is_some_and(|conn| live.contains(&conn)) {
+                    return None;
+                }
+                notice.in_flight = None;
+                Some((id.clone(), notice.clone()))
+            })
+            .collect()
+    }
+
+    // Serialize competing offers, but never hold a subscriber lock for SQL.
+    // A stale snapshot cannot resurrect a notice after a successful ACK.
+    fn offer(pending: &ComparisonNotices, subs: &Subs, id: &str, event: Event) {
+        let mut notices = pending.locked();
+        let Some(notice) = notices.get_mut(id) else {
+            return;
+        };
+        if !notice.ack_required || notice.in_flight.is_some() {
+            return;
+        }
+        subs.locked().retain_mut(|sub| {
+            if notice.in_flight.is_some() || sub.kick.is_cancelled() {
+                return true;
+            }
+            let filter = sub.filter.locked();
+            if !filter.comparison_notices || !filter.wants(&event) {
+                return true;
+            }
+            drop(filter);
+            flush_gaps(sub);
+            match sub.tx.try_send(ServerMessage::Event(event.clone())) {
+                Ok(()) => {
+                    notice.in_flight = Some(sub.conn);
+                    true
+                }
+                Err(_) => {
+                    sub.kick.cancel();
+                    false
+                }
+            }
+        });
+    }
+
+    fn release(pending: &ComparisonNotices, conn: u64) -> bool {
+        let mut released = false;
+        for notice in pending.locked().values_mut() {
+            if notice.in_flight == Some(conn) {
+                notice.in_flight = None;
+                released = true;
+            }
+        }
+        released
+    }
+
+    fn acknowledge(
+        pending: &ComparisonNotices,
+        store: &Store,
+        id: &str,
+        conn: u64,
+    ) -> Result<bool> {
+        let mut notices = pending.locked();
+        if notices.get(id).and_then(|notice| notice.in_flight) != Some(conn) {
+            // A late ACK from a former owner must not consume a new offer.
+            return Ok(false);
+        }
+        store.dispatch_comparison_notice(id, || true)?;
+        notices.remove(id);
+        Ok(true)
+    }
 }
 
 struct PendingComparison {
     origin: String,
     forks: Vec<ComparedRun>,
+    ack_required: bool,
 }
 
 pub struct Daemon {
@@ -1726,7 +1843,7 @@ pub struct Daemon {
     /// Only the exact Runs admitted by a comparison can complete its slots.
     comparisons: StdMutex<HashMap<String, PendingComparison>>,
     /// Pending notices and any uncommitted receipts, never answer text.
-    comparison_notices: StdMutex<BTreeMap<String, ComparisonNotice>>,
+    comparison_notices: ComparisonNotices,
     branch_summary_state: Arc<StdMutex<branch_summary::BranchSummaryState>>,
     hunk_reviews: StdMutex<review_daemon::ReviewState>,
     run_file_post_images: StdMutex<HashMap<(String, String), String>>,
@@ -1800,7 +1917,7 @@ pub struct Daemon {
     /// A prompt proposal is being generated (one at a time).
     pub(crate) proposing: Arc<AtomicBool>,
     /// Hook commands the user approved this daemon lifetime (SPEC §9.8).
-    hook_approvals: StdMutex<std::collections::HashSet<String>>,
+    hook_approvals: StdMutex<crate::hook_grants::HookGrants>,
     /// The opt-in localhost web UI, while running (SPEC §12).
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
@@ -2029,14 +2146,8 @@ impl Daemon {
             comparison_notices: StdMutex::new(
                 comparison_notices
                     .into_iter()
-                    .map(|(id, origin)| {
-                        (
-                            id,
-                            ComparisonNotice {
-                                origin,
-                                retries: Vec::new(),
-                            },
-                        )
+                    .map(|(id, (origin, ack_required))| {
+                        (id, ComparisonNotice::recovered(origin, ack_required))
                     })
                     .collect(),
             ),
@@ -4104,6 +4215,7 @@ impl Daemon {
             }
             // Only meaningful per connection (see `handle_conn`).
             Request::Subscribe { .. }
+            | Request::WatchComparisonNotices { .. }
             | Request::SubscribeTranscriptAttempts { .. }
             | Request::SubscribeMainChatBackend => {
                 Err(anyhow!("subscribe applies to a client connection"))
@@ -4569,7 +4681,14 @@ impl Daemon {
                 tool_id,
                 capability,
             } => {
-                if !self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))? {
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals
+                        .locked()
+                        .revoke(&tool_id, capability.as_deref(), None)
+                } else {
+                    self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                };
+                if !revoked {
                     return Err(anyhow!("nothing to revoke"));
                 }
                 let what = format!("{tool_id} {}", capability.as_deref().unwrap_or("(all)"));
@@ -4664,24 +4783,31 @@ impl Daemon {
                 scope,
                 session_id,
             } => {
-                let revoked = match scope {
-                    ApprovalScope::Session => {
-                        let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
-                        revoke_in(
-                            &mut self.session_grants.locked(),
-                            &key,
-                            capability.as_deref(),
-                            |g| &mut g.0,
-                        )
-                    }
-                    ApprovalScope::Hour => revoke_in(
-                        &mut self.timed_grants.locked(),
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals.locked().revoke(
                         &tool_id,
                         capability.as_deref(),
-                        |g| &mut g.0,
-                    ),
-                    _ => {
-                        self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                        Some((scope, session_id.as_deref())),
+                    )
+                } else {
+                    match scope {
+                        ApprovalScope::Session => {
+                            let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
+                            revoke_in(
+                                &mut self.session_grants.locked(),
+                                &key,
+                                capability.as_deref(),
+                                |g| &mut g.0,
+                            )
+                        }
+                        ApprovalScope::Hour => revoke_in(
+                            &mut self.timed_grants.locked(),
+                            &tool_id,
+                            capability.as_deref(),
+                            |g| &mut g.0,
+                        ),
+                        _ => self
+                            .with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?,
                     }
                 };
                 if !revoked {
@@ -5726,24 +5852,24 @@ impl Daemon {
             }
             Request::McpServerLog { name, lines } => {
                 let cfg = self.config()?;
-                if !cfg.mcp.servers.contains_key(&name) {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no MCP server '{name}'"
-                    ))));
+                let server = cfg.mcp.servers.get(&name).with_context(|| {
+                    RequestFailure::not_found(format!("no MCP server '{name}'"))
+                })?;
+                if server.transport == "http" {
+                    return Ok(json!({"name":name, "file":null, "bytes":0, "lines":[],
+                        "message":"No stderr log (remote server)."}));
                 }
-                let file = crate::mcp_log::path(&self.paths, &name);
+                let file = crate::mcp_log::path(&self.paths, &name)?;
                 let log = file.clone();
+                let server = server.clone();
                 let lines = lines.unwrap_or(50).clamp(1, 1000);
-                let recent =
-                    tokio::task::spawn_blocking(move || crate::mcp_log::read_lines(&log, lines))
-                        .await?
-                        .unwrap_or_default();
-                let server = &cfg.mcp.servers[&name];
-                let tail = recent
-                    .iter()
-                    .map(|line| crate::mcp_catalog::redact_server_text(server, line))
-                    .collect::<Vec<_>>();
-                Ok(json!({"name": name, "file": file.display().to_string(), "lines": tail}))
+                let (bytes, tail) = tokio::task::spawn_blocking(move || {
+                    crate::mcp_log::read_lines(&log, lines, &server)
+                })
+                .await??;
+                Ok(
+                    json!({"name": name, "file": file.display().to_string(), "bytes":bytes, "lines": tail}),
+                )
             }
             Request::ListMcpTools { name } => {
                 let cfg = self.config()?;
@@ -6649,7 +6775,23 @@ impl Daemon {
                 session_id,
                 models,
                 prompt,
-            } => self.compare_models(&session_id, models, prompt).await,
+                ack_notice,
+            } => {
+                self.compare_models(&session_id, models, prompt, ack_notice)
+                    .await
+            }
+            Request::AckComparisonNotice { comparison_id } => {
+                let (conn, _) = current_client().context("comparison ACK requires a connection")?;
+                self.with_store(|st| {
+                    let acknowledged = ComparisonNotice::acknowledge(
+                        &self.comparison_notices,
+                        st,
+                        &comparison_id,
+                        conn,
+                    )?;
+                    Ok(json!({"acknowledged": acknowledged}))
+                })
+            }
             Request::GetComparison { comparison_id } => self.with_reader(|st| {
                 st.comparison_group(&comparison_id)?
                     .context(RequestFailure::not_found("comparison not found"))
@@ -7224,6 +7366,7 @@ impl Daemon {
     }
 
     async fn stop_one_session_work(&self, session_id: &str) -> Result<()> {
+        self.hook_approvals.locked().end_session(session_id);
         // Session-only approvals end with the Session (SPEC §10.3).
         self.session_grants
             .lock()
@@ -8315,7 +8458,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8328,18 +8471,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8384,13 +8540,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8491,26 +8647,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -9069,7 +9246,7 @@ impl Daemon {
             if let Some(policy) = &pipeline {
                 policy.options.project_context(&mut ctx)?;
             }
-            ctx
+            Arc::new(ctx)
         } else {
             self.session_context_with_policy(
                 session_id,
@@ -9095,6 +9272,7 @@ impl Daemon {
             &route_defs,
             &cfg,
         )?;
+        drop(route_context);
         let model = self.resolve_model_named(&requested_model, &cfg, provider.name(), complex)?;
         let routing_pick = target
             .routing_pick
@@ -9182,7 +9360,7 @@ impl Daemon {
                     policy.options.project_context(&mut ctx)?;
                 }
                 (
-                    ctx,
+                    Arc::new(ctx),
                     defs,
                     Some(sources),
                     first_message_seq,
@@ -9430,12 +9608,16 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(
-                    provider.settings(),
-                    &result.model_used,
-                    true,
-                    started,
-                ),
+                Ok(result) => {
+                    let model = provider.settings().resolve_alias(&result.model_used);
+                    self.with_store(|st| {
+                        st.record_successful_step(
+                            run_id,
+                            &model,
+                            started.elapsed().as_millis() as i64,
+                        )
+                    })?;
+                }
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
                         self.record_model_outcome(
@@ -9453,7 +9635,6 @@ impl Daemon {
 
             let mut result = match outcome {
                 Ok(r) => {
-                    let _ = self.with_store(|st| st.bump_run_steps(run_id));
                     if let Ok(mut usage) = self.usage_info(None, Some(run_id), &cfg) {
                         usage.context_used = r.usage.as_ref().map_or(0, |u| u.prompt_tokens as i64);
                         usage.context_tokens = i64::from(context_tokens);
@@ -10020,6 +10201,7 @@ impl Daemon {
         session_id: &str,
         models: Vec<String>,
         prompt: Option<String>,
+        ack_required: bool,
     ) -> Result<Value> {
         let models: Vec<String> = models
             .into_iter()
@@ -10187,7 +10369,8 @@ impl Daemon {
                     // ID, which is only known after every Run has been admitted.
                     *fork = st.mark_comparison_fork(&fork.id, &comparison_id)?;
                     let receipt = json!({"comparison_id":comparison_id,"origin":session_id,
-                        "run_id":run,"forks":members,"result":null,"notice_pending":true});
+                        "run_id":run,"forks":members,"result":null,"notice_pending":true,
+                        "notice_ack":ack_required});
                     st.record_comparison_prompt(message, &receipt)?;
                     st.resume_topic_orchestrator(&fork.id).with_context(|| {
                         format!(
@@ -10235,6 +10418,7 @@ impl Daemon {
             PendingComparison {
                 origin: session_id.to_owned(),
                 forks,
+                ack_required,
             },
         );
         let step_cap = {
@@ -10386,6 +10570,8 @@ impl Daemon {
             comparison_id,
             ComparisonNotice {
                 origin: completed.origin,
+                ack_required: completed.ack_required,
+                in_flight: None,
                 retries: completed
                     .forks
                     .into_iter()
@@ -10396,11 +10582,17 @@ impl Daemon {
         self.deliver_comparison_notices();
     }
 
-    /// Dispatch each durable group once to an interested subscriber, including
-    /// after a reconnect. Do not hold the subscription lock during database I/O.
+    /// A single active subscriber owns each acknowledged notice until it
+    /// presents the report, changes subscription or disconnects. A restart
+    /// recovers all unacknowledged IDs, never the old connection leases.
     fn deliver_comparison_notices(&self) {
-        let pending = self.comparison_notices.locked().clone();
-        for (id, ComparisonNotice { origin, retries }) in pending {
+        for (id, notice) in ComparisonNotice::ready(&self.comparison_notices, &self.subs) {
+            let ComparisonNotice {
+                origin,
+                retries,
+                ack_required,
+                ..
+            } = notice;
             if !retries.is_empty() {
                 if let Err(error) = self.with_store(|st| {
                     for receipt in &retries {
@@ -10431,26 +10623,27 @@ impl Daemon {
                 }
             };
             if !self.subs.locked().iter().any(|sub| {
+                let filter = sub.filter.locked();
                 !sub.tx.is_closed()
-                    && sub
-                        .filter
-                        .locked()
+                    && !sub.kick.is_cancelled()
+                    && (!ack_required || filter.comparison_notices)
+                    && filter
                         .sessions
                         .as_ref()
                         .is_none_or(|ids| ids.contains(&target))
             }) {
                 continue;
             }
-            // The live map is only a hint. The durable claim below arbitrates
-            // concurrent subscribers and survives another daemon restart.
             let event = match self.with_reader(|st| st.comparison_group(&id)) {
-                Ok(Some(group)) => match Self::comparison_event(&target, &id, group) {
-                    Ok(event) => event,
-                    Err(error) => {
-                        tracing::warn!(%id, "comparison results not ready: {error:#}");
-                        continue;
+                Ok(Some(group)) => {
+                    match Self::comparison_event(&target, &id, group, ack_required) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            tracing::warn!(%id, "comparison results not ready: {error:#}");
+                            continue;
+                        }
                     }
-                },
+                }
                 Ok(None) => {
                     self.comparison_notices.locked().remove(&id);
                     continue;
@@ -10459,11 +10652,28 @@ impl Daemon {
                     tracing::warn!(%id, "could not read comparison results: {error:#}");
                     continue;
                 }
-                Err(error) => Event::Note {
-                    session_id: Some(target),
-                    text: format!("Comparison {id} could not be displayed: {error}. Reopen with formless sessions comparison {id}."),
-                },
+                Err(error) => {
+                    let text = format!("Comparison {id} could not be displayed: {error}.");
+                    if ack_required {
+                        Event::ComparisonReady {
+                            session_id: target,
+                            comparison_id: id.clone(),
+                            ack_required,
+                            results: Vec::new(),
+                            error: Some(text),
+                        }
+                    } else {
+                        Event::Note {
+                            session_id: Some(target),
+                            text: format!("{text} Reopen with formless sessions comparison {id}."),
+                        }
+                    }
+                }
             };
+            if ack_required {
+                ComparisonNotice::offer(&self.comparison_notices, &self.subs, &id, event);
+                continue;
+            }
             match self.with_store(|st| {
                 st.dispatch_comparison_notice(&id, || try_send_all(&self.subs, event))
             }) {
@@ -10478,7 +10688,12 @@ impl Daemon {
         }
     }
 
-    fn comparison_event(target: &str, id: &str, mut group: Value) -> Result<Event> {
+    fn comparison_event(
+        target: &str,
+        id: &str,
+        mut group: Value,
+        ack_required: bool,
+    ) -> Result<Event> {
         let mut results = Vec::new();
         for member in group["forks"]
             .as_array_mut()
@@ -10512,6 +10727,8 @@ impl Daemon {
             session_id: target.to_owned(),
             comparison_id: id.to_owned(),
             results,
+            ack_required,
+            error: None,
         })
     }
 
@@ -10803,6 +11020,7 @@ impl Daemon {
                 });
             }
         }
+        let hooks = self.hook_approvals.locked().list();
         // Config trust still approves these, whatever the grant says.
         if let Ok(cfg) = self.config() {
             for g in &mut out {
@@ -10812,6 +11030,7 @@ impl Daemon {
         for grant in &mut out {
             grant.scope_warning = formless_protocol::net_scope::scope_warning(&grant.capability);
         }
+        out.extend(hooks);
         Ok(out)
     }
 
@@ -11636,9 +11855,7 @@ impl Daemon {
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
@@ -11649,7 +11866,12 @@ impl Daemon {
             payload["result"] = json!(r);
             payload["ok"] = json!(!r.starts_with("error:"));
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11659,6 +11881,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
@@ -11719,41 +11944,66 @@ impl Daemon {
             };
         }
         let Some((cmd, args)) = h.command.split_first() else {
-            return (true, String::new());
+            return (false, format!("{} hook has no configured action", h.event));
         };
-        let key = h.command.join(" ");
+        let key = serde_json::to_string(&h.command).expect("serializable hook argv");
+        let mut program = std::path::PathBuf::from(cmd);
         // With approvals off a hook command runs unasked like any Tool
-        // (logged); with them on, an untrusted one is asked about once.
+        // (logged); with them on, an untrusted one needs matching consent.
         if !h.trusted && !cfg.security.secure {
             let _ = self.with_store(|st| st.audit("approvals-off", "hook.run_unasked",
                 &format!("allow decision (approvals off): {key} (session {session_id}, run {run_id}, event {})", payload["event"].as_str().unwrap_or("hook"))));
-        } else if !h.trusted && !self.hook_approvals.locked().contains(&key) {
-            let (ok, _) = self
-                .ask_user_approval(
-                    session_id,
-                    run_id,
-                    "hook command",
-                    vec![format!("process:{cmd}")],
-                    format!(
-                        "Run hook command for {}: {key}",
-                        payload["event"].as_str().unwrap_or("hook")
-                    ),
-                    cancel,
-                )
-                .await;
-            if !ok {
-                if cancel.is_cancelled() {
-                    return (false, "interrupted".into());
+        } else if !h.trusted {
+            let (id, path) = match crate::hook_grants::identify(h).await {
+                Ok(identity) => identity,
+                Err(e) => return (false, format!("cannot identify hook executable {cmd}: {e}")),
+            };
+            program = path;
+            if !self.hook_approvals.locked().allows(&id, session_id) {
+                let (ok, scope) = self
+                    .ask_user_approval(
+                        session_id,
+                        run_id,
+                        "hook command",
+                        vec![format!("process:{cmd}")],
+                        format!(
+                            "Run hook command for {}: {key} (resolved to {program:?}). Always lasts until this daemon exits.",
+                            payload["event"].as_str().unwrap_or("hook")
+                        ),
+                        cancel,
+                    )
+                    .await;
+                if !ok {
+                    if cancel.is_cancelled() {
+                        return (false, "interrupted".into());
+                    }
+                    // Fail closed: an unapproved policy hook blocks its call.
+                    return (false, format!("hook command not approved: {key}"));
                 }
-                // Fail closed: an unapproved policy hook blocks its call.
-                return (false, format!("hook command not approved: {key}"));
+                if !cancel.is_cancelled() {
+                    // Consent can stay open while PATH or the executable changes.
+                    match crate::hook_grants::identify(h).await {
+                        Ok((current, _)) if current == id => {}
+                        _ => return (false, "hook executable changed during approval".into()),
+                    }
+                    self.hook_approvals.locked().remember(
+                        id,
+                        // Grant listings do not need the command's argument values.
+                        format!(
+                            "hook:{} {}",
+                            h.event,
+                            serde_json::to_string(cmd).expect("serializable program name")
+                        ),
+                        scope,
+                        session_id,
+                    );
+                }
             }
-            self.hook_approvals.locked().insert(key.clone());
         }
         if cancel.is_cancelled() {
             return (false, "interrupted".into());
         }
-        crate::hooks::run_command(cmd, args, payload, timeout).await
+        crate::hooks::run_resolved_command(cmd, &program, args, payload, timeout).await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
@@ -12701,6 +12951,7 @@ impl Daemon {
                     v.disabled = true;
                     v.trusted = false;
                     server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
+                    crate::mcp_log::remove(&self.paths, &k)?;
                     cfg.mcp.servers.insert(k, v);
                     count(&mut added, "mcp_servers");
                 } else {
@@ -18359,7 +18610,7 @@ impl Daemon {
         model: &str,
         context_tokens: u32,
         trigger_fraction: f64,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy(
             session_id,
             provider,
@@ -18378,7 +18629,7 @@ impl Daemon {
         context_tokens: u32,
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy_tracked(
             session_id,
             provider,
@@ -18399,7 +18650,7 @@ impl Daemon {
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<(
-        crate::storage::BuiltContext,
+        crate::storage::SharedContext,
         i64,
         Vec<crate::storage::SteerCandidate>,
     )> {
@@ -18414,26 +18665,37 @@ impl Daemon {
             .remove(session_id)
             .map(|(_, cache)| cache)
             .unwrap_or_default();
-        let built = self.with_store(|st| {
-            let mut built =
-                cache.build(st, session_id, &prompt, context_tokens, trigger_fraction)?;
-            if let Some(policy) = policy {
-                policy.project_context(&mut built.0)?;
-            }
-            let included_steer_candidates = cache.included_steer_candidates().to_vec();
-            let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
-            let key = crate::tokens::provider_key(provider.name(), provider.settings());
-            let estimated = crate::tokens::calibrated(
-                provider.prompt_tokens(&built.0, &defs, model),
-                st.token_ratio(&key, model)?,
-            );
-            let included_seq = cache.last_included_seq();
-            Ok((
-                cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
-                included_seq,
-                included_steer_candidates,
-            ))
-        });
+        let built = self
+            .with_store(|st| {
+                let built = cache.build_shared(
+                    st,
+                    session_id,
+                    &prompt,
+                    context_tokens,
+                    trigger_fraction,
+                    policy,
+                )?;
+                let included_steer_candidates = cache.included_steer_candidates().to_vec();
+                let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
+                let key = crate::tokens::provider_key(provider.name(), provider.settings());
+                Ok((
+                    built,
+                    defs,
+                    st.token_ratio(&key, model)?,
+                    included_steer_candidates,
+                ))
+            })
+            .map(|(built, defs, ratio, steer)| {
+                let estimated = crate::tokens::calibrated(
+                    provider.prompt_tokens(&built.0, &defs, model),
+                    ratio,
+                );
+                (
+                    cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
+                    cache.last_included_seq(),
+                    steer,
+                )
+            });
         if built.is_ok() {
             let mut contexts = self.contexts.lock().unwrap();
             contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
@@ -18454,7 +18716,7 @@ impl Daemon {
         window_source: &str,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<()> {
-        let (_ctx, needs, compact_up_to) = self.session_context_with_policy(
+        let (_, needs, compact_up_to) = self.session_context_with_policy(
             session_id,
             &provider,
             &model,
@@ -18528,14 +18790,10 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
-        let text = self.with_store(|st| {
-            let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
-            let msgs = st.list_messages(session_id)?;
-            Ok(compaction_text(
-                msgs.iter()
-                    .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
-            ))
-        })?;
+        let (previous, messages) =
+            self.with_reader(|st| st.compaction_slice(session_id, compact_up_to))?;
+        let text = compaction_text(messages.iter());
+        drop(messages);
         let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
         let configured_utility_model = provider_cfg
             .utility_model
@@ -18566,12 +18824,6 @@ impl Daemon {
         );
         let compact_provider = task_provider.resolved_dispatch(&cmodel);
         let main_provider = task_provider.resolved_dispatch(&main_model);
-        let previous = self.with_store(|st| {
-            Ok(st
-                .latest_checkpoint(session_id)?
-                .map(|(s, _)| s)
-                .unwrap_or_default())
-        })?;
         // Append, don't rewrite (§11): the earlier summary stays
         // byte-identical at the front of the system message, so the cached
         // prefix survives the compaction. Only when the accumulated summary
@@ -18943,6 +19195,12 @@ impl Daemon {
                     } else if matches!(env.request, Request::SubscribeMainChatBackend) {
                         filter.locked().main_chat_backend = true;
                         ServerMessage::ok(env.id, json!({"subscribed": true}))
+                    } else if let Request::WatchComparisonNotices { ref session_id } = env.request {
+                        let eligible = filter.locked().watch_comparison_notices(session_id);
+                        if eligible {
+                            self.deliver_comparison_notices();
+                        }
+                        ServerMessage::ok(env.id, json!({"watching": eligible}))
                     } else if let Request::SubscribeTranscriptAttempts { ref session_id } =
                         env.request
                     {
@@ -18963,8 +19221,12 @@ impl Daemon {
                                     Some(std::collections::HashSet::from([session_id.clone()]));
                                 f.deltas = false;
                                 f.transcript_attempts = true;
+                                f.comparison_notices = false;
                                 before
                             };
+                            if ComparisonNotice::release(&self.comparison_notices, conn) {
+                                self.deliver_comparison_notices();
+                            }
                             let now = filter.locked().sessions.clone().unwrap_or_default();
                             self.broadcast_clients(before.union(&now));
                             ServerMessage::ok(
@@ -18996,6 +19258,7 @@ impl Daemon {
                                 sessions: sessions.map(|s| s.into_iter().collect()),
                                 deltas,
                                 transcript_attempts: false,
+                                comparison_notices: false,
                                 main_chat_backend: f.main_chat_backend,
                                 label: label.or(f.label.take()),
                             };
@@ -19004,8 +19267,12 @@ impl Daemon {
                         // Both the Sessions it left and the ones it joined.
                         let now = filter.locked().sessions.clone().unwrap_or_default();
                         self.broadcast_clients(before.union(&now));
+                        ComparisonNotice::release(&self.comparison_notices, conn);
                         self.deliver_comparison_notices();
-                        ServerMessage::ok(env.id, json!({"subscribed": true, "conn": conn}))
+                        ServerMessage::ok(
+                            env.id,
+                            json!({"subscribed": true, "conn": conn, "comparison_ack_v1": true}),
+                        )
                     } else if is_control(&env.request) {
                         if let Request::InterruptRun { session_id } = &env.request {
                             if !crate::relay_buffers::remember_interrupt(
@@ -19100,6 +19367,9 @@ impl Daemon {
         drop(work_tx);
         // Gone from its Sessions: tell the clients still there.
         self.subs.locked().retain(|sub| sub.conn != conn);
+        if ComparisonNotice::release(&self.comparison_notices, conn) {
+            self.deliver_comparison_notices();
+        }
         let left = filter.locked().sessions.take().unwrap_or_default();
         self.broadcast_clients(&left);
         // A kicked client gets nothing more: stop its work now. Otherwise
@@ -19181,6 +19451,8 @@ impl Daemon {
                 bail!("server already configured");
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // A newly added name may have a stale log from an older daemon.
+            crate::mcp_log::remove(&self.paths, name)?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -19202,6 +19474,10 @@ impl Daemon {
                 ))));
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // Legacy invalid names cannot own a managed log, but remain removable.
+            if crate::mcp_auth::server_name_is_safe(name) {
+                crate::mcp_log::remove(&self.paths, name)?;
+            }
             cfg.mcp.servers.remove(name);
             Ok(true)
         })?;

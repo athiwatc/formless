@@ -3555,7 +3555,7 @@ async fn step_edits_fail_closed_for_missing_tools_and_malformed_schemas() {
     server.abort();
 }
 
-/// `/compare A B` (SPEC §5.10): the same prompt on each model in its own
+/// `/compare-models A B` (SPEC §5.10): the same prompt on each model in its own
 /// fork; the answers come back together to the original Session.
 #[cfg(unix)]
 #[tokio::test]
@@ -3613,6 +3613,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         .to_string();
     let bad = c
         .rpc_result(Request::CompareModels {
+            ack_notice: false,
             session_id: id.clone(),
             models: vec!["alpha".into()],
             prompt: Some("hi".into()),
@@ -3623,6 +3624,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     let before = store.list_sessions().unwrap();
     let unknown = c
         .rpc_result(Request::CompareModels {
+            ack_notice: false,
             session_id: id.clone(),
             models: vec!["alpha".into(), "unlisted".into()],
             prompt: Some("compare".into()),
@@ -3635,6 +3637,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     );
     assert_eq!(store.list_sessions().unwrap(), before);
     let compare = |prompt| Request::CompareModels {
+        ack_notice: false,
         session_id: id.clone(),
         models: vec!["alpha".into(), "beta".into()],
         prompt,
@@ -3967,23 +3970,98 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     store
         .append_message(&id, "user", "after dangling batch")
         .unwrap();
-    c.send(compare(None)).await;
-    let results = loop {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
-            .await
-            .expect("timed out")
-            .unwrap()
-            .unwrap();
-        if let Ok(ServerMessage::Event(Event::ComparisonReady {
-            session_id,
-            results,
-            ..
-        })) = serde_json::from_str::<ServerMessage>(&line)
-        {
-            assert_eq!(session_id, id);
-            break results;
-        }
+    // Exercise the first-party path on the wire: a passive subscriber must
+    // not consume a report, and the next owner must see the same ID.
+    async fn subscribe(c: &mut Client, origin: &str) {
+        let reply = c
+            .rpc(Request::Subscribe {
+                sessions: Some(vec![origin.to_owned()]),
+                deltas: true,
+                client: Some("TUI".into()),
+            })
+            .await;
+        assert_eq!(reply["comparison_ack_v1"], true);
+        c.send(Request::WatchComparisonNotices {
+            session_id: origin.to_owned(),
+        })
+        .await;
+    }
+    async fn read_notice(
+        c: &mut Client,
+        origin: &str,
+    ) -> (String, Vec<formless_protocol::ComparisonResult>) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let line = c
+                    .lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("daemon disconnected");
+                if let Ok(ServerMessage::Event(Event::ComparisonReady {
+                    session_id,
+                    comparison_id,
+                    results,
+                    ack_required,
+                    error,
+                })) = serde_json::from_str::<ServerMessage>(&line)
+                {
+                    assert_eq!(session_id, origin);
+                    assert!(ack_required && error.is_none());
+                    assert_eq!(results.len(), 2);
+                    return (comparison_id, results);
+                }
+            }
+        })
+        .await
+        .expect("missing acknowledged comparison")
+    }
+    subscribe(&mut c, &id).await;
+    let mut paid = compare(None);
+    if let Request::CompareModels { ack_notice, .. } = &mut paid {
+        *ack_notice = true;
+    }
+    c.send(paid).await;
+    let (group_id, results) = read_notice(&mut c, &id).await;
+    let ack = || Request::AckComparisonNotice {
+        comparison_id: group_id.clone(),
     };
+    let mut next = Client::connect(&paths).await;
+    assert_eq!(next.rpc(ack()).await["acknowledged"], false);
+    subscribe(&mut next, &id).await;
+    drop(c);
+    let mut c = next;
+    let (retry_id, retry) = read_notice(&mut c, &id).await;
+    assert_eq!(retry_id, group_id);
+    assert_eq!(
+        serde_json::to_value(&retry).unwrap(),
+        serde_json::to_value(&results).unwrap()
+    );
+    // Capture the durable state before this client's ACK commits.
+    let restart = temp_paths("m4cmp-ack");
+    write_cfg(&restart, &base, 30, false, 128_000);
+    store.backup_into(&restart.db_file()).unwrap();
+    assert_eq!(c.rpc(ack()).await["acknowledged"], true);
+    assert_eq!(c.rpc(ack()).await["acknowledged"], false);
+    let restarted = start_daemon(&restart).await;
+    let mut recovered = Client::connect(&restart).await;
+    subscribe(&mut recovered, &id).await;
+    let (replay_id, replay) = read_notice(&mut recovered, &id).await;
+    assert_eq!(replay_id, group_id);
+    assert_eq!(
+        serde_json::to_value(&replay).unwrap(),
+        serde_json::to_value(&results).unwrap()
+    );
+    assert_eq!(recovered.rpc(ack()).await["acknowledged"], true);
+    let report = recovered
+        .rpc(Request::GetComparison {
+            comparison_id: group_id.clone(),
+        })
+        .await;
+    assert_eq!(report["comparison_id"], group_id);
+    assert_eq!(report["forks"][0]["result"]["answer"], results[0].answer);
+    drop(recovered);
+    restarted.abort();
     for result in results {
         let messages = store.list_messages(&result.session_id).unwrap();
         assert_eq!(
@@ -4089,6 +4167,23 @@ async fn a_panicking_run_frees_its_session() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    // Hold the failed Run's end hook open while its queued message runs.
+    let release = paths.data_dir.join("release-hook");
+    let mut config = formless_core::Config::load(&paths).unwrap();
+    config.hooks.push(formless_core::config::HookCfg {
+        event: "run_end".into(),
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            r#"while [ ! -f "$1" ]; do sleep 0.05; done"#.into(),
+            "fixture".into(),
+            release.to_string_lossy().into_owned(),
+        ],
+        trusted: true,
+        timeout_secs: Some(30),
+        ..Default::default()
+    });
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c.rpc(Request::CreateSession { name: None }).await["id"]
@@ -4125,7 +4220,9 @@ async fn a_panicking_run_frees_its_session() {
         }
     }
     assert!(paused.unwrap().contains("internal error"));
-    assert_eq!(c.run_to_finish().await, "fine", "the queued message ran");
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), c.run_to_finish()).await;
+    std::fs::write(release, b"done").unwrap();
+    assert_eq!(queued.expect("run_end hook held the queue"), "fine");
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "hello again".into(),
@@ -4136,6 +4233,7 @@ async fn a_panicking_run_frees_its_session() {
     assert_eq!(c.run_to_finish().await, "fine", "the Session works again");
 
     c.send(Request::CompareModels {
+        ack_notice: false,
         session_id: id.clone(),
         models: vec!["alpha".into(), "beta".into()],
         prompt: Some("compare panic-now-7c1".into()),

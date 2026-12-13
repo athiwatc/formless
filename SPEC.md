@@ -1971,7 +1971,9 @@ pasting paths.
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
-  the Session's Runs stop before each Tool call. The daemon broadcasts
+  each Run stop before dispatching each Tool call returned by the main model
+  loop. Calls made within a Tool's execution are not separately paused. The
+  daemon broadcasts
   `StepPending {step_id, tool_name, arguments, index, count}` and waits
   for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
   `edit` runs it with new arguments (a JSON object, also stored on the
@@ -1991,8 +1993,8 @@ pasting paths.
 
 ### 5.10 Comparing models
 
-- `/compare MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
-  models, prompt?}`, 2–4 models) forks the Session once per model, sets
+- `/compare-models MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
+  models, prompt?, ack_notice?}`, 2–4 models) forks the Session once per model, sets
   each fork's model, and asks the prompt there, or, without one, the
   last standalone user turn again (forked just before it); steer messages
   are not prompts. Comparisons are refused while the original Session has
@@ -2029,13 +2031,25 @@ pasting paths.
   surviving fork receives its notice. A restart recovers interrupted Runs
   without starting them again; their results say interrupted, not completed.
   Removing the answer from the transcript removes its text from the report.
-  Each comparison has one durable notification. A failed result write is
-  retried before delivery, never reported as a completed, empty answer.
-  If no matching subscriber queue accepts the notification, it remains
-  pending for reconnect. A queue handoff is not a client acknowledgement:
-  disconnecting afterwards can lose the popup, and a crash before committing
-  the handoff can replay the same group ID. Neither removes the report or
-  triggers another model request.
+  Each comparison has one durable notice identified by its comparison ID.
+  A failed result write is retried before delivery, never reported as a
+  completed, empty answer. The TUI and web request `ack_notice: true`.
+  After `Subscribe` advertises `comparison_ack_v1`, a client watching one
+  Session sends `WatchComparisonNotices {session_id}`. Only one such client
+  receives the offer at a time. It installs the pager or dialog, posts a
+  retrieval note if a pager is already open, or shows the `error` if the group
+  cannot fit. It then replies to `ack_required: true`
+  with `AckComparisonNotice {comparison_id}`. Only that connection's ACK
+  can retire the notice, in one transaction across the original receipts.
+  A disconnect, subscription change or daemon restart before commit permits
+  redelivery of that same ID, not another model request.
+  Transport is at-least-once, not exactly-once display: the TUI and web
+  remember the last 128 presented IDs in memory and re-ACK a replay without
+  reopening the report. A different device, client restart or eviction can
+  show it again. ACK means the client presented the notice, not that the user
+  read it. Legacy requests without `ack_notice` retain first successful queue
+  handoff semantics and may miss a popup after disconnect. Stored reports
+  remain independently retrievable in both modes.
 - Comparison forks record the originating Session and a shared
   `comparison:<id>` tag. The Sessions list marks these forks, and normal
   searches omit them. Use `in:comparisons QUERY` to search just these forks.
@@ -2805,8 +2819,19 @@ None ship by default (principle 1).
   `cwd`, `env` (literal values), `env_keys` (daemon variables passed
   through; never `FORMLESS_*`), `disabled`, `disabled_tools` (the
   server's own names of tools to leave out); `mcp.idle_secs` (300).
-- **stdio transport:** the daemon spawns the server in its own process
-  group with a minimal environment (as `process.run`, §7.4), speaks
+- **stdio transport:** the daemon spawns the server in its own supervised
+  process group with a minimal environment (as `process.run`, §7.4); Linux
+  sets `PR_SET_PDEATHSIG` on the direct child, and Windows assigns the child
+  to a kill-on-close Job Object. Normal stop and idle reaping close stdin,
+  allow a short grace period, send `SIGTERM` to a Unix process group, then
+  kill the remaining group and reap the direct child; Windows terminates the
+  Job Object after the stdin grace period. Linux's parent-death signal applies
+  only to the direct child, so descendants may survive a daemon crash; crash
+  cleanup on non-Linux Unix platforms is best effort, and descendants that
+  detach from their process group or Job Object cannot be guaranteed to stop.
+  If the stdin writer remains held past the stop timeout, shutdown skips the
+  grace period and force-terminates the tree.
+  The daemon speaks
   newline-delimited JSON-RPC (`initialize`, `tools/list`, `tools/call`),
   answers the server's `ping`, and writes its stderr to
   `<data>/mcp/<name>.log`. Before a write would exceed 2 MB, the daemon
@@ -2883,8 +2908,11 @@ None ship by default (principle 1).
   (running), `idle` (starts on first use), `failed` (the last start or
   call failed) or `auth needed` (the error is a 401 / missing login).
   `McpServerLog {name, lines?}` returns the end of the server's stderr
-  log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
+  log with its path and byte size for stdio servers. Returned lines are
+  redacted before display. A remote HTTP server reports that it has no
+  stderr log. Removing or replacing a server clears its old log.
+  Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
+  in the pager, and the web Log button for stdio. The web shows Login (the `formless mcp login` command) for
   `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
@@ -4349,6 +4377,9 @@ refresh a cache, nightly cleanup.
 
 Hooks let users enforce policy and automate workflows. Each is a
 `[[hooks]]` entry in `config.toml`, and everything runs daemon-side.
+Each hook requires exactly one action, `run_tool` or `command`. Only
+`pre_tool` and `post_tool` accept `tool` and `capability` filters. Formless
+reports invalid hooks by their config index when loading the profile.
 
 ```toml
 [[hooks]]
@@ -4378,16 +4409,27 @@ run_tool = "network_policy"     # a registry Tool, or…
     non-zero (its output is the reason), denies the call. The model sees
     `error: denied by a pre_tool hook: <reason>`.
   - Hooks run in order, and the first denial wins.
-- **post_tool and run_end:** automation only. Their results are logged
-  and never change the call.
+- A nonzero exit, timeout, spawn error, refused approval or failed hook Tool
+  records a `hook.failed` audit entry with the config index, event, Session,
+  Run and, for Tool calls, the Tool name.
+
+  | Hook point | Effect of failure |
+  | --- | --- |
+  | `pre_tool` | Deny the call and return the reason. |
+  | `post_tool` | Preserve the call outcome and continue with later hooks. |
+  | `run_end` | Preserve the Run status and continue with later hooks. The Session can start its next queued message while these hooks run. |
+
 - **Trust:**
   - Hook Tools run through the normal approval rules.
   - With approvals off (`security.secure = false`, the default) a hook
     command runs without asking like any Tool, logged as
     `hook.run_unasked`. With them on, a command runs without asking only
     when `trusted = true`. Otherwise
-    the user approves it once per daemon lifetime, and an unapproved
-    pre_tool command fails closed by denying its call.
+    the user chooses one firing, the current Session, one hour, or the
+    remaining daemon lifetime (Always). Grants identify the full configured
+    hook, including event, filters and exact argument boundaries. The
+    Approvals list shows live hook grants; revoke them by their hook ID.
+    An unapproved pre_tool command denies its call.
   - Hooks run outside model turns, so they never trigger themselves, and
     every denial is audit-logged.
 

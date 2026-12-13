@@ -2065,6 +2065,8 @@ struct App {
     session_idx: usize,
     session_filter: lists::ListFilter,
     session_comparison_revision: u64,
+    /// Only IDs, never answers. Kept across daemon reconnects, not App restarts.
+    presented_comparisons: std::collections::VecDeque<String>,
     branch_summary: branch_summary::State,
     hunk_review: hunk_ui::State,
     editor_generation: u64,
@@ -2527,6 +2529,7 @@ impl App {
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
+            presented_comparisons: Default::default(),
             branch_summary: branch_summary::State::default(),
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
@@ -4655,6 +4658,13 @@ impl App {
                             self.conn = result["conn"].as_u64();
                             let me = self.conn;
                             self.others.retain(|c| Some(c.conn) != me);
+                            if result["comparison_ack_v1"] == true {
+                                if let (Some(client), Some(session_id)) =
+                                    (&self.client, self.current.clone())
+                                {
+                                    client.send(Request::WatchComparisonNotices { session_id });
+                                }
+                            }
                         }
                         Pending::Usage => {
                             self.usage_rows = result
@@ -5430,13 +5440,24 @@ impl App {
                                 .filter_map(|l| l.as_str().map(str::to_string))
                                 .collect();
                             self.pager = Some(Pager {
-                                title: format!(
-                                    "MCP {} · {}",
-                                    result["name"].as_str().unwrap_or_default(),
-                                    result["file"].as_str().unwrap_or_default()
-                                ),
+                                title: {
+                                    let mut title = format!(
+                                        "MCP {}",
+                                        result["name"].as_str().unwrap_or_default()
+                                    );
+                                    if let Some(file) = result["file"].as_str() {
+                                        title.push_str(&format!(" · {file}"));
+                                        if let Some(bytes) = result["bytes"].as_u64() {
+                                            title.push_str(&format!(" ({bytes} bytes)"));
+                                        }
+                                    }
+                                    title
+                                },
                                 lines: if lines.is_empty() {
-                                    vec!["(no output yet)".into()]
+                                    vec![result["message"]
+                                        .as_str()
+                                        .unwrap_or("(no output yet)")
+                                        .into()]
                                 } else {
                                     lines
                                 },
@@ -6742,6 +6763,20 @@ impl App {
         self.refresh_tour();
     }
 
+    fn acknowledge_comparison(&mut self, comparison_id: String) {
+        if !self.presented_comparisons.contains(&comparison_id) {
+            if self.presented_comparisons.len() == 128 {
+                self.presented_comparisons.pop_front();
+            }
+            self.presented_comparisons.push_back(comparison_id.clone());
+        }
+        // A Subscribe reply and its events may precede the reconnect snapshot.
+        // This is a receipt on the live connection, not a new offline action.
+        if let Some(client) = &self.client {
+            client.send(Request::AckComparisonNotice { comparison_id });
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
         if ev.session_id().is_some_and(|id| self.is_current(id)) {
             self.voice.observe(&ev);
@@ -6990,10 +7025,32 @@ impl App {
             }
             Event::ComparisonReady {
                 session_id,
+                comparison_id,
                 results,
-                ..
+                ack_required,
+                error,
             } => {
                 if !self.is_current(&session_id) {
+                    return;
+                }
+                if ack_required && self.presented_comparisons.contains(&comparison_id) {
+                    self.acknowledge_comparison(comparison_id);
+                    return;
+                }
+                if let Some(error) = error {
+                    self.notes.push(error);
+                    if ack_required {
+                        self.acknowledge_comparison(comparison_id);
+                    }
+                    return;
+                }
+                if ack_required && self.pager.is_some() {
+                    // A reconnect can deliver several reports in one drain.
+                    // Never replace an unread pager with the next one.
+                    self.notes.push(format!(
+                        "Comparison ready. Read with: formless sessions comparison {comparison_id}"
+                    ));
+                    self.acknowledge_comparison(comparison_id);
                     return;
                 }
                 let width = self.chat_area.map_or(100, |a| a.width as usize);
@@ -7020,6 +7077,9 @@ impl App {
                     viewport,
                     styled: Vec::new(),
                 });
+                if ack_required {
+                    self.acknowledge_comparison(comparison_id);
+                }
             }
             Event::StepPending {
                 session_id,
@@ -9563,6 +9623,11 @@ impl App {
                 let mut words = cmd.split_whitespace().skip(1);
                 let name = words.next().unwrap_or_default();
                 let capability = words.next().map(str::to_string);
+                if name.starts_with("hook:") {
+                    self.revoking = format!("hook grant {name}");
+                    self.request(Pending::Revoked, Request::RevokeApproval { tool_id: name.to_owned(), capability });
+                    return;
+                }
                 match self.tools.iter().find(|t| t.name == name).map(|t| t.id.clone()) {
                     Some(tool_id) => {
                         self.revoking = format!(
@@ -9967,6 +10032,7 @@ impl App {
                 self.request(
                     Pending::Compare,
                     Request::CompareModels {
+                        ack_notice: true,
                         session_id,
                         models: vec![a.to_string(), b.to_string()],
                         prompt: Some(prompt).filter(|p| !p.is_empty()),
@@ -9981,7 +10047,7 @@ impl App {
                         on: self.step_mode,
                     });
                     self.notes.push(if self.step_mode {
-                        "step mode on: the agent stops before each Tool call (Enter runs it, e edits, s skips, a runs the rest)".into()
+                        "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused (Enter runs it, e edits, s skips, a runs the rest)".into()
                     } else {
                         "step mode off".into()
                     });
@@ -24705,6 +24771,7 @@ mod tests {
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
+            presented_comparisons: Default::default(),
             branch_summary: branch_summary::State::default(),
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
@@ -27077,6 +27144,8 @@ mod tests {
         app.on_event(Event::ComparisonReady {
             session_id: "s-alpha".into(),
             comparison_id: "comparison-id".into(),
+            ack_required: false,
+            error: None,
             results: results.clone(),
         });
         assert!(!app
@@ -27092,10 +27161,117 @@ mod tests {
         app.on_event(Event::ComparisonReady {
             session_id: "origin".into(),
             comparison_id: "comparison-id".into(),
+            ack_required: false,
+            error: None,
             results,
         });
         app.key(key(KeyCode::Char('2')));
         assert!(matches!(&app.bulk, Some((BulkAction::Delete, ids)) if ids == &["s-alpha"]));
+    }
+
+    #[test]
+    fn comparison_ack_reconnect_presents_once_and_reacknowledges_same_id() {
+        let mut app = test_app();
+        app.current = Some("origin".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        app.pending.insert(99, Pending::Subscribed);
+        tx.send(ServerMessage::ok(
+            99,
+            serde_json::json!({"conn": 1,"comparison_ack_v1":true}),
+        ))
+        .unwrap();
+        app.drain_daemon();
+        let request = || {
+            serde_json::from_str::<RequestEnvelope>(&sent.try_recv().unwrap())
+                .unwrap()
+                .request
+        };
+        assert!(
+            matches!(request(), Request::WatchComparisonNotices{session_id} if session_id=="origin")
+        );
+        app.slash("compare-models alpha beta fixture request");
+        let paid: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(paid.request, Request::CompareModels{ack_notice:true, session_id, ..} if session_id=="origin")
+        );
+        tx.send(ServerMessage::ok(
+            paid.id,
+            serde_json::json!({"comparison_id":"cmp1:g", "forks":[{"model":"alpha"},{"model":"beta"}]}),
+        )).unwrap();
+        app.drain_daemon();
+        assert!(matches!(request(), Request::ListSessions));
+        assert!(app
+            .notes
+            .iter()
+            .any(|n| n.contains("formless sessions comparison cmp1:g")));
+        let event = Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "cmp1:g".into(),
+            ack_required: true,
+            error: None,
+            results: ["alpha", "beta"]
+                .map(|model| ComparisonResult {
+                    model: model.into(),
+                    served_model: None,
+                    session_id: format!("s-{model}"),
+                    status: "completed".into(),
+                    answer: "kept".into(),
+                    duration_ms: 1,
+                    tokens: 2,
+                    cost: None,
+                    steps: 1,
+                })
+                .to_vec(),
+        };
+        app.current = Some("elsewhere".into());
+        tx.send(ServerMessage::Event(event.clone())).unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err() && app.pager.is_none());
+        app.current = Some("origin".into());
+        tx.send(ServerMessage::Event(event.clone())).unwrap();
+        tx.send(ServerMessage::Event(Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "cmp1:other".into(),
+            ack_required: true,
+            error: None,
+            results: Vec::new(),
+        }))
+        .unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("formless sessions comparison cmp1:other"));
+        assert!(app
+            .pager
+            .take()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.contains("kept")));
+        assert!(
+            matches!(request(), Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:g")
+        );
+        assert!(
+            matches!(request(), Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:other")
+        );
+        let (client, reconnected) = DaemonClient::recording();
+        app.client = Some(client);
+        app.offline = Some((Instant::now(), Instant::now()));
+        tx.send(ServerMessage::Event(event)).unwrap();
+        app.drain_daemon();
+        assert!(
+            app.pager.is_none(),
+            "same comparison must not reopen on replay"
+        );
+        let ack: RequestEnvelope = serde_json::from_str(&reconnected.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(ack.request, Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:g")
+        );
     }
 
     #[test]
@@ -36436,7 +36612,7 @@ mod tests {
         app.slash("compare-models cheap costly explicit prompt");
         let paid: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
-            matches!(paid.request,Request::CompareModels{models,prompt:Some(prompt),..} if models == ["cheap","costly"] && prompt == "explicit prompt")
+            matches!(paid.request,Request::CompareModels{models,prompt:Some(prompt),ack_notice:true,..} if models == ["cheap","costly"] && prompt == "explicit prompt")
         );
     }
 

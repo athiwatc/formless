@@ -1810,6 +1810,30 @@ function liveSetup(extras = {}) {
   c.S.running = new Set(); c.S.approvals = []; c.S.questions = []; c.S.liveTools = [];
   return { c, wait };
 }
+test('comparison watch follows only the current, capable subscription', async () => {
+  const sent = [], replies = [deferred(), deferred(), deferred()];
+  let n = 0;
+  const { c, wait } = liveSetup({ request: async req => {
+    if (req.type === 'subscribe') return replies[n++].promise;
+    if (req.type === 'watch_comparison_notices') sent.push(req.session_id);
+    return {};
+  } });
+  const opening = [c.openSession('A'), c.openSession('B')];
+  replies[0].resolve({ conn: 1, comparison_ack_v1: true }); // stale
+  replies[1].resolve({ conn: 2 }); // legacy
+  wait.resolve({ messages: [], running: false, pending_events: [] });
+  await Promise.all(opening);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  assert.equal(c.S.conn, 2);
+  const fresh = c.openSession('B');
+  replies[2].resolve({ conn: 3, comparison_ack_v1: true });
+  await fresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['B']);
+  assert.equal(c.S.conn, 3);
+});
+
 test('same-session foreground refresh preserves unsent text in a message edit', async () => {
   const { c, wait } = liveSetup();
   c.S.current = 'A';
@@ -3369,6 +3393,29 @@ test('model comparison labels served models and confirms deletion of sibling for
   assert.equal(missing.children.at(-1), null, 'cannot keep a removed fork');
 });
 
+test('comparison ACK follows presentation, ignores other Sessions and retries only the receipt on replay', () => {
+  const events = [];
+  const c = setup(['onEvent'], {
+    h: node, markdown: text => text, notifyFor() {},
+    modal: title => events.push(title),
+    note: text => events.push(text),
+    request: async req => events.push([req.type, req.comparison_id, c.S.conn]),
+  });
+  const ready = {type:'comparison_ready', session_id:'A', comparison_id:'cmp1:g', ack_required:true, results:[
+    {model:'alpha',session_id:'fork1',status:'completed',duration_ms:1},
+    {model:'beta',session_id:'fork2',status:'paused',duration_ms:1}
+  ]};
+  c.S.conn = 1;
+  c.onEvent({...ready, session_id:'B'});
+  assert.deepEqual(events, []);
+  c.onEvent(ready);
+  c.S.conn = 2;
+  c.onEvent(ready);
+  assert.deepEqual(events, ['Compare: alpha vs beta', ['ack_comparison_notice','cmp1:g',1], ['ack_comparison_notice','cmp1:g',2]]);
+  c.onEvent({...ready, comparison_id:'cmp1:large', error:'Read individual Runs', results:[]});
+  assert.deepEqual(events.slice(-2), ['Read individual Runs', ['ack_comparison_notice','cmp1:large',2]]);
+});
+
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
   const pending=[],calls=[],shown=[],notes=[];
   const c=setup(['compareSessionsCommand','resolveSessionRef','sessionComparisonText'],{h:node,showBidi(){},modal:(title,body)=>shown.push({title,body}),note:(text)=>notes.push(text),act:req=>{calls.push(req);const d=deferred();pending.push(d);return d.promise;}});
@@ -3392,7 +3439,7 @@ test('paid model comparison has an explicit distinct command route', async () =>
   await c.compareModelsCommand('cheap costly explicit prompt');
   assert.equal(prompts.length,1);
   assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt',ack_notice:true}]);
   assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
   assert.ok(notes.some(text => text.includes('formless sessions comparison cmp1:example')));
   assert.ok(source.includes('no prompt: your last standalone user turn again'));
