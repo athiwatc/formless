@@ -1,3 +1,13 @@
+//! # Unsafe code inventory
+//!
+//! - `session_export_windows` owns Win32 token handles, SID strings and security
+//!   descriptors, reads ACLs and publishes private exports using native file APIs.
+//!   Its Windows tests inspect the file ACL and the expected security descriptor.
+//! - The Unix integration tests in `cli_attach` signal owned children, configure
+//!   a listener backlog, and open and own a PTY. The `colorblind` tests also open
+//!   a PTY. The `bundle_encoding` tests signal owned children and `user_commands`
+//!   creates a FIFO fixture with `mkfifo`.
+
 mod cli_artifacts;
 mod cli_attach;
 mod cli_commands;
@@ -3779,9 +3789,13 @@ fn print_daemon_status(v: &serde_json::Value) {
         );
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         println!(
-            "memory:      {}  ·  cpu {}% (total {})",
+            "memory:      {}  ·  CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -9376,8 +9390,15 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 lines: Some(lines),
             })?;
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
-            if tail.is_empty() {
-                println!("(no output in {})", r["file"].as_str().unwrap_or_default());
+            if let Some(message) = r["message"].as_str() {
+                println!("{message}");
+            } else if let Some(file) = r["file"].as_str() {
+                if let Some(bytes) = r["bytes"].as_u64() {
+                    println!("{file} ({bytes} bytes)");
+                }
+                if tail.is_empty() {
+                    println!("(no output in {file})");
+                }
             }
             for l in tail {
                 println!("{}", l.as_str().unwrap_or_default());
@@ -9667,12 +9688,8 @@ fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
 fn set_tool_pinned(paths: &Paths, name: &str, pinned: bool) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    let detail: formless_protocol::ToolDetail = serde_json::from_value(request_once(
-        paths,
-        Request::GetTool {
-            id: tool.id.clone(),
-        },
-    )?)?;
+    let detail: formless_protocol::ToolDetail =
+        serde_json::from_value(request_once(paths, Request::get_tool(tool.id.clone()))?)?;
     request_once(
         paths,
         Request::SetToolPinned {
@@ -9799,8 +9816,21 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         }
         ToolsAction::Show { name, json, code } => {
             let tool = find_tool(&paths, &name)?;
-            let d: formless_protocol::ToolDetail =
-                serde_json::from_value(request_once(&paths, Request::GetTool { id: tool.id })?)?;
+            use formless_protocol::RegistryVersions;
+            let versions = if json {
+                RegistryVersions::All
+            } else if code {
+                RegistryVersions::Current
+            } else {
+                RegistryVersions::History
+            };
+            let d: formless_protocol::ToolDetail = serde_json::from_value(request_once(
+                &paths,
+                Request::GetTool {
+                    id: tool.id,
+                    versions,
+                },
+            )?)?;
             if code {
                 std::io::stdout().write_all(cli_tool_detail::current_source(&d)?.as_bytes())?;
                 return Ok(());
@@ -10044,7 +10074,7 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Tools whose code calls this one (SPEC §10.4).
 fn tool_dependents(paths: &Paths, id: &str) -> Vec<String> {
-    formless_tui::client::request_once(paths, Request::GetTool { id: id.into() })
+    formless_tui::client::request_once(paths, Request::get_tool(id.into()))
         .ok()
         .and_then(|v| serde_json::from_value(v["used_by"].clone()).ok())
         .unwrap_or_default()

@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use formless_protocol::{
-    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
-    TopicFeatureInfo, TopicInfo,
+    MessageInfo, ModuleInfo, PromptProposalInfo, RegistryVersions, SearchHit, SessionInfo,
+    SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
+    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
 use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
@@ -28,6 +28,9 @@ mod pin_batch_tests;
 #[cfg(test)]
 #[path = "run_id_lookup_tests.rs"]
 mod run_id_lookup_tests;
+
+#[path = "storage_registry_versions.rs"]
+mod registry_versions;
 
 #[path = "short_ids.rs"]
 mod short_ids;
@@ -1133,7 +1136,6 @@ INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 /// Largest stored value (JSON bytes) and namespace total.
 pub const KV_MAX_VALUE: usize = 64 * 1024;
 pub const KV_MAX_NAMESPACE: i64 = 5 * 1024 * 1024;
-const KV_MAX_PROFILE: i64 = 50 * 1024 * 1024;
 
 /// Token use of one model: (model, prompt, completion, cached,
 /// provider-reported USD when every request reported one).
@@ -2689,6 +2691,15 @@ impl Store {
             .query_map([], Self::row_session)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn count_sessions(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<SessionInfo>> {
@@ -6206,6 +6217,10 @@ impl Store {
     // --- Tools (SPEC §7, §8) ---
 
     pub(crate) fn tool_info(&self, id: &str) -> Result<Option<ToolInfo>> {
+        Ok(self.tool_info_with_metrics(id)?.map(|(info, _)| info))
+    }
+
+    fn tool_info_with_metrics(&self, id: &str) -> Result<Option<(ToolInfo, ToolMetricsInfo)>> {
         let mut stmt = self.ps("SELECT * FROM tools WHERE id=?1")?;
         let mut rows = stmt.query_map(params![id], |r| {
             Ok((
@@ -6276,27 +6291,30 @@ impl Store {
             rows
         };
         recent.reverse();
-        Ok(Some(ToolInfo {
-            id,
-            name,
-            title,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
-            pinned: pinned != 0,
-            disabled: disabled != 0,
-            description: crate::descriptions::screen(&description).text,
-            retired: retired != 0,
-            current_version,
-            capabilities,
-            memory_mb,
-            invocations: metrics.total,
-            success_rate: metrics.success_rate,
-            needs_attention: needs_attention != 0,
-            created_at,
-            updated_at,
-            last_used_at,
-            recent: recent.into_iter().collect(),
-            author,
-        }))
+        Ok(Some((
+            ToolInfo {
+                id,
+                name,
+                title,
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                pinned: pinned != 0,
+                disabled: disabled != 0,
+                description: crate::descriptions::screen(&description).text,
+                retired: retired != 0,
+                current_version,
+                capabilities,
+                memory_mb,
+                invocations: metrics.total,
+                success_rate: metrics.success_rate,
+                needs_attention: needs_attention != 0,
+                created_at,
+                updated_at,
+                last_used_at,
+                recent: recent.into_iter().collect(),
+                author,
+            },
+            metrics,
+        )))
     }
 
     /// Compare the reviewed generation while holding the very write boundary
@@ -6531,22 +6549,7 @@ impl Store {
         let Some(info) = self.tool_info(id)? else {
             return Ok(None);
         };
-        let v = self.conn.query_row(
-            "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 AND version=?2",
-            params![id, info.current_version],
-            |r| {
-                Ok(ToolVersionInfo {
-                    version: r.get(0)?,
-                    author: r.get(1)?,
-                    created_at: r.get(2)?,
-                    capabilities: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                    memory_mb: r.get::<_, i64>(4)? as u32,
-                    input_schema: r.get(5)?,
-                    output_schema: r.get(6)?,
-                    code: r.get(7)?,
-                })
-            },
-        ).optional()?;
+        let v = self.selected_tool_version(id, info.current_version)?;
         let Some(v) = v else {
             return Ok(None);
         };
@@ -6816,7 +6819,13 @@ impl Store {
         if let Some(m) = self.module_info(id_or_name)? {
             return Ok(Some(m));
         }
-        Ok(self.get_module_by_name(id_or_name)?.map(|(m, _)| m))
+        // Metadata lookup must not materialize the current source when the
+        // caller asks for summaries or another version by name.
+        Ok(self.conn.query_row(
+            "SELECT id,name,description,current_version,retired,created_at,updated_at FROM modules WHERE name_lower=?1",
+            [id_or_name.to_lowercase()],
+            Self::module_row,
+        ).optional()?)
     }
 
     /// Delete a module with all its versions.
@@ -7201,36 +7210,58 @@ impl Store {
     }
 
     pub fn tool_detail(&self, id: &str) -> Result<Option<formless_protocol::ToolDetail>> {
-        let Some(tool) = self.tool_info(id)? else {
+        self.tool_detail_for(id, RegistryVersions::All)
+    }
+
+    /// Select Tool source bodies at read time. An absent Tool returns
+    /// None; an absent exact version leaves versions empty, never current.
+    pub fn tool_detail_for(
+        &self,
+        id: &str,
+        selection: RegistryVersions,
+    ) -> Result<Option<formless_protocol::ToolDetail>> {
+        let Some((tool, metrics)) = self.tool_info_with_metrics(id)? else {
             return Ok(None);
         };
-        let versions = {
-            let mut stmt = self.ps(
-                "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 ORDER BY version",
-            )?;
-            let rows = stmt
-                .query_map(params![id], |r| {
-                    Ok(ToolVersionInfo {
-                        version: r.get(0)?,
-                        author: r.get(1)?,
-                        created_at: r.get(2)?,
-                        capabilities: serde_json::from_str(&r.get::<_, String>(3)?)
-                            .unwrap_or_default(),
-                        memory_mb: r.get::<_, i64>(4)? as u32,
-                        input_schema: r.get(5)?,
-                        output_schema: r.get(6)?,
-                        code: r.get(7)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+        let versions = self.project_tool_versions(&tool, selection)?;
+        let version_summaries = if matches!(
+            selection,
+            RegistryVersions::History | RegistryVersions::Summaries
+        ) {
+            self.tool_version_summaries(id)?
+        } else {
+            Vec::new()
         };
-        let metrics = self.tool_metrics(id, None)?;
-        let optimiser_attempts = self.list_attempts(id, 20)?;
         let version_metrics = versions
             .iter()
             .map(|v| Ok((v.version, self.tool_metrics(id, Some(v.version))?)))
             .collect::<Result<Vec<_>>>()?;
+        // A source inspector (including approval review) doesn't need to
+        // read or transfer unrelated invocation input/output or reviews.
+        if matches!(
+            selection,
+            RegistryVersions::Version(_) | RegistryVersions::Summaries
+        ) {
+            return Ok(Some(formless_protocol::ToolDetail {
+                tool,
+                versions,
+                version_summaries,
+                metrics,
+                version_metrics,
+                description_review: Default::default(),
+                description_reviews: Vec::new(),
+                optimiser_attempts: Vec::new(),
+                approval: None,
+                recent_calls: Vec::new(),
+                attention: Vec::new(),
+                example: None,
+                listing_tokens: 0,
+                uses: Vec::new(),
+                modules: Vec::new(),
+                used_by: Vec::new(),
+            }));
+        }
+        let optimiser_attempts = self.list_attempts(id, 20)?;
         let approval =
             self.get_approval(id)?
                 .map(|(caps, memory_mb)| formless_protocol::ApprovalGrant {
@@ -7280,6 +7311,7 @@ impl Store {
             description_reviews: self.description_reviews(Some("tool"), Some(&tool.name), 20)?,
             tool,
             versions,
+            version_summaries,
             metrics,
             optimiser_attempts,
             version_metrics,
@@ -7711,6 +7743,21 @@ impl Store {
 
     /// Store a JSON value, within the size caps.
     pub fn kv_set(&self, namespace: &str, key: &str, value: &Value) -> Result<()> {
+        self.kv_set_with_profile_limit(
+            namespace,
+            key,
+            value,
+            crate::config::DEFAULT_MAX_STORE_PROFILE_BYTES,
+        )
+    }
+
+    pub(crate) fn kv_set_with_profile_limit(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        limit_bytes: u64,
+    ) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
             anyhow::bail!("store keys must be 1-256 UTF-8 bytes");
         }
@@ -7740,11 +7787,9 @@ impl Store {
                        FROM tool_kv WHERE namespace=?1 AND key=?2
                      ),0) FROM tool_store_profile_usage WHERE singleton=1",
                 )?.query_row(params![namespace, key], |r| r.get(0))?;
-                if used + new_bytes + namespace.len() as i64 > KV_MAX_PROFILE {
-                    anyhow::bail!(
-                        "profile Tool store is full ({} MiB); delete keys first",
-                        KV_MAX_PROFILE / 1024 / 1024
-                    );
+                let projected = u64::try_from(used)? + new_bytes as u64 + namespace.len() as u64;
+                if projected > limit_bytes {
+                    anyhow::bail!("profile Tool store is full ({limit_bytes} bytes, tools.max_store_profile_bytes); delete keys first");
                 }
             }
             st.ex(
@@ -9241,6 +9286,15 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn artifact_usage(&self) -> Result<(usize, u64)> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN bytes > 0 THEN bytes ELSE 0 END), 0) FROM artifacts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((count as usize, bytes as u64))
     }
 
     /// (session id, path, bytes) of one artifact.

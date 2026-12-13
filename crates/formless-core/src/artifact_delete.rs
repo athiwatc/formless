@@ -182,6 +182,7 @@ mod platform {
         if fd < 0 {
             return Err(lookup(io::Error::last_os_error()));
         }
+        // SAFETY: openat returned a fresh nonnegative descriptor. This File is its sole owner.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
     pub(super) fn root(logical: PathBuf, resolved: PathBuf) -> io::Result<Root> {
@@ -226,17 +227,17 @@ mod platform {
         // ownership remains ours and is closed immediately.
         let stream = unsafe { libc::fdopendir(fd) };
         if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: fdopendir failed without consuming fd, so this is its sole close.
             unsafe {
                 libc::close(fd);
             };
-            return Err(uncertain(
-                "directory enumeration could not start",
-                io::Error::last_os_error(),
-            ));
+            return Err(uncertain("directory enumeration could not start", error));
         }
         struct Stream(*mut libc::DIR);
         impl Drop for Stream {
             fn drop(&mut self) {
+                // SAFETY: Stream owns the non-null DIR returned by fdopendir. closedir also closes its fd.
                 unsafe {
                     libc::closedir(self.0);
                 }
@@ -251,7 +252,11 @@ mod platform {
             if entry.is_null() {
                 break;
             }
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            // SAFETY: readdir returned a live directory record with a NUL-terminated d_name.
+            // Borrow its bytes only until the next directory operation.
+            let name =
+                unsafe { std::ffi::CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) }
+                    .to_bytes();
             if name == b"." || name == b".." {
                 continue;
             }
@@ -274,6 +279,7 @@ mod platform {
         {
             return Err(lookup(io::Error::last_os_error()));
         }
+        // SAFETY: fstatat succeeded and initialized stat.
         if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(rejected(Rejection::NonRegular));
         }
@@ -283,6 +289,7 @@ mod platform {
         let (parent, name) = parent(root, relative)?;
         regular(&parent, &name)?;
         // O_NONBLOCK prevents a concurrently substituted FIFO blocking cleanup.
+        // SAFETY: The pinned parent and terminated name live through this non-creating openat.
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
@@ -293,6 +300,7 @@ mod platform {
         if fd < 0 {
             return Err(lookup(io::Error::last_os_error()));
         }
+        // SAFETY: openat returned a fresh nonnegative descriptor. This File is its sole owner.
         let file = unsafe { File::from_raw_fd(fd) };
         let info = file.metadata()?;
         if !info.is_file() {
@@ -321,6 +329,7 @@ mod platform {
         // unlinkat does not follow its final component, even if that entry is
         // swapped for a symlink after inspection. The pinned parent cannot be
         // redirected by replacing an ancestor with a symlink.
+        // SAFETY: The pinned parent fd and terminated name remain live through unlinkat.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             return Err(lookup(io::Error::last_os_error()));
         }
@@ -629,6 +638,7 @@ mod platform {
                 io::Error::last_os_error(),
             ));
         }
+        // SAFETY: GetFileInformationByHandle succeeded and initialized info.
         let info = unsafe { info.assume_init() };
         Ok(VerifiedMetadata {
             metadata,

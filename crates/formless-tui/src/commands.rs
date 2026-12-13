@@ -263,7 +263,7 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "step",
         "",
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
+        "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
         Run,
     ),
     cmd(
@@ -350,7 +350,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("modules", "", "list shared modules", Tools),
     cmd(
         "module",
-        "NAME [edit|rollback N|delete]",
+        "NAME [version N|edit|rollback N|delete]",
         "open a shared module: code, versions, Tools using it",
         Tools,
     ),

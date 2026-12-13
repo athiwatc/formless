@@ -317,6 +317,7 @@ pub(super) fn write_with(
     if !existing {
         // No replace flag: another writer creating the destination wins safely.
         // Same-volume publication has no copy/delete fallback.
+        // SAFETY: Both UTF-16 paths are NUL-terminated and live through this synchronous move.
         if unsafe {
             MoveFileExW(
                 replacement_wide.as_ptr(),
@@ -368,6 +369,7 @@ pub(super) fn write_with(
         // another writer has created. Otherwise retain both private recovery files.
         if backup
             && matches!(std::fs::symlink_metadata(&destination), Err(ref e) if e.kind()==io::ErrorKind::NotFound)
+            // SAFETY: Both path buffers remain NUL-terminated and live during the recovery move.
             && unsafe {
                 MoveFileExW(
                     previous_wide.as_ptr(),
