@@ -2146,7 +2146,10 @@
     }, { newContent: false, geometryChanged });
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
+    // Session layout can settle before a resumed stream has a live block.
+    // Do not replace a pending stream bookmark with unrelated history.
+    const waiting = reading.anchor?.candidates.some(c => c.live && c.stream && !c.node?.isConnected);
+    if (!S.follow && !waiting && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
     if (!viewportFrame) viewportFrame = requestAnimationFrame(syncViewport);
@@ -5657,8 +5660,21 @@
     if (viewportPrinting) return { rows: S.messages };
     let view = historyRender.window;
     if (!view || view.session !== S.current) {
-      const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;
-      const anchor = saved ? S.messages.findIndex(message => message.id === saved) : -1;
+      // A streamed step can finish while we are away, without a completion
+      // event. Resolve its saved signature before choosing which rows to mount.
+      let anchor = -1;
+      for (const candidate of reading.anchor?.candidates || []) {
+        if (candidate.live && candidate.stream) anchor = S.messages.findIndex(message => remapReadingStream(candidate, message));
+        else if (candidate.id) anchor = S.messages.findIndex(message => message.id === candidate.id);
+        if (anchor < 0) continue;
+        // The saved stream itself is not new output, but subsequent steps
+        // may have arrived without events. Respect earlier unread bookmarks.
+        if (candidate.stream && !reading.pendingLive) {
+          reading.afterSeq = Math.max(reading.afterSeq, S.messages[anchor].seq);
+          reading.pendingLive = S.messages[count - 1].seq > reading.afterSeq;
+        }
+        break;
+      }
       view = { session: S.current, start: anchor < 0 ? count - size : Math.max(0, anchor - size / 2) };
       historyRender.window = view;
       const changeWindow = (start) => {
@@ -6655,8 +6671,22 @@
     // A Session may have finished while it was not selected. Resolve a saved
     // live bookmark against the matching persisted step, not an empty #live.
     if (candidate.live && candidate.stream) {
-      const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
-      if (committed) remapReadingStream(candidate, committed);
+      // Replayed arrays can replace old content; ordinary live fragments
+      // should not rescan the same history while waiting for the saved block.
+      // In-place completions already remap through commitReadingStream().
+      const checked = candidate.checked ||= new WeakMap();
+      if (checked.get(S.messages) !== S.messages.length) {
+        const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
+        if (committed) remapReadingStream(candidate, committed);
+        else checked.set(S.messages, S.messages.length);
+      }
+      if (candidate.live) {
+        // Tool rows before the live text may have disappeared while away.
+        const live = box.querySelector("[data-live-root] .streaming");
+        const block = live?.querySelectorAll(anchorBlocks)[candidate.stream.block];
+        if (block) candidate.node = block;
+        return block;
+      }
     }
     const message = candidate.live ? box.querySelector("[data-live-root]")
       : [...box.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === candidate.id);
