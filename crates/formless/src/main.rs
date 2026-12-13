@@ -1,3 +1,13 @@
+//! # Unsafe code inventory
+//!
+//! - `session_export_windows` owns Win32 token handles, SID strings and security
+//!   descriptors, reads ACLs and publishes private exports using native file APIs.
+//!   Its Windows tests inspect the file ACL and the expected security descriptor.
+//! - The Unix integration tests in `cli_attach` signal owned children, configure
+//!   a listener backlog, and open and own a PTY. The `colorblind` tests also open
+//!   a PTY. The `bundle_encoding` tests signal owned children and `user_commands`
+//!   creates a FIFO fixture with `mkfifo`.
+
 mod cli_artifacts;
 mod cli_attach;
 mod cli_commands;
