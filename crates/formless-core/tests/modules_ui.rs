@@ -108,6 +108,7 @@ async fn modules_open_edit_roll_back_and_delete() {
             )
             .unwrap();
     }
+    let db = paths.db_file();
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths).unwrap());
     let get = |d: Arc<formless_core::daemon::Daemon>| async move {
         d.handle(Request::GetModule {
@@ -156,7 +157,36 @@ async fn modules_open_edit_roll_back_and_delete() {
     let d = get(daemon.clone()).await.unwrap();
     assert_eq!(d["versions"][2]["code"], d["versions"][0]["code"]);
 
-    daemon.handle(Request::DeleteModule { id }).await.unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_module_delete AFTER DELETE ON modules
+         BEGIN SELECT RAISE(ABORT, 'fixture delete failure'); END;",
+    )
+    .unwrap();
+    let error = daemon
+        .handle(Request::DeleteModule { id: id.clone() })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("fixture delete failure"));
+    let after_failure = get(daemon.clone()).await.unwrap();
+    assert_eq!(after_failure["module"], d["module"]);
+    assert_eq!(after_failure["versions"], d["versions"]);
+
+    conn.execute_batch("DROP TRIGGER fail_module_delete")
+        .unwrap();
+    daemon
+        .handle(Request::DeleteModule { id: id.clone() })
+        .await
+        .unwrap();
     assert!(get(daemon.clone()).await.is_err(), "deleted");
+    let versions_left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM module_versions WHERE module_id=?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(versions_left, 0);
+    drop(conn);
     let _ = std::fs::remove_dir_all(dir);
 }

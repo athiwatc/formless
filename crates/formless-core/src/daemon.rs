@@ -6674,7 +6674,13 @@ impl Daemon {
                 let args = json!({"name": m.name, "description": m.description, "implementation_js": code});
                 let cfg = self.config()?;
                 let out = self
-                    .create_module_as(&args, &cfg, "user", &Arc::new(AtomicBool::new(false)))
+                    .create_module_as(
+                        &args,
+                        &cfg,
+                        "user",
+                        &Arc::new(AtomicBool::new(false)),
+                        Some(&m),
+                    )
                     .await?;
                 Ok(serde_json::from_str(&out)?)
             }
@@ -6705,7 +6711,7 @@ impl Daemon {
                 let args = json!({"name": m.name, "description": m.description, "implementation_js": code});
                 let cfg = self.config()?;
                 let out = self
-                    .create_module_as(&args, &cfg, "user", &Arc::new(AtomicBool::new(false)))
+                    .create_module_as(&args, &cfg, "user", &Arc::new(AtomicBool::new(false)), None)
                     .await?;
                 let _ = self.with_store(|st| {
                     st.audit(
@@ -12113,7 +12119,7 @@ impl Daemon {
             },
             toolreg::CREATE_MODULE => {
                 match self
-                    .create_module_as(&args, cfg, "agent", cancel_flag)
+                    .create_module_as(&args, cfg, "agent", cancel_flag, None)
                     .await
                 {
                     Ok(text) => text,
@@ -14060,6 +14066,7 @@ impl Daemon {
         cfg: &Config,
         author: &str,
         cancel: &Arc<AtomicBool>,
+        updating: Option<&ModuleInfo>,
     ) -> Result<String> {
         let name = args["name"]
             .as_str()
@@ -14076,7 +14083,11 @@ impl Daemon {
         ))
         .map_err(|e| anyhow!("syntax check failed: {e}"))?;
         // Smoke-test against available sources, including dependencies of a replacement.
-        let mut modules = self.with_reader(|st| Ok(st.lifecycle_module_code()?.entries))?;
+        let mut modules = if updating.is_some() {
+            self.with_reader(|st| Ok(st.lifecycle_module_code()?.entries))?
+        } else {
+            (*self.module_code()).clone()
+        };
         modules.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         modules.push((name.to_string(), code.clone()));
         let modules = Arc::new(modules);
@@ -14111,8 +14122,10 @@ impl Daemon {
             Bounded::Cancelled => return Err(anyhow!("interrupted")),
             Bounded::Panicked(e) => return Err(anyhow::Error::new(RequestFailure::internal( format!("module smoke test panicked: {e}")))),
         }
-        let (info, version) =
-            self.with_store(|st| st.create_module_version(name, &description, &code, author))?;
+        let (info, version) = self.with_store(|st| match updating {
+            Some(module) => st.update_module_code(module, &code, author),
+            None => st.create_module_version(name, &description, &code, author),
+        })?;
         let _ =
             self.with_store(|st| st.audit(author, "module.create", &format!("{name} v{version}")));
         self.broadcast(Event::ModuleUpdated { module: info });

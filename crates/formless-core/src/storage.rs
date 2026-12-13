@@ -7240,7 +7240,26 @@ impl Store {
         code: &str,
         author: &str,
     ) -> Result<(ModuleInfo, i64)> {
-        self.transaction(|st| st.create_module_version_locked(name, description, code, author))
+        self.transaction(|st| {
+            st.create_module_version_locked(name, description, code, author, None)
+        })
+    }
+
+    pub(crate) fn update_module_code(
+        &self,
+        module: &ModuleInfo,
+        code: &str,
+        author: &str,
+    ) -> Result<(ModuleInfo, i64)> {
+        self.transaction(|st| {
+            st.create_module_version_locked(
+                &module.name,
+                &module.description,
+                code,
+                author,
+                Some(&module.id),
+            )
+        })
     }
 
     fn create_module_version_locked(
@@ -7249,8 +7268,15 @@ impl Store {
         description: &str,
         code: &str,
         author: &str,
+        expected_id: Option<&str>,
     ) -> Result<(ModuleInfo, i64)> {
         let existing = self.module_info_by_name(name)?;
+        if let Some(id) = expected_id {
+            anyhow::ensure!(
+                existing.as_ref().is_some_and(|info| info.id == id),
+                "module changed while validating; reopen it and try again"
+            );
+        }
         let before = existing.as_ref().map(|info| info.description.as_str());
         let screened = crate::descriptions::screen(description);
         let raw_description = description;
@@ -7264,6 +7290,10 @@ impl Store {
                 ))
             }
             Some(info) => {
+                if expected_id.is_none() {
+                    self.selected_module_version(&info.id, info.current_version)?
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                }
                 let v: i64 = self.conn.query_row(
                     "SELECT MAX(COALESCE(MAX(version),0),?2)+1 FROM module_versions WHERE module_id=?1",
                     params![info.id, info.current_version],
@@ -7449,12 +7479,14 @@ impl Store {
 
     /// Delete a module with all its versions.
     pub fn delete_module(&self, id: &str) -> Result<()> {
-        self.ex(
-            "DELETE FROM module_versions WHERE module_id=?1",
-            params![id],
-        )?;
-        self.ex("DELETE FROM modules WHERE id=?1", params![id])?;
-        Ok(())
+        self.transaction(|st| {
+            st.ex(
+                "DELETE FROM module_versions WHERE module_id=?1",
+                params![id],
+            )?;
+            st.ex("DELETE FROM modules WHERE id=?1", params![id])?;
+            Ok(())
+        })
     }
 
     pub fn list_modules(&self) -> Result<Vec<ModuleInfo>> {

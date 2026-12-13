@@ -118,6 +118,9 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
         .unwrap();
     assert_eq!(detail["module"]["current_version"], missing_version);
     assert!(detail["versions"].as_array().unwrap().is_empty());
+    assert!(store
+        .create_module_version("abandoned", "fixture", "module.exports = 3;", "agent")
+        .is_err());
     assert!(store.module_versions(&orphan.id).unwrap().is_empty());
 
     let save = |code: &str| Request::UpdateModuleCode {
