@@ -1,6 +1,7 @@
 //! The chat input (SPEC §10.2): a small multi-line editor with readline
 //! keys, collapsed large pastes and per-Session history.
 
+use crate::text_history::CutIntent;
 use std::ops::Range;
 
 /// Pastes longer than this many lines (or `PASTE_COLLAPSE_CHARS` chars)
@@ -21,7 +22,7 @@ pub struct InputLine {
     history: crate::text_history::History<EditSnapshot>,
     ring: crate::text_history::KillRing,
     anchor: Option<usize>,
-    yank: Option<(usize, usize, usize, bool)>,
+    yank: Option<(usize, usize, usize, CutIntent)>,
     last_kill: bool,
     /// Retained older cuts are available only by explicit Alt+Y after a
     /// failed retention, so ordinary Yank cannot impersonate the latest cut.
@@ -817,6 +818,22 @@ impl InputLine {
         range
     }
 
+    fn cut_intent(&self) -> CutIntent {
+        CutIntent {
+            literal: self.literal,
+            mcp_preview: self.mcp_preview,
+        }
+    }
+
+    fn record_yank(&mut self, start: usize, len: usize, index: usize, base: CutIntent) {
+        // Each cycle replaces the previous entry, not the surrounding draft.
+        let intent = base.joined(self.ring.intent(index));
+        self.literal = intent.literal;
+        self.mcp_preview = intent.mcp_preview;
+        // Track inserted bytes, not a cursor snapped across a neighboring cluster.
+        self.yank = Some((start, start + len, index, base));
+    }
+
     fn kill_range(&mut self, start: usize, end: usize) {
         if start == end {
             self.break_edit_group();
@@ -829,7 +846,7 @@ impl InputLine {
             self.expanded_range(start, end),
             prepend,
             consecutive,
-            self.literal,
+            self.cut_intent(),
         );
         self.remove(start, end);
         self.last_kill = retained;
@@ -852,13 +869,11 @@ impl InputLine {
         let Some(text) = self.ring.get(0).map(str::to_owned) else {
             return false;
         };
-        let base_literal = self.literal;
         self.before_edit(false);
         self.remove_selection_for(&text);
+        let base = self.cut_intent();
         let start = self.insert_raw(&text);
-        self.literal = base_literal || self.ring.literal(0);
-        // Track inserted bytes, not a cursor snapped across a neighboring cluster.
-        self.yank = Some((start, start + text.len(), 0, base_literal));
+        self.record_yank(start, text.len(), 0, base);
         true
     }
 
@@ -870,7 +885,7 @@ impl InputLine {
             self.cut_unavailable = false;
             return self.yank();
         }
-        let Some((start, end, index, base_literal)) = self.yank else {
+        let Some((start, end, index, base)) = self.yank else {
             return false;
         };
         let Some(text) = self.ring.get(index + 1).map(str::to_owned) else {
@@ -879,8 +894,7 @@ impl InputLine {
         self.before_edit(false);
         self.remove(start, end);
         let start = self.insert_raw(&text);
-        self.literal = base_literal || self.ring.literal(index + 1);
-        self.yank = Some((start, start + text.len(), index + 1, base_literal));
+        self.record_yank(start, text.len(), index + 1, base);
         true
     }
 
@@ -1285,8 +1299,10 @@ mod tests {
     #[test]
     fn composer_joining_yank_cycle_preserves_neighboring_text() {
         let mut line = at("👩💻", "👩".len());
-        line.ring.kill("X".into(), false, false, false);
-        line.ring.kill("\u{200d}".into(), false, false, false);
+        line.ring
+            .kill("X".into(), false, false, CutIntent::default());
+        line.ring
+            .kill("\u{200d}".into(), false, false, CutIntent::default());
         assert!(line.yank());
         assert_eq!(line.expanded(), "👩‍💻");
         assert_eq!(line.cursor_byte(), "👩‍💻".len());
@@ -2003,6 +2019,36 @@ mod tests {
         assert_eq!(line, "END");
         assert!(line.cycle_yank());
         assert_eq!(&*line, old.as_str());
+    }
+
+    #[test]
+    fn mcp_prompt_yank_cycle_preserves_only_the_base_and_active_entry() {
+        let mut line = InputLine::from("Notes");
+        line.mark_mcp_preview();
+        line.kill_to_start();
+        line.set("Meeting");
+        line.set_literal(true);
+        line.kill_to_start();
+        line.set("Today: ");
+        assert!(line.yank());
+        assert_eq!(line, "Today: Meeting");
+        assert!(line.is_literal() && !line.is_mcp_preview());
+        assert!(line.cycle_yank());
+        assert_eq!(line, "Today: Notes");
+        assert!(line.is_literal() && line.is_mcp_preview());
+        assert!(line.cycle_yank());
+        assert_eq!(line, "Today: Meeting");
+        assert!(line.is_literal() && !line.is_mcp_preview());
+        assert!(line.undo());
+        assert_eq!(line, "Today: Notes");
+        assert!(line.is_mcp_preview() && line.mcp_submit.is_none());
+        line.set("Weather: ");
+        line.mark_mcp_preview();
+        assert!(line.yank());
+        assert!(line.cycle_yank());
+        assert!(line.cycle_yank());
+        assert_eq!(line, "Weather: Meeting");
+        assert!(line.is_literal() && line.is_mcp_preview());
     }
 
     #[test]

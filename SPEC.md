@@ -3128,7 +3128,8 @@ None ship by default (principle 1).
   Vim and external edits) retains the draft's origin, but editing or
   switching Sessions cancels confirmation. To answer a question, select
   the entire preview and replace it with new text; partial edits and
-  identical replacements remain previews.
+  identical replacements remain previews. Private kill-ring entries
+  retain MCP origin when joined, yanked, or cycled.
   The CLI and existing integrations retain `GetMcpPrompt`.
 - **Approval** (MCP tools are not sandboxed, so approval is the gate):
   each server is approved once on first use (the modal shows its command

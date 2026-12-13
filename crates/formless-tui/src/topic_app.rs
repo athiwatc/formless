@@ -1725,6 +1725,30 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_private_yank_retains_the_explicit_composer_review() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Morning notes");
+        app.input.mark_mcp_preview();
+        app.input.kill_to_start();
+        app.input.clear();
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.expanded(), "Morning notes");
+        assert!(app.input.is_literal() && app.input.is_mcp_preview());
+        assert_eq!(app.input.mcp_submit, None);
+        press(&mut app, KeyCode::Enter);
+        assert!(render(&mut app, 90).contains("F4: send"));
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::F(4));
+        let sent = wire.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0].request, Request::SendMessage { content, mode: SendMode::Send, .. }
+            if content == "Morning notes")
+        );
+    }
+
+    #[test]
     fn mcp_prompt_can_be_replaced_by_a_yanked_question_answer() {
         let (mut app, wire) = connected(vec![]);
         app.current = Some("main".into());
