@@ -6058,19 +6058,19 @@ fn run_headless(
         }
     };
     let _ = std::fs::write(paths.last_run_session_file(), &session_id);
-    client.send(Request::Subscribe {
+    let subscription = client.send(Request::Subscribe {
         sessions: Some(vec![session_id.clone()]),
         deltas: true,
         client: Some("CLI".into()),
     });
     // Requests on one connection run in order: the folder and model are
     // set and the attachments stored before the message.
-    if let Some(d) = dir {
+    let cwd_request = dir.map(|d| {
         client.send(Request::SetSessionCwd {
             id: session_id.clone(),
             cwd: Some(d.to_string_lossy().into_owned()),
-        });
-    }
+        })
+    });
     // Requests whose failure means the Run can't go as asked (#893).
     let mut critical = std::collections::HashSet::new();
     if let Some((model, effort)) = pick {
@@ -6101,28 +6101,28 @@ fn run_headless(
         }));
     }
     if let Some(limit) = max_steps {
-        // The daemon processes commands in order, but rejecting one does not
-        // cancel the next. Confirm the limit before either launch is queued.
-        let reply = headless_preview_request(
-            &client,
-            &rx,
-            Request::SetStepLimit {
+        critical.insert(subscription);
+        critical.extend(cwd_request);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        if let Err(error) = confirm_headless_step_limit(&rx, &mut critical, limit, until, || {
+            client.send(Request::SetStepLimit {
                 session_id: session_id.clone(),
                 max_steps: Some(limit),
-            },
-        );
-        let confirmed = match reply {
-            Ok(value) => value,
-            Err(error) => {
-                eprintln!("error: --max-steps was not confirmed: {error}");
-                return Ok(2);
+            })
+        }) {
+            eprintln!("error: {error}");
+            // Match the critical-failure result below. Never replace a result file.
+            if output == RunOutput::Json && output_file.is_none() {
+                std::io::stdout().write_all(&cli_pipeline::render_result(
+                    output,
+                    &session_id,
+                    "paused",
+                    None,
+                    None,
+                    Some(&error.to_string()),
+                    None,
+                )?)?;
             }
-        };
-        let expected = serde_json::json!((limit > 0).then_some(limit));
-        if confirmed.get("max_steps") != Some(&expected)
-            || !confirmed.get("active_run").is_some_and(Value::is_boolean)
-        {
-            eprintln!("error: daemon did not confirm the requested --max-steps limit");
             return Ok(2);
         }
     }
@@ -6592,6 +6592,62 @@ fn run_headless(
         }
     }
     Ok(code)
+}
+
+/// A rejected setup command does not cancel later commands in the daemon queue.
+/// Drain its peers before setting a Session-wide cap, then require that cap's
+/// own acknowledgement. An uncertain write must never be retried or cleared.
+fn confirm_headless_step_limit(
+    rx: &std::sync::mpsc::Receiver<ServerMessage>,
+    pending: &mut HashSet<u64>,
+    limit: u32,
+    until: std::time::Instant,
+    send_limit: impl FnOnce() -> u64,
+) -> Result<()> {
+    let next = |ids: &mut HashSet<u64>| -> Result<Value> {
+        loop {
+            let remaining = until
+                .checked_duration_since(std::time::Instant::now())
+                .context("timed out waiting for headless setup")?;
+            let ServerMessage::Response {
+                id,
+                ok,
+                result,
+                error,
+            } = rx.recv_timeout(remaining)?
+            else {
+                continue;
+            };
+            if !ids.remove(&id) {
+                continue;
+            }
+            if !ok {
+                bail!("{}", error.unwrap_or_else(|| "daemon error".into()));
+            }
+            return result
+                .filter(Value::is_object)
+                .context("missing setup acknowledgement");
+        }
+    };
+    while !pending.is_empty() {
+        if next(pending)?["metadata_notice"] == "photo metadata stripped" {
+            eprintln!("photo metadata stripped");
+        }
+    }
+    anyhow::ensure!(
+        std::time::Instant::now() < until,
+        "timed out before setting --max-steps"
+    );
+    pending.insert(send_limit());
+    let confirmed =
+        next(pending).map_err(|error| anyhow::anyhow!("--max-steps was not confirmed: {error}"))?;
+    let expected = serde_json::json!((limit > 0).then_some(limit));
+    anyhow::ensure!(
+        confirmed.get("max_steps") == Some(&expected)
+            && confirmed.get("active_run").is_some_and(Value::is_boolean),
+        "daemon did not confirm the requested --max-steps limit"
+    );
+    Ok(())
 }
 
 /// Setup replies and the forecast use the same connection. No send intent is
@@ -11866,6 +11922,47 @@ mod tests {
         MOCK.call_once(|| {
             keyring::set_default_credential_builder(Box::<SharedMockBuilder>::default())
         });
+    }
+
+    #[test]
+    fn headless_limit_requires_each_setup_reply_before_the_deadline() {
+        use super::{confirm_headless_step_limit, ServerMessage};
+        use std::{
+            collections::HashSet,
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut pending = HashSet::from([1, 2]);
+        // Duplicate / unrelated receipts can't stand in for the cancelled command.
+        for id in [2, 2, 99] {
+            tx.send(ServerMessage::ok(id, serde_json::json!({})))
+                .unwrap();
+        }
+        tx.send(ServerMessage::err(1, "cancelled".into())).unwrap();
+        let error = confirm_headless_step_limit(
+            &rx,
+            &mut pending,
+            1,
+            Instant::now() + Duration::from_secs(2),
+            || panic!("sent cap after cancellation"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+
+        // Even a buffered success cannot authorize a send once the deadline passed.
+        pending.insert(3);
+        tx.send(ServerMessage::ok(3, serde_json::json!({})))
+            .unwrap();
+        let error = confirm_headless_step_limit(
+            &rx,
+            &mut pending,
+            1,
+            Instant::now() - Duration::from_secs(1),
+            || panic!("sent cap after timeout"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
     }
 
     #[test]

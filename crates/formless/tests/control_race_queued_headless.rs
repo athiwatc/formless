@@ -117,6 +117,7 @@ impl Fixture {
         file: bool,
         existing_session: bool,
         step_setup: Option<(u32, bool)>,
+        attachments: &[&str],
     ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_formless"));
         command.env_clear();
@@ -143,6 +144,11 @@ impl Fixture {
             if pipeline {
                 command.args(["--max-usd", "0"]);
             }
+        }
+        for name in attachments {
+            let path = self.root.path().join(name);
+            std::fs::write(&path, b"private fixture").unwrap();
+            command.arg("--attach").arg(path);
         }
         if quiet {
             command.arg("--quiet");
@@ -236,7 +242,8 @@ fn serve_peer(
             let send = matches!(request.request, Request::SendMessage { .. });
             let result = match request.request {
                 Request::Status | Request::Ping => {
-                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1,"secure":true})
+                    json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1,"secure":true,
+                           "attachment_limits":formless_core::daemon::attachment_limits()})
                 }
                 Request::ListSessions => json!([session]),
                 Request::CreateSession { .. } => {
@@ -247,6 +254,29 @@ fn serve_peer(
                     continue;
                 }
                 Request::Subscribe { .. } => json!({}),
+                Request::ListPendingAttachments { session_id } => {
+                    assert_eq!(session_id, session.id);
+                    json!({"attachments":[]})
+                }
+                Request::AttachFile {
+                    session_id, name, ..
+                } => {
+                    assert_eq!(session_id, session.id);
+                    trace.push("attach");
+                    if name == "refused.txt" {
+                        // A stale terminal event does not belong to the new task.
+                        frame(
+                            &mut stream,
+                            ServerMessage::Event(events.last().unwrap().clone()),
+                        );
+                        frame(
+                            &mut stream,
+                            ServerMessage::err(request.id, "fixture attachment refused".into()),
+                        );
+                        continue;
+                    }
+                    json!({"metadata_notice":"photo metadata stripped"})
+                }
                 Request::SetStepLimit {
                     session_id,
                     max_steps,
@@ -332,7 +362,7 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
                 let fixture = Fixture::new();
                 let output_path = fixture.root.path().join("answer.txt");
                 std::fs::write(&output_path, b"EXISTING_RESULT_FILE_964").unwrap();
-                let output = fixture.run(mode, quiet, file, true, None);
+                let output = fixture.run(mode, quiet, file, true, None, &[]);
                 assert_eq!(
                     output.status.code(),
                     Some(2),
@@ -370,7 +400,7 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
 #[test]
 fn rejected_session_creation_finishes_the_headless_run() {
     let fixture = Fixture::new();
-    let result = fixture.run("text", false, false, false, None);
+    let result = fixture.run("text", false, false, false, None, &[]);
     assert_eq!(result.status.code(), Some(2), "{result:?}");
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("fixture database is locked"));
@@ -394,7 +424,7 @@ fn rejected_max_steps_is_reported_before_the_headless_run_continues() {
             } else {
                 1
             };
-            let output = fixture.run("text", false, true, true, Some((limit, pipeline)));
+            let output = fixture.run("text", false, true, true, Some((limit, pipeline)), &[]);
             assert_eq!(output.status.code(), Some(2), "{reply:?}: {output:?}");
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(error.contains("--max-steps"), "{reply:?}: {error}");
@@ -416,11 +446,51 @@ fn rejected_max_steps_is_reported_before_the_headless_run_continues() {
 }
 
 #[test]
+fn attachment_refusal_precedes_step_cap_and_preserves_json_and_files() {
+    for pipeline in [false, true] {
+        for file in [false, true] {
+            let fixture = Fixture::new();
+            let path = fixture.root.path().join("answer.txt");
+            std::fs::write(&path, b"unchanged").unwrap();
+            let output = fixture.run(
+                "json",
+                true,
+                file,
+                true,
+                Some((1, pipeline)),
+                &["accepted.txt", "refused.txt"],
+            );
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(err.contains("fixture attachment refused"), "{err}");
+            assert_eq!(err.matches("photo metadata stripped").count(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+            if file {
+                assert!(output.stdout.is_empty());
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                    json!({"session_id":fixture.session.id,"status":"paused","answer":null,
+                          "result":null,"error":"fixture attachment refused"}),
+                );
+            }
+            assert_eq!(
+                fixture
+                    .exchanges
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap(),
+                ["attach", "attach"],
+            );
+        }
+    }
+}
+
+#[test]
 fn confirmed_max_steps_and_explicit_clear_preserve_launch_mode() {
     for (pipeline, launch) in [(false, "send"), (true, "pipeline")] {
         for limit in [1, 0] {
             let fixture = Fixture::new();
-            let output = fixture.run("text", false, false, true, Some((limit, pipeline)));
+            let output = fixture.run("text", false, false, true, Some((limit, pipeline)), &[]);
             assert_eq!(output.status.code(), Some(2), "{output:?}");
             assert!(String::from_utf8_lossy(&output.stderr).contains("queued"));
             assert_eq!(
