@@ -2755,10 +2755,11 @@
     if (matches.length !== 1) throw new Error(matches.length ? "Ambiguous Session; use its full ID." : "No matching Session; refresh the Sessions list and use an ID. Paid model comparison is /compare-models.");
     return matches[0].id;
   }
-  async function resolveCatalogRef(query, exactOnly = false, current = () => true) {
+  async function resolveCatalogRef(query, exactOnly = false, current = () => true, fresh = false) {
     const owner = sessionCatalog();
     const known = S.sessions.find(s => s.id === query);
-    if (known || owner.legacy || (owner.loaded && !owner.cursor) || !query?.trim()) return exactOnly ? known || null : resolveSessionRef(query);
+    if (fresh && owner.legacy) throw new Error("Refresh Sessions to verify a restored Session on this daemon.");
+    if (!fresh && (known || owner.legacy || (owner.loaded && !owner.cursor) || !query?.trim())) return exactOnly ? known || null : resolveSessionRef(query);
     const changes = new Map(), rows = new Map();
     owner.reads.add(changes);
     try {
@@ -6242,6 +6243,12 @@
         wanted.push(historyRender.banner);
       }
       const window = historyWindow(box), cache = window.cache || {};
+      // Keep the live exemption through lazy body construction only for the
+      // followed window. A later visit to omitted replies is history, not live.
+      if (S.liveReplyBodies) {
+        const live = S.follow && !viewportPrinting ? window.rows.filter(m => S.liveReplyBodies.has(m)) : [];
+        S.liveReplyBodies = live.length ? new WeakSet(live) : null;
+      }
       if (!("lastUser" in cache)) {
         const newest = [...S.messages].reverse();
         cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
@@ -6345,7 +6352,7 @@
           open("system-note", m.created_at).push(messageBody(m, (n) => n.append(h("div", { class: "bubble" }, m.content))));
         } else {
           open("assistant", m.created_at).push(messageBody(m, (n, longHistory) => {
-            const justCompleted = S.liveReplyBodies?.delete(m);
+            const justCompleted = S.liveReplyBodies?.delete(m) && S.follow;
             let served = null;
             try { served = JSON.parse(m.meta || "{}").model; } catch (_) {}
             if (served && served.name) n.append(h("div", { class: "muted sent-from", title: "The Session asked for " + (served.requested || "another model") }, "via " + served.name + " (" + (served.via || "fallback") + ")"));
@@ -10138,6 +10145,12 @@
       for (const [id, session] of stamp) {
         if (session) rows.set(id, session); else rows.delete(id);
       }
+      // Older daemons cannot do an exact filtered read. Only corroborate an
+      // Undo from a real, later refresh, never an overlay or in-flight page.
+      if (owner.legacy && owner.deletedRoutes?.size) {
+        for (const {id} of page.sessions)
+          if (owner.deletedRoutes.get(id) && !stamp.has(id)) owner.deletedRoutes.delete(id);
+      }
       S.sessions = [...rows.values()];
       owner.cursor = page.next_cursor;
       owner.loaded = true;
@@ -10155,8 +10168,8 @@
     renderStatus();
     return true;
   }
-  function catalogSession(id, current) {
-    return resolveCatalogRef(id, true, current);
+  function catalogSession(id, current, fresh = false) {
+    return resolveCatalogRef(id, true, current, fresh);
   }
   const resourceSnapshotTypes = {
     tools: "get_tools_snapshot",
@@ -13120,7 +13133,7 @@
       case "message_complete": {
         // A final fence may still be plain streaming text until this event.
         // Appends have no run ID, so only match an actual streamed prefix.
-        const liveReply = here && S.view === "chat" && !S.sessionSnapshot && ev.message.role === "assistant" &&
+        const liveReply = here && S.follow && S.view === "chat" && !S.sessionSnapshot && ev.message.role === "assistant" &&
           S.liveRun?.id && !S.liveRun.ended && (ev.type === "message_complete"
             ? ev.run_id === S.liveRun.id
             : S.streamingRun === S.liveRun.id && S.streaming && ev.message.content?.startsWith(S.streaming));
@@ -13372,6 +13385,10 @@
       case "session_updated": {
         if (S.sessionSnapshot?.id === ev.session.id) S.sessionSnapshot.sessionUpdated = true;
         for (const read of S.catalog?.reads || []) read.set(ev.session.id, ev.session);
+        // Undo emits session_updated, but a late rename can too. Require
+        // a fresh exact catalog result before restoring this history entry.
+        if (S.catalog?.deletedRoutes?.has(ev.session.id))
+          S.catalog.deletedRoutes.set(ev.session.id, Symbol());
         const i = S.sessions.findIndex((s) => s.id === ev.session.id);
         if (i >= 0) S.sessions[i] = ev.session; else S.sessions.unshift(ev.session);
         S.catalog?.onChange?.(ev.session.id);
@@ -13381,6 +13398,7 @@
       }
       case "session_deleted":
         for (const read of S.catalog?.reads || []) read.set(ev.id, null);
+        S.navigation?.sessionDeleted?.(ev.id);
         S.sessions = S.sessions.filter((s) => s.id !== ev.id);
         S.catalog?.onChange?.(ev.id);
         if (S.current === ev.id) {
@@ -14213,6 +14231,7 @@
       loadAll();
     };
     ws.onmessage = (e) => {
+      if (S.ws !== ws) return;
       let msg;
       try { msg = JSON.parse(String(e.data)); } catch (_) { return; }
       onMessage(msg);
@@ -15611,27 +15630,36 @@
       // route that would send Back (or Forward) into the same entry again.
       const owner = S.catalog && sessionCatalog();
       const partial = owner && (!owner.loaded || owner.cursor);
-      const unavailable = route => route.dismissed || route.dialogs > dialogStack.length;
+      const unavailable = route => route.dismissed || route.dialogs > dialogStack.length ||
+        owner?.deletedRoutes?.get(route.session) === null;
+      const restore = owner?.deletedRoutes?.get(next.session);
       const missing = route => !S.sessions.some(s => s.id === route.session);
       let absent = false;
       // A partial first page is not proof of deletion. Resolve just the
       // requested destination; another Back/Forward or view change wins.
-      if (direction && partial && !unavailable(next) && missing(next)) {
+      if (direction && !unavailable(next) && (restore || (partial && missing(next)))) {
         const ticket = S.messageFocusTicket = Symbol();
         const current = () => catalogCurrent(owner) && S.catalogRoute === routeTicket &&
           S.messageFocusTicket === ticket && position === event.state.position && trail[position] === next;
+        const unchanged = () => current() && owner.deletedRoutes?.get(next.session) === restore;
         try {
-          const match = await catalogSession(next.session, current);
+          const match = await catalogSession(next.session, unchanged, !!restore);
           if (!current()) return;
-          if (match && missing(next)) throw new Error("Session list changed. Try this history entry again.");
+          if (!unchanged() || (match && missing(next))) throw new Error("Session list changed. Try this history entry again.");
+          if (restore) {
+            if (match) owner.deletedRoutes.delete(next.session);
+            else owner.deletedRoutes.set(next.session, null);
+          }
           absent = !match;
         } catch (error) {
           if (!current()) return;
-          note(error.message, true);
-          // Ambiguous or failed reads do not retire a valid history entry.
-          returningTo = from;
-          history.go(from - position);
-          return;
+          // A deletion received during the read is definitive; an error alone isn't.
+          if (owner.deletedRoutes?.get(next.session) !== null) {
+            note(error.message, true);
+            returningTo = from;
+            history.go(from - position);
+            return;
+          }
         }
       }
       // Let a subsequent popstate check any other off-page destination.
@@ -15685,7 +15713,18 @@
         changed();
       }
     });
-    return { changed, activityChanged() { dockedOnly = false; changed(); }, layoutChanged() {
+    function sessionDeleted(id) {
+      if (scope !== S.storageScope || !catalogCurrent(S.catalog)) return;
+      // Only remember visited routes on this connection. An evicted row
+      // still needs a lookup; a confirmed deletion must not depend on one.
+      const deleted = new Map();
+      for (const {session} of trail) {
+        if (session === id) deleted.set(session, null);
+        else if (S.catalog.deletedRoutes?.has(session)) deleted.set(session, S.catalog.deletedRoutes.get(session));
+      }
+      S.catalog.deletedRoutes = deleted;
+    }
+    return { changed, sessionDeleted, activityChanged() { dockedOnly = false; changed(); }, layoutChanged() {
       // pushState would discard Forward. If the user has gone Back, keep
       // a docked panel desktop-only rather than opening an unsolicited
       // mobile drawer. An explicit toggle supersedes that preference.

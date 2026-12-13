@@ -58,6 +58,8 @@ try:
             };
             request=async r=>r.type==="get_session_page" || r.type==="get_session" ? historyReply(r) :
               r.type==="session_usage" ? {runs:0,total:{steps:0}} :
+              r.type==="get_proposals_snapshot" || r.type==="get_tools_snapshot" ?
+                (r.known_version===r.type ? {version:r.type,unchanged:true} : {version:r.type,unchanged:false,value:[]}) :
               r.type==="list_description_reviews" ? [] : {};
             act=async r=>r.type==="get_session" ? historyReply(r) : null;
             window.showHits=(session="B")=>renderSearch([{session_id:session,session_name:session==="B"?"Second":"First",seq:5,snippet:"searchable",role:"tool"}],"searchable");

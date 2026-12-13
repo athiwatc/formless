@@ -5,6 +5,9 @@
 use crate::config::Config;
 use formless_protocol::ErrorExplained;
 
+/// Exact local pause reason; a disconnected reviewer isn't a provider failure.
+pub(crate) const STEP_DISCONNECTED: &str = "Step review paused: the last client disconnected with calls still undecided. No calls in this batch ran.";
+
 /// What the explanation can name: the provider's endpoint and model.
 pub struct ErrorContext<'a> {
     pub base_url: &'a str,
@@ -200,7 +203,13 @@ pub fn explain(raw: &str, ctx: &ErrorContext) -> ErrorExplained {
         .as_ref()
         .and_then(|url| url.host_str())
         .is_some_and(crate::config::is_loopback_host);
-    let (category, message, action) = if t.starts_with("stuck: repeated daemon correction:") {
+    let (category, message, action) = if raw == STEP_DISCONNECTED {
+        (
+            "other",
+            raw.to_string(),
+            Some("Reconnect and reopen the Session. In a normal chat, use Resume if offered to start a new Run, not to replay the old Step.".into()),
+        )
+    } else if t.starts_with("stuck: repeated daemon correction:") {
         (
             "stuck",
             "The model repeated the same invalid Tool call or all-correction batch three times without fixing it. The Run is paused to avoid repeating paid requests.".into(),
@@ -357,7 +366,11 @@ pub fn explain_with_previous(
     let Some(previous) = previous else {
         return current;
     };
-    if explain(previous, ctx).category != current.category {
+    // A local pause and a provider error can both use the wire category "other".
+    if raw == STEP_DISCONNECTED
+        || previous == STEP_DISCONNECTED
+        || explain(previous, ctx).category != current.category
+    {
         return current;
     }
     let keys = match current.category.as_str() {
@@ -622,6 +635,30 @@ mod tests {
             }
             assert!(!action.contains("/resume"), "{action}");
         }
+    }
+
+    #[test]
+    fn step_disconnect_help_is_exact_and_never_escalates_to_provider_settings() {
+        let c = ctx("https://example.test/v1");
+        let other = "unclassified provider failure";
+        assert!(!is_transient(STEP_DISCONNECTED));
+        for previous in [None, Some(STEP_DISCONNECTED), Some(other)] {
+            let pause = explain_with_previous(STEP_DISCONNECTED, previous, &c);
+            assert_eq!(pause.category, "other");
+            assert_eq!(pause.message, STEP_DISCONNECTED);
+            assert_eq!(pause.details, STEP_DISCONNECTED);
+            let action = pause.action.unwrap();
+            assert!(action.contains("Reconnect") && action.contains("Resume if offered"));
+            assert!(!action.contains("provider"));
+        }
+        assert_eq!(
+            explain_with_previous(other, Some(STEP_DISCONNECTED), &c),
+            explain(other, &c)
+        );
+        assert_eq!(
+            explain(&format!("provider: {STEP_DISCONNECTED}"), &c).message,
+            explain(other, &c).message
+        );
     }
 
     #[test]

@@ -11297,7 +11297,7 @@ impl Daemon {
             }
             // Step mode (SPEC §5.9): the user sees each call first.
             let mut result = result;
-            let (skipped, decisions, step_interrupted) = self
+            let (skipped, decisions, step_stop) = self
                 .step_gate(session_id, run_id, &mut result.tool_calls, cancel)
                 .await?;
             // Persist the assistant tool-call turn, execute calls, persist results.
@@ -11339,7 +11339,12 @@ impl Daemon {
                 session_id: session_id.to_string(),
                 message: call_msg,
             });
-            if step_interrupted || cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+            let stop = if run_cancelled(cancel, cancel_flag) {
+                Some(step_inventory::Stop::Interrupted)
+            } else {
+                step_stop
+            };
+            if let Some(stop) = stop {
                 if !decisions.is_empty() {
                     self.append_interrupted_step_results(
                         session_id,
@@ -11348,9 +11353,8 @@ impl Daemon {
                         &skipped,
                         &decisions,
                     )?;
-                    bail!("interrupted");
                 }
-                bail!("interrupted");
+                bail!(stop.message());
             }
             if result.truncated {
                 // The arguments are cut off: running them (or treating them as
@@ -12637,11 +12641,12 @@ impl Daemon {
     ) -> Result<(
         std::collections::HashSet<String>,
         HashMap<String, String>,
-        bool,
+        Option<step_inventory::Stop>,
     )> {
+        use step_inventory::{Reply, Stop};
         let mut skipped = std::collections::HashSet::new();
         let mut decisions = HashMap::new();
-        let mut interrupted = false;
+        let mut stop = None;
         let mut all = false;
         let count = calls.len();
         for (index, tc) in calls.iter_mut().enumerate() {
@@ -12650,7 +12655,16 @@ impl Daemon {
                 continue;
             }
             let mode_on = self.step_sessions.locked().contains(session_id);
-            if !mode_on || self.subscriber_count() == 0 {
+            if !mode_on {
+                break;
+            }
+            if self.subscriber_count() == 0 {
+                // Initially unattended batches retain their existing behavior.
+                // Losing the last client between decisions must not authorize
+                // the unreviewed tail of an already reviewed batch.
+                if !decisions.is_empty() {
+                    stop = Some(Stop::disconnected(cancel));
+                }
                 break;
             }
             let (step_id, prompt, rx) = {
@@ -12683,32 +12697,37 @@ impl Daemon {
                 outcome: "interrupted".into(),
             };
             self.broadcast(prompt);
+            // The last client may have left after the count but before
+            // registration, or lost its writer during this broadcast.
+            self.retire_disconnected_steps(None);
             let decision = tokio::select! {
                 biased;
                 d = rx => d.ok(),
                 _ = cancel.cancelled() => None,
             };
-            let decision = match decision {
-                Some(step_inventory::Reply::Decision(action, arguments)) => {
+            let (action, arguments) = match decision {
+                Some(Reply::Decision(action, arguments)) => {
                     if action == "all" {
                         self.step_sessions.locked().remove(session_id);
                     }
-                    Some((action, arguments))
+                    (action, arguments)
                 }
-                Some(step_inventory::Reply::ModeOff) => Some(("all".to_string(), None)),
-                None => None,
+                Some(Reply::ModeOff) => ("all".to_string(), None),
+                missing @ (None | Some(Reply::Disconnected)) => {
+                    let reason = if missing.is_some() {
+                        Stop::disconnected(cancel)
+                    } else {
+                        Stop::Interrupted
+                    };
+                    if decisions.is_empty() {
+                        bail!(reason.message());
+                    }
+                    stop = Some(reason);
+                    break;
+                }
             };
-            if let Some((action, _)) = &decision {
-                waiting.outcome = action.clone();
-            }
+            waiting.outcome = action.clone();
             drop(waiting);
-            let Some((action, arguments)) = decision else {
-                if decisions.is_empty() {
-                    return Err(anyhow!("interrupted"));
-                }
-                interrupted = true;
-                break;
-            };
             decisions.insert(tc.id.clone(), action.clone());
             match action.as_str() {
                 "skip" => {
@@ -12723,7 +12742,7 @@ impl Daemon {
                 _ => {}
             }
         }
-        Ok((skipped, decisions, interrupted))
+        Ok((skipped, decisions, stop))
     }
 
     /// Approval pre-pass (SPEC §5.2/§10.3): one prompt per unapproved
@@ -18355,19 +18374,29 @@ impl Daemon {
         let Some(target) = job.deliver.clone() else {
             return;
         };
-        let answer = self
-            .with_reader(|st| st.list_messages(session_id))
-            .ok()
-            .and_then(|m| m.into_iter().rev().find(|m| m.role == "assistant"))
-            .map(|m| m.content)
-            .unwrap_or_default();
-        let (this, status) = (self.clone(), status.to_string());
+        let answer = if status == "completed" {
+            self.with_reader(|st| st.list_messages(session_id))
+                .ok()
+                .and_then(|m| m.into_iter().rev().find(|m| m.role == "assistant"))
+                .map(|m| m.content)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let (this, status, session_id) = (self.clone(), status.to_string(), session_id.to_string());
         tokio::spawn(async move {
-            let lines = crate::jobs::deliver(&target, &this.http, &job, &status, &answer).await;
+            let lines = crate::jobs::deliver_for_session(
+                &target,
+                &job,
+                Some(&session_id),
+                &status,
+                &answer,
+            )
+            .await;
             if !lines.is_empty() {
                 let detail = lines.join("; ");
                 let _ = this.with_store(|st| {
-                    st.job_run_finish(&row, &status, &detail, cost)?;
+                    st.append_job_delivery_detail(&row, &detail)?;
                     st.audit("daemon", "job.deliver", &format!("{}: {detail}", job.id))
                 });
                 this.broadcast(Event::JobsChanged);
@@ -21256,6 +21285,7 @@ impl Daemon {
         // one message each, answered only to the client that asked.
         let writer = rx.map(|mut rx| {
             tokio::spawn({
+                let daemon = Arc::downgrade(&self);
                 let kick = kick.clone();
                 let subs = self.subs.clone();
                 async move {
@@ -21276,6 +21306,11 @@ impl Daemon {
                             _ = kick.cancelled() => break,
                             r = write_half.write_all(line.as_bytes()) => if r.is_err() { break },
                         }
+                    }
+                    // A raw writer can close before the reader sees EOF.
+                    drop(rx);
+                    if let Some(daemon) = daemon.upgrade() {
+                        daemon.retire_disconnected_steps(None);
                     }
                 }
             })
@@ -21591,7 +21626,7 @@ impl Daemon {
         }
         drop(work_tx);
         // Gone from its Sessions: tell the clients still there.
-        self.subs.locked().retain(|sub| sub.conn != conn);
+        self.retire_disconnected_steps(Some(conn));
         if ComparisonNotice::release(&self.comparison_notices, conn) {
             self.deliver_comparison_notices();
         }
@@ -23000,6 +23035,9 @@ fn patch_job_delivery(
         delivery.clear();
     } else {
         for (target, value) in patch {
+            if !matches!(target.as_str(), "notify" | "file" | "webhook") {
+                anyhow::bail!("unknown job delivery field");
+            }
             if value.is_null() {
                 delivery.remove(target);
             } else {

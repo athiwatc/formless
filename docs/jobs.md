@@ -30,10 +30,10 @@ formless jobs preview "0 9 * * 1-5" --json
 
 The daemon interprets the schedule and projects up to three times from its
 current local time. Projected timestamps use RFC3339 with the daemon's local
-offset. The preview leaves Jobs unchanged. A recurring schedule
+offset. `jobs preview` checks only the schedule. It does not create a Job,
+validate the prompt or Session, or test delivery. A recurring schedule
 with no next occurrence returns `cron never matches`, the same error as
-`jobs add`; other checks, such as the prompt and target, can still make adding
-the Job fail. Use `jobs add --at` for one-shot times.
+`jobs add`. Use `jobs add --at` for one-shot times.
 
 To create a recurring Job:
 
@@ -109,11 +109,29 @@ formless jobs add "Summarize project work" --at "in 1h" --to-file /absolute/path
 Delivery options can be added when creating a Job:
 
 - `--notify` requests a notification through a supported desktop service.
-- `--to-file PATH` appends the answer to a file the daemon can write.
-- `--webhook URL` posts the result as JSON to your chosen endpoint.
+- `--to-file PATH` appends to a regular file on the daemon host. The CLI
+  resolves relative paths from its working directory and sends the daemon
+  an absolute path.
+- `--webhook URL` posts the prompt, answer, status, Job ID and firing Session
+  ID as JSON. Use an HTTPS endpoint that resolves only to public addresses.
+  The daemon rejects JSON bodies larger than 64 KiB. It does not follow
+  redirects or use a proxy.
 
-Delivery destinations receive the answer. Check that the path or endpoint
-belongs to the host or service you intend. Inspect history if delivery fails.
+When you create a Job or edit its delivery settings, the daemon checks all
+resulting targets together. One invalid target rejects the whole change.
+If an older Job still has an unsupported target, the daemon reports it in
+history when the Job runs and still tries the other valid targets. For
+example, replace an old HTTP webhook with HTTPS or remove it with
+`--clear-webhook` as part of your next delivery edit.
+
+The daemon resolves webhook hostnames before sending. It waits up to 15
+seconds each for file and notification delivery. A timeout does not stop
+an OS operation already in progress.
+
+Check each destination before saving. Inspect Job history for failures.
+Webhook receipts show the host rather than the full URL. Older delivery
+details may be redacted. `jobs options JOB_ID --json` still shows the
+exact destination.
 
 ## Inspect or edit job options
 

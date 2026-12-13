@@ -25,7 +25,7 @@ function fixture() {
     assert.ok(start >= 0, name);
     return source.slice(start, source.indexOf('\n  }', start) + 4);
   };
-  vm.runInContext(functions + ['onEvent', 'branchSummaryEvent', 'openNotificationSession', 'loadAll',
+  vm.runInContext(functions + ['onMessage', 'connectLocal', 'onEvent', 'branchSummaryEvent', 'openNotificationSession', 'loadAll',
     'invalidateBranchSummary', 'branchSummaryStampMatches', 'summariseBranchCommand', 'compareSessionsCommand',
     'moveSelection', 'openSwitcher', 'installAppHistory', 'newJob'].map(fromApp).join('\n'), c);
   return { c, S, calls, errors, opened, focused };
@@ -329,6 +329,146 @@ test('history skips a confirmed deletion, not an unknown next row or an ambiguou
   assert.match(notices[0], /Too many/);
   assert.deepEqual(steps, [-1, 1]);
   assert.deepEqual(opened, []);
+});
+
+test('explicit deletes skip existing history entries until Undo, not merely evicted Sessions', async () => {
+  const {S, c, calls, opened, visit, steps} = await historyFixture([['a'], ['b'], ['c']]);
+  const stale = c.refreshSessions(true);
+  c.onEvent({type:'session_deleted', id:'b'});
+  calls[1].resolve(page(['b'], 'more')); await stale;
+  assert.ok(!ids(S).includes('b'));
+  const skipped = visit(1);
+  assert.equal(calls.length, 2);
+  await skipped;
+  assert.deepEqual(steps, [-1]);
+  const back = visit(0);
+  assert.equal(calls[2].req.query, 'a');
+  calls[2].resolve(page(['a'], null)); await back;
+  await visit(1); await visit(2);
+  assert.deepEqual(steps, [-1, 1]);
+  assert.deepEqual(opened, ['a', 'c']);
+
+  // RestoreSession broadcasts session_updated. A later eviction isn't a new deletion.
+  c.onEvent({type:'session_updated', session:{id:'b', name:'Restored'}});
+  const refresh = c.refreshSessions();
+  calls[3].resolve(page(['first'], 'next')); await refresh;
+  const undo = visit(1);
+  assert.equal(calls[4].req.query, 'b');
+  calls[4].resolve(page(['b'], null)); await undo;
+  assert.deepEqual(opened, ['a', 'c', 'b']);
+});
+
+test('a reconnect can discover a Session restored while disconnected', async () => {
+  const {S, c, calls, opened, visit, steps} = await historyFixture([['a'], ['b']]);
+  c.onEvent({type:'session_deleted', id:'a'});
+  S.channel = {};
+  const refresh = c.refreshSessions();
+  calls[1].resolve(page(['first'], 'next')); await refresh;
+  const back = visit(0);
+  assert.equal(calls[2].req.query, 'a');
+  calls[2].resolve(page(['a'], null)); await back;
+  assert.deepEqual(opened, ['a']);
+  assert.deepEqual(steps, []);
+});
+
+test('an explicit deletion during a history lookup wins over stale data or failure', async () => {
+  for (const failed of [false, true]) {
+    const {c, S, calls, opened, visit, steps, notices} = await historyFixture([['a'], ['b'], ['c']]);
+    const back = visit(1);
+    assert.equal(calls[1].req.query, 'b');
+    c.onEvent({type:'session_deleted', id:'b'});
+    if (failed) calls[1].reject(new Error('offline')); else calls[1].resolve(page(['b'], null));
+    await back;
+    assert.ok(!ids(S).includes('b'));
+    assert.deepEqual(steps, [-1]);
+    assert.deepEqual(opened, []);
+    assert.deepEqual(notices, []);
+  }
+});
+
+test('a visible late update after deletion needs exact catalog proof, even on a complete page', async () => {
+  const {c, S, calls, opened, visit, steps} = await historyFixture([['a'], ['b'], ['c']]);
+  const complete = c.refreshSessions();
+  calls[1].resolve(page(['a', 'b', 'c'], null)); await complete;
+  c.onEvent({type:'session_deleted', id:'b'});
+  c.onEvent({type:'session_updated', session:{id:'b', name:'Late rename'}});
+  assert.ok(ids(S).includes('b'));
+  const back = visit(1);
+  assert.equal(calls[2].req.query, 'b');
+  calls[2].resolve({sessions:[{id:'other', name:'b'}], next_cursor:null}); await back;
+  await visit(0); await visit(1); await visit(2);
+  assert.deepEqual(steps, [-1, 1]);
+  assert.deepEqual(opened, ['a', 'c']);
+  assert.equal(calls.length, 3);
+
+  c.onEvent({type:'session_updated', session:{id:'b', name:'Restored'}});
+  const undo = visit(1);
+  assert.equal(calls[3].req.query, 'b');
+  calls[3].resolve(page(['b'], null)); await undo;
+  await visit(2); await visit(1);
+  assert.deepEqual(opened, ['a', 'c', 'b', 'c', 'b']);
+  assert.equal(calls.length, 4);
+});
+
+test('a later deletion and update invalidate an outstanding restoration lookup', async () => {
+  const {c, calls, opened, visit, steps} = await historyFixture([['a'], ['b']]);
+  const update = () => {
+    c.onEvent({type:'session_deleted', id:'a'});
+    c.onEvent({type:'session_updated', session:{id:'a'}});
+  };
+  update();
+  const back = visit(0);
+  assert.equal(calls[1].req.query, 'a');
+  update();
+  calls[1].resolve(page(['a'], null)); await back;
+  assert.deepEqual(steps, [1]);
+  assert.deepEqual(opened, []);
+  await visit(1);
+  const retry = visit(0);
+  assert.equal(calls[2].req.query, 'a');
+  calls[2].resolve(page(['a'], null)); await retry;
+  assert.deepEqual(opened, ['a']);
+});
+
+test('legacy Undo requires an already-requested fresh list, never a bulk read from Back', async () => {
+  const {c, S, calls, opened, visit, steps} = await historyFixture([['a'], ['b']]);
+  S.catalog.legacy = true;
+  S.catalog.cursor = null;
+  const stale = c.refreshSessions();
+  c.onEvent({type:'session_deleted', id:'a'});
+  c.onEvent({type:'session_updated', session:{id:'a'}});
+  calls[1].resolve(page(['a', 'b']).sessions); await stale;
+  await visit(0); await visit(1);
+  assert.deepEqual(steps, [1]);
+  assert.deepEqual(opened, []);
+  assert.equal(calls.length, 2);
+  const fresh = c.refreshSessions();
+  assert.equal(calls[2].req.type, 'list_sessions');
+  calls[2].resolve(page(['a', 'b']).sessions); await fresh;
+  await visit(0);
+  assert.deepEqual(opened, ['a']);
+  assert.equal(calls.length, 3);
+});
+
+test('a superseded local socket cannot delete a restored route on its replacement', async () => {
+  const {c, S, calls, visit, opened} = await historyFixture();
+  Object.assign(c, {
+    URL, location: {origin:'http://127.0.0.1:4040', protocol:'http:'}, WebSocket: class {},
+    LOCAL_PROTOCOL:'fixture', localSession: () => 'inert-fixture', validLocalSession: () => true,
+    clearPullTracking() {}, activateStorageScope() {},
+  });
+  await c.connectLocal(null);
+  const old = S.ws;
+  await c.connectLocal(null);
+  S.channel = {local:true};
+  const ready = c.refreshSessions();
+  calls[1].resolve(page(['a', 'b'], null)); await ready;
+  const deletion = id => ({data:JSON.stringify({kind:'event',type:'session_deleted',id})});
+  old.onmessage(deletion('a'));
+  await visit(0);
+  assert.deepEqual(opened, ['a']);
+  S.ws.onmessage(deletion('b'));
+  assert.deepEqual(ids(S), ['a']);
 });
 
 test('a newer navigation or reconnect wins while an off-page history read is pending', async () => {

@@ -121,17 +121,36 @@ pub(crate) fn name_cell(name: &str, depth: usize, width: usize) -> String {
 }
 
 pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<String, String> {
-    if let Some(session) = sessions.iter().find(|s| s.id == query) {
-        return Ok(session.id.clone());
+    resolve_names(sessions.iter().map(|s| (&s.id, &s.name)), query)
+}
+
+pub(super) fn resolve_names<'a>(
+    names: impl IntoIterator<Item = (&'a String, &'a String)>,
+    query: &str,
+) -> Result<String, String> {
+    let folded = query.to_lowercase();
+    let mut candidate = None;
+    let mut ambiguous = false;
+    for (id, name) in names {
+        if query.is_empty() {
+            break;
+        }
+        if id == query {
+            return Ok(id.clone());
+        }
+        if id.starts_with(query) || name.to_lowercase() == folded {
+            // Keep looking: a later full ID outranks even an ambiguous name.
+            ambiguous |= candidate.replace(id).is_some();
+        }
     }
-    let matching: Vec<_> = sessions
-        .iter()
-        .filter(|s| !query.is_empty() && (s.id.starts_with(query) || s.name == query))
-        .collect();
-    match matching.as_slice() {
-        [session] => Ok(session.id.clone()),
-        [] => Err(format!("No Session matches {query:?}; refresh /sessions and use a Session ID. Model comparison is /compare-models.")),
-        _ => Err(format!("Ambiguous Session {query:?}; use its full Session ID.")),
+    // A UUID is an identity, never a fallback name or a prefix of a longer ID.
+    if uuid::Uuid::try_parse(query).is_ok() {
+        return Err("No Session has that full ID; refresh /sessions and check the ID.".into());
+    }
+    match candidate {
+        Some(_) if ambiguous => Err(format!("Ambiguous Session {query:?}; use its full Session ID.")),
+        Some(id) => Ok(id.clone()),
+        None => Err(format!("No Session matches {query:?}; refresh /sessions and use a Session ID. Model comparison is /compare-models.")),
     }
 }
 

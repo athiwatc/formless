@@ -4681,6 +4681,12 @@ refresh a cache, nightly cleanup.
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
   and/or a JSON POST (`job_id, prompt, status, answer, session_id`).
+  A webhook receives the actual firing Session ID. Webhook requests require
+  HTTPS and public addresses, connect only to the validated addresses, use
+  no proxies or redirects, and cap serialized JSON at 64 KiB. Delivery
+  history and audit entries record the webhook host. File destinations must
+  be absolute regular-file paths. File and notification deliveries execute
+  on bounded blocking workers with a 15-second deadline.
   Desktop delivery runs off the daemon executor and gives the notifier
   five seconds to submit the message. On Windows, Jobs and Tool notifications
   use the BurntToast module in Windows PowerShell under an interactive login.
@@ -5954,6 +5960,12 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   switcher over Session names, tags and last messages from any view,
   newest first until you type. Enter opens the Session; Ctrl+N (Ctrl/⌘+
   Enter on the web) starts a new Session named after the typed text.
+  With a partial or archived-only sidebar, the connected TUI also reads up
+  to four pages of 100 active Session summaries per opening, independently
+  of the sidebar. It scores these alongside the loaded active rows locally
+  so a noncontiguous query still works. The picker indicates incomplete
+  results at the limit or when a read fails. A navigated choice stays bound
+  to its Session even if the next page reorders the matches.
   TUI model/wizard queries, list filters and the Session switcher share
   Ctrl+U clear and Ctrl+W/Alt+Backspace previous-word deletion. Only unmodified
   or Shift-modified characters enter queries; other Ctrl/Alt character chords
@@ -7177,9 +7189,10 @@ platform APIs leave the feature inactive and do not retry automatically.
   first render can pause input even if the script is already cached, so
   opening or scrolling the transcript does not start it. After loading,
   newly built diagrams render automatically on unrestricted connections;
-  existing source views stay put. Short transcripts, live output (including
-  a reply ending at its closing fence), Canvas and comparison previews do not
-  require this extra tap.
+  existing source views stay put. A reply that finishes below the mounted
+  window while you read earlier messages counts as saved history when you
+  return. Short transcripts, followed live output (including a reply ending at
+  its closing fence), Canvas and comparison previews do not require this extra tap.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest

@@ -13,6 +13,7 @@
 //! - `theme::query_background` checks terminal descriptors, polls stdin and
 //!   reads the terminal's background-color response into a fixed-size buffer.
 
+mod branch_refs;
 mod branch_summary;
 pub mod client;
 mod clipboard_write;
@@ -53,9 +54,12 @@ mod registry_history;
 mod review_wrap;
 mod search_display;
 mod search_jump;
+mod session_marks;
 mod session_rename;
 mod session_ui;
 mod settings;
+mod step_notice;
+mod switcher;
 mod tab_view;
 mod text;
 mod text_history;
@@ -292,6 +296,13 @@ fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, Stri
 }
 
 #[derive(Clone)]
+struct CallOrigin {
+    source: Option<String>,
+    tool: String,
+    call: String,
+}
+
+#[derive(Clone)]
 enum Pending {
     MainBackendSubscription,
     CanvasList {
@@ -361,6 +372,7 @@ enum Pending {
     RateLimits,
     /// `/compare-models A B [prompt]`: the forks were started.
     Compare,
+    SessionReference(Box<branch_refs::Lookup>),
     CompareSessions {
         revision: u64,
         left: String,
@@ -435,12 +447,27 @@ enum Pending {
         instruction: String,
     },
     ListSessions,
+    SwitcherPage,
     SessionListPage {
         generation: u64,
         append: bool,
     },
     GetSession,
     GetSessionMetadataOnly,
+    /// Only off-page Ctrl+K destinations need to restore Run controls from the read.
+    SwitcherSession {
+        session_id: String,
+        run_event_seen: bool,
+    },
+    /// Some(origin) checks an off-page ID; None is the subscribed transcript.
+    ToolCallSession {
+        serial: u64,
+        session_id: String,
+        at: String,
+        lookup: Option<CallOrigin>,
+        /// A matching live Run transition outranks the subscribed snapshot.
+        run_event_seen: bool,
+    },
     TopicCapability {
         epoch: u64,
     },
@@ -865,14 +892,16 @@ fn drafts_file(paths: &Paths) -> std::path::PathBuf {
 }
 
 /// A TUI bulk action that needs typed input first.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum BulkAction {
-    /// The user must type `delete` to confirm.
+    /// Explicit comparison forks, not the Sessions view marks.
     Delete,
+    /// The user must type `delete` to confirm the same selection revision.
+    MarkedDelete(u64, String),
     /// The user must type `delete` to confirm memory deletion.
     Forget { expires_at: Instant },
-    /// The input is tags to add.
-    Tag,
+    /// The input is tags to add to this selection revision.
+    Tag(u64, String),
 }
 
 #[derive(Debug, Clone)]
@@ -2319,9 +2348,6 @@ struct App {
     usage_rows: Vec<UsageRow>,
     /// The selected recent call in the Tool detail (`[`/`]`).
     call_idx: Option<usize>,
-    /// After opening a Session from a Tool call: focus the call made at
-    /// or after this time once the transcript loads.
-    jump_to: Option<String>,
     /// Open rollback version picker (Tools view, `b`).
     rollback_pick: Option<RollbackPick>,
     lifecycle_review: Option<LifecycleImpactReview>,
@@ -2438,6 +2464,7 @@ struct App {
     on_start: String,
     /// The Ctrl+K Session switcher: (query, selected row).
     switcher: Option<(String, usize)>,
+    switcher_catalog: Option<switcher::Catalog>,
     switcher_page_rows: std::cell::Cell<usize>,
     rollback_page_rows: std::cell::Cell<usize>,
     rollback_visible_version: std::cell::Cell<Option<i64>>,
@@ -2477,8 +2504,11 @@ struct App {
     instructing: Option<String>,
     /// Sessions marked with Space for a bulk action (SPEC §10.4), and a
     /// bulk action waiting for its typed input (tags, or "delete").
-    marked: HashSet<String>,
+    marked: session_marks::Marks,
     bulk: Option<(BulkAction, Vec<String>)>,
+    // Marked tag/delete prompts borrow the composer, never chat's undo
+    // stack, Vim repeat or private register.
+    marked_chat: Option<Box<(input::InputLine, vim::Vim)>>,
     modules: Vec<ModuleInfo>,
     /// The module opened with `/module NAME` (SPEC §7.7).
     module_detail: Option<ModuleDetail>,
@@ -2561,6 +2591,7 @@ struct App {
     /// for a decision, and whether the input holds its edited arguments.
     step_mode: bool,
     step: Option<PendingStep>,
+    step_notice: step_notice::State,
     editing_step: bool,
     should_quit: bool,
     /// Rendered Markdown of settled messages, keyed by content and width.
@@ -2879,7 +2910,6 @@ impl App {
             usage_rows: Vec::new(),
             range_tools: HashMap::new(),
             call_idx: None,
-            jump_to: None,
             rollback_pick: None,
             lifecycle_review: None,
             model_overlay: None,
@@ -2947,6 +2977,7 @@ impl App {
             approval_explain: false,
             quit_confirm: false,
             switcher: None,
+            switcher_catalog: None,
             switcher_page_rows: std::cell::Cell::new(10),
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
@@ -2968,8 +2999,9 @@ impl App {
             import_mode: None,
             renaming: None,
             instructing: None,
-            marked: HashSet::new(),
+            marked: Default::default(),
             bulk: None,
+            marked_chat: None,
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
@@ -3021,6 +3053,7 @@ impl App {
             pulls: PullTracker::default(),
             step_mode: false,
             step: None,
+            step_notice: Default::default(),
             editing_step: false,
             should_quit: false,
             md_cache: Default::default(),
@@ -3057,6 +3090,9 @@ impl App {
 
     /// Initial connection and reconnect both refresh connection-specific state.
     fn attach_daemon(&mut self, client: DaemonClient, inbox: mpsc::Receiver<ServerMessage>) {
+        self.retire_switcher_catalog();
+        self.release_marked_input();
+        self.marked.disconnect();
         if self
             .renaming
             .as_ref()
@@ -3079,6 +3115,9 @@ impl App {
         self.daemon_secure = None;
         self.shares_approval_help = false;
         self.sends.disconnected();
+        // Request IDs restart at 1 on a new transport. Retire the old read and cue
+        // with its inbox, even if the Session and Run are unchanged.
+        self.step_notice = Default::default();
         self.client = Some(client);
         self.inbox = Some(inbox);
         self.send_request(Pending::DaemonMode, Request::Status);
@@ -3136,6 +3175,9 @@ impl App {
     /// The daemon went away (restart, crash): keep everything on screen,
     /// show "reconnecting…" and try again every 2 s (SPEC §10.5).
     fn daemon_lost(&mut self) {
+        self.retire_switcher_catalog();
+        self.release_marked_input();
+        self.marked.disconnect();
         if self
             .renaming
             .as_ref()
@@ -3151,6 +3193,7 @@ impl App {
         self.interrupt_attachment_send("Attachment upload was interrupted before sending; its text/files are kept for review, never sent automatically.");
         self.sends.disconnected();
         self.clear_attention();
+        self.step_notice = Default::default();
         self.client = None;
         self.inbox = None;
         self.daemon_secure = None;
@@ -3272,6 +3315,7 @@ impl App {
         });
         self.pending.insert(id, Pending::ReconnectSession);
         self.pending_since.insert(id, Instant::now());
+        self.step_notice.read = Some(id);
         self.reconnect_request = Some((id, session_id));
     }
 
@@ -3281,6 +3325,7 @@ impl App {
             .as_ref()
             .is_some_and(|(request, _)| *request == id)
         {
+            self.step_notice = Default::default();
             self.reconnect_request = None;
             self.reconnect_events.clear();
             if let Some((since, _)) = self.offline {
@@ -3561,6 +3606,7 @@ impl App {
         self.run_banner = if running { None } else { run_banner };
         self.clear_attention();
         self.finish_reconnect();
+        self.restore_step_notice(id, &result);
         if running && restore_retry {
             self.restore_retry_snapshot(&result, &session_id, &completed_compaction_runs);
         }
@@ -3798,19 +3844,36 @@ impl App {
         if let Some(c) = &self.client {
             let state_read = match &req {
                 Request::GetSession { id }
-                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                    if matches!(
+                        &kind,
+                        Pending::GetSession
+                            | Pending::GetSessionMetadataOnly
+                            | Pending::SwitcherSession { .. }
+                            | Pending::ToolCallSession { lookup: None, .. }
+                    ) =>
                 {
                     Some((id.clone(), self.run_state_revision))
                 }
                 _ => None,
             };
             let retry_activity_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id }
+                    if matches!(
+                        kind,
+                        Pending::GetSession
+                            | Pending::SwitcherSession { .. }
+                            | Pending::ToolCallSession { lookup: None, .. }
+                    ) =>
+                {
                     Some((id.clone(), self.retry_activity_revision, HashSet::new()))
                 }
                 _ => None,
             };
             let id = c.send(req);
+            if matches!(&kind, Pending::ListSessions) {
+                self.marked
+                    .legacy_requested(id, self.session_page_generation);
+            }
             if let Some(target) = self.search_jump.as_mut().filter(|target| {
                 target.request.is_none()
                     && state_read
@@ -3820,6 +3883,9 @@ impl App {
                 target.request = Some(id);
             }
             if let Some(read) = state_read {
+                if self.is_current(&read.0) && self.offline.is_none() {
+                    self.step_notice.read = Some(id);
+                }
                 self.run_state_reads.insert(id, read);
             }
             if let Some(read) = retry_activity_read {
@@ -3874,6 +3940,9 @@ impl App {
     }
 
     fn stale_search(&self, pending: &Pending) -> bool {
+        if let Pending::SessionReference(lookup) = pending {
+            return !lookup.current(self);
+        }
         matches!(pending, Pending::SearchSessions { serial, view, session, .. }
             if *serial != self.search_serial || *view != self.view || *session != self.current)
     }
@@ -3894,6 +3963,13 @@ impl App {
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
+            if matches!(kind, Pending::SwitcherPage) {
+                self.switcher_page(None);
+                continue;
+            }
+            if self.stale_navigation_read(&kind) {
+                continue;
+            }
             if let Pending::SessionListPage { generation, .. } = &kind {
                 if *generation != self.session_page_generation {
                     continue;
@@ -3995,6 +4071,7 @@ impl App {
 
     fn chat_draft_input(&mut self, id: &str) -> &mut input::InputLine {
         if self.owns_chat_input(id) {
+            self.release_marked_input();
             &mut self.input
         } else {
             &mut self.drafts.entry(id.to_string()).or_default().input
@@ -4028,6 +4105,12 @@ impl App {
     fn stash_current_draft(&mut self, session_id: &str) {
         if !self.is_current(session_id) {
             return;
+        }
+        if self.marked_prompt_valid().is_some() {
+            // Stop even A → B → A from reviving the old confirmation. Only
+            // discard prompt text, never a recovered or destination draft.
+            self.release_marked_input();
+            self.marked.invalidate_prompt();
         }
         // The instructions editor borrows the composer. Never turn its
         // contents into a chat draft on a switch, deletion or reconnect.
@@ -4073,7 +4156,7 @@ impl App {
             let send = &self.interrupted_attachment_sends[index];
             let current = self.owns_chat_input(&send.session_id);
             let empty = if current {
-                self.input.is_empty()
+                self.input.is_empty() || self.owns_marked_input()
             } else {
                 self.drafts
                     .get(&send.session_id)
@@ -4086,8 +4169,9 @@ impl App {
             let send = self.interrupted_attachment_sends.remove(index).unwrap();
             let attachments: Vec<_> = send.attachments.into_iter().flatten().collect();
             if current {
-                self.input.set(&send.content);
-                self.input.set_literal(true);
+                let input = self.chat_draft_input(&send.session_id);
+                input.set(&send.content);
+                input.set_literal(true);
                 self.attachments.splice(0..0, attachments);
             } else {
                 let draft = self.drafts.entry(send.session_id).or_default();
@@ -4202,6 +4286,24 @@ impl App {
                     let Some(kind) = self.pending.remove(&id) else {
                         continue;
                     };
+                    if matches!(kind, Pending::SwitcherPage) && (lost || !ok || result.is_none()) {
+                        if !lost {
+                            self.switcher_page(None);
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        &kind,
+                        Pending::ToolCallSession { .. } | Pending::SwitcherSession { .. }
+                    ) {
+                        if lost || self.stale_navigation_read(&kind) {
+                            continue;
+                        }
+                        if !ok || result.is_none() {
+                            self.note_unavailable_session(&kind);
+                            continue;
+                        }
+                    }
                     if let Pending::QueuedSave {
                         session_id,
                         edit,
@@ -4236,6 +4338,9 @@ impl App {
                             self.notes
                                 .push(format!("daemon: {}", error.clone().unwrap_or_default()));
                         }
+                        continue;
+                    }
+                    if lost && matches!(&kind, Pending::SessionReference(_)) {
                         continue;
                     }
                     if self.stale_search(&kind) {
@@ -4592,6 +4697,7 @@ impl App {
                             }
                         }
                         Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
+                        Pending::SwitcherPage => self.switcher_page(Some(result)),
                         Pending::SessionListPage { generation, append } => {
                             if generation == self.session_page_generation {
                                 match serde_json::from_value::<SessionListPage>(result) {
@@ -4615,6 +4721,15 @@ impl App {
                             }
                         }
                         Pending::ListSessions => {
+                            // Don't reset a newer page's filter or cursor: its last
+                            // Archived page is not a complete Session catalog.
+                            if !self.marked.accepts_legacy(
+                                id,
+                                self.session_page_generation,
+                                self.session_page_loading,
+                            ) {
+                                continue;
+                            }
                             if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
                                 self.session_page_loading = false;
                                 self.session_page_cursor = None;
@@ -6555,6 +6670,7 @@ impl App {
                                 _ => self.notes.push("Branch summary insertion reply did not match the reviewed candidate; inspect the target Session before retrying.".into()),
                             }
                         }
+                        Pending::SessionReference(lookup) => lookup.received(self, result),
                         Pending::CompareSessions {
                             revision,
                             left,
@@ -6699,19 +6815,66 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
+                        kind @ (Pending::GetSession
+                        | Pending::GetSessionMetadataOnly
+                        | Pending::SwitcherSession { .. }
+                        | Pending::ToolCallSession { .. }) => {
+                            // Leaving Chat or scrolling supersedes the focus, not the
+                            // current Session's first subscribed snapshot.
                             let preserve_chat_position =
-                                matches!(&kind, Pending::GetSessionMetadataOnly);
+                                matches!(&kind, Pending::GetSessionMetadataOnly)
+                                    || matches!(&kind, Pending::ToolCallSession { serial, .. } if
+                                    *serial != self.search_serial || self.view != View::Chat
+                                    || self.chat_scroll_top.is_some() || self.call_focus.is_some());
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
                                 continue;
                             }
-                            if let Some(session) = result
-                                .get("session")
-                                .cloned()
-                                .and_then(|value| serde_json::from_value::<SessionInfo>(value).ok())
+                            let mut result = result;
+                            let session = result.get("session").cloned().and_then(|value| {
+                                serde_json::from_value::<SessionInfo>(value).ok()
+                            });
+                            let messages = result.get("messages").cloned().and_then(|value| {
+                                serde_json::from_value::<Vec<MessageInfo>>(value).ok()
+                            });
+                            if let Pending::ToolCallSession {
+                                session_id,
+                                run_event_seen,
+                                ..
+                            }
+                            | Pending::SwitcherSession {
+                                session_id,
+                                run_event_seen,
+                            } = &kind
                             {
+                                let Some(found) = session.as_ref().filter(|s| {
+                                    s.id == *session_id
+                                        && messages.as_ref().is_some_and(|v| {
+                                            v.iter().all(|m| m.session_id == *session_id)
+                                        })
+                                }) else {
+                                    self.note_unavailable_session(&kind);
+                                    continue;
+                                };
+                                if let Pending::ToolCallSession {
+                                    at,
+                                    lookup: Some(_),
+                                    ..
+                                } = &kind
+                                {
+                                    self.open_call_session(found.clone(), at.clone());
+                                    continue;
+                                }
+                                // A Run may have started before the client connected. Match
+                                // the Run flag used by the UI and by live_run restoration.
+                                if *run_event_seen {
+                                    result["running"] = self.running().into();
+                                } else if let Some(running) = result["running"].as_bool() {
+                                    self.set_session_running(session_id, running);
+                                }
+                            }
+                            if let Some(session) = session {
                                 if self.is_current(&session.id) {
                                     self.current_session_info = Some(session);
                                 }
@@ -6739,26 +6902,24 @@ impl App {
                                     &completed_compaction_runs,
                                 );
                             }
-                            if let Some(msgs) = result.get("messages").cloned() {
-                                if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
-                                    self.input.invalidate_history();
-                                    self.replace_messages(v);
-                                    if let Some(at) = self.jump_to.take() {
-                                        self.focus_call_at(&at);
-                                    }
-                                    // Edits arrive as reloads: drop renders of old content.
-                                    if restore_state {
-                                        self.live_tools.retain(|call| {
-                                            call.status == "running" && call.handle.is_some()
-                                        });
-                                    }
-                                    let search_jump = self.search_jump.take();
-                                    if !preserve_chat_position {
-                                        self.follow_chat_bottom();
-                                    }
-                                    self.search_jump = search_jump;
-                                    self.loaded_search_jump(id);
+                            if let Some(v) = messages {
+                                self.input.invalidate_history();
+                                self.replace_messages(v);
+                                // Edits arrive as reloads: drop renders of old content.
+                                if restore_state {
+                                    self.live_tools.retain(|call| {
+                                        call.status == "running" && call.handle.is_some()
+                                    });
                                 }
+                                let search_jump = self.search_jump.take();
+                                if !preserve_chat_position {
+                                    self.follow_chat_bottom();
+                                    if let Pending::ToolCallSession { at, .. } = &kind {
+                                        self.focus_call_at(at);
+                                    }
+                                }
+                                self.search_jump = search_jump;
+                                self.loaded_search_jump(id);
                             }
                             self.run_banner = result["unfinished_run"].as_object().map(|r| {
                                 (
@@ -6775,6 +6936,7 @@ impl App {
                                     .unwrap_or_default();
                             }
                             self.step_mode = result["step_mode"] == true;
+                            self.restore_step_notice(id, &result);
                         }
                     }
                 }
@@ -6787,6 +6949,7 @@ impl App {
         if lost {
             self.daemon_lost();
         }
+        self.check_switcher_context();
     }
 
     /// `/queue [edit|rm|up|down N]`: the messages waiting for this Run.
@@ -7398,9 +7561,42 @@ impl App {
             .is_some_and(|id| self.running_sessions.contains(id))
     }
 
+    fn set_session_running(&mut self, id: &str, running: bool) {
+        if running {
+            self.running_sessions.insert(id.to_owned());
+        } else {
+            self.running_sessions.remove(id);
+        }
+    }
+
+    fn observe_run_transition(&mut self, id: &str, running: bool) {
+        self.set_session_running(id, running);
+        for pending in self.pending.values_mut() {
+            if let Pending::ToolCallSession {
+                session_id,
+                lookup: None,
+                run_event_seen,
+                ..
+            }
+            | Pending::SwitcherSession {
+                session_id,
+                run_event_seen,
+            } = pending
+            {
+                if session_id == id {
+                    *run_event_seen = true;
+                }
+            }
+        }
+    }
+
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
+        if !self.is_current(&id) {
+            self.retire_switcher_catalog();
+        }
+        self.retire_navigation_reads(|_, _| true);
         self.voice.reset();
         let next_session = self
             .sessions
@@ -7410,7 +7606,7 @@ impl App {
         let already_current = self.current.as_deref() == Some(id.as_str());
         self.search_serial = self.search_serial.wrapping_add(1);
         self.cancel_rename();
-        self.vim_input.reset();
+        self.reset_composer_vim();
         if self.current.as_deref() != Some(&id) {
             self.invalidate_forget();
             // A late preview must not reappear after switching away and back.
@@ -7463,6 +7659,7 @@ impl App {
             self.attachments = draft.attachments;
             self.target_flash = Some(Instant::now() + Duration::from_millis(700));
         }
+        self.step_notice = Default::default();
         self.current = Some(id);
         if !already_current || next_session.is_some() {
             self.current_session_info = next_session;
@@ -7504,7 +7701,16 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if matches!(
+            &ev,
+            Event::SessionDeleted { .. } | Event::SessionUpdated { .. } | Event::SettingsChanged
+        ) && self.retire_session_reference()
+        {
+            self.notes
+                .push("Session catalog changed; retry the command.".into());
+        }
         if ev.session_id().is_some_and(|id| self.is_current(id)) {
+            self.step_notice.observe(&ev);
             self.voice.observe(&ev);
         }
         if let Event::CompactionNotice {
@@ -8061,7 +8267,7 @@ impl App {
                 }
             }
             Event::RunStarted { session_id, run_id } => {
-                self.running_sessions.insert(session_id.clone());
+                self.observe_run_transition(&session_id, true);
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -8087,7 +8293,7 @@ impl App {
                     return;
                 }
                 self.forecast.generation.clear();
-                self.running_sessions.remove(&session_id);
+                self.observe_run_transition(&session_id, false);
                 if self.is_current(&session_id) {
                     self.request_session_runs(&session_id);
                 }
@@ -8114,7 +8320,7 @@ impl App {
                 explained,
                 ..
             } => {
-                self.running_sessions.remove(&session_id);
+                self.observe_run_transition(&session_id, false);
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -8170,7 +8376,7 @@ impl App {
                     // Changed elsewhere (the web Settings): apply here too.
                     self.multi_pane = cfg.tui.multi_pane;
                     if self.vim_mode != cfg.tui.vim_mode {
-                        self.vim_input.reset();
+                        self.reset_composer_vim();
                         if let Some(editor) = &mut self.editor {
                             editor.vim.reset();
                         }
@@ -8765,6 +8971,12 @@ impl App {
                 ));
             }
             Event::SessionUpdated { session } => {
+                self.switcher_change(&session.id, (!session.archived).then_some(&session));
+                self.marked.update(
+                    &session,
+                    self.session_page_loading
+                        .then_some(self.session_page_generation),
+                );
                 let selected = self.selected_session().map(|s| s.id.clone());
                 if self.is_current(&session.id) {
                     self.current_session_info = Some(session.clone());
@@ -8790,6 +9002,8 @@ impl App {
                 }
             }
             Event::SessionDeleted { id } => {
+                self.switcher_change(&id, None);
+                self.marked.deleted(&id);
                 if self.is_current(&id)
                     || self
                         .renaming
@@ -8798,6 +9012,13 @@ impl App {
                 {
                     self.cancel_rename();
                 }
+                if self.pending.values().any(|kind| {
+                    matches!(kind, Pending::ToolCallSession { session_id, lookup: Some(_), .. }
+                        if *session_id == id && !self.stale_navigation_read(kind))
+                }) {
+                    self.notes.push("that call's Session is unavailable".into());
+                }
+                self.retire_navigation_reads(|session, _| session == id);
                 let selected = self.selected_session().map(|s| s.id.clone());
                 self.sessions.retain(|s| s.id != id);
                 self.running_sessions.remove(&id);
@@ -8806,6 +9027,7 @@ impl App {
                     self.stash_current_draft(&id);
                     self.invalidate_forget();
                     self.voice.reset();
+                    self.step_notice = Default::default();
                     self.current = None;
                     self.current_session_info = None;
                     self.input.invalidate_history();
@@ -9079,6 +9301,26 @@ impl App {
     }
 
     fn submit_reviewed_chat(&mut self, queued: bool) {
+        if let Some(valid) = self.marked_prompt_valid() {
+            if !valid {
+                self.release_marked_input();
+                self.bulk = None;
+                self.unavailable_selection();
+                return;
+            }
+            if self.topic_blocks_submit() {
+                return;
+            }
+            // Use the prompt as typed, before any chat command expansion.
+            let text = self.input.expanded();
+            if !text.trim().is_empty() {
+                self.release_marked_input();
+                if let Some((action, ids)) = self.bulk.take() {
+                    self.finish_bulk(action, ids, text.trim());
+                }
+            }
+            return;
+        }
         if self
             .instructing
             .as_deref()
@@ -9112,6 +9354,9 @@ impl App {
             !self.input.is_literal() && self.editing_id.is_none() && text.trim().starts_with('/');
         let is_forget_confirmation =
             matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)));
+        if has_input && !is_slash_command {
+            self.retire_session_reference();
+        }
         if has_input && !is_slash_command && !is_forget_confirmation {
             self.invalidate_forget();
         }
@@ -9897,6 +10142,9 @@ impl App {
 
     /// Switch view and fetch what it shows.
     fn open_view(&mut self, view: View) {
+        if view != self.view {
+            self.retire_switcher_catalog();
+        }
         self.source_serial = self.source_serial.wrapping_add(1);
         self.settings_download_armed = false;
         self.search_serial = self.search_serial.wrapping_add(1);
@@ -9945,6 +10193,7 @@ impl App {
     }
 
     fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
+        self.release_marked_input();
         if self.bulk.take().is_some() {
             self.notes
                 .push("pending bulk action canceled; MCP prompt response discarded".into());
@@ -9955,6 +10204,7 @@ impl App {
     }
 
     fn slash(&mut self, raw_cmd: &str) {
+        self.retire_session_reference();
         // Only MCP's daemon parser needs the original trailing whitespace.
         let cmd = raw_cmd.trim_end();
         let forget_query = cmd.strip_prefix("forget ").map(str::trim);
@@ -10233,7 +10483,7 @@ impl App {
             }
             "vim" | "vim on" | "vim off" => {
                 self.vim_mode = match cmd { "vim on" => true, "vim off" => false, _ => !self.vim_mode };
-                self.vim_input.reset();
+                self.reset_composer_vim();
                 if let Some(editor) = &mut self.editor { editor.vim.reset(); }
                 self.save_setting("tui.vim_mode", serde_json::json!(self.vim_mode));
                 self.notes.push(format!("Vim editing {} · Insert Esc enters Normal · /help lists editing keys", if self.vim_mode {"on"} else {"off"}));
@@ -10854,23 +11104,13 @@ impl App {
                 let source = cmd["summarise-branch".len()..].trim();
                 if source == "cancel" { return; }
                 let Some(target_id) = self.current.clone() else { self.notes.push("Open the target Session first.".into()); return; };
-                let source_id = match session_ui::resolve(&self.sessions,source) { Ok(id) => id, Err(error) => { self.notes.push(error); return; } };
-                if source_id == target_id { self.notes.push("Choose another source branch for this target Session.".into()); return; }
-                if self.offline.is_some() || self.client.is_none() { self.notes.push("Reconnect before generating a branch summary.".into()); return; }
-                self.hunk_review.clear();
-                self.branch_summary.intent = Some((source_id.clone(),target_id.clone()));
-                self.notes.push("Generating branch summary for review… Esc closes review. Started generation may finish and record usage.".into());
-                self.request(Pending::InspectBranchSummary { generation: self.branch_summary.generation, source_id: source_id.clone(), target_id: target_id.clone() }, Request::InspectBranchSummary { source_id,target_id });
+                self.resolve_session_operand(source, branch_refs::Operand::Source { target: target_id });
             }
             cmd if cmd == "compare" || cmd.starts_with("compare ") => {
                 self.session_comparison_revision = self.session_comparison_revision.wrapping_add(1);
                 let words: Vec<_> = cmd["compare".len()..].split_whitespace().collect();
                 if words.len() != 2 { self.notes.push("usage: /compare SESSION_A SESSION_B (stored history only); /compare-models starts paid model comparisons".into()); return; }
-                let pair = session_ui::resolve(&self.sessions, words[0]).and_then(|left| session_ui::resolve(&self.sessions, words[1]).map(|right| (left,right)));
-                match pair {
-                    Ok((left,right)) => self.request(Pending::CompareSessions { revision: self.session_comparison_revision, left: left.clone(), right: right.clone() }, Request::CompareSessions {left,right}),
-                    Err(error) => self.notes.push(error),
-                }
+                self.resolve_session_operand(words[0], branch_refs::Operand::Left { right: words[1].into() });
             }
             cmd if cmd == "compare-models" || cmd.starts_with("compare-models ") => {
                 self.session_comparison_revision = self.session_comparison_revision.wrapping_add(1);
@@ -10898,6 +11138,7 @@ impl App {
             }
             "step" => {
                 if let Some(session_id) = self.current.clone() {
+                    self.step_notice = Default::default();
                     self.step_mode = !self.step_mode;
                     self.fire(Request::SetStepMode {
                         session_id,
@@ -12018,6 +12259,11 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // A later Tools action supersedes an unresolved jump, even if it
+        // returns to the original selection. Keep subscribed reads alive.
+        if self.view == View::Tools {
+            self.retire_navigation_reads(|_, lookup| lookup);
+        }
         // Higher-priority dialogs keep their keys and cancel any intent.
         let mcp_submit = self.input.mcp_submit.take();
         if key.code == KeyCode::Esc {
@@ -12082,6 +12328,15 @@ impl App {
             return;
         }
         if self.external_clear_key(&key) {
+            return;
+        }
+        if (key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)))
+            && self.retire_session_reference()
+        {
+            self.notes.push("Session lookup cancelled.".into());
             return;
         }
         if key.code == KeyCode::Char('c')
@@ -12177,7 +12432,7 @@ impl App {
                         "Keep {model} and delete the other comparison forks."
                     ));
                     self.pager = None;
-                    self.bulk_key(KeyCode::Char('d'), ids);
+                    self.confirm_session_delete(BulkAction::Delete, ids);
                     return;
                 }
             }
@@ -12200,7 +12455,7 @@ impl App {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.editor.is_none()
         {
-            self.switcher = Some((String::new(), 0));
+            self.open_switcher();
             return;
         }
         if self.switcher.is_some() {
@@ -12788,19 +13043,16 @@ impl App {
                 }
                 KeyCode::Char(' ') => {
                     if let Some(s) = self.selected_session().cloned() {
-                        if !self.marked.remove(&s.id) {
-                            self.marked.insert(s.id);
+                        if !self.marked.toggle(&s) {
+                            self.notes.push(
+                                "Session row unavailable. Refresh /sessions before marking it."
+                                    .into(),
+                            );
                         }
                     }
                 }
                 KeyCode::Char('d' | 'a' | 'e' | 't') if !self.marked.is_empty() => {
-                    let ids: Vec<String> = self
-                        .sessions
-                        .iter()
-                        .filter(|s| self.marked.contains(&s.id))
-                        .map(|s| s.id.clone())
-                        .collect();
-                    self.bulk_key(key.code, ids);
+                    self.bulk_key(key.code);
                 }
                 KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
                 KeyCode::Char('n') => self.request(
@@ -12960,19 +13212,7 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('J') => {
-                        if let Some(call) = self.selected_call() {
-                            match call.session_id {
-                                Some(id) if self.sessions.iter().any(|s| s.id == id) => {
-                                    self.jump_to = Some(call.created_at);
-                                    self.switch_session(id.clone());
-                                    self.request(Pending::GetSession, Request::GetSession { id });
-                                    self.view = View::Chat;
-                                }
-                                _ => self.notes.push("that call's Session is gone".into()),
-                            }
-                        }
-                    }
+                    KeyCode::Char('J') => self.jump_to_call(),
                     KeyCode::Char('e') => {
                         if let Some(tool) = self.selected_tool().cloned() {
                             self.request(Pending::ExportTool, Request::ExportTool { id: tool.id });
@@ -13174,6 +13414,12 @@ impl App {
         } else {
             self.sessions = sessions;
         }
+        self.marked.catalog(
+            &self.sessions,
+            self.session_page_generation,
+            self.session_page_archived.is_none() && self.session_page_cursor.is_none(),
+            append,
+        );
         self.restore_session_selection(selected.as_deref());
 
         if self.current.is_none() {
@@ -14479,11 +14725,11 @@ impl App {
             .filter(|(_, d)| !d.input.is_empty())
             .map(|(k, d)| (k.as_str(), encode(&d.input, d.input.is_literal())))
             .collect();
-        if let Some(cur) = self
-            .current
-            .as_deref()
-            .filter(|&id| self.instructing.as_deref() != Some(id) && !self.input.is_empty())
-        {
+        if let Some(cur) = self.current.as_deref().filter(|&id| {
+            self.instructing.as_deref() != Some(id)
+                && !self.owns_marked_input()
+                && !self.input.is_empty()
+        }) {
             out.insert(cur, encode(&self.input, self.input.is_literal()));
         }
         let file = drafts_file(&self.paths);
@@ -14600,6 +14846,7 @@ impl App {
         // On the empty-Session screen, 1–4 put an example in the input.
         if let KeyCode::Char(d @ '1'..='4') = key.code {
             if !self.vim_mode
+                && self.marked_chat.is_none()
                 && self.input.is_empty()
                 && self.messages.is_empty()
                 && !self.running()
@@ -14622,7 +14869,13 @@ impl App {
         let page = self.chat_view_height.saturating_sub(1).max(1);
         let empty = self.input.is_empty();
         // Step mode: a call waits, and the input is free for the choice.
-        if self.step.is_some() && empty && !self.editing_step && !ctrl && !alt {
+        if self.step.is_some()
+            && self.marked_chat.is_none()
+            && empty
+            && !self.editing_step
+            && !ctrl
+            && !alt
+        {
             match key.code {
                 KeyCode::Enter => return self.step_decide("continue", None),
                 KeyCode::Char('s') => return self.step_decide("skip", None),
@@ -14685,6 +14938,7 @@ impl App {
                         .vertical_wrapped(true, self.composer_text_width.get()) => {}
             KeyCode::Up if !self.input.on_first_line() => self.input.vertical(false),
             KeyCode::Down if !self.input.on_last_line() => self.input.vertical(true),
+            KeyCode::Up | KeyCode::Down if self.marked_chat.is_some() => return,
             KeyCode::Up => {
                 let history: Vec<_> =
                     input_history(&self.messages, self.current.as_deref()).collect();
@@ -14728,8 +14982,12 @@ impl App {
                 self.notes.push("cancelled".into());
             }
             KeyCode::Esc if self.bulk.is_some() => {
+                if self.marked_prompt_valid().is_some() {
+                    self.release_marked_input();
+                } else {
+                    self.input.clear();
+                }
                 self.bulk = None;
-                self.input.clear();
                 self.notes.push("cancelled".into());
             }
             KeyCode::Esc if self.editing_queued.is_some() => {
@@ -14784,7 +15042,7 @@ impl App {
                 'u' => self.input.kill_to_start(),
                 'k' => self.input.kill_to_end(),
                 'd' => self.input.delete(),
-                'r' => {
+                'r' if self.marked_chat.is_none() => {
                     let history: Vec<_> =
                         input_history(&self.messages, self.current.as_deref()).collect();
                     self.input.search_older(&history);
@@ -14870,6 +15128,7 @@ impl App {
         if let Some((query, selected)) = &mut self.switcher {
             query.push_str(&single_line_query_paste(text));
             *selected = 0;
+            self.pin_switcher_row(None);
             return;
         }
         if self.rollback_pick.is_some() || self.forecast.modal.is_some() || self.quit_confirm {
@@ -16052,13 +16311,20 @@ fn composer_find(app: &App) -> Option<&FindBar> {
 }
 
 fn composer_prompt(app: &App) -> (&'static str, Color) {
+    if app.marked_prompt_valid() == Some(false) {
+        return ("selection changed · Esc to cancel › ", Color::Red);
+    }
     if let Some((action, ids)) = &app.bulk {
         (
             match action {
-                BulkAction::Delete if ids.len() == 1 => "type delete to delete 1 Session › ",
-                BulkAction::Delete => "type delete to delete these Sessions › ",
+                BulkAction::Delete | BulkAction::MarkedDelete(..) if ids.len() == 1 => {
+                    "type delete to delete 1 Session › "
+                }
+                BulkAction::Delete | BulkAction::MarkedDelete(..) => {
+                    "type delete to delete these Sessions › "
+                }
                 BulkAction::Forget { .. } => "type delete to delete these memories › ",
-                BulkAction::Tag => "tags to add › ",
+                BulkAction::Tag(..) => "tags to add › ",
             },
             Color::Red,
         )
@@ -16737,14 +17003,15 @@ fn is_error_note(note: &str) -> bool {
 const TOAST_SECS: u64 = 6;
 
 /// One bounded switcher row; matching/scoring stays in `switcher_matches`.
-fn switcher_session_line(
-    session: &SessionInfo,
+fn switcher_session_line<'a>(
+    session: impl Into<switcher::Row<'a>>,
     query: &str,
     width: usize,
     selected: bool,
     color: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Line<'static> {
+    let session = session.into();
     let clip = |value: &str, width| {
         if width == 0 {
             String::new()
@@ -16755,9 +17022,8 @@ fn switcher_session_line(
     let tag_parts: Vec<_> = session.tags.iter().map(|tag| format!("#{tag}")).collect();
     let tags = tag_parts.join(" ");
     let tag_only = !query.trim().is_empty()
-        && formless_core::fuzzy::fuzzy_match(query, &session.name).is_none()
-        && formless_core::fuzzy::fuzzy_match(query, session.preview.as_deref().unwrap_or(""))
-            .is_none();
+        && formless_core::fuzzy::fuzzy_match(query, session.name).is_none()
+        && formless_core::fuzzy::fuzzy_match(query, session.preview.unwrap_or("")).is_none();
     let priority = if tag_only {
         formless_core::fuzzy::fuzzy_match(query, &tags)
             .and_then(|(_, positions)| positions.first().copied())
@@ -16795,7 +17061,7 @@ fn switcher_session_line(
     let name_budget = available
         .saturating_sub(tag_budget + if tag_budget > 0 { 2 } else { 0 })
         .min(40);
-    let name = clip(&session.name, name_budget);
+    let name = clip(session.name, name_budget);
     let tags = clip(&tags, tag_budget);
     let tag_text = if tags.is_empty() {
         String::new()
@@ -16805,10 +17071,9 @@ fn switcher_session_line(
     let used = text::width(&marker) + text::width(&name) + text::width(&tag_text);
     let metadata = format!(
         "  {}{}",
-        ui::relative_time(&session.updated_at, now),
+        ui::relative_time(session.updated_at, now),
         session
             .preview
-            .as_deref()
             .map(|preview| format!(" · “{preview}”"))
             .unwrap_or_default()
     );
@@ -16833,7 +17098,8 @@ fn draw_switcher(f: &mut Frame, app: &App, query: &str, sel: usize) {
     let matches = app.switcher_matches(query);
     let rows = (area.height as usize).saturating_sub(8).clamp(1, 12);
     app.switcher_page_rows.set(rows);
-    let sel = sel.min(matches.len().saturating_sub(1));
+    let choice = app.switcher_position(&matches, sel);
+    let sel = choice.unwrap_or_default();
     let start = sel.saturating_sub(rows - 1);
     let mut lines = vec![Line::from(vec![
         Span::styled("Session  ", ui::dim(app.color)),
@@ -16843,15 +17109,22 @@ fn draw_switcher(f: &mut Frame, app: &App, query: &str, sel: usize) {
     let w = 90.min(area.width.saturating_sub(2)).max(1);
     for (k, &i) in matches.iter().enumerate().skip(start).take(rows) {
         lines.push(switcher_session_line(
-            &app.sessions[i],
+            app.switcher_row(i),
             query,
             w.saturating_sub(2) as usize,
-            k == sel,
+            Some(k) == choice,
             app.color,
             now,
         ));
     }
-    if matches.is_empty() {
+    if choice.is_none() {
+        lines.push(Line::styled(
+            "  Selection unavailable · move to choose again",
+            ui::dim(app.color),
+        ));
+    } else if let Some(status) = app.switcher_status() {
+        lines.push(Line::styled(format!("  {status}"), ui::dim(app.color)));
+    } else if matches.is_empty() {
         lines.push(Line::styled(
             "  no match · Ctrl+N starts a Session with this name",
             ui::dim(app.color),
@@ -16860,7 +17133,11 @@ fn draw_switcher(f: &mut Frame, app: &App, query: &str, sel: usize) {
     lines.push(Line::styled(
         format!(
             "{}/{} · Enter switch · Ctrl+N new Session named this · Esc close",
-            if matches.is_empty() { 0 } else { sel + 1 },
+            if matches.is_empty() || choice.is_none() {
+                0
+            } else {
+                sel + 1
+            },
             matches.len()
         ),
         ui::dim(app.color),
@@ -18406,18 +18683,85 @@ impl App {
         self.request(Pending::SetTags, Request::SetSessionTags { id: s.id, tags });
     }
 
+    // A recovered chat draft is literal input, not a typed confirmation.
+    fn marked_input_available(&self) -> bool {
+        self.offline.is_none() && self.attachments.is_empty() && self.marked_text_source()
+    }
+
+    fn marked_text_source(&self) -> bool {
+        !self.input.is_literal()
+            && !self.input.project_review_pending
+            && !self.input.is_mcp_preview()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && !self.search_mode
+            && !self.editing_step
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+    }
+
+    // A stale selection can still own its prompt text. Conversely a
+    // recovered or destination draft never belongs to that prompt.
+    fn owns_marked_input(&self) -> bool {
+        self.marked_chat.is_some()
+            && self.marked_text_source()
+            && matches!(&self.bulk,
+                Some((BulkAction::Tag(_, owner) | BulkAction::MarkedDelete(_, owner), _))
+                if self.is_current(owner))
+    }
+
+    // A Session switch or Vim setting change must still reset the chat
+    // editor even if a marked prompt temporarily owns the input.
+    fn reset_composer_vim(&mut self) {
+        self.vim_input.reset();
+        if let Some((_, vim)) = self.marked_chat.as_deref_mut() {
+            vim.reset();
+        }
+    }
+
+    fn release_marked_input(&mut self) {
+        let owned = self.owns_marked_input();
+        if let Some(chat) = self.marked_chat.take() {
+            if owned {
+                (self.input, self.vim_input) = *chat;
+            } else {
+                self.vim_input.reset();
+            }
+        }
+    }
+
+    // None leaves comparison, memory and normal chat inputs unchanged.
+    fn marked_prompt_valid(&self) -> Option<bool> {
+        let (BulkAction::Tag(revision, owner) | BulkAction::MarkedDelete(revision, owner), ids) =
+            self.bulk.as_ref()?
+        else {
+            return None;
+        };
+        Some(
+            self.marked_chat.is_some()
+                && self.is_current(owner)
+                && self.marked_input_available()
+                && self.marked.valid(*revision, ids),
+        )
+    }
+
     /// A bulk key on the marked Sessions: archive and export act at once;
     /// tag and delete ask for typed input first.
-    fn bulk_key(&mut self, code: KeyCode, ids: Vec<String>) {
+    fn bulk_key(&mut self, code: KeyCode) {
+        if self.offline.is_some() {
+            self.unavailable_selection();
+            return;
+        }
+        let Some((revision, ids)) = self.marked.selection(&self.sessions) else {
+            self.unavailable_selection();
+            return;
+        };
         let n = ids.len();
         match code {
             KeyCode::Char('a') => {
                 // Archive them, or restore them if all are archived.
-                let restore = self
-                    .sessions
-                    .iter()
-                    .filter(|s| ids.contains(&s.id))
-                    .all(|s| s.archived);
+                let restore = self.marked.all_archived();
                 for id in ids {
                     self.request(
                         Pending::SetArchive,
@@ -18439,23 +18783,46 @@ impl App {
                 self.notes.push(format!("exporting {n} Sessions"));
                 self.marked.clear();
             }
-            KeyCode::Char('t') => {
-                self.bulk = Some((BulkAction::Tag, ids));
-                self.view = View::Chat;
-                self.input.clear();
-                self.notes.push(format!(
-                    "Type tags to add to {n} Sessions, then Enter (Esc cancels)."
-                ));
+            KeyCode::Char('t' | 'd') => {
+                let Some(owner) = self.current.clone() else {
+                    self.unavailable_selection();
+                    return;
+                };
+                if !self.marked_input_available() || !self.input.is_empty() || self.bulk.is_some() {
+                    self.notes.push("Finish the current input before tagging or deleting marked Sessions. Draft and marks kept.".into());
+                    return;
+                }
+                self.marked_chat = Some(Box::new((
+                    std::mem::take(&mut self.input),
+                    std::mem::take(&mut self.vim_input),
+                )));
+                if code == KeyCode::Char('d') {
+                    self.confirm_session_delete(BulkAction::MarkedDelete(revision, owner), ids);
+                } else {
+                    self.bulk = Some((BulkAction::Tag(revision, owner), ids));
+                    self.view = View::Chat;
+                    self.input.clear();
+                    self.notes.push(format!(
+                        "Type tags to add to {n} Sessions, then Enter (Esc cancels)."
+                    ));
+                }
             }
-            _ => {
-                self.bulk = Some((BulkAction::Delete, ids));
-                self.view = View::Chat;
-                self.input.clear();
-                self.notes.push(format!(
-                    "Type delete and Enter to delete {n} Sessions (Esc cancels)."
-                ));
-            }
+            _ => {}
         }
+    }
+
+    fn unavailable_selection(&mut self) {
+        self.notes.push("Selection changed or unavailable; nothing sent. Esc in Sessions clears marks, then reselect.".into());
+    }
+
+    fn confirm_session_delete(&mut self, action: BulkAction, ids: Vec<String>) {
+        let n = ids.len();
+        self.bulk = Some((action, ids));
+        self.view = View::Chat;
+        self.input.clear();
+        self.notes.push(format!(
+            "Type delete and Enter to delete {n} Sessions (Esc cancels)."
+        ));
     }
 
     fn confirm_forget(&mut self, arm: ForgetArm) {
@@ -18486,15 +18853,25 @@ impl App {
     }
 
     fn finish_bulk_at(&mut self, action: BulkAction, ids: Vec<String>, text: &str, now: Instant) {
+        // Validate the whole captured selection before the first RPC. The
+        // individual daemon operations don't form an atomic transaction.
+        if let BulkAction::MarkedDelete(revision, owner) | BulkAction::Tag(revision, owner) =
+            &action
+        {
+            if !self.is_current(owner) || !self.marked.valid(*revision, &ids) {
+                self.unavailable_selection();
+                return;
+            }
+        }
         match action {
-            BulkAction::Delete if text.trim() == "delete" => {
+            BulkAction::Delete | BulkAction::MarkedDelete(..) if text.trim() == "delete" => {
                 for id in &ids {
                     self.fire(Request::DeleteSession { id: id.clone() });
                 }
                 self.notes.push(format!("deleted {} Sessions", ids.len()));
                 self.refresh_session_list();
             }
-            BulkAction::Delete => self
+            BulkAction::Delete | BulkAction::MarkedDelete(..) => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
             BulkAction::Forget { expires_at } if now >= expires_at => self
@@ -18509,26 +18886,32 @@ impl App {
             BulkAction::Forget { .. } => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
-            BulkAction::Tag => {
+            BulkAction::Tag(..) => {
                 let add: Vec<String> = text
                     .split(|c: char| c.is_whitespace() || c == ',')
                     .map(|t| t.trim_start_matches('#').to_lowercase())
                     .filter(|t| !t.is_empty())
                     .collect();
-                for s in self
-                    .sessions
-                    .iter()
-                    .filter(|s| ids.contains(&s.id))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                {
-                    let mut tags = s.tags.clone();
-                    tags.extend(add.iter().cloned());
-                    self.request(Pending::SetTags, Request::SetSessionTags { id: s.id, tags });
+                let Some(requests) = ids
+                    .into_iter()
+                    .map(|id| {
+                        let mut tags = self.marked.tags(&id)?;
+                        tags.extend(add.iter().cloned());
+                        Some(Request::SetSessionTags { id, tags })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    self.unavailable_selection();
+                    return;
+                };
+                for request in requests {
+                    self.request(Pending::SetTags, request);
                 }
             }
         }
-        self.marked.clear();
+        if matches!(action, BulkAction::MarkedDelete(..) | BulkAction::Tag(..)) {
+            self.marked.clear();
+        }
     }
 
     /// `/rename` edits the current name, `/rename NAME` sets it, and
@@ -18931,6 +19314,142 @@ impl App {
         d.recent_calls.get(self.call_idx?).cloned()
     }
 
+    /// The Session catalog is a page, not proof of deletion. Resolve a
+    /// missing row by the exact ID from this selected invocation only.
+    fn jump_to_call(&mut self) {
+        let (Some(call), Some(tool)) = (self.selected_call(), self.selected_tool()) else {
+            return;
+        };
+        let Some(id) = call.session_id.filter(|id| !id.trim().is_empty()) else {
+            self.notes.push("that call's Session is unavailable".into());
+            return;
+        };
+        if self.client.is_none() || self.offline.is_some() {
+            self.notes.push("offline; retry after reconnecting".into());
+            return;
+        }
+        if let Some(session) = self
+            .current_session()
+            .filter(|s| s.id == id)
+            .or_else(|| self.sessions.iter().find(|s| s.id == id))
+            .cloned()
+        {
+            self.open_call_session(session, call.created_at);
+            return;
+        }
+        let origin = CallOrigin {
+            source: self.current.clone(),
+            tool: tool.id.clone(),
+            call: call.id,
+        };
+        self.request(
+            Pending::ToolCallSession {
+                serial: self.search_serial,
+                session_id: id.clone(),
+                at: call.created_at,
+                lookup: Some(origin),
+                run_event_seen: false,
+            },
+            Request::GetSession { id },
+        );
+    }
+
+    fn retire_navigation_reads(&mut self, retire: impl Fn(&str, bool) -> bool) {
+        self.pending.retain(|request, kind| {
+            let (session_id, lookup) = match kind {
+                Pending::ToolCallSession {
+                    session_id, lookup, ..
+                } => (session_id, lookup.is_some()),
+                Pending::SwitcherSession { session_id, .. } => (session_id, false),
+                _ => return true,
+            };
+            if !retire(session_id, lookup) {
+                return true;
+            }
+            self.pending_since.remove(request);
+            self.run_state_reads.remove(request);
+            self.retry_activity_reads.remove(request);
+            false
+        });
+    }
+
+    fn note_unavailable_session(&mut self, pending: &Pending) {
+        let note = match pending {
+            Pending::ToolCallSession { .. } => "that call's Session is unavailable",
+            _ => "selected Session is unavailable",
+        };
+        self.notes.push(note.into());
+    }
+
+    fn stale_navigation_read(&self, pending: &Pending) -> bool {
+        if let Pending::SwitcherSession { session_id, .. } = pending {
+            return self.offline.is_some() || self.client.is_none() || !self.is_current(session_id);
+        }
+        let Pending::ToolCallSession {
+            serial,
+            session_id,
+            at,
+            lookup,
+            ..
+        } = pending
+        else {
+            return false;
+        };
+        if self.offline.is_some() || self.client.is_none() {
+            return true;
+        }
+        match lookup {
+            Some(origin) => {
+                *serial != self.search_serial
+                    || self.view != View::Tools
+                    || self.current != origin.source
+                    || self.pager.is_some()
+                    || self.editor.is_some()
+                    || self.selected_tool().is_none_or(|t| t.id != origin.tool)
+                    || self.selected_call().is_none_or(|c| {
+                        c.id != origin.call
+                            || c.session_id.as_ref() != Some(session_id)
+                            || c.created_at != *at
+                    })
+            }
+            None => !self.is_current(session_id),
+        }
+    }
+
+    fn open_call_session(&mut self, session: SessionInfo, at: String) {
+        let id = session.id.clone();
+        // Retire older reads of this target so they cannot undo the jump.
+        self.run_state_reads.retain(|request, (target, _)| {
+            if *target != id {
+                return true;
+            }
+            self.pending.remove(request);
+            self.pending_since.remove(request);
+            self.retry_activity_reads.remove(request);
+            false
+        });
+        if !self.is_current(&id) {
+            self.replace_messages(Vec::new());
+        }
+        self.call_focus = None;
+        self.scroll_to_focus = false;
+        self.switch_session(id.clone());
+        self.current_session_info = Some(session);
+        self.view = View::Chat;
+        // Subscribe before the authoritative transcript read, including
+        // when the off-page existence check just returned a snapshot.
+        self.request(
+            Pending::ToolCallSession {
+                serial: self.search_serial,
+                session_id: id.clone(),
+                at,
+                lookup: None,
+                run_event_seen: false,
+            },
+            Request::GetSession { id },
+        );
+    }
+
     /// A past call's full input, output and error in the pager.
     fn open_call(&mut self, c: &ToolCallInfo) {
         let pretty = |s: &str| {
@@ -19004,23 +19523,18 @@ impl App {
     /// Sessions matching the switcher's query, best first (newest first
     /// with no query): fuzzy on name, tags and the last message.
     fn switcher_matches(&self, query: &str) -> Vec<usize> {
-        let mut scored: Vec<(i64, usize)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.archived)
-            .filter_map(|(i, s)| {
-                let fields = [
-                    s.name.clone(),
-                    s.tags
-                        .iter()
-                        .map(|t| format!("#{t}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    s.preview.clone().unwrap_or_default(),
-                ];
-                fields
+        let mut scored: Vec<(i64, usize)> = (0..self.switcher_count())
+            .filter(|&i| self.switcher_catalog.is_some() || !self.sessions[i].archived)
+            .filter_map(|i| {
+                let s = self.switcher_row(i);
+                let tags = s
+                    .tags
                     .iter()
+                    .map(|t| format!("#{t}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                [s.name, tags.as_str(), s.preview.unwrap_or_default()]
+                    .into_iter()
                     .enumerate()
                     .filter_map(|(k, f)| {
                         // The name counts most, then tags, then the preview.
@@ -19033,9 +19547,9 @@ impl App {
             .collect();
         if query.trim().is_empty() {
             scored.sort_by(|a, b| {
-                self.sessions[b.1]
+                self.switcher_row(b.1)
                     .updated_at
-                    .cmp(&self.sessions[a.1].updated_at)
+                    .cmp(self.switcher_row(a.1).updated_at)
             });
         } else {
             scored.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -19046,36 +19560,60 @@ impl App {
     /// Ctrl+K switcher keys: type to filter, ↑/↓, Enter switches, Ctrl+N
     /// starts a Session named after the query, Esc closes.
     fn switcher_key(&mut self, key: KeyEvent) {
+        self.check_switcher_context();
         let Some((query, sel)) = self.switcher.clone() else {
             return;
         };
         let matches = self.switcher_matches(&query);
+        let choice = self.switcher_position(&matches, sel);
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         match key.code {
-            KeyCode::Esc => self.switcher = None,
+            KeyCode::Esc => self.close_switcher(),
             KeyCode::Char('n') if ctrl => {
                 let name = Some(query.trim().to_string()).filter(|q| !q.is_empty());
-                self.switcher = None;
+                self.close_switcher();
                 self.request(Pending::CreateSession, Request::CreateSession { name });
             }
             KeyCode::Enter => {
-                self.switcher = None;
-                if let Some(&i) = matches.get(sel.min(matches.len().saturating_sub(1))) {
-                    let id = self.sessions[i].id.clone();
+                let Some(choice) = choice else {
+                    return;
+                };
+                if let Some(&i) = matches.get(choice) {
+                    let id = self.switcher_row(i).id.to_owned();
+                    self.close_switcher();
+                    let pending = if self.sessions.iter().any(|s| s.id == id) {
+                        Pending::GetSession
+                    } else {
+                        // A Run may predate this connection and never have been listed.
+                        if !self.is_current(&id) {
+                            self.replace_messages(Vec::new());
+                        }
+                        Pending::SwitcherSession {
+                            session_id: id.clone(),
+                            run_event_seen: false,
+                        }
+                    };
                     self.switch_session(id.clone());
-                    self.request(Pending::GetSession, Request::GetSession { id });
+                    self.request(pending, Request::GetSession { id });
                     self.view = View::Chat;
+                } else if self.switcher_status().is_none() {
+                    self.close_switcher();
                 }
             }
             _ => {
                 let mut query = query;
                 if let Some(changed) = query::edit(&mut query, &key) {
                     if changed {
+                        self.pin_switcher_row(None);
                         self.switcher = Some((query, 0));
                     }
-                } else if let Some(selected) =
-                    query::navigate(&key, sel, matches.len(), self.switcher_page_rows.get())
-                {
+                } else if let Some(selected) = query::navigate(
+                    &key,
+                    choice.unwrap_or(sel),
+                    matches.len(),
+                    self.switcher_page_rows.get(),
+                ) {
+                    self.pin_switcher_row(matches.get(selected).copied());
                     self.switcher = Some((query, selected));
                 }
             }
@@ -21271,6 +21809,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
             ));
         }
     }
+    lines.extend(app.step_notice_line());
     ChatRender {
         lines,
         markdown_links,
@@ -21579,6 +22118,7 @@ fn append_chat_tail(
             ));
         }
     }
+    lines.extend(app.step_notice_line());
 }
 
 fn wrapped_line_rows(lines: &[Line<'static>], width: u16) -> (Vec<usize>, usize) {
@@ -26256,6 +26796,7 @@ mod tests {
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
     include!("run_state_tests.rs");
+    include!("step_notice_tests.rs");
     include!("approval_resolution_tests.rs");
     include!("provider_retry_ui_tests.rs");
     include!("motion_tests.rs");
@@ -26376,7 +26917,6 @@ mod tests {
             usage_rows: Vec::new(),
             range_tools: HashMap::new(),
             call_idx: None,
-            jump_to: None,
             rollback_pick: None,
             lifecycle_review: None,
             model_overlay: None,
@@ -26443,6 +26983,7 @@ mod tests {
             approval_explain: false,
             quit_confirm: false,
             switcher: None,
+            switcher_catalog: None,
             switcher_page_rows: std::cell::Cell::new(10),
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
@@ -26465,8 +27006,9 @@ mod tests {
             import_mode: None,
             renaming: None,
             instructing: None,
-            marked: HashSet::new(),
+            marked: Default::default(),
             bulk: None,
+            marked_chat: None,
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
@@ -26518,6 +27060,7 @@ mod tests {
             pulls: PullTracker::default(),
             step_mode: false,
             step: None,
+            step_notice: Default::default(),
             editing_step: false,
             should_quit: false,
             md_cache: Default::default(),
@@ -38417,6 +38960,248 @@ mod tests {
         .unwrap();
     }
 
+    fn session_operand_query(
+        sent: &mpsc::Receiver<String>,
+        query: &str,
+        cursor: Option<&str>,
+    ) -> u64 {
+        let env: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(env.request,
+            Request::ListSessionsPage { limit: Some(50), query: Some(q), archived: None, cursor: c }
+            if q == query && c.as_deref() == cursor));
+        env.id
+    }
+
+    fn operand_row(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"id":id, "name":name, "created_at":"", "updated_at":""})
+    }
+
+    #[test]
+    fn paged_compare_prefers_later_full_id_and_keeps_order_and_sidebar() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_cursor = Some("sidebar".into());
+        app.session_page_total = 10_000;
+        let sidebar = app.sessions.clone();
+        app.slash("compare harbor École");
+        let first = session_operand_query(&sent, "harbor", None);
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({
+                "sessions":[operand_row("a","harbor"),operand_row("b","Harbor")],
+                "total":4,"next_cursor":"more"
+            }),
+        );
+        app.drain_daemon();
+        let next = session_operand_query(&sent, "harbor", Some("more"));
+        branch_summary_reply(
+            &tx,
+            next,
+            serde_json::json!({
+                "sessions":[operand_row("harbor","Different name")], "total":4,"next_cursor":"unused"
+            }),
+        );
+        app.drain_daemon();
+        let last = session_operand_query(&sent, "École", None);
+        branch_summary_reply(
+            &tx,
+            last,
+            serde_json::json!({
+                "sessions":[operand_row("other","École notes"),operand_row("school","éCOLE")], "total":2
+            }),
+        );
+        app.drain_daemon();
+        let compare: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(compare.request, Request::CompareSessions{left,right} if left=="harbor" && right=="school")
+        );
+        assert!(sent.try_recv().is_err());
+        assert_eq!(app.sessions, sidebar);
+        assert_eq!(app.session_page_cursor.as_deref(), Some("sidebar"));
+        assert_eq!(app.session_page_total, 10_000);
+        assert!(!app.session_page_loading);
+    }
+
+    #[test]
+    fn branch_source_requires_unique_normalized_name_even_when_one_spelling_is_loaded() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_archived = Some(true);
+        app.slash("summarise-branch Source branch");
+        let first = session_operand_query(&sent, "Source branch", None);
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({
+                "sessions":[operand_row("source","Source branch")],"total":2,"next_cursor":"older"
+            }),
+        );
+        app.drain_daemon();
+        let second = session_operand_query(&sent, "Source branch", Some("older"));
+        branch_summary_reply(
+            &tx,
+            second,
+            serde_json::json!({
+                "sessions":[operand_row("off-page","SOURCE BRANCH")],"total":2
+            }),
+        );
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err());
+        assert!(app.branch_summary.intent.is_none());
+        assert!(app.notes.last().unwrap().contains("Ambiguous"));
+        app.slash("summarise-branch off-page");
+        let exact = session_operand_query(&sent, "off-page", None);
+        branch_summary_reply(
+            &tx,
+            exact,
+            serde_json::json!({
+                "sessions":[operand_row("off-page","SOURCE BRANCH")],"total":1
+            }),
+        );
+        app.drain_daemon();
+        let inspect: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(inspect.request, Request::InspectBranchSummary{source_id,target_id} if source_id=="off-page" && target_id=="target")
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "never prepare or confirm without inspection"
+        );
+        assert_eq!(app.input.expanded(), "Unsent original draft");
+    }
+
+    #[test]
+    fn truncated_or_unavailable_operand_never_guesses_or_requests_a_full_list() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_loading = true;
+        app.slash("compare target match");
+        let mut cursor = None;
+        for i in 0..4 {
+            let req = session_operand_query(&sent, "match", cursor.as_deref());
+            cursor = Some(format!("cursor-{i}"));
+            branch_summary_reply(
+                &tx,
+                req,
+                serde_json::json!({
+                    "sessions":[operand_row(&format!("row-{i}"),if i==0 {"match"} else {"near match"})],
+                    "total":5, "next_cursor":cursor
+                }),
+            );
+            app.drain_daemon();
+        }
+        assert!(sent.try_recv().is_err());
+        assert!(app.notes.last().unwrap().contains("Too many"));
+        app.slash("compare match target");
+        let req = session_operand_query(&sent, "match", None);
+        branch_summary_reply(
+            &tx,
+            req,
+            serde_json::json!({
+                "sessions":[operand_row("match","match")],"total":2
+            }),
+        );
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err(), "inconsistent page");
+        app.slash("compare match target");
+        let req = session_operand_query(&sent, "match", None);
+        tx.send(formless_protocol::unsupported(req, "list_sessions_page"))
+            .unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err(), "no legacy ListSessions fallback");
+        assert!(app.session_page_loading);
+    }
+
+    #[test]
+    fn paged_lookup_cannot_retarget_an_absent_uuid_or_a_missing_loaded_candidate() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_cursor = Some("next".into());
+        let full = "ce45a9c8-2387-482f-b991-7cdf1b38226f";
+        for query in [full, "sour", "Source branch"] {
+            app.slash(&format!("summarise-branch {query}"));
+            let req = session_operand_query(&sent, query, None);
+            branch_summary_reply(
+                &tx,
+                req,
+                serde_json::json!({
+                    "sessions":[operand_row("different", query)], "total":1
+                }),
+            );
+            app.drain_daemon();
+            assert!(sent.try_recv().is_err(), "{query}");
+            assert!(app.branch_summary.intent.is_none());
+        }
+        app.slash(&format!("summarise-branch {full}"));
+        let req = session_operand_query(&sent, full, None);
+        branch_summary_reply(
+            &tx,
+            req,
+            serde_json::json!({
+                "sessions":[operand_row("different", full),operand_row(full,"real")],"total":2
+            }),
+        );
+        app.drain_daemon();
+        let inspect: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(inspect.request, Request::InspectBranchSummary{source_id,target_id} if source_id==full && target_id=="target")
+        );
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_or_cancelled_operand_cannot_start_a_branch_inspection() {
+        let _env = credential_env::EnvGuard::isolated();
+        for reason in [
+            "cancel",
+            "esc",
+            "ctrl-c",
+            "new command",
+            "draft",
+            "catalog",
+            "switch back",
+            "update",
+            "offline",
+            "timeout",
+        ] {
+            let (mut app, tx, sent, _, _) = branch_summary_test_app();
+            app.session_page_cursor = Some("sidebar".into());
+            app.slash("summarise-branch other");
+            let id = session_operand_query(&sent, "other", None);
+            match reason {
+                "cancel" => app.slash("summarise-branch cancel"),
+                "esc" => app.key(key(KeyCode::Esc)),
+                "ctrl-c" => app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                "new command" => app.slash("compare invalid"),
+                "draft" => app.input.set("new input"),
+                "catalog" => app.session_page_generation += 1,
+                "switch back" => app.search_serial += 2,
+                "update" => app.on_event(Event::SessionUpdated {
+                    session: app.sessions[0].clone(),
+                }),
+                "offline" => app.offline = Some((Instant::now(), Instant::now())),
+                "timeout" => {
+                    app.pending_since.insert(
+                        id,
+                        Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
+                    );
+                    app.expire_pending();
+                }
+                _ => unreachable!(),
+            }
+            branch_summary_reply(
+                &tx,
+                id,
+                serde_json::json!({"sessions":[operand_row("other","old")],"total":1}),
+            );
+            app.drain_daemon();
+            assert!(sent.try_recv().is_err(), "{reason}");
+            assert!(!app.pending_since.contains_key(&id));
+            assert!(app.branch_summary.intent.is_none(), "{reason}");
+        }
+    }
+
     fn branch_summary_begin_prepare(
         app: &mut App,
         tx: &mpsc::Sender<ServerMessage>,
@@ -39276,6 +40061,562 @@ mod tests {
         assert_eq!(app.notes.last().unwrap(), "nothing to undo");
     }
 
+    fn mark_across_pages() -> (App, std::sync::mpsc::Receiver<String>) {
+        let mut app = test_app();
+        let mut rows = archive_fixture(1, 1);
+        rows[0].tags = vec!["first".into()];
+        rows[1].tags = vec!["second".into()];
+        app.view = View::Sessions;
+        app.session_page_cursor = Some("more".into());
+        app.apply_session_list(rows[..1].to_vec(), false, None);
+        app.key(key(KeyCode::Char(' ')));
+        app.session_filter.quick = 2;
+        app.session_page_archived = Some(true);
+        app.session_page_cursor = None;
+        app.apply_session_list(rows[1..].to_vec(), false, None);
+        app.key(key(KeyCode::Char(' ')));
+        assert!(app.marked.contains("s0") && app.marked.contains("s1"));
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        (app, sent)
+    }
+
+    fn marked_requests(sent: &std::sync::mpsc::Receiver<String>) -> Vec<Request> {
+        sent.try_iter()
+            .map(|line| {
+                serde_json::from_str::<RequestEnvelope>(&line)
+                    .unwrap()
+                    .request
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marked_legacy_replies_preserve_live_metadata_and_newer_archived_pages() {
+        for changed in ["live", "archived", "fresh", "reconnected", "unmarked"] {
+            let (mut app, sent) = mark_across_pages();
+            let (tx, inbox) = mpsc::channel();
+            app.inbox = Some(inbox);
+            let reply = |app: &mut App, id, result| {
+                tx.send(ServerMessage::Response {
+                    id,
+                    ok: true,
+                    result: Some(result),
+                    error: None,
+                })
+                .unwrap();
+                app.drain_daemon();
+            };
+            if changed == "reconnected" {
+                app.marked.disconnect();
+            }
+            app.request(Pending::ListSessions, Request::ListSessions);
+            let full: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let mut rows = archive_fixture(1, 1);
+            let mut updated = rows[0].clone();
+            updated.archived = true;
+            updated.tags = vec!["latest".into()];
+            match changed {
+                "live" => app.on_event(Event::SessionUpdated { session: updated }),
+                "archived" => {
+                    app.refresh_session_list();
+                    rows.remove(0);
+                }
+                "fresh" => rows[0] = updated,
+                "unmarked" => app.marked.clear(),
+                _ => {}
+            }
+            reply(&mut app, full.id, serde_json::json!(rows));
+            if changed == "archived" {
+                assert!(app.session_page_loading);
+                assert_eq!(app.session_page_archived, Some(true));
+                let page: RequestEnvelope =
+                    serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                reply(
+                    &mut app,
+                    page.id,
+                    serde_json::json!({
+                        "sessions": rows, "total": 1, "next_cursor": null
+                    }),
+                );
+                assert!(!app.session_page_loading);
+                assert_eq!(app.marked.tags("s0").unwrap(), ["first"]);
+            } else if changed == "reconnected" || changed == "unmarked" {
+                assert_eq!(app.sessions.len(), 2);
+                assert!(app.marked.selection(&app.sessions).is_none());
+                app.marked.clear();
+                assert!(app.marked.toggle(&rows[0]));
+                continue;
+            } else {
+                assert_eq!(app.marked.tags("s0").unwrap(), ["latest"]);
+            }
+            app.key(key(KeyCode::Char('a')));
+            let requests = marked_requests(&sent);
+            assert_eq!(requests.len(), 2);
+            for request in requests {
+                assert!(
+                    matches!(request, Request::SetSessionArchived { archived, .. }
+                    if archived == (changed == "archived"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marked_reselection_waits_for_fresh_live_tags_or_replacement_page() {
+        for live in [false, true] {
+            for clear_before_reply in [false, true] {
+                let (mut app, sent) = mark_across_pages();
+                let (tx, inbox) = mpsc::channel();
+                app.inbox = Some(inbox);
+                let reply = |app: &mut App, row: &SessionInfo| {
+                    let env: RequestEnvelope =
+                        serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                    tx.send(ServerMessage::Response {
+                        id: env.id,
+                        ok: true,
+                        result: Some(
+                            serde_json::json!({"sessions":[row],"next_cursor":"more","total":2}),
+                        ),
+                        error: None,
+                    })
+                    .unwrap();
+                    app.drain_daemon();
+                };
+                app.session_filter.quick = 0;
+                app.refresh_session_list();
+                let mut old = archive_fixture(1, 0).pop().unwrap();
+                old.tags = vec!["first".into()];
+                let mut latest = old.clone();
+                latest.tags.push("updated".into());
+                app.on_event(Event::SessionUpdated {
+                    session: latest.clone(),
+                });
+                if clear_before_reply {
+                    app.key(key(KeyCode::Esc));
+                }
+                reply(&mut app, &old);
+                if !clear_before_reply {
+                    assert!(app.marked.selection(&app.sessions).is_none());
+                    app.key(key(KeyCode::Esc));
+                }
+                app.key(key(KeyCode::Char(' ')));
+                assert!(app.marked.is_empty());
+                // Appending another page hasn't refreshed the stale row.
+                app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), true, None);
+                app.key(key(KeyCode::Char(' ')));
+                assert!(app.marked.is_empty());
+                if live {
+                    app.on_event(Event::SessionUpdated { session: latest });
+                } else {
+                    app.refresh_session_list();
+                    reply(&mut app, &latest);
+                }
+                app.key(key(KeyCode::Char(' ')));
+                assert!(app.marked.contains("s0"));
+                app.session_filter.quick = 2;
+                app.session_page_archived = Some(true);
+                app.session_page_cursor = None;
+                app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), false, None);
+                app.key(key(KeyCode::Char('t')));
+                app.input.insert_str("extra");
+                app.submit_chat(false);
+                assert!(matches!(marked_requests(&sent).as_slice(),
+                    [Request::SetSessionTags { id, tags }] if id == "s0" && tags == &["first", "updated", "extra"]));
+            }
+        }
+    }
+
+    #[test]
+    fn marked_prompts_isolate_and_restore_chat_undo() {
+        for command in ['d', 't'] {
+            let (mut app, sent) = mark_across_pages();
+            app.view = View::Chat;
+            app.input.insert_str("delete");
+            app.ctrl_c();
+            assert!(app.input.is_empty());
+            app.view = View::Sessions;
+            app.key(key(KeyCode::Char(command)));
+            let undo = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
+            for _ in 0..3 {
+                assert!(history_key(&mut app.input, undo));
+                assert!(app.input.is_empty());
+            }
+            app.submit_chat(false);
+            assert!(app.bulk.is_some() && sent.try_recv().is_err());
+            app.key(key(KeyCode::Esc));
+            assert!(app.bulk.is_none() && app.marked.len() == 2);
+            assert!(history_key(&mut app.input, undo));
+            assert_eq!(app.input.expanded(), "delete");
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn marked_vim_tag_keeps_chat_repeat_and_register_on_submit_or_cancel() {
+        for finish in ["enter", "insert enter", "escape", "stale"] {
+            let (mut app, sent) = mark_with_chat_vim("chat");
+            app.key(key(KeyCode::Char('t')));
+            assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+            for c in "work".chars() {
+                app.key(key(KeyCode::Char(c)));
+            }
+            if finish != "insert enter" {
+                app.key(key(KeyCode::Esc));
+                app.key(key(KeyCode::Char('Y')));
+            }
+            if finish == "stale" {
+                app.on_event(Event::SessionDeleted { id: "s0".into() });
+            }
+            app.key(key(if finish == "escape" {
+                KeyCode::Esc
+            } else {
+                KeyCode::Enter
+            }));
+            let requests = marked_requests(&sent);
+            if matches!(finish, "escape" | "stale") {
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(requests.len(), 2);
+                for request in requests {
+                    let Request::SetSessionTags { id, tags } = request else {
+                        panic!("expected a tag request");
+                    };
+                    assert_eq!(tags, [if id == "s0" { "first" } else { "second" }, "work"]);
+                }
+            }
+            assert!(app.bulk.is_none() && app.input.is_empty());
+            assert_eq!(app.vim_input.mode, vim::Mode::Normal);
+            app.key(key(KeyCode::Char('.')));
+            assert_eq!(app.input.expanded(), "chat");
+            app.ctrl_c();
+            app.key(key(KeyCode::Char('p')));
+            assert_eq!(app.input.expanded().trim(), "chat");
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    fn mark_with_chat_vim(text: &str) -> (App, std::sync::mpsc::Receiver<String>) {
+        let (mut app, sent) = mark_across_pages();
+        app.vim_mode = true;
+        app.view = View::Chat;
+        for c in text.chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Esc));
+        app.key(key(KeyCode::Char('Y')));
+        app.ctrl_c();
+        assert!(app.input.is_empty());
+        app.view = View::Sessions;
+        (app, sent)
+    }
+
+    #[test]
+    fn marked_vim_delete_needs_fresh_text_not_chat_repeat_or_register() {
+        let (mut app, sent) = mark_with_chat_vim("delete");
+        app.key(key(KeyCode::Char('d')));
+        assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+        app.key(key(KeyCode::Esc));
+        for c in ['.', 'p'] {
+            app.key(key(KeyCode::Char(c)));
+            assert!(app.input.is_empty());
+        }
+        app.key(key(KeyCode::Enter));
+        assert!(app.bulk.is_some() && sent.try_recv().is_err());
+        for c in "idelete".chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Enter));
+        let mut ids = marked_requests(&sent)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::DeleteSession { id } => Some(id),
+                Request::ListSessionsPage { .. } | Request::ListSessions => None,
+                _ => panic!("unexpected bulk request"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["s0", "s1"]);
+        assert!(app.bulk.is_none() && app.input.is_empty());
+    }
+
+    #[test]
+    fn marked_vim_reset_also_clears_parked_chat_history() {
+        for switch in [false, true] {
+            let (mut app, sent) = mark_with_chat_vim("chat");
+            app.key(key(KeyCode::Char('t')));
+            for c in "work".chars() {
+                app.key(key(KeyCode::Char(c)));
+            }
+            if switch {
+                app.switch_session("s0".into());
+            } else {
+                app.reset_composer_vim();
+            }
+            assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+            app.key(key(KeyCode::Esc));
+            app.key(key(KeyCode::Esc));
+            assert!(app.bulk.is_none() && app.input.is_empty());
+            if !switch {
+                // Only an unchanged Session restores the parked chat.
+                assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+                app.key(key(KeyCode::Esc));
+            }
+            assert_eq!(app.vim_input.mode, vim::Mode::Normal);
+            app.key(key(KeyCode::Char('.')));
+            app.key(key(KeyCode::Char('p')));
+            assert!(app.input.is_empty());
+            assert!(!marked_requests(&sent).iter().any(|r| matches!(
+                r,
+                Request::DeleteSession { .. } | Request::SetSessionTags { .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn marked_stale_escape_or_enter_discards_only_prompt_text() {
+        for command in ['t', 'd'] {
+            for escape in [true, false] {
+                let (mut app, sent) = mark_across_pages();
+                app.key(key(KeyCode::Char(command)));
+                app.input.insert_str("sample");
+                app.on_event(Event::SessionDeleted { id: "s0".into() });
+                app.save_drafts();
+                assert!(!drafts_file(&app.paths).exists());
+                if escape {
+                    app.key(key(KeyCode::Esc));
+                } else {
+                    app.submit_chat(false);
+                }
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(app.input.is_empty());
+                app.input.undo();
+                assert!(app.input.is_empty() && sent.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn marked_attachment_recovery_displaces_the_prompt_not_the_chat() {
+        for command in ['t', 'd'] {
+            for escape in [true, false] {
+                let (mut app, sent) = mark_across_pages();
+                app.key(key(KeyCode::Char(command)));
+                app.input.insert_str("partial");
+                app.pending_send = Some(PendingSend {
+                    session_id: "s1".into(),
+                    content: "delete".into(),
+                    mode: SendMode::Send,
+                    waiting: 1,
+                    attachments: vec![None, Some(("tiny.bin".into(), vec![7, 8]))],
+                });
+                app.interrupt_attachment_send("synthetic");
+                if escape {
+                    app.key(key(KeyCode::Esc));
+                } else {
+                    app.submit_chat(false);
+                }
+                assert_eq!(app.input.expanded(), "delete");
+                assert!(app.input.is_literal());
+                assert_eq!(app.attachments, [("tiny.bin".into(), vec![7, 8])]);
+                assert!(app.interrupted_attachment_sends.is_empty());
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(sent.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn marked_archive_and_export_include_hidden_sessions_once() {
+        for (command, all_archived) in [('a', false), ('a', true), ('e', false)] {
+            let (mut app, sent) = mark_across_pages();
+            if all_archived {
+                let mut session = archive_fixture(1, 0).pop().unwrap();
+                session.archived = true;
+                app.on_event(Event::SessionUpdated { session });
+                app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), false, None);
+            }
+            app.key(key(KeyCode::Char(command)));
+            let mut ids: Vec<_> = marked_requests(&sent)
+                .into_iter()
+                .map(|request| match request {
+                    Request::SetSessionArchived { id, archived }
+                        if command == 'a' && archived != all_archived =>
+                    {
+                        id
+                    }
+                    Request::ExportSession { id, format: None } if command == 'e' => id,
+                    _ => panic!("unexpected request or archive direction"),
+                })
+                .collect();
+            ids.sort();
+            assert_eq!(ids, ["s0", "s1"]);
+            assert!(app.marked.is_empty());
+        }
+    }
+
+    #[test]
+    fn marked_confirmations_keep_exact_ids_and_latest_tags_across_refresh() {
+        for command in ['t', 'd'] {
+            let (mut app, sent) = mark_across_pages();
+            app.key(key(KeyCode::Char(command)));
+            assert_eq!(app.bulk.as_ref().unwrap().1.len(), 2);
+            assert!(sent.try_recv().is_err());
+            let mut row = archive_fixture(1, 0).pop().unwrap();
+            row.tags = vec!["updated".into()];
+            app.session_page_archived = None;
+            app.session_page_cursor = Some("more".into());
+            app.apply_session_list(vec![row], false, None);
+            app.input
+                .set(if command == 't' { "#Extra" } else { "delete" });
+            app.submit_chat(false);
+            let mut ids = Vec::new();
+            for request in marked_requests(&sent) {
+                match request {
+                    Request::SetSessionTags { id, tags } if command == 't' => {
+                        let prior = if id == "s0" { "updated" } else { "second" };
+                        assert_eq!(tags, [prior, "extra"]);
+                        ids.push(id);
+                    }
+                    Request::DeleteSession { id } if command == 'd' => ids.push(id),
+                    Request::ListSessionsPage { .. } | Request::ListSessions if command == 'd' => {}
+                    _ => panic!("unexpected bulk request"),
+                }
+            }
+            ids.sort();
+            assert_eq!(ids, ["s0", "s1"]);
+            assert!(app.marked.is_empty());
+        }
+    }
+
+    #[test]
+    fn marked_missing_member_refuses_the_whole_batch_and_keeps_marks() {
+        for command in ['a', 'e', 't', 'd'] {
+            let (mut app, sent) = mark_across_pages();
+            app.session_page_archived = None;
+            app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), false, None);
+            app.key(key(KeyCode::Char(command)));
+            assert!(app.bulk.is_none() && sent.try_recv().is_err());
+            assert_eq!(app.marked.len(), 2);
+            assert!(app.notes.last().unwrap().contains("nothing sent"));
+        }
+    }
+
+    #[test]
+    fn marked_delayed_input_refuses_removal_reselection_or_another_connection() {
+        for command in ['t', 'd'] {
+            for changed in ["deleted", "reselected", "reconnected", "racing page"] {
+                let (mut app, mut sent) = mark_across_pages();
+                app.key(key(KeyCode::Char(command)));
+                assert!(app.bulk.is_some() && sent.try_recv().is_err());
+                let rows = archive_fixture(1, 1);
+                match changed {
+                    "deleted" => app.on_event(Event::SessionDeleted { id: "s0".into() }),
+                    "racing page" => {
+                        app.session_page_loading = true;
+                        let mut session = rows[0].clone();
+                        session.tags.push("concurrent".into());
+                        app.on_event(Event::SessionUpdated { session });
+                        app.session_page_loading = false;
+                    }
+                    "reselected" => {
+                        assert!(app.marked.toggle(&rows[0]));
+                        assert!(app.marked.toggle(&rows[0]));
+                    }
+                    _ => {
+                        let (client, next) = DaemonClient::recording();
+                        let (_tx, inbox) = std::sync::mpsc::channel();
+                        app.daemon_lost();
+                        app.attach_daemon(client, inbox);
+                        app.offline = None;
+                        sent = next;
+                        let _ = marked_requests(&sent);
+                    }
+                }
+                // Even the same IDs appearing again cannot revive a stale intent.
+                app.session_page_archived = None;
+                app.apply_session_list(rows, false, None);
+                app.input.set(if command == 't' { "add" } else { "delete" });
+                app.submit_chat(false);
+                assert!(sent.try_recv().is_err(), "{changed}");
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(app.notes.last().unwrap().contains("nothing sent"));
+            }
+        }
+    }
+
+    #[test]
+    fn marked_confirmation_never_consumes_chat_or_recovered_delete() {
+        for command in ['t', 'd'] {
+            for attempt in ["draft", "attachments", "recovered", "escape"] {
+                let (mut app, sent) = mark_across_pages();
+                match attempt {
+                    "draft" => app.input.set("delete"),
+                    "attachments" => app.attachments.push(("tiny.bin".into(), vec![1])),
+                    _ => {}
+                }
+                app.key(key(KeyCode::Char(command)));
+                if matches!(attempt, "recovered" | "escape") {
+                    assert!(app.bulk.is_some());
+                    app.sends.send(
+                        app.client.as_ref().unwrap(),
+                        "s1".into(),
+                        "delete".into(),
+                        SendMode::Send,
+                    );
+                    assert!(matches!(
+                        marked_requests(&sent).as_slice(),
+                        [Request::SendMessage { .. }]
+                    ));
+                    app.restore_unsent_draft();
+                    if attempt == "escape" {
+                        app.key(key(KeyCode::Esc));
+                    } else {
+                        app.submit_chat(false);
+                    }
+                    assert!(app.input.is_literal());
+                }
+                if attempt == "attachments" {
+                    assert_eq!(app.attachments, [("tiny.bin".into(), vec![1])]);
+                } else {
+                    assert_eq!(app.input.expanded(), "delete");
+                }
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(sent.try_recv().is_err(), "{attempt}");
+            }
+        }
+    }
+
+    #[test]
+    fn marked_confirmation_does_not_follow_a_session_switch_or_round_trip() {
+        for round_trip in [false, true] {
+            let (mut app, sent) = mark_across_pages();
+            app.drafts
+                .entry("s0".into())
+                .or_default()
+                .input
+                .set("delete");
+            app.key(key(KeyCode::Char('d')));
+            app.input.set("partial confirmation");
+            app.switch_session("s0".into());
+            assert_eq!(app.input.expanded(), "delete");
+            if round_trip {
+                app.switch_session("s1".into());
+                assert!(app.input.is_empty());
+                assert_eq!(app.drafts["s0"].input.expanded(), "delete");
+                app.input.set("delete");
+            }
+            // Normal reads caused by switching are not bulk commands.
+            assert!(!marked_requests(&sent)
+                .iter()
+                .any(|req| matches!(req, Request::DeleteSession { .. })));
+            app.submit_chat(false);
+            assert_eq!(app.input.expanded(), "delete");
+            assert!(app.bulk.is_none() && app.marked.len() == 2);
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn bulk_actions_on_marked_sessions() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -39318,7 +40659,7 @@ mod tests {
         app.view = View::Sessions;
         app.key(key(KeyCode::Char(' ')));
         app.key(key(KeyCode::Char('t')));
-        assert_eq!(app.bulk.as_ref().unwrap().0, BulkAction::Tag);
+        assert!(matches!(app.bulk.as_ref().unwrap().0, BulkAction::Tag(..)));
         app.key(key(KeyCode::Esc));
         assert!(app.bulk.is_none());
         app.view = View::Sessions;
@@ -40541,8 +41882,7 @@ mod tests {
         assert!(render(&mut app, 140, 30).contains("read_file"));
     }
 
-    #[test]
-    fn tool_detail_lists_recent_calls_to_open_and_jump_to() {
+    fn call_jump_fixture() -> App {
         let mut app = test_app();
         let tool = ToolInfo {
             id: "t".into(),
@@ -40625,7 +41965,12 @@ mod tests {
             attention: vec!["the last 3 calls failed: timeout after 30s".into()],
         });
         app.view = View::Tools;
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app
+    }
+
+    #[test]
+    fn tool_detail_lists_recent_calls_to_open_and_jump_to() {
+        let mut app = call_jump_fixture();
         let screen = render(&mut app, 140, 40);
         assert!(screen.contains("Recent calls"), "{screen}");
         assert!(screen.contains("Why it needs attention"), "{screen}");
@@ -40644,23 +41989,368 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("\"url\": \"https://example.com\"")));
-        // J opens the Session, focusing the call made then.
+        // A known Session uses only the normal subscribed snapshot.
+        let (tx, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('J')));
         assert_eq!(app.view, View::Chat);
         assert_eq!(app.current.as_deref(), Some("s1"));
-        app.messages = vec![MessageInfo {
-            generated_by: None,
-            id: "m1".into(),
-            session_id: "s1".into(),
-            seq: 1,
-            role: "tool".into(),
-            content: "timeout".into(),
-            created_at: "2026-01-01T10:05:01Z".into(),
-            meta: Some(r#"{"tool_call_id":"call_9"}"#.into()),
-        }];
-        let at = app.jump_to.take().unwrap();
-        app.focus_call_at(&at);
+        let load = call_jump_subscribed_read(&sent);
+        call_jump_reply(&mut app, &tx, load, Some(call_jump_result("call_9")));
         assert_eq!(app.call_focus.as_deref(), Some("call_9"));
+        assert!(app.scroll_to_focus);
+    }
+
+    fn off_page_call_jump() -> (
+        App,
+        mpsc::Sender<ServerMessage>,
+        mpsc::Receiver<String>,
+        u64,
+    ) {
+        let mut app = call_jump_fixture();
+        app.sessions.clear();
+        app.session_page_cursor = Some("more".into());
+        app.current = Some("source".into());
+        app.current_session_info = None;
+        app.call_idx = Some(0);
+        app.input.set("kept");
+        let (tx, sent) = lifecycle_test_transport(&mut app);
+        app.key(key(KeyCode::Char('J')));
+        let lookup: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(lookup.request,Request::GetSession{id} if id=="s1"));
+        assert!(sent.try_recv().is_err());
+        assert_eq!(app.view, View::Tools);
+        assert_eq!(app.current.as_deref(), Some("source"));
+        (app, tx, sent, lookup.id)
+    }
+
+    fn call_jump_subscribed_read(sent: &mpsc::Receiver<String>) -> u64 {
+        let mut subscribed = false;
+        let mut load = None;
+        for line in sent.try_iter() {
+            let r: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            match r.request {
+                Request::Subscribe {
+                    sessions: Some(ids),
+                    ..
+                } => {
+                    assert!(!subscribed);
+                    assert_eq!(ids, ["s1"]);
+                    subscribed = true;
+                }
+                Request::ContextUsage { session_id } => assert_eq!(session_id, "s1"),
+                Request::RunMetrics {
+                    session_id: Some(id),
+                    ..
+                } => assert_eq!(id, "s1"),
+                Request::PendingApprovals => {}
+                Request::GetSession { id } => {
+                    assert!(subscribed && load.is_none());
+                    assert_eq!(id, "s1");
+                    load = Some(r.id);
+                }
+                other => panic!("unexpected action on Tool jump: {other:?}"),
+            }
+        }
+        load.expect("subscribed Session read")
+    }
+
+    fn call_jump_result(call: &str) -> serde_json::Value {
+        serde_json::json!({
+            "session":{"id":"s1","name":"Research","created_at":"2026-01-01","updated_at":"2026-01-01"},
+            "messages":[
+                {"id":"m0","session_id":"s1","seq":1,"role":"tool","content":"early",
+                 "created_at":"2026-01-01T10:04:59Z","meta":"{\"tool_call_id\":\"before\"}"},
+                {"id":"m1","session_id":"s1","seq":2,"role":"tool","content":"timeout",
+                 "created_at":"2026-01-01T10:05:01Z","meta":serde_json::json!({"tool_call_id":call}).to_string()}
+            ]
+        })
+    }
+
+    fn call_jump_reply(
+        app: &mut App,
+        tx: &mpsc::Sender<ServerMessage>,
+        id: u64,
+        result: Option<serde_json::Value>,
+    ) {
+        tx.send(ServerMessage::Response {
+            id,
+            ok: result.is_some(),
+            result,
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+    }
+
+    #[test]
+    fn call_jump_off_page_subscribes_before_focusing_only_the_exact_load() {
+        let (mut app, tx, sent, lookup) = off_page_call_jump();
+        call_jump_reply(&mut app, &tx, lookup, Some(call_jump_result("probe")));
+        let load = call_jump_subscribed_read(&sent);
+        assert_eq!(app.view, View::Chat);
+        assert_eq!(app.current_session().unwrap().name, "Research");
+        assert_eq!(app.drafts["source"].input.expanded(), "kept");
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.session_page_cursor.as_deref(), Some("more"));
+        assert!(app.call_focus.is_none() && app.messages.is_empty());
+        app.request(
+            Pending::GetSessionMetadataOnly,
+            Request::GetSession { id: "s1".into() },
+        );
+        let other: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        call_jump_reply(&mut app, &tx, other.id, Some(call_jump_result("other")));
+        assert!(app.call_focus.is_none() && !app.scroll_to_focus);
+        call_jump_reply(&mut app, &tx, load, Some(call_jump_result("call_9")));
+        assert_eq!(app.call_focus.as_deref(), Some("call_9"));
+        assert!(app.scroll_to_focus);
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn call_jump_missing_malformed_or_mismatched_lookup_preserves_source() {
+        let mut wrong_target = call_jump_result("wrong");
+        wrong_target["session"]["id"] = "different".into();
+        let mut mixed = call_jump_result("mixed");
+        mixed["messages"][1]["session_id"] = "other".into();
+        for result in [
+            None,
+            Some(serde_json::json!({})),
+            Some(wrong_target),
+            Some(mixed),
+        ] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            call_jump_reply(&mut app, &tx, lookup, result);
+            assert_eq!(app.view, View::Tools);
+            assert_eq!(app.current.as_deref(), Some("source"));
+            assert_eq!(app.input.expanded(), "kept");
+            assert!(app.notes.last().unwrap().contains("unavailable"));
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn call_jump_deletion_new_selection_newer_lookup_or_reconnect_retires_old_reply() {
+        for case in [
+            "delete",
+            "selection",
+            "owner",
+            "newer",
+            "view",
+            "reconnect",
+            "timeout",
+        ] {
+            let (mut app, mut tx, mut sent, lookup) = off_page_call_jump();
+            match case {
+                "delete" => {
+                    app.on_event(Event::SessionDeleted { id: "s1".into() });
+                    assert!(app.notes.last().unwrap().contains("unavailable"));
+                }
+                "selection" => {
+                    app.key(key(KeyCode::Char(']')));
+                    app.key(key(KeyCode::Char('[')));
+                    assert_eq!(app.call_idx, Some(0));
+                }
+                "owner" => {
+                    app.tool_detail.as_mut().unwrap().recent_calls[0].id = "different".into()
+                }
+                "timeout" => {
+                    app.pending_since.insert(
+                        lookup,
+                        Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
+                    );
+                }
+                "newer" => {
+                    app.key(key(KeyCode::Char('J')));
+                    let next: RequestEnvelope =
+                        serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                    assert_ne!(next.id, lookup);
+                }
+                "view" => {
+                    app.open_view(View::Chat);
+                    app.open_view(View::Tools);
+                    sent.try_iter().for_each(drop); // ordinary Tools refresh
+                }
+                "reconnect" => {
+                    app.daemon_lost();
+                    app.offline = None;
+                    (tx, sent) = lifecycle_test_transport(&mut app);
+                }
+                _ => unreachable!(),
+            }
+            call_jump_reply(&mut app, &tx, lookup, Some(call_jump_result("late")));
+            assert_eq!(app.current.as_deref(), Some("source"), "{case}");
+            assert_eq!(app.input.expanded(), "kept");
+            assert!(
+                app.call_focus.is_none() && sent.try_recv().is_err(),
+                "{case}"
+            );
+        }
+    }
+
+    fn call_jump_run_snapshot(running: bool) -> serde_json::Value {
+        let mut result = call_jump_result("call_9");
+        result["running"] = running.into();
+        result["latest_run"] = serde_json::json!({"run_id":"recorded"});
+        result
+    }
+
+    #[test]
+    fn call_jump_restores_running_only_from_the_valid_subscribed_read() {
+        for active in [true, false] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            if !active {
+                app.running_sessions.insert("s1".into());
+            }
+            call_jump_reply(&mut app, &tx, lookup, Some(call_jump_run_snapshot(active)));
+            let load = call_jump_subscribed_read(&sent);
+            assert_ne!(
+                app.running(),
+                active,
+                "the existence check is not authoritative"
+            );
+            call_jump_reply(&mut app, &tx, load, Some(call_jump_run_snapshot(active)));
+            assert_eq!(app.running(), active);
+            assert_eq!(app.live_run, Some(("recorded".into(), !active)));
+            assert!(sent.try_recv().is_err());
+            app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+            let ordinary: RequestEnvelope =
+                serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            call_jump_reply(
+                &mut app,
+                &tx,
+                ordinary.id,
+                Some(call_jump_run_snapshot(!active)),
+            );
+            assert_eq!(
+                app.running(),
+                active,
+                "ordinary reads retain their prior behavior"
+            );
+        }
+    }
+
+    #[test]
+    fn call_jump_newer_matching_run_events_outrank_stale_running_flags() {
+        for case in [
+            "started",
+            "paused",
+            "finished",
+            "restarted",
+            "foreign",
+            "older_finish",
+        ] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            let was_active = matches!(case, "paused" | "finished" | "restarted" | "foreign");
+            if was_active && case != "foreign" {
+                app.running_sessions.insert("s1".into());
+            }
+            call_jump_reply(
+                &mut app,
+                &tx,
+                lookup,
+                Some(call_jump_run_snapshot(was_active)),
+            );
+            let load = call_jump_subscribed_read(&sent);
+            let finished = || Event::RunFinished {
+                session_id: "s1".into(),
+                run_id: "recorded".into(),
+                status: "completed".into(),
+            };
+            match case {
+                "started" | "older_finish" | "restarted" => {
+                    if case == "restarted" {
+                        app.on_event(finished());
+                    }
+                    app.on_event(Event::RunStarted {
+                        session_id: "s1".into(),
+                        run_id: "new".into(),
+                    });
+                    if case == "older_finish" {
+                        app.on_event(finished());
+                    }
+                }
+                "finished" => app.on_event(finished()),
+                "paused" | "foreign" => app.on_event(Event::RunPaused {
+                    session_id: if case == "foreign" { "other" } else { "s1" }.into(),
+                    run_id: "recorded".into(),
+                    error: "paused".into(),
+                    explained: None,
+                }),
+                _ => unreachable!(),
+            }
+            call_jump_reply(
+                &mut app,
+                &tx,
+                load,
+                Some(call_jump_run_snapshot(was_active && case != "restarted")),
+            );
+            let active = matches!(case, "started" | "restarted" | "older_finish" | "foreign");
+            assert_eq!(app.running(), active, "{case}");
+            let run = if was_active && case != "restarted" {
+                "recorded"
+            } else {
+                "new"
+            };
+            assert_eq!(app.live_run, Some((run.into(), !active)), "{case}");
+            assert_eq!(app.call_focus.as_deref(), Some("call_9"));
+            assert!(sent.try_iter().all(|line| matches!(
+                serde_json::from_str::<RequestEnvelope>(&line)
+                    .unwrap()
+                    .request,
+                Request::RunMetrics { .. } | Request::ListSessionsPage { .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn call_jump_disconnect_before_dispatch_does_not_switch_or_subscribe() {
+        let (mut app, tx, sent, lookup) = off_page_call_jump();
+        tx.send(ServerMessage::Response {
+            id: lookup,
+            ok: true,
+            result: Some(call_jump_result("late")),
+            error: None,
+        })
+        .unwrap();
+        drop(tx);
+        app.drain_daemon();
+        assert!(app.offline.is_some() && sent.try_recv().is_err());
+        assert_eq!(app.current.as_deref(), Some("source"));
+        assert_eq!(app.input.expanded(), "kept");
+    }
+
+    #[test]
+    fn call_jump_late_snapshot_cannot_steal_a_new_view_or_another_session() {
+        for case in ["view", "scroll", "switch", "mismatch"] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            call_jump_reply(&mut app, &tx, lookup, Some(call_jump_result("probe")));
+            let load = call_jump_subscribed_read(&sent);
+            let mut result = call_jump_result("late");
+            match case {
+                "view" => app.open_view(View::Tools),
+                "scroll" => app.chat_scroll_top = Some(3),
+                "switch" => {
+                    app.switch_session("other".into());
+                    app.switch_session("s1".into());
+                }
+                "mismatch" => {
+                    result["session"]["id"] = "wrong".into();
+                    result["running"] = true.into();
+                }
+                _ => unreachable!(),
+            }
+            call_jump_reply(&mut app, &tx, load, Some(result));
+            assert!(app.call_focus.is_none() && !app.scroll_to_focus, "{case}");
+            assert!(!app.running(), "{case}");
+            match case {
+                "view" => {
+                    assert_eq!(app.view, View::Tools);
+                    assert_eq!(app.messages.len(), 2);
+                }
+                "scroll" => assert_eq!(app.chat_scroll_top, Some(3)),
+                _ => assert!(app.messages.is_empty(), "{case}"),
+            }
+        }
     }
 
     #[test]
