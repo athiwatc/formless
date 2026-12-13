@@ -1,7 +1,8 @@
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
 import { DevStorage } from "./dev-storage.mjs";
+import { RoomBudget } from "./room-budget.mjs";
 
 function canonicalDirectory(directory) {
   const absolute = isAbsolute(directory) ? directory : process.cwd() + sep + directory;
@@ -39,9 +40,116 @@ export function checkPersistentDatabase(database) {
   return canonicalDatabase;
 }
 
+// Names are only candidates, not ownership. The v1 format is explicitly
+// marked, bound to its room filename and limited to this adapter's schema.
+// All inspection is read-only, on a dedicated volume with one writer.
+const APPLICATION_ID = 0x46524c59; // FRLY
+const FORMAT = 1;
+const statOptions = { bigint: true, throwIfNoEntry: false };
+const ambiguous = () => { throw new Error("unrecognized or ambiguous relay room database"); };
+function checkFile(path) {
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    if (lstatSync(path + suffix, statOptions)) ambiguous();
+  }
+  const file = lstatSync(path, statOptions);
+  if (file && (!file.isFile() || file.nlink !== 1n || !(file.mode & 0o444n) || !(file.mode & 0o222n))) ambiguous();
+  return file;
+}
+function sameFile(a, b) {
+  return a && b && a.dev === b.dev && a.ino === b.ino;
+}
+function budgetFor(db) {
+  return new RoomBudget({ exec: (query, ...args) => db.prepare(query).all(...args) });
+}
+function initialize(db, path) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec("PRAGMA application_id=" + APPLICATION_ID + "; PRAGMA user_version=" + FORMAT);
+    db.exec("CREATE TABLE relay_room_owner (id INTEGER PRIMARY KEY CHECK(id=1), filename TEXT NOT NULL)");
+    db.prepare("INSERT INTO relay_room_owner VALUES(1, ?)").run(basename(path));
+    db.exec("CREATE TABLE relay_persistent_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    db.exec("CREATE TABLE relay_persistent_alarm (id INTEGER PRIMARY KEY CHECK(id=1), alarm_at INTEGER NOT NULL)");
+    budgetFor(db);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+function schema(db) {
+  return JSON.stringify(db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name").all());
+}
+let knownSchema;
+function expectedSchema() {
+  if (!knownSchema) {
+    const template = new DatabaseSync(":memory:");
+    try {
+      initialize(template, ":memory:");
+      knownSchema = schema(template);
+    } finally { template.close(); }
+  }
+  return knownSchema;
+}
+function inspectRoom(path, inspect) {
+  const file = checkFile(path);
+  if (!file) return undefined;
+  // Even a read-only SQLite open can create WAL sidecars. Reject WAL mode,
+  // unmarked files and unknown versions first, without opening SQLite.
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const header = Buffer.alloc(72);
+    if (!sameFile(file, fstatSync(fd, statOptions)) || readSync(fd, header) !== header.length ||
+        header.toString("latin1", 0, 16) !== "SQLite format 3\0" ||
+        header[18] !== 1 || header[19] !== 1 ||
+        header.readUInt32BE(60) !== FORMAT || header.readUInt32BE(68) !== APPLICATION_ID) ambiguous();
+  } finally { closeSync(fd); }
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (schema(db) !== expectedSchema() ||
+        db.prepare("SELECT filename FROM relay_room_owner WHERE id=1").get()?.filename !== basename(path) ||
+        db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") ambiguous();
+    return inspect(db, file);
+  } finally { db.close(); }
+}
 function prepareDatabase(database) {
-  if (database !== ":memory:") mkdirSync(dirname(database), { recursive: true });
-  return database;
+  if (database === ":memory:") return true;
+  mkdirSync(dirname(database), { recursive: true });
+  if (inspectRoom(database, () => true)) return false;
+  // Claim only a brand-new regular file; never initialize an existing file.
+  closeSync(openSync(database, "wx", 0o600));
+  return true;
+}
+
+function expiredAndEmpty(db, now) {
+  if (db.prepare("SELECT 1 FROM relay_persistent_kv LIMIT 1").get()) return false;
+  const alarm = db.prepare("SELECT alarm_at FROM relay_persistent_alarm WHERE id=1").get();
+  if (alarm && (!Number.isSafeInteger(alarm.alarm_at) || alarm.alarm_at < 0 || alarm.alarm_at > now)) return false;
+  const row = db.prepare("SELECT state FROM relay_transport_state WHERE id=1").get();
+  if (!row) return true;
+  // RoomBudget both initializes schema and persists reconciliation. Run it
+  // on a private copy so inspection never writes through to the candidate.
+  const copy = new DatabaseSync(":memory:");
+  try {
+    budgetFor(copy);
+    copy.prepare("INSERT INTO relay_transport_state VALUES(1, ?)").run(row.state);
+    const budget = budgetFor(copy);
+    if (budget.deadlines(now).next !== null) return false;
+    budget.reconcile(new Set(), now);
+    const ledger = budget.describe(now);
+    return !ledger.natives.length && !ledger.peers.length;
+  } finally { copy.close(); }
+}
+
+export function reclaimRoomDatabase(path, now, original) {
+  try {
+    const file = inspectRoom(path, (db, stat) => expiredAndEmpty(db, now) && stat);
+    if (!file || (original && !sameFile(file, original))) return false;
+    const current = checkFile(path);
+    if (!sameFile(file, current) || current.mtimeNs !== file.mtimeNs ||
+        current.ctimeNs !== file.ctimeNs || current.size !== file.size) return false;
+    unlinkSync(path); // SQLite manages its own sidecars; never unlink them.
+    return true;
+  } catch { return false; }
 }
 
 function copy(value) {
@@ -59,9 +167,10 @@ function entries(data, prefix, limit) {
 
 export class PersistentStorage extends DevStorage {
   constructor(onAlarm = () => {}, database = ":memory:") {
-    super(onAlarm, prepareDatabase(database));
-    this.database.exec("CREATE TABLE IF NOT EXISTS relay_persistent_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-    this.database.exec("CREATE TABLE IF NOT EXISTS relay_persistent_alarm (id INTEGER PRIMARY KEY CHECK(id=1), alarm_at INTEGER NOT NULL)");
+    const fresh = prepareDatabase(database);
+    super(onAlarm, database);
+    if (fresh) initialize(this.database, database);
+    this.file = database === ":memory:" ? undefined : checkFile(database);
     this.onMutation = () => {};
     this.insert = this.database.prepare("INSERT INTO relay_persistent_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     for (const row of this.database.prepare("SELECT key, value FROM relay_persistent_kv ORDER BY key").all()) {

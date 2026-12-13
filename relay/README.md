@@ -319,9 +319,24 @@ room databases only when they have no stored data or unexpired transport/alarm
 state. Orphan scans run at most once every second to prevent repeated
 rejected upgrades from repeatedly sweeping every room database. Empty rooms are
 also removed after their last socket and transport state
-are gone. Keep the `/data` volume across container replacements and run one
-instance; this adapter does not coordinate sockets across replicas. It binds
-inside the container, while the published host port is loopback-only:
+are gone.
+
+Use a **dedicated local `/data` volume and exactly one process**. Keep the
+volume across upgrades, but stop the old container before starting its
+replacement. Do not overlap replicas, share a volume with another relay or
+application, or edit or copy databases while the process is running.
+
+A room file is bound to its filename, format version and schema. The adapter
+will not adopt or automatically remove older unmarked development databases,
+unreadable or unexpected files, or rooms with ambiguous SQLite sidecars.
+Such files may count toward the room cap; a join to an unsupported room
+returns 503. Stop the relay and back up the complete directory, including
+any journal, WAL and SHM files, before offline recovery. Do not delete
+sidecars or rename individual room files to force a migration. For a new
+installation, start with a separate empty volume.
+
+The relay binds inside the container, while the published host port is
+loopback-only:
 
 ```sh
 docker build -f relay/Dockerfile -t formless-relay .

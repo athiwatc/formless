@@ -68,12 +68,17 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
   const endpoint = path => "http://127.0.0.1:" + service.address().port + path;
   const subscribe = async (relay, subscription) => {
     const { browser } = await endpoints(relay);
+    const room = new URL(relay.base).pathname.split("/").pop();
+    assert.ok(existsSync(roomDatabase(database, room)));
     const previous = browser.controls.length;
     browser.peer.send(JSON.stringify({ relay: "push_subscribe", sub: subscription }));
     await browser.waitFor(() => browser.controls.slice(previous).some(packet => packet.relay === "push_subscribed"));
   };
   const pushOnce = async (relay, expectedPath) => {
-    const { daemon } = await endpoints(relay);
+    const received = [];
+    const { daemon, browser } = await endpoints(relay, message => received.push(message));
+    await deadline(browser.channels.get("browser").start("rejoined"), "rejoined room request");
+    assert.deepEqual(received, ["rejoined"]);
     const before = deliveries.length;
     const delivery = deferred();
     waiters.push(delivery);
@@ -84,6 +89,20 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
   };
   const one = Uint8Array.from({ length: 32 }, (_, i) => i);
   const two = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+
+  // Production defaults do not opt in to fixture-only HTTP endpoints, even
+  // when the surrounding process has a development variable set.
+  const production = await server({ env: { ...env, NODE_ENV: "production", ALLOW_LOCAL_PUSH: "1" } });
+  try {
+    const { browser } = await endpoints(production);
+    browser.peer.send(JSON.stringify({ relay: "push_subscribe", sub: {
+      endpoint: endpoint("/push/no-opt-in"),
+      keys: { p256dh: publicKey, auth: b64u(crypto.getRandomValues(new Uint8Array(16))) },
+    } }));
+    await browser.waitFor(() => browser.controls.some(packet =>
+      packet.relay === "push_refused" && packet.reason === "invalid"));
+    assert.deepEqual(deliveries, []);
+  } finally { await production.close(); }
 
   let relay = await server({ env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
   try {

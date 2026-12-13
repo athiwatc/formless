@@ -101,10 +101,14 @@ test("production Node relay keeps the Worker health contract and page policy", a
   const health = await fetch(origin + "/health");
   const workerHealth = await worker.fetch(new Request("https://relay.example.invalid/health"), {});
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), await workerHealth.json());
+  const report = await health.json();
+  assert.equal(report.push, "off");
+  assert.deepEqual(report, await workerHealth.json());
+  assert.equal((await fetch(origin + "/push/key")).status, 404);
   const page = await fetch(origin + "/");
   assert.equal(page.status, 200);
   assert.equal(page.headers.get("content-security-policy"), workerHealth.headers.get("content-security-policy"));
+  assert.match(page.headers.get("content-security-policy"), /connect-src 'self';/);
   const build = page.headers.get("x-formless-build-id");
   assert.match(build, /^[a-f0-9]{64}$/);
   assert.ok((await page.text()).includes("app.js?v=" + build));

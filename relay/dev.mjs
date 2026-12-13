@@ -17,17 +17,15 @@
 // relay.url = "ws://127.0.0.1:8787".
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { checkPersistentDatabase, PersistentStorage } from "./persistent-storage.mjs";
+import { checkPersistentDatabase, PersistentStorage, reclaimRoomDatabase } from "./persistent-storage.mjs";
 import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
-import { RoomBudget } from "./room-budget.mjs";
 import worker, { RelayRoom, SECURITY_HEADERS, WEB_ASSETS } from "./worker.js";
 
 // Plain ws:// to this machine is allowed here only: production pages may
@@ -225,46 +223,12 @@ function persistentRoomPaths() {
 function persistentRoomCount() {
   return persistentRoomPaths().length;
 }
-function tableExists(db, name) {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-}
-function canReclaimOrphanDatabase(path, now) {
-  let db;
-  let reclaimable = false;
-  try {
-    db = new DatabaseSync(path);
-    if (tableExists(db, "relay_persistent_kv") && db.prepare("SELECT 1 FROM relay_persistent_kv LIMIT 1").get()) return false;
-    if (tableExists(db, "relay_persistent_alarm")) {
-      const alarm = db.prepare("SELECT alarm_at FROM relay_persistent_alarm WHERE id=1").get();
-      if (alarm && (!Number.isSafeInteger(alarm.alarm_at) || alarm.alarm_at > now)) return false;
-    }
-    const budget = new RoomBudget({ exec: (query, ...bindings) => db.prepare(query).all(...bindings) });
-    if (budget.deadlines(now).next !== null) return false;
-    budget.reconcile(new Set(), now);
-    const ledger = budget.describe(now);
-    reclaimable = ledger.natives.length === 0 && ledger.peers.length === 0;
-  } catch (_) {
-    reclaimable = false;
-  } finally {
-    try {
-      db?.close();
-    } catch (_) {
-      reclaimable = false;
-    }
-  }
-  return reclaimable;
-}
-function deleteDatabaseFiles(path) {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-    rmSync(path + suffix, { force: true });
-  }
-}
 function reclaimOrphanRoomDatabases() {
   const active = new Set([...rooms.keys()].map(id => resolve(roomDatabase(id))));
   const now = Date.now();
   for (const path of persistentRoomPaths()) {
     if (active.has(resolve(path))) continue;
-    if (canReclaimOrphanDatabase(path, now)) deleteDatabaseFiles(path);
+    reclaimRoomDatabase(path, now);
   }
 }
 const ORPHAN_DATABASE_CLEANUP_COOLDOWN_MS = 1000;
@@ -294,21 +258,20 @@ function newRoom(id) {
   state.onEmpty = () => releaseEmptyRoom(id, record);
   return record;
 }
-function deleteRoomDatabase(id) {
-  if (database === ":memory:") return;
-  deleteDatabaseFiles(roomDatabase(id));
-}
 function releaseEmptyRoom(id, room) {
   if (room.closing || room.state.webSockets.length || roomHasState(room)) return;
   room.closing = true;
-  room.state.storage.close().then(() => {
+  // With no sockets, ledger entries or subscriptions the transport alarm is
+  // obsolete. Clear it through SQLite before closing this owned room.
+  const storage = room.state.storage;
+  storage.deleteAlarm().finally(() => storage.close()).then(() => {
     if (rooms.get(id) !== room) return;
     if (room.state.webSockets.length || roomHasState(room)) {
       rooms.set(id, newRoom(id));
       return;
     }
     rooms.delete(id);
-    deleteRoomDatabase(id);
+    if (database !== ":memory:") reclaimRoomDatabase(roomDatabase(id), Date.now(), storage.file);
   }).catch(() => {
     if (rooms.get(id) === room) rooms.delete(id);
     console.error("relay: empty room cleanup failed");
@@ -331,12 +294,12 @@ function joinRoom(id, role, mux, ua, req, socket) {
           return;
         }
       }
+      r = newRoom(id);
+      rooms.set(id, r);
     } catch (_) {
       rejectUpgrade(socket, 503);
       return;
     }
-    r = newRoom(id);
-    rooms.set(id, r);
   }
   if (r.closing) { rejectUpgrade(socket, 429); return; }
   if(!r.room.canAdmit(role)){
