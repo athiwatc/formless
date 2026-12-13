@@ -88,6 +88,9 @@ struct Cli {
     /// spinners or borders); also `tui.screen_reader = true`
     #[arg(long)]
     plain: bool,
+    /// Read finished answers via [voice].speak (requires --plain)
+    #[arg(long)]
+    speak: bool,
     /// Ask for approval before sensitive Tool calls (default: run them
     /// without asking); also `security.secure = true`
     #[arg(long, global = true)]
@@ -530,6 +533,9 @@ enum Cmd {
         /// Use the existing line-oriented screen-reader client
         #[arg(long)]
         plain: bool,
+        /// Read finished answers via [voice].speak (requires --plain)
+        #[arg(long)]
+        speak: bool,
         /// Open the most recently active Session; conflicts with --new
         #[arg(short = 'c', long = "continue", conflicts_with = "new")]
         continue_last: bool,
@@ -1695,7 +1701,11 @@ fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
                     .collect()
             } else {
                 let tool = tool.ok_or_else(|| usage("name a Tool, or pass --all"))?;
-                let id = find_tool(paths, &tool)?.id;
+                let id = if tool.starts_with("hook:") {
+                    tool
+                } else {
+                    find_tool(paths, &tool)?.id
+                };
                 vec![(id, capability, scope_of(&scope)?, session)]
             };
             let mut seen = std::collections::HashSet::new();
@@ -2449,13 +2459,18 @@ fn validate_mcp_prompt_args(cli: &Cli) -> Result<()> {
 fn validate_tui_start(cli: &mut Cli) -> Result<()> {
     if let Some(Cmd::Tui {
         plain,
+        speak,
         continue_last,
         new,
     }) = &cli.cmd
     {
         cli.plain |= *plain;
+        cli.speak |= *speak;
         cli.continue_last |= *continue_last;
         cli.new |= *new;
+    }
+    if cli.speak && !cli.plain {
+        return Err(usage("--speak requires --plain"));
     }
     if cli.continue_last && cli.new {
         return Err(usage(
@@ -2832,7 +2847,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
     );
     match cli.cmd {
         Some(Cmd::TopicMcp { attempt }) => cli_topic_mcp::serve(&paths, &attempt),
-        None | Some(Cmd::Tui { .. }) if cli.plain => formless_tui::plain::run(paths),
+        None | Some(Cmd::Tui { .. }) if cli.plain => {
+            formless_tui::plain::run_with_speech(paths, cli.speak)
+        }
         None | Some(Cmd::Tui { .. }) => formless_tui::run_with(
             paths,
             match (cli.continue_last, cli.new) {
@@ -5381,7 +5398,7 @@ fn attachment_budget_state(
     let pending_bytes = pending
         .iter()
         .try_fold(0u64, |total, attachment| {
-            total.checked_add(attachment["bytes"].as_u64()?)
+            total.checked_add(formless_core::daemon::attachment_source_bytes(attachment)?)
         })
         .ok_or_else(|| anyhow::anyhow!("could not determine pending attachment sizes"))?;
     Ok((limits, pending.len(), pending_bytes))
@@ -6179,6 +6196,9 @@ fn run_headless(
                 result: Some(result),
                 ..
             }) if critical.contains(&id) => {
+                if result["metadata_notice"] == "photo metadata stripped" {
+                    eprintln!("photo metadata stripped");
+                }
                 if id == send_request {
                     if target.acknowledge(&result)? == cli_run_identity::Acknowledged::Queued {
                         queued_delivery = true;
@@ -10880,6 +10900,22 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_speak_is_plain_only() {
+        use clap::Parser;
+        for args in [
+            vec!["formless", "--plain", "--speak"],
+            vec!["formless", "tui", "--plain", "--speak"],
+            vec!["formless", "--plain", "tui", "--speak"],
+        ] {
+            let mut cli = super::Cli::try_parse_from(args).unwrap();
+            super::validate_tui_start(&mut cli).unwrap();
+            assert!(cli.plain && cli.speak);
+        }
+        let mut cli = super::Cli::try_parse_from(["formless", "--speak"]).unwrap();
+        assert!(super::validate_tui_start(&mut cli).is_err());
+    }
+
     #[derive(Default)]
     struct SharedMockBuilder(
         std::sync::Mutex<
