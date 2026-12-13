@@ -39,10 +39,21 @@ cargo build --locked -p formless-core --no-default-features
 cargo test --locked -p formless-core --no-default-features --test naming_features
 ```
 
-Select the core package explicitly. Building the whole workspace enables
-its default model through the CLI and TUI dependencies, even with
-`--no-default-features` on the command line. The Linux workspace job and the
-optional macOS job continue to test the default configuration.
+The workspace job checks the default CLI dependency graph for Candle and
+tokenizers and verifies that opting in on the CLI enables the core feature.
+Developer builds (including the TUI) use heuristic Session titles by default.
+Keep the no-default-features core test isolated: Cargo can unify features
+from other selected packages.
+
+The Linux workspace job and optional macOS job test the shipping feature.
+To run just the naming tests through that feature locally:
+
+```sh
+cargo test --locked --workspace --features formless-bin/embedded-llm --test naming_features
+```
+
+The model test runs local inference on synthetic weights, not a downloaded
+catalogue model. It checks the inference path, not the quality of the titles.
 
 ## Linux relay browser checks
 

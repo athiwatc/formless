@@ -2115,7 +2115,11 @@ fn register_utf8_bytes(conn: &Connection) -> Result<()> {
 /// database is backed up first; each step runs in its own transaction
 /// together with its version bump, so a failure leaves the database at
 /// the last completed version.
-fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
+fn migrate(
+    conn: &Connection,
+    file: Option<&Path>,
+    record_phase: &mut impl FnMut(&'static str, std::time::Instant),
+) -> Result<()> {
     register_utf8_bytes(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
@@ -2126,12 +2130,17 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
             "database schema v{version} is newer than this build (v{SCHEMA_VERSION}); upgrade formless"
         ));
     }
+    let backup_started = std::time::Instant::now();
     let backup = if version > 0 && version < SCHEMA_VERSION {
         file.map(|f| backup_before_migration(conn, f, version))
             .transpose()?
     } else {
         None
     };
+    if backup.is_some() {
+        record_phase("migration_backup", backup_started);
+    }
+    let started = std::time::Instant::now();
     let result: Result<()> = (|| {
         for (target, step) in MIGRATIONS {
             if version < target {
@@ -2153,6 +2162,9 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
         } else {
             let _ = std::fs::remove_file(migration_receipt_path(file));
         }
+    }
+    if version < SCHEMA_VERSION {
+        record_phase("migration_steps", started);
     }
     result?;
     conn.execute_batch(DERIVED_INDEXES)
@@ -2321,9 +2333,88 @@ fn reusable_migration_backup(conn: &Connection, file: &Path) -> Option<PathBuf> 
     Some(backup)
 }
 
+#[test]
+fn interrupted_handle_notes_commit_once_per_session_and_survive_failed_recovery() {
+    let store = Store::open_in_memory().unwrap();
+    let mut sessions = [
+        store.create_session(None).unwrap(),
+        store.create_session(None).unwrap(),
+    ];
+    sessions.sort_by(|a, b| a.id.cmp(&b.id));
+    let [prior, session] = sessions;
+    store
+        .add_pending_handle("h0", &prior.id, "background-tool")
+        .unwrap();
+    for handle in ["h1", "h2"] {
+        store
+            .add_pending_handle(handle, &session.id, "background-tool")
+            .unwrap();
+    }
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_second_restart_note BEFORE INSERT ON messages
+         WHEN NEW.content LIKE 'Invocation h2 %' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    assert!(store.recover_pending_handle_notes().is_err());
+    assert_eq!(store.list_messages(&prior.id).unwrap().len(), 1);
+    assert_eq!(
+        store.pending_handle("h0").unwrap().unwrap().1,
+        "interrupted"
+    );
+    assert!(store.list_messages(&session.id).unwrap().is_empty());
+    for handle in ["h1", "h2"] {
+        assert_eq!(store.pending_handle(handle).unwrap().unwrap().1, "pending");
+    }
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_second_restart_note")
+        .unwrap();
+    store.recover_pending_handle_notes().unwrap();
+    store.recover_pending_handle_notes().unwrap();
+    assert_eq!(store.list_messages(&prior.id).unwrap().len(), 1);
+    assert_eq!(store.list_messages(&session.id).unwrap().len(), 2);
+    for handle in ["h1", "h2"] {
+        assert_eq!(
+            store.pending_handle(handle).unwrap().unwrap().1,
+            "interrupted"
+        );
+    }
+}
+
+/// Estimate the room needed for one compact copy. The current SQLite page
+/// image includes WAL changes and freelist pages need no space in the copy.
+fn migration_backup_bytes(conn: &Connection) -> Result<u64> {
+    let page_count: u64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let free_pages: u64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let page_size: u64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(page_count
+        .saturating_sub(free_pages)
+        .saturating_mul(page_size))
+}
+
+fn require_migration_backup_space(path: &Path, needed: u64, available: u64) -> Result<()> {
+    anyhow::ensure!(
+        available >= needed,
+        "insufficient space for a pre-migration backup next to {}: approximately {needed} bytes required, {available} bytes available; free space and retry",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Consistent copy (WAL included) next to the database, named after the
 /// version it holds and the time it was taken.
 fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Result<PathBuf> {
+    backup_before_migration_with_probe(conn, file, version, crate::housekeeping::available_space)
+}
+
+fn backup_before_migration_with_probe(
+    conn: &Connection,
+    file: &Path,
+    version: i64,
+    available_space: impl FnOnce(&Path) -> std::io::Result<u64>,
+) -> Result<PathBuf> {
     if let Some(backup) = reusable_migration_backup(conn, file) {
         return Ok(backup);
     }
@@ -2339,8 +2430,28 @@ fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Resu
             .unwrap_or("formless.db")
     );
     let dest = file.with_file_name(name);
+    let needed = migration_backup_bytes(conn)?;
+    // Check the snapshot's volume, not the target of a database symlink.
+    let available = std::path::absolute(&dest)
+        .and_then(|path| available_space(&path))
+        .with_context(|| format!(
+            "cannot check free space for the required pre-migration backup at {}; check access and retry",
+            dest.display()
+        ))?;
+    require_migration_backup_space(file, needed, available)?;
+    tracing::info!(
+        version,
+        estimated_bytes = needed,
+        "starting pre-migration database backup"
+    );
+    let started = std::time::Instant::now();
     conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
         .with_context(|| format!("back up database to {}", dest.display()))?;
+    tracing::info!(
+        version,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "finished pre-migration database backup"
+    );
     // Record the initial state too, so an interrupted attempt before its
     // first committed step can reuse the snapshot on restart.
     if let Err(error) = remember_migration_backup(conn, file, &dest) {
@@ -2478,6 +2589,13 @@ impl Drop for Store {
 
 impl Store {
     pub fn open(file: &Path) -> Result<Self> {
+        Self::open_with_startup_phases(file, |_, _| {})
+    }
+
+    pub(crate) fn open_with_startup_phases(
+        file: &Path,
+        mut record_phase: impl FnMut(&'static str, std::time::Instant),
+    ) -> Result<Self> {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -2499,7 +2617,7 @@ impl Store {
                 r.get::<_, i64>(0)
             })?;
             conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-            migrate(&conn, Some(file))?;
+            migrate(&conn, Some(file), &mut record_phase)?;
             Ok(conn)
         })();
         let conn = opened.map_err(|e| match corrupt_detail(&e) {
@@ -2575,7 +2693,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(MEMORY_PRAGMAS)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-        migrate(&conn, None)?;
+        migrate(&conn, None, &mut |_, _| {})?;
         Ok(Self {
             conn,
             rewrites: Default::default(),
@@ -2939,10 +3057,22 @@ impl Store {
 
     /// Hide a Session for its undo window (SPEC §5.1).
     pub fn soft_delete_session(&self, id: &str) -> Result<bool> {
-        Ok(self.ex(
-            "UPDATE sessions SET deleted_at=?2 WHERE id=?1 AND deleted_at IS NULL",
-            params![id, now()],
-        )? > 0)
+        Ok(self.mark_session_deleted(id)?.is_some())
+    }
+
+    pub(crate) fn mark_session_deleted(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "UPDATE sessions SET deleted_at=?2 WHERE id=?1 AND deleted_at IS NULL RETURNING deleted_at",
+            params![id, now()], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn session_deletion_matches(&self, id: &str, stamp: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at=?2)",
+            params![id, stamp],
+            |row| row.get(0),
+        )?)
     }
 
     /// Undo a soft delete still in its window.
@@ -2971,11 +3101,17 @@ impl Store {
 
     /// Soft-deleted Sessions whose window ended before `cutoff` (RFC 3339).
     pub fn sessions_deleted_before(&self, cutoff: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1")?;
+        Ok(self
+            .expired_session_deletions(cutoff)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub(crate) fn expired_session_deletions(&self, cutoff: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.ps("SELECT id, deleted_at FROM sessions WHERE deleted_at <= ?1")?;
         let rows = stmt
-            .query_map(params![cutoff], |r| r.get(0))?
+            .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -6184,6 +6320,52 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// Capture the old daemon's pending handles before accepting any new work.
+    pub(crate) fn restart_handles(&self) -> Result<Vec<(String, String, String)>> {
+        let mut query = self.ps(
+            "SELECT session_id, handle, tool_name FROM pending_handles WHERE status='pending' ORDER BY session_id, created_at, handle",
+        )?;
+        let handles = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(handles)
+    }
+
+    #[cfg(test)]
+    fn recover_pending_handle_notes(&self) -> Result<()> {
+        self.write_restart_notes(&self.restart_handles()?)
+    }
+
+    /// Keep the session's restart notices and the corresponding handle status
+    /// changes in the same commit, including when recovery itself is interrupted.
+    pub(crate) fn write_restart_notes(&self, handles: &[(String, String, String)]) -> Result<()> {
+        for session_handles in handles.chunk_by(|left, right| left.0 == right.0) {
+            self.transaction(|st| {
+                for (session_id, handle, tool) in session_handles {
+                    if st.ex(
+                        "UPDATE pending_handles SET status='interrupted' WHERE handle=?1 AND session_id=?2 AND status='pending'",
+                        params![handle, session_id],
+                    )? == 0 {
+                        continue;
+                    }
+                    let note = format!(
+                        "Invocation {handle} ({tool}) was interrupted by a daemon restart; its outcome \
+                         is unknown and it was not re-run. Check its side effects or run it again."
+                    );
+                    st.append_message(session_id, "system-note", &note)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// On daemon startup: every handle still pending lost its in-memory
@@ -11323,6 +11505,23 @@ mod message_search_maintenance_tests {
 mod migration_failure_tests {
     use super::*;
 
+    #[test]
+    fn migration_backup_space_estimate_counts_live_pages_and_reports_a_shortfall() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum=NONE; CREATE TABLE fixtures(payload BLOB); INSERT INTO fixtures VALUES (zeroblob(131072));").unwrap();
+        let full = migration_backup_bytes(&conn).unwrap();
+        conn.execute("DELETE FROM fixtures", []).unwrap();
+        let compact = migration_backup_bytes(&conn).unwrap();
+        assert!(compact > 0 && compact < full);
+        let file = Path::new("fixture.db");
+        require_migration_backup_space(file, compact, compact).unwrap();
+        let error = require_migration_backup_space(file, compact, compact - 1).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("fixture.db"));
+        assert!(message.contains(&format!("{compact} bytes required")));
+        assert!(message.contains(&format!("{} bytes available", compact - 1)));
+    }
+
     #[cfg(unix)]
     mod unprivileged {
         include!(concat!(
@@ -11369,6 +11568,41 @@ mod migration_failure_tests {
                 .unwrap(),
             "preserved"
         );
+    }
+
+    #[test]
+    fn migration_space_refusals_leave_the_source_and_live_wal_unchanged() {
+        let (base, file) = failing_fixture();
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(PRAGMAS).unwrap();
+        conn.execute("UPDATE sessions SET name='in the WAL'", [])
+            .unwrap();
+        let wal = base.join("formless.db-wal");
+        let original = std::fs::read(&file).unwrap();
+        let changes = std::fs::read(&wal).unwrap();
+        assert!(!changes.is_empty());
+
+        for (probe, message) in [
+            (Ok(0), "0 bytes available"),
+            (
+                Err(std::io::Error::other("fixture probe unavailable")),
+                "cannot check free space",
+            ),
+        ] {
+            let error = backup_before_migration_with_probe(&conn, &file, 50, |dest| {
+                assert_eq!(dest.parent(), Some(base.as_path()));
+                assert_eq!(dest.extension().unwrap(), "bak");
+                probe
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error:#}");
+            assert!(backups(&base).is_empty());
+            assert!(!migration_receipt_path(&file).exists());
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert_eq!(std::fs::read(&wal).unwrap(), changes);
+        }
+        drop(conn);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -1431,6 +1431,23 @@ pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
     run_inner(paths, ChatStart::Recent, "plain mode", speak)
 }
 
+// Reject MCP syntax before a line can reach a pending prompt, template or
+// message. A double slash is an explicit literal, not an MCP command.
+fn plain_prompt_for_line<'a>(
+    prompts: &'a mut VecDeque<Prompt>,
+    command: &str,
+) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
+    if command
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/mcp"))
+    {
+        return Err("MCP commands are not available in plain mode; use the full TUI, web, or CLI.");
+    }
+    Ok(prompts.front_mut())
+}
+
+const PLAIN_MCP_HELP: &str = "Plain mode recognizes but cannot run /mcp, /mcp catalog, /mcp import, /mcp log, /mcp tools, /mcp tool and /mcp:SERVER:PROMPT. Use the full TUI, web, or CLI instead.";
+
 /// Which Session a line-mode chat opens on.
 pub enum ChatStart {
     /// The most recently used one (or a new one when there are none).
@@ -1671,8 +1688,15 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
         if text == "\x1b" || text == "/speak stop" {
             continue;
         }
-        // A waiting approval or question takes the next line.
-        if let Some(p) = prompts.front_mut() {
+        // A waiting approval or question takes the next eligible line.
+        let prompt = match plain_prompt_for_line(&mut prompts, &text) {
+            Ok(prompt) => prompt,
+            Err(message) => {
+                say(message);
+                continue;
+            }
+        };
+        if let Some(p) = prompt {
             match p {
                 Prompt::Approval {
                     id,
@@ -1854,6 +1878,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
             "/help" => {
                 say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /security shows grants and denials, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
                 say(PLAIN_CONTROL_HELP);
+                say(PLAIN_MCP_HELP);
                 say("/speak reads the latest completed answer. To stop, use Esc then Enter or /speak stop.");
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
@@ -1976,6 +2001,77 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_mode_recognizes_and_rejects_mcp_slash_commands() {
+        let mut prompts = VecDeque::new();
+        for command in [
+            "/mcp",
+            "/mcp catalog",
+            "/mcp import",
+            "/mcp log",
+            "/mcp tools",
+            "/mcp:server:prompt",
+            "/mcpanything",
+            "/MCP log example",
+            "/McP:server:prompt",
+        ] {
+            assert!(
+                plain_prompt_for_line(&mut prompts, command).is_err(),
+                "{command}"
+            );
+        }
+        for ordinary in ["/message", "//mcp", "hello", "ไทย", "/"] {
+            assert!(
+                matches!(plain_prompt_for_line(&mut prompts, ordinary), Ok(None)),
+                "{ordinary}"
+            );
+        }
+        for command in [
+            "/mcp",
+            "/mcp catalog",
+            "/mcp import",
+            "/mcp log",
+            "/mcp tools",
+            "/mcp:SERVER:PROMPT",
+        ] {
+            assert!(PLAIN_MCP_HELP.contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn rejected_mcp_commands_preserve_pending_approval_and_unanswered_question() {
+        let mut prompts = VecDeque::from([
+            Prompt::Approval {
+                id: "review".into(),
+                kind: ApprovalKind::Tool,
+                path_options: Vec::new(),
+            },
+            Prompt::Question {
+                id: "question".into(),
+                questions: vec![Question::single("Pick".into(), vec![])],
+                answers: Vec::new(),
+            },
+        ]);
+        assert!(plain_prompt_for_line(&mut prompts, "/mcp log").is_err());
+        assert_eq!(prompts.len(), 2);
+        let Ok(Some(Prompt::Approval {
+            id,
+            kind,
+            path_options,
+        })) = plain_prompt_for_line(&mut prompts, "once")
+        else {
+            panic!("approval was consumed");
+        };
+        let (decision, _) = plain_approval_reply(id, *kind, path_options, "once").unwrap();
+        assert!(matches!(decision, Request::ApprovalDecision {
+            approval_id, approved: true, scope: ApprovalScope::Once, ..
+        } if approval_id == "review"));
+        prompts.pop_front();
+        assert!(plain_prompt_for_line(&mut prompts, "/mcp:server:prompt").is_err());
+        assert!(matches!(plain_prompt_for_line(&mut prompts, "my answer"),
+            Ok(Some(Prompt::Question { id, answers, .. })) if id == "question" && answers.is_empty()));
+    }
 
     fn retrying_event() -> Event {
         serde_json::from_value(serde_json::json!({

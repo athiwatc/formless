@@ -211,7 +211,17 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     let Some(rec) = load_named_secret(paths, &secret_name(server)) else {
         return Ok(None);
     };
-    let about = about_from_record(&rec);
+    let tokens = tokens_for_server(&rec, server, server_url)?;
+    if !tokens.is_expired(now_epoch()) {
+        return Ok(Some(tokens.access_token));
+    }
+    refresh_observed(paths, server, server_url, &tokens.access_token)
+        .await
+        .map(Some)
+}
+
+fn tokens_for_server(rec: &Value, server: &str, server_url: &str) -> Result<OAuthTokens> {
+    let about = about_from_record(rec);
     if !about.server_url.is_empty() && about.server_url != server_url {
         return Err(McpRequestFailure::authentication(format!(
             "the stored login for MCP server '{server}' was made for {}, not {server_url}: run `formless mcp login {server}`",
@@ -219,21 +229,40 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
         ))
         .into());
     }
-    let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
-    if !tokens.is_expired(now_epoch()) {
-        return Ok(Some(tokens.access_token));
-    }
-    refresh(paths, server).await.map(Some)
+    Ok(serde_json::from_value(rec["tokens"].clone())?)
 }
 
-/// Refresh the stored tokens now (e.g. after a 401). Serialised per server
-/// across processes; a token another caller already replaced is used as is
-/// (#865). The detached worker is bounded by the lock wait and token HTTP
-/// timeouts so request cancellation cannot strand it indefinitely.
+fn required_login(paths: &Paths, server: &str) -> Result<Value> {
+    load_named_secret(paths, &secret_name(server)).ok_or_else(|| {
+        anyhow::Error::new(McpRequestFailure::authentication(format!(
+            "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+        )))
+    })
+}
+
+/// Explicitly refresh the login observed at the start of this call.
 pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
+    let rec = required_login(paths, server)?;
+    let about = about_from_record(&rec);
+    let tokens = tokens_for_server(&rec, server, &about.server_url)?;
+    refresh_observed(paths, server, &about.server_url, &tokens.access_token).await
+}
+
+/// Carry the token that actually expired or received a 401 into the per-server
+/// lock. Reading it again before taking the lock would miss a rotation that
+/// completed while the challenge was in flight (#942). Keep refresh detached
+/// and bounded so cancellation cannot discard a rotated login (#865).
+pub(crate) async fn refresh_observed(
+    paths: &Paths,
+    server: &str,
+    server_url: &str,
+    observed: &str,
+) -> Result<String> {
     let paths = paths.clone();
-    let server = server.to_string();
-    tokio::spawn(async move { refresh_inner(&paths, &server).await })
+    let server = server.to_owned();
+    let server_url = server_url.to_owned();
+    let observed = observed.to_owned();
+    tokio::spawn(async move { refresh_inner(&paths, &server, &server_url, &observed).await })
         .await
         .context("MCP OAuth refresh task failed")?
 }
@@ -242,17 +271,16 @@ fn refresh_requires_login(error: &anyhow::Error) -> bool {
     crate::auth::oauth_error_code(error).as_deref() == Some("invalid_grant")
 }
 
-async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
-    let before = load_named_secret(paths, &secret_name(server))
-        .and_then(|r| r["tokens"]["access_token"].as_str().map(str::to_string));
+async fn refresh_inner(
+    paths: &Paths,
+    server: &str,
+    server_url: &str,
+    observed: &str,
+) -> Result<String> {
     let _file = acquire_server_lock(paths, server, MCP_REFRESH_LOCK_WAIT).await?;
-    let rec = load_named_secret(paths, &secret_name(server)).ok_or_else(|| {
-        anyhow::Error::new(McpRequestFailure::authentication(format!(
-            "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
-        )))
-    })?;
-    let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
-    if before.as_deref() != Some(tokens.access_token.as_str()) && !tokens.is_expired(now_epoch()) {
+    let rec = required_login(paths, server)?;
+    let tokens = tokens_for_server(&rec, server, server_url)?;
+    if observed != tokens.access_token && !tokens.is_expired(now_epoch()) {
         return Ok(tokens.access_token);
     }
     let auth = auth_from_record(&rec);

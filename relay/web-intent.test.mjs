@@ -2070,6 +2070,126 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
   }
 });
 
+test('import dialog uses the current Session cwd and reports searched locations when empty', async () => {
+  let request, table;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      request = req;
+      assert.equal(req.include_errors, true);
+      return {
+        safe_import: true,
+        candidates: [],
+        errors: [{ source: 'Cursor (project)', message: 'could not read /synthetic/other/.cursor/mcp.json' }],
+        searched: [{ source: 'Cursor (project)', file: '/synthetic/other/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.sessions = [
+    { id: 'A', cwd: '/synthetic/project' },
+    { id: 'B', cwd: '/synthetic/other' },
+  ];
+  c.S.current = 'B';
+  await c.showMcpImport();
+  assert.equal(request.cwd, '/synthetic/other');
+  assert.match(plainText(table), /no MCP servers found/);
+  assert.match(plainText(table), /Searched: Cursor \(project\): \/synthetic\/other\/\.cursor\/mcp\.json/);
+  assert.match(plainText(table), /could not read \/synthetic\/other\/\.cursor\/mcp\.json/);
+});
+
+test('empty import displays searched locations even without errors or a current Session', async () => {
+  let table, cwd;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      cwd = req.cwd;
+      return {
+        safe_import: true, candidates: [], errors: [],
+        searched: [{ source: 'Cursor', file: '/synthetic/home/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.current = null;
+  await c.showMcpImport();
+  assert.equal(cwd, null);
+  assert.match(plainText(table), /no MCP servers found\. Searched: Cursor: \/synthetic\/home\/\.cursor\/mcp\.json/);
+});
+
+test('import uses Main Chat outside the sessions page and discards stale project results', async () => {
+  for (const change of ['session', 'cwd', 'channel']) {
+    let request;
+    const c = setup(['showMcpImport'], {
+      h: node,
+      modal: () => assert.fail('stale results must not be displayed'),
+      act: async req => {
+        request = req;
+        if (change === 'session') c.S.current = 'B';
+        else if (change === 'cwd') c.S.mainChat.cwd = '/synthetic/new';
+        else c.S.channel = {};
+        return { safe_import: true, candidates: [{ name: 'stale' }], errors: [] };
+      },
+    });
+    c.S.sessions = [];
+    c.S.current = 'main';
+    c.S.mainChat = { id: 'main', cwd: '/synthetic/main' };
+    await c.showMcpImport();
+    assert.equal(request.cwd, '/synthetic/main');
+  }
+});
+
+test('import confirms the reviewed project path and submits only its candidate reference', async () => {
+  let table, submitted;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.cwd, '/synthetic/current');
+        return { safe_import: true, candidates: [{
+          candidate_id: 'reviewed', name: 'db', source: 'Cursor (project)',
+          target: 'fixture', file: req.cwd + '/.cursor/mcp.json',
+        }] };
+      }
+      submitted = req;
+      return { disabled: true };
+    },
+    ask: async opts => {
+      assert.match(plainText(opts.body), /From \/synthetic\/current\/\.cursor\/mcp\.json/);
+      return true;
+    },
+  });
+  c.S.current = 'B';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/other' }, { id: 'B', cwd: '/synthetic/current' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(submitted.type, 'import_mcp_candidate');
+  assert.equal(submitted.candidate_id, 'reviewed');
+  assert.equal(submitted.file, undefined);
+  assert.equal(submitted.cwd, undefined);
+});
+
+test('import does not submit a reviewed candidate after a Session switch during confirmation', async () => {
+  let table, message;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    toast: text => { message = text; },
+    act: async req => {
+      assert.equal(req.type, 'mcp_import_candidates');
+      return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'fixture' }] };
+    },
+    ask: async () => { c.S.current = 'B'; return true; },
+  });
+  c.S.current = 'A';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/A' }, { id: 'B', cwd: '/synthetic/B' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({});
+  assert.match(message, /Reopen MCP import/);
+});
+
 test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
   let table, imported;
   const c = setup(['showMcpImport'], {
