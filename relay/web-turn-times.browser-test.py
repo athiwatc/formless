@@ -69,7 +69,7 @@ def visible_time(stamp):
 
 
 def exercise(page, url, app):
-    page.route("**/app.js", lambda route: expose(route, app))
+    page.route("**/app.js*", lambda route: expose(route, app))
     page.clock.install(time=datetime(2026, 11, 2, 4, 59, 30, tzinfo=timezone.utc))
     page.goto(url)
     page.wait_for_function("!!window.__turnTimeFixture")

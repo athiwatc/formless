@@ -1,3 +1,6 @@
+//! This module uses OS calls to create an owner-only Windows pipe, detach the
+//! Unix daemon before exec, and compare Unix peer credentials with its owner.
+
 use anyhow::{anyhow, bail, Context, Result};
 use formless_protocol::*;
 use formless_runtime::LockExt as _;
@@ -1738,7 +1741,7 @@ pub struct Daemon {
     /// A prompt proposal is being generated (one at a time).
     pub(crate) proposing: Arc<AtomicBool>,
     /// Hook commands the user approved this daemon lifetime (SPEC §9.8).
-    hook_approvals: StdMutex<std::collections::HashSet<String>>,
+    hook_approvals: StdMutex<crate::hook_grants::HookGrants>,
     /// The opt-in localhost web UI, while running (SPEC §12).
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
@@ -4485,7 +4488,14 @@ impl Daemon {
                 tool_id,
                 capability,
             } => {
-                if !self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))? {
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals
+                        .locked()
+                        .revoke(&tool_id, capability.as_deref(), None)
+                } else {
+                    self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                };
+                if !revoked {
                     return Err(anyhow!("nothing to revoke"));
                 }
                 let what = format!("{tool_id} {}", capability.as_deref().unwrap_or("(all)"));
@@ -4580,24 +4590,31 @@ impl Daemon {
                 scope,
                 session_id,
             } => {
-                let revoked = match scope {
-                    ApprovalScope::Session => {
-                        let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
-                        revoke_in(
-                            &mut self.session_grants.locked(),
-                            &key,
-                            capability.as_deref(),
-                            |g| &mut g.0,
-                        )
-                    }
-                    ApprovalScope::Hour => revoke_in(
-                        &mut self.timed_grants.locked(),
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals.locked().revoke(
                         &tool_id,
                         capability.as_deref(),
-                        |g| &mut g.0,
-                    ),
-                    _ => {
-                        self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                        Some((scope, session_id.as_deref())),
+                    )
+                } else {
+                    match scope {
+                        ApprovalScope::Session => {
+                            let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
+                            revoke_in(
+                                &mut self.session_grants.locked(),
+                                &key,
+                                capability.as_deref(),
+                                |g| &mut g.0,
+                            )
+                        }
+                        ApprovalScope::Hour => revoke_in(
+                            &mut self.timed_grants.locked(),
+                            &tool_id,
+                            capability.as_deref(),
+                            |g| &mut g.0,
+                        ),
+                        _ => self
+                            .with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?,
                     }
                 };
                 if !revoked {
@@ -5671,44 +5688,44 @@ impl Daemon {
                 }
                 let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
                 let tools = conn.list_tools().await?;
-                let (listed_names, findable_names, registry_tools) = self.with_reader(|st| {
-                    let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
-                        .into_iter()
-                        .filter_map(|definition| {
-                            definition["function"]["name"].as_str().map(str::to_owned)
-                        })
-                        .collect::<std::collections::HashSet<_>>();
-                    let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
-                        .into_iter()
-                        .map(|tool| tool.name)
-                        .collect::<std::collections::HashSet<_>>();
-                    let server_capability = format!("mcp:{name}");
-                    let mut registry_tools = std::collections::HashMap::new();
-                    for (info, version) in st.current_tools()? {
-                        if version.author == "mcp"
-                            && version
-                                .capabilities
-                                .iter()
-                                .any(|capability| capability == &server_capability)
-                        {
-                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                let (listed_names, findable_names, registry_tools, names) =
+                    self.with_reader(|st| {
+                        let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                            .into_iter()
+                            .filter_map(|definition| {
+                                definition["function"]["name"].as_str().map(str::to_owned)
+                            })
+                            .collect::<std::collections::HashSet<_>>();
+                        let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                            .into_iter()
+                            .map(|tool| tool.name)
+                            .collect::<std::collections::HashSet<_>>();
+                        let server_capability = format!("mcp:{name}");
+                        let mut registry_tools = std::collections::HashMap::new();
+                        for (info, version) in st.current_tools()? {
+                            if version.author == "mcp"
+                                && version
+                                    .capabilities
+                                    .iter()
+                                    .any(|capability| capability == &server_capability)
+                            {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
                         }
-                    }
-                    for tool in &tools {
-                        let registry_name = crate::mcp::registry_name(&name, &tool.name);
-                        if let Some((info, version)) = st.get_tool_by_name(&registry_name)? {
-                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                        let names = crate::mcp::registry_names(st, &name, &tools, Some(&cfg.mcp))?;
+                        for registry_name in &names {
+                            if let Some((info, version)) = st.get_tool_by_name(registry_name)? {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
                         }
-                    }
-                    Ok((listed, findable, registry_tools))
-                })?;
-                let live_registry_names: std::collections::HashSet<String> = tools
-                    .iter()
-                    .map(|tool| crate::mcp::registry_name(&name, &tool.name).to_ascii_lowercase())
-                    .collect();
+                        Ok((listed, findable, registry_tools, names))
+                    })?;
+                let live_registry_names: std::collections::HashSet<String> =
+                    names.iter().map(|n| n.to_ascii_lowercase()).collect();
                 let mut list = Vec::with_capacity(tools.len() + registry_tools.len());
-                for tool in &tools {
-                    let registry_name = crate::mcp::registry_name(&name, &tool.name);
+                for (tool, registry_name) in tools.iter().zip(names) {
                     let stored = registry_tools.get(&registry_name.to_ascii_lowercase());
                     let canonical_name = stored
                         .map(|(info, _)| info.name.as_str())
@@ -5810,9 +5827,8 @@ impl Daemon {
                 self.broadcast(Event::McpServersChanged);
                 let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
                 if !enabled {
-                    let registry_name = crate::mcp::registry_name(&name, &tool);
                     let affected_sessions = self.with_reader(|st| {
-                        let Some((info, _)) = st.get_tool_by_name(&registry_name)? else {
+                        let Some(info) = crate::mcp::bound_registry_tool(st, &name, &tool)? else {
                             return Ok(Vec::<Value>::new());
                         };
                         let mut sessions = Vec::new();
@@ -7133,6 +7149,7 @@ impl Daemon {
     }
 
     async fn stop_one_session_work(&self, session_id: &str) -> Result<()> {
+        self.hook_approvals.locked().end_session(session_id);
         // Session-only approvals end with the Session (SPEC §10.3).
         self.session_grants
             .lock()
@@ -8218,7 +8235,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8231,18 +8248,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8287,13 +8317,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8393,26 +8423,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -8971,7 +9022,7 @@ impl Daemon {
             if let Some(policy) = &pipeline {
                 policy.options.project_context(&mut ctx)?;
             }
-            ctx
+            Arc::new(ctx)
         } else {
             self.session_context_with_policy(
                 session_id,
@@ -8997,6 +9048,7 @@ impl Daemon {
             &route_defs,
             &cfg,
         )?;
+        drop(route_context);
         let model = self.resolve_model_named(&requested_model, &cfg, provider.name(), complex)?;
         let routing_pick = target
             .routing_pick
@@ -9084,7 +9136,7 @@ impl Daemon {
                     policy.options.project_context(&mut ctx)?;
                 }
                 (
-                    ctx,
+                    Arc::new(ctx),
                     defs,
                     Some(sources),
                     first_message_seq,
@@ -9332,12 +9384,16 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(
-                    provider.settings(),
-                    &result.model_used,
-                    true,
-                    started,
-                ),
+                Ok(result) => {
+                    let model = provider.settings().resolve_alias(&result.model_used);
+                    self.with_store(|st| {
+                        st.record_successful_step(
+                            run_id,
+                            &model,
+                            started.elapsed().as_millis() as i64,
+                        )
+                    })?;
+                }
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
                         self.record_model_outcome(
@@ -9355,7 +9411,6 @@ impl Daemon {
 
             let mut result = match outcome {
                 Ok(r) => {
-                    let _ = self.with_store(|st| st.bump_run_steps(run_id));
                     if let Ok(mut usage) = self.usage_info(None, Some(run_id), &cfg) {
                         usage.context_used = r.usage.as_ref().map_or(0, |u| u.prompt_tokens as i64);
                         usage.context_tokens = i64::from(context_tokens);
@@ -10385,6 +10440,7 @@ impl Daemon {
                 });
             }
         }
+        let hooks = self.hook_approvals.locked().list();
         // Config trust still approves these, whatever the grant says.
         if let Ok(cfg) = self.config() {
             for g in &mut out {
@@ -10394,6 +10450,7 @@ impl Daemon {
         for grant in &mut out {
             grant.scope_warning = formless_protocol::net_scope::scope_warning(&grant.capability);
         }
+        out.extend(hooks);
         Ok(out)
     }
 
@@ -11218,9 +11275,7 @@ impl Daemon {
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
@@ -11231,7 +11286,12 @@ impl Daemon {
             payload["result"] = json!(r);
             payload["ok"] = json!(!r.starts_with("error:"));
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11241,6 +11301,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
@@ -11301,38 +11364,64 @@ impl Daemon {
             };
         }
         let Some((cmd, args)) = h.command.split_first() else {
-            return (true, String::new());
+            return (false, format!("{} hook has no configured action", h.event));
         };
-        let key = h.command.join(" ");
+        let key = serde_json::to_string(&h.command).expect("serializable hook argv");
+        let mut program = std::path::PathBuf::from(cmd);
         // With approvals off a hook command runs unasked like any Tool
-        // (logged); with them on, an untrusted one is asked about once.
+        // (logged); with them on, an untrusted one needs matching consent.
         if !h.trusted && !cfg.security.secure {
             let _ = self.with_store(|st| st.audit("approvals-off", "hook.run_unasked",
                 &format!("allow decision (approvals off): {key} (session {session_id}, run {run_id}, event {})", payload["event"].as_str().unwrap_or("hook"))));
-        } else if !h.trusted && !self.hook_approvals.locked().contains(&key) {
-            let (ok, _) = self
-                .ask_user_approval(
-                    session_id,
-                    run_id,
-                    "hook command",
-                    vec![format!("process:{cmd}")],
-                    format!(
-                        "Run hook command for {}: {key}",
-                        payload["event"].as_str().unwrap_or("hook")
-                    ),
-                    cancel,
-                )
-                .await;
-            if !ok {
-                if cancel.is_cancelled() {
-                    return (false, "interrupted".into());
+        } else if !h.trusted {
+            let (id, path) = match crate::hook_grants::identify(h).await {
+                Ok(identity) => identity,
+                Err(e) => return (false, format!("cannot identify hook executable {cmd}: {e}")),
+            };
+            program = path;
+            if !self.hook_approvals.locked().allows(&id, session_id) {
+                let (ok, scope) = self
+                    .ask_user_approval(
+                        session_id,
+                        run_id,
+                        "hook command",
+                        vec![format!("process:{cmd}")],
+                        format!(
+                            "Run hook command for {}: {key} (resolved to {program:?}). Always lasts until this daemon exits.",
+                            payload["event"].as_str().unwrap_or("hook")
+                        ),
+                        cancel,
+                    )
+                    .await;
+                if !ok {
+                    if cancel.is_cancelled() {
+                        return (false, "interrupted".into());
+                    }
+                    // Fail closed: an unapproved policy hook blocks its call.
+                    return (false, format!("hook command not approved: {key}"));
                 }
-                // Fail closed: an unapproved policy hook blocks its call.
-                return (false, format!("hook command not approved: {key}"));
+                if !cancel.is_cancelled() {
+                    // Consent can stay open while PATH or the executable changes.
+                    match crate::hook_grants::identify(h).await {
+                        Ok((current, _)) if current == id => {}
+                        _ => return (false, "hook executable changed during approval".into()),
+                    }
+                    self.hook_approvals.locked().remember(
+                        id,
+                        // Grant listings do not need the command's argument values.
+                        format!(
+                            "hook:{} {}",
+                            h.event,
+                            serde_json::to_string(cmd).expect("serializable program name")
+                        ),
+                        scope,
+                        session_id,
+                    );
+                }
             }
-            self.hook_approvals.locked().insert(key.clone());
         }
-        crate::hooks::run_command_until_cancelled(cmd, args, payload, timeout, cancel).await
+        crate::hooks::run_command_until_cancelled(cmd, &program, args, payload, timeout, cancel)
+            .await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
@@ -13461,10 +13550,14 @@ impl Daemon {
         // A raw MCP tool that Tools already wrap is listed after them (they
         // carry measurement and optimisation); still listed, so the agent
         // can build on it. Searching for it by name or server keeps its rank.
-        let wrappers = self.with_reader(|st| st.mcp_wrappers())?;
+        let (wrappers, bindings) = self.with_reader(|st| {
+            let wrappers = st.mcp_wrappers()?;
+            let bindings = st.mcp_server_bindings(wrappers.keys())?;
+            Ok((wrappers, bindings))
+        })?;
         let q = query.to_lowercase();
         let wrapped_by = |name: &str| -> Option<&Vec<String>> {
-            let (server, _) = crate::mcp::split_name(name)?;
+            let server = bindings.get(name)?.strip_prefix("mcp:")?;
             let named = q.contains(&name.to_lowercase())
                 || q.contains(&format!("{}{}", crate::mcp::PREFIX, server.to_lowercase()));
             wrappers.get(name).filter(|_| !named)
@@ -14338,8 +14431,7 @@ impl Daemon {
         self.expire_uploads_locked(uploads, excluded_upload_id);
         let pending = self.with_store(|st| st.pending_attachment_inventory(session_id))?;
         let pending_bytes = pending.iter().try_fold(0u64, |total, attachment| {
-            let bytes = attachment["bytes"]
-                .as_u64()
+            let bytes = attachment_source_bytes(attachment)
                 .context("cannot determine pending attachment size")?;
             total
                 .checked_add(bytes)
@@ -14622,11 +14714,38 @@ impl Daemon {
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
-        match (part, bytes) {
-            (Some(p), _) => std::fs::rename(p, &path)?,
-            (None, Some(b)) => std::fs::write(&path, b)?,
-            (None, None) => bail!("nothing to store"),
-        }
+        // Direct, clipboard, inline @path and completed chunked uploads all
+        // pass through here before an artifact is registered or held.
+        let cleaned = if crate::photo_metadata::supported(&mime)
+            && self.config()?.daemon.strip_photo_metadata
+        {
+            let upload;
+            let source = if let Some(p) = part {
+                upload = crate::attachment_access::read_rooted_file(&dir, p, len)?;
+                anyhow::ensure!(upload.len() == len, "uploaded image size changed");
+                &upload[..]
+            } else {
+                bytes.context("nothing to store")?
+            };
+            crate::photo_metadata::strip(&mime, source)?
+        } else {
+            None
+        };
+        let source_len = len;
+        let len = if let Some(clean) = &cleaned {
+            std::fs::write(&path, clean)?;
+            if let Some(p) = part {
+                self.discard_artifact_path(p);
+            }
+            clean.len()
+        } else {
+            match (part, bytes) {
+                (Some(p), _) => std::fs::rename(p, &path)?,
+                (None, Some(b)) => std::fs::write(&path, b)?,
+                (None, None) => bail!("nothing to store"),
+            }
+            len
+        };
         let path_s = path.to_string_lossy().into_owned();
         let id = self.with_store(|st| {
             st.save_artifact(
@@ -14637,9 +14756,14 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        if cleaned.is_some() {
+            att["metadata_notice"] = json!(crate::photo_metadata::NOTICE);
+            att["source_bytes"] = json!(source_len);
+        }
         let warning =
             attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
-        let inline_warning = attachment_inline_warning(&mime, len as u64, &self.attachment_limits);
+        let inline_warning =
+            attachment_inline_warning(&mime, source_len as u64, &self.attachment_limits);
         if let Some(warning) = warning {
             att["warning"] = json!(warning);
         }
@@ -14651,6 +14775,10 @@ impl Daemon {
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
         let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if cleaned.is_some() {
+            result["metadata_notice"] = att["metadata_notice"].clone();
+            result["source_bytes"] = att["source_bytes"].clone();
+        }
         if let Some(warning) = warning {
             result["warning"] = json!(warning);
         }
@@ -17138,11 +17266,14 @@ impl Daemon {
         }
         let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(opt.mcp_chain_days)))
             .to_rfc3339();
-        let (pairs, wrappers, dismissed) = self.with_reader(|st| {
+        let (pairs, wrappers, dismissed, bindings) = self.with_reader(|st| {
+            let pairs = st.mcp_call_pairs(&since)?;
+            let bindings = st.mcp_server_bindings(pairs.iter().flat_map(|((a, b), _)| [a, b]))?;
             Ok((
-                st.mcp_call_pairs(&since)?,
+                pairs,
                 st.mcp_wrappers()?,
                 st.dismissed_mcp_chains()?,
+                bindings,
             ))
         })?;
         Ok(pairs
@@ -17153,20 +17284,18 @@ impl Daemon {
                 let (wa, wb) = (wrappers.get(a), wrappers.get(b));
                 !wa.zip(wb).is_some_and(|(wa, wb)| wa.iter().any(|w| wb.contains(w)))
             })
-            .map(|((a, b), runs)| {
-                let servers: std::collections::BTreeSet<&str> = [&a, &b]
-                    .iter()
-                    .filter_map(|n| crate::mcp::split_name(n).map(|(s, _)| s))
-                    .collect();
-                let caps: Vec<String> = servers.iter().map(|s| format!("mcp:{s}")).collect();
-                json!({
+            .filter_map(|((a, b), runs)| {
+                let mut caps = vec![bindings.get(&a)?.as_str(), bindings.get(&b)?.as_str()];
+                caps.sort_unstable();
+                caps.dedup();
+                Some(json!({
                     "calls": [a, b],
                     "runs": runs,
                     "suggestion": format!(
                         "these MCP calls succeeded back to back in {runs} Runs: create a Tool that makes them together with tools.call and declares {}, or read_metrics {{kind: \"mcp_chains\", dismiss: [the two calls]}} to stop this suggestion",
                         caps.join(", ")
                     ),
-                })
+                }))
             })
             .collect())
     }
@@ -17898,7 +18027,7 @@ impl Daemon {
         model: &str,
         context_tokens: u32,
         trigger_fraction: f64,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy(
             session_id,
             provider,
@@ -17917,7 +18046,7 @@ impl Daemon {
         context_tokens: u32,
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy_tracked(
             session_id,
             provider,
@@ -17938,7 +18067,7 @@ impl Daemon {
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<(
-        crate::storage::BuiltContext,
+        crate::storage::SharedContext,
         i64,
         Vec<crate::storage::SteerCandidate>,
     )> {
@@ -17953,26 +18082,37 @@ impl Daemon {
             .remove(session_id)
             .map(|(_, cache)| cache)
             .unwrap_or_default();
-        let built = self.with_store(|st| {
-            let mut built =
-                cache.build(st, session_id, &prompt, context_tokens, trigger_fraction)?;
-            if let Some(policy) = policy {
-                policy.project_context(&mut built.0)?;
-            }
-            let included_steer_candidates = cache.included_steer_candidates().to_vec();
-            let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
-            let key = crate::tokens::provider_key(provider.name(), provider.settings());
-            let estimated = crate::tokens::calibrated(
-                provider.prompt_tokens(&built.0, &defs, model),
-                st.token_ratio(&key, model)?,
-            );
-            let included_seq = cache.last_included_seq();
-            Ok((
-                cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
-                included_seq,
-                included_steer_candidates,
-            ))
-        });
+        let built = self
+            .with_store(|st| {
+                let built = cache.build_shared(
+                    st,
+                    session_id,
+                    &prompt,
+                    context_tokens,
+                    trigger_fraction,
+                    policy,
+                )?;
+                let included_steer_candidates = cache.included_steer_candidates().to_vec();
+                let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
+                let key = crate::tokens::provider_key(provider.name(), provider.settings());
+                Ok((
+                    built,
+                    defs,
+                    st.token_ratio(&key, model)?,
+                    included_steer_candidates,
+                ))
+            })
+            .map(|(built, defs, ratio, steer)| {
+                let estimated = crate::tokens::calibrated(
+                    provider.prompt_tokens(&built.0, &defs, model),
+                    ratio,
+                );
+                (
+                    cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
+                    cache.last_included_seq(),
+                    steer,
+                )
+            });
         if built.is_ok() {
             let mut contexts = self.contexts.lock().unwrap();
             contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
@@ -17993,7 +18133,7 @@ impl Daemon {
         window_source: &str,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<()> {
-        let (_ctx, needs, compact_up_to) = self.session_context_with_policy(
+        let (_, needs, compact_up_to) = self.session_context_with_policy(
             session_id,
             &provider,
             &model,
@@ -18067,14 +18207,10 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
-        let text = self.with_store(|st| {
-            let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
-            let msgs = st.list_messages(session_id)?;
-            Ok(compaction_text(
-                msgs.iter()
-                    .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
-            ))
-        })?;
+        let (previous, messages) =
+            self.with_reader(|st| st.compaction_slice(session_id, compact_up_to))?;
+        let text = compaction_text(messages.iter());
+        drop(messages);
         let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
         let configured_utility_model = provider_cfg
             .utility_model
@@ -18105,12 +18241,6 @@ impl Daemon {
         );
         let compact_provider = task_provider.resolved_dispatch(&cmodel);
         let main_provider = task_provider.resolved_dispatch(&main_model);
-        let previous = self.with_store(|st| {
-            Ok(st
-                .latest_checkpoint(session_id)?
-                .map(|(s, _)| s)
-                .unwrap_or_default())
-        })?;
         // Append, don't rewrite (§11): the earlier summary stays
         // byte-identical at the front of the system message, so the cached
         // prefix survives the compaction. Only when the accumulated summary
@@ -18912,10 +19042,10 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
-        let tools = self.with_reader(|st| st.list_tools(false))?;
+        let tools = self.with_reader(|st| st.registry_tool_summaries(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
-            let prefix = crate::mcp::registry_name(name, "").to_lowercase();
+            let capability = format!("mcp:{name}");
             let http = s.transport == "http";
             out.push(McpServerInfo {
                 name: name.clone(),
@@ -18925,7 +19055,7 @@ impl Daemon {
                 running: self.mcp.is_running(name).await,
                 tool_count: tools
                     .iter()
-                    .filter(|t| t.name.to_lowercase().starts_with(&prefix))
+                    .filter(|t| t.author == "mcp" && t.capabilities.contains(&capability))
                     .count(),
                 last_error: self
                     .mcp
@@ -18952,13 +19082,14 @@ impl Daemon {
         }
         let result: Result<usize> = async {
             let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
-            let mut tools = conn.list_tools().await?;
-            // Tools the user turned off are left out (and so retired).
-            if let Some(s) = cfg.mcp.servers.get(name) {
-                tools.retain(|t| !s.disabled_tools.contains(&t.name));
-            }
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
-            Ok(tools.len())
+            let tools = conn.list_tools().await?;
+            self.with_store(|st| {
+                crate::mcp::sync_configured_registry(st, name, &tools, Some(&cfg.mcp))
+            })?;
+            Ok(tools
+                .iter()
+                .filter(|t| !cfg.mcp.servers[name].disabled_tools.contains(&t.name))
+                .count())
         }
         .await;
         result.map_err(|e| {
@@ -19997,12 +20128,14 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
         .stdout(log)
         .stderr(log_err);
     #[cfg(unix)]
+    // SAFETY: the child closure captures nothing and calls only setsid and,
+    // on failure, reads errno. It does not allocate or acquire a lock after fork.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
             // Detach into its own session so client exit (or our process
             // group teardown) never takes the daemon with it.
-            if libc_setsid() < 0 {
+            if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -20021,14 +20154,6 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
     let child = cmd.spawn().context("spawn daemon")?;
     // Only the child that owns the profile may publish its PID.
     Ok(child)
-}
-
-#[cfg(unix)]
-fn libc_setsid() -> i32 {
-    extern "C" {
-        fn setsid() -> i32;
-    }
-    unsafe { setsid() }
 }
 
 /// The last `n` lines of the daemon log, for start-up errors.
@@ -20871,6 +20996,16 @@ pub fn attachment_limits() -> formless_protocol::AttachmentLimits {
         max_total_bytes: MAX_TOTAL_ATTACHMENT_BYTES,
         max_file_bytes: MAX_ATTACHMENT_BYTES as u64,
         inline_image_bytes: MAX_INLINE_IMAGE_BYTES as u64,
+    }
+}
+
+/// Stripping metadata may shrink a stored file. Charge the submitted size
+/// against the message budget even after a restart or a client switch.
+pub fn attachment_source_bytes(attachment: &Value) -> Option<u64> {
+    let stored = attachment["bytes"].as_u64()?;
+    match attachment.get("source_bytes") {
+        Some(source) => Some(stored.max(source.as_u64()?)),
+        None => Some(stored),
     }
 }
 

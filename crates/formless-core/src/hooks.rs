@@ -77,6 +77,7 @@ const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1
 /// terminates the entire process group even if a pipe is still open.
 pub(crate) async fn run_command_until_cancelled(
     cmd: &str,
+    program: &std::path::Path,
     args: &[String],
     payload: &Value,
     timeout: std::time::Duration,
@@ -85,7 +86,7 @@ pub(crate) async fn run_command_until_cancelled(
     tokio::select! {
         biased;
         () = cancel.cancelled() => (false, "interrupted".into()),
-        result = run_command(cmd, args, payload, timeout) => result,
+        result = run_resolved_command(cmd, program, args, payload, timeout) => result,
     }
 }
 
@@ -99,11 +100,24 @@ pub async fn run_command(
     payload: &Value,
     timeout: std::time::Duration,
 ) -> (bool, String) {
+    run_resolved_command(cmd, std::path::Path::new(cmd), args, payload, timeout).await
+}
+
+async fn run_resolved_command(
+    cmd: &str,
+    program: &std::path::Path,
+    args: &[String],
+    payload: &Value,
+    timeout: std::time::Duration,
+) -> (bool, String) {
     use formless_runtime::process_group::SupervisedChild;
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut command = tokio::process::Command::new(cmd);
+    let mut command = tokio::process::Command::new(program);
+    // Multicall binaries may dispatch on the configured argv[0].
+    #[cfg(unix)]
+    command.arg0(cmd);
     command
         .args(args)
         .stdin(Stdio::piped())
@@ -238,6 +252,23 @@ mod pipe_tests {
     }
 
     #[tokio::test]
+    async fn an_interrupted_hook_does_not_spawn_the_resolved_command() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        // A spawn attempt would fail with a different verdict.
+        let result = super::run_command_until_cancelled(
+            "formless-hook-fixture",
+            std::path::Path::new("/nonexistent/formless-hook-fixture"),
+            &[],
+            &serde_json::json!({}),
+            std::time::Duration::from_secs(5),
+            &cancel,
+        )
+        .await;
+        assert_eq!(result, (false, "interrupted".into()));
+    }
+
+    #[tokio::test]
     async fn interrupting_a_running_hook_terminates_its_process_group() {
         use std::time::Duration;
         let temp = std::env::temp_dir().join(format!("formless-hook-{}", uuid::Uuid::new_v4()));
@@ -256,7 +287,8 @@ mod pipe_tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let payload = serde_json::json!({});
         let hook = super::run_command_until_cancelled(
-            "sh",
+            "formless-hook-fixture",
+            std::path::Path::new("/bin/sh"),
             &args,
             &payload,
             Duration::from_secs(30),

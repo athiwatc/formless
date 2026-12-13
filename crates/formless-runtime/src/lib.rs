@@ -10,6 +10,8 @@ pub use desktop_notification::desktop_notify;
 #[cfg(any(target_os = "macos", test))]
 pub use desktop_notification::macos_notification_script;
 mod process_executable;
+
+pub use process_executable::resolve_host_program;
 pub mod process_group;
 mod processes;
 mod read_size;
