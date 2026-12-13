@@ -4347,16 +4347,27 @@ run_tool = "network_policy"     # a registry Tool, or…
     non-zero (its output is the reason), denies the call. The model sees
     `error: denied by a pre_tool hook: <reason>`.
   - Hooks run in order, and the first denial wins.
-- **post_tool and run_end:** automation only. Their results are logged
-  and never change the call.
+- A nonzero exit, timeout, spawn error, refused approval or failed hook Tool
+  records a `hook.failed` audit entry with the config index, event, Session,
+  Run and, for Tool calls, the Tool name.
+
+  | Hook point | Effect of failure |
+  | --- | --- |
+  | `pre_tool` | Deny the call and return the reason. |
+  | `post_tool` | Preserve the call outcome and continue with later hooks. |
+  | `run_end` | Preserve the Run status and continue with later hooks. The Session can start its next queued message while these hooks run. |
+
 - **Trust:**
   - Hook Tools run through the normal approval rules.
   - With approvals off (`security.secure = false`, the default) a hook
     command runs without asking like any Tool, logged as
     `hook.run_unasked`. With them on, a command runs without asking only
     when `trusted = true`. Otherwise
-    the user approves it once per daemon lifetime, and an unapproved
-    pre_tool command fails closed by denying its call.
+    the user chooses one firing, the current Session, one hour, or the
+    remaining daemon lifetime (Always). Grants identify the full configured
+    hook, including event, filters and exact argument boundaries. The
+    Approvals list shows live hook grants; revoke them by their hook ID.
+    An unapproved pre_tool command denies its call.
   - Hooks run outside model turns, so they never trigger themselves, and
     every denial is audit-logged.
 
