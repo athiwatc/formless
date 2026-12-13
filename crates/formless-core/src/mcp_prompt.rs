@@ -122,17 +122,24 @@ mod tests {
             Value::Object(arguments(r#""a=b" second='two words' """#, &prompt).unwrap()),
             json!({"first":"a=b","second":"two words","third":""})
         );
+        assert_eq!(
+            Value::Object(arguments(r#"second="" 'two  words' third=one=two"#, &prompt).unwrap()),
+            json!({"first":"two  words","second":"","third":"one=two"})
+        );
+        for invalid in ["'unfinished", "unfinished\\", "first=a first=b", "a b c d"] {
+            assert!(arguments(invalid, &prompt).is_err(), "{invalid}");
+        }
         let error = arguments("", &prompt).unwrap_err().to_string();
         assert!(error.contains("first, second"));
     }
 
     #[test]
     fn rendered_prompt_distinguishes_roles_and_names_omitted_parts() {
-        let text=preview("example","summary",&json!({"messages":[
+        let text = preview("example", "summary", &json!({"messages":[
             {"role":"user","content":{"type":"text","text":"one"}},
             {"role":"assistant","content":{"type":"image","mimeType":"image/png","data":"unincluded bytes"}},
             {"role":"user","content":{"type":"resource","resource":{"uri":"fixture:two"}}}
         ]})).unwrap();
-        assert_eq!(text,"MCP prompt from example:summary\n\n[user] one\n\n[assistant] [image omitted: image/png]\n\n[user] [resource omitted: fixture:two]");
+        assert_eq!(text, "MCP prompt from example:summary\n\n[user] one\n\n[assistant] [image omitted: image/png]\n\n[user] [resource omitted: fixture:two]");
     }
 }

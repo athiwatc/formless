@@ -189,6 +189,13 @@ async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
         })
         .await
         .unwrap();
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "foo-3".into(),
+            server: json!({"command":"unrelated-suffix-server","disabled":true}),
+        })
+        .await
+        .unwrap();
     let cwd = Some(project.to_string_lossy().into_owned());
     let legacy_request: Request = serde_json::from_value(json!({
         "type": "mcp_import_candidates",
@@ -200,21 +207,22 @@ async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
     let candidates = legacy.as_array().unwrap();
     let expected = [
         ("foo", "foo", "plain-name-server", false),
-        ("foo ", "foo-3", "duplicate-name-server", false),
+        ("foo ", "foo-4", "duplicate-name-server", false),
         ("foo-2", "foo-2", "natural-suffix-server", true),
     ];
-    for (original_name, name, command, replace) in expected {
+    for (original_name, name, command, exists) in expected {
         let candidate = candidates
             .iter()
             .find(|candidate| candidate["original_name"] == original_name)
             .unwrap();
         assert_eq!(candidate["name"], name);
+        assert_eq!(candidate["exists"], exists);
         let imported = daemon
             .handle(Request::ImportMcpCandidate {
                 candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
                 skip_secrets: true,
                 allow_unresolved: false,
-                replace,
+                replace: true,
             })
             .await
             .unwrap();
@@ -223,6 +231,55 @@ async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
         let server = &config.mcp.servers[name];
         assert_eq!(server.command, command);
         assert!(server.disabled && !server.trusted);
+    }
+    assert_eq!(
+        Config::load_file_only(&paths).unwrap().mcp.servers["foo-3"].command,
+        "unrelated-suffix-server"
+    );
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn stale_replacement_cannot_overwrite_a_new_or_changed_destination() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    std::fs::write(
+        project.join(".cursor/mcp.json"),
+        json!({"mcpServers":{
+            "docs":{"command":"original"}, "docs ":{"command":"other"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let set_server = |name: &str, command: &str| Request::AddMcpServer {
+        name: name.into(),
+        server: json!({"command":command,"disabled":true}),
+    };
+    daemon.handle(set_server("docs", "previous")).await.unwrap();
+    let natural = candidate(&daemon, &project, "docs").await;
+    let generated = candidate(&daemon, &project, "docs-2").await;
+    for (name, reviewed) in [("docs", natural), ("docs-2", generated)] {
+        daemon
+            .handle(set_server(name, "concurrently-configured"))
+            .await
+            .unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        store.approve_mcp_server(name).unwrap();
+        let err = daemon
+            .handle(Request::ImportMcpCandidate {
+                candidate_id: reviewed["candidate_id"].as_str().unwrap().into(),
+                skip_secrets: true,
+                allow_unresolved: false,
+                replace: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("destination changed"), "{err}");
+        assert_eq!(
+            Config::load_file_only(&paths).unwrap().mcp.servers[name].command,
+            "concurrently-configured"
+        );
+        assert!(store.mcp_server_approved(name).unwrap());
     }
     release(&env, &paths, daemon).await;
 }
@@ -594,20 +651,48 @@ async fn copying_values_is_explicit_and_list_and_stderr_json_mask_short_password
         "security overview must use the same safe targets"
     );
     std::fs::create_dir_all(paths.data_dir.join("mcp")).unwrap();
-    std::fs::write(
-        paths.data_dir.join("mcp/database.log"),
-        "postgresql://u:pw@h/db password pw K=s3cr3t",
-    )
-    .unwrap();
-    let view = daemon
+    let log = paths.data_dir.join("mcp/database.log");
+    let body = "postgresql://u:pw@h/db password pw K=s3cr3t\n-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----";
+    std::fs::write(&log, body).unwrap();
+    let request = || Request::McpServerLog {
+        name: "database".into(),
+        lines: Some(2),
+    };
+    let view = daemon.handle(request()).await.unwrap();
+    assert_eq!(view["bytes"], body.len());
+    assert_eq!(view["file"], log.to_str().unwrap());
+    let text = view["lines"].to_string();
+    assert!(!text.contains("pw") && !text.contains("s3cr3t") && !text.contains("private-material"));
+    assert!(text.contains("[REDACTED private key]"));
+    let remote = daemon
         .handle(Request::McpServerLog {
-            name: "database".into(),
+            name: "remote".into(),
             lines: None,
         })
         .await
-        .unwrap()
-        .to_string();
-    assert!(!view.contains("pw") && !view.contains("s3cr3t"));
+        .unwrap();
+    assert!(remote["file"].is_null());
+    assert_eq!(remote["message"], "No stderr log (remote server).");
+
+    daemon
+        .handle(Request::RemoveMcpServer {
+            name: "database".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!log.exists());
+    // Older daemons could leave a removed server's log on disk.
+    std::fs::write(&log, "old identity").unwrap();
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "database".into(),
+            server: json!({"command":"unused","disabled":true}),
+        })
+        .await
+        .unwrap();
+    let empty = daemon.handle(request()).await.unwrap();
+    assert_eq!(empty["bytes"], 0);
+    assert_eq!(empty["lines"], json!([]));
     release(&env, &paths, daemon).await;
 }
 

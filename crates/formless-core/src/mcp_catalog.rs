@@ -697,6 +697,16 @@ pub fn sources(home: &Path, project: Option<&Path>) -> Vec<(String, PathBuf)> {
 
 /// Every server in the given config files, with failures retained per source.
 pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) -> CandidateScan {
+    candidates_with_configured_names(files, workspace_folder, std::iter::empty())
+}
+
+/// A natural destination may be explicitly replaced. A synthesized suffix
+/// must be free in both the import batch and the current configuration.
+pub(crate) fn candidates_with_configured_names<'a>(
+    files: &[(String, PathBuf)],
+    workspace_folder: Option<&Path>,
+    configured_names: impl Iterator<Item = &'a String>,
+) -> CandidateScan {
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for (source, file) in files {
@@ -741,7 +751,11 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
             }
         }
     }
-    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
+    let reserved_names: HashSet<String> = candidates
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(configured_names.cloned())
+        .collect();
     let mut used_names = HashSet::new();
     for candidate in &mut candidates {
         let base = candidate.name.clone();

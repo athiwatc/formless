@@ -1500,6 +1500,73 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_preview_respects_the_session_and_new_drafts() {
+        for (session, draft) in [("other", ""), ("main", ""), ("main", "local draft")] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input
+                .set(r#"/prompt fixture:summary "a=b" title='two  words' """#);
+            app.submit_chat(false);
+            let prompt = wire.requests().into_iter().find(|request| {
+                matches!(&request.request, Request::PrepareMcpPrompt { server, name, raw_arguments }
+                    if server == "fixture" && name == "summary" && raw_arguments == r#""a=b" title='two  words' """#)
+            }).expect("the original quoted arguments must reach the daemon");
+            if draft.is_empty() {
+                app.switch_session("other".into());
+                if session == "main" {
+                    app.switch_session("main".into());
+                }
+            }
+            assert_eq!(app.current.as_deref(), Some(session));
+            app.input.set(draft);
+            wire.respond(
+                &mut app,
+                prompt.id,
+                serde_json::json!({"text": "MCP prompt from fixture:summary\n\n[user] Hello"}),
+            );
+            assert_eq!(app.input.expanded(), draft);
+            assert!(!wire
+                .requests()
+                .iter()
+                .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        }
+    }
+
+    #[test]
+    fn only_the_latest_mcp_prompt_preview_can_fill_the_composer() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        let request = |app: &mut App, command: &str| {
+            app.input.set(command);
+            app.submit_chat(false);
+            wire.requests()
+                .into_iter()
+                .find(|req| matches!(req.request, Request::PrepareMcpPrompt { .. }))
+                .unwrap()
+                .id
+        };
+        let first = request(&mut app, "/prompt fixture:first");
+        let second = request(&mut app, "/mcp:fixture:second");
+        wire.respond(
+            &mut app,
+            first,
+            serde_json::json!({"text": "First preview"}),
+        );
+        assert!(app.input.is_empty());
+        wire.respond(
+            &mut app,
+            second,
+            serde_json::json!({"text": "Second preview"}),
+        );
+        assert_eq!(app.input.expanded(), "Second preview");
+        assert!(app.input.is_literal());
+        assert!(!wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
     fn mcp_prompt_text_cannot_confirm_a_pending_nested_forget() {
         let mut running = topic("t1", TopicStatus::Running);
         running
