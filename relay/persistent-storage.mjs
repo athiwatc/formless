@@ -90,9 +90,8 @@ function expectedSchema() {
   }
   return knownSchema;
 }
-function inspectRoom(path, inspect) {
-  const file = checkFile(path);
-  if (!file) return undefined;
+export function checkRoomHeader(path, file = lstatSync(path, statOptions)) {
+  if (!file?.isFile() || file.nlink !== 1n) ambiguous();
   // Even a read-only SQLite open can create WAL sidecars. Reject WAL mode,
   // unmarked files and unknown versions first, without opening SQLite.
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -103,6 +102,11 @@ function inspectRoom(path, inspect) {
         header[18] !== 1 || header[19] !== 1 ||
         header.readUInt32BE(60) !== FORMAT || header.readUInt32BE(68) !== APPLICATION_ID) ambiguous();
   } finally { closeSync(fd); }
+}
+function inspectRoom(path, inspect) {
+  const file = checkFile(path);
+  if (!file) return undefined;
+  checkRoomHeader(path, file);
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     if (schema(db) !== expectedSchema() ||

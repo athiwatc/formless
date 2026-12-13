@@ -203,6 +203,7 @@ function roomSocket(conn) {
 }
 
 const rooms = new Map(); // room id -> { state, room }
+let draining = false;
 function persistentRoomPaths() {
   if (database === ":memory:") return [];
   const extension = extname(database) || ".sqlite";
@@ -266,13 +267,13 @@ function newRoom(id) {
   }
 }
 function releaseEmptyRoom(id, room) {
-  if (room.closing || room.state.webSockets.length || roomHasState(room)) return;
+  if (draining || room.closing || room.state.webSockets.length || roomHasState(room)) return;
   room.closing = true;
   // With no sockets, ledger entries or subscriptions the transport alarm is
   // obsolete. Clear it through SQLite before closing this owned room.
   const storage = room.state.storage;
   storage.deleteAlarm().finally(() => storage.close()).then(() => {
-    if (rooms.get(id) !== room) return;
+    if (draining || rooms.get(id) !== room) return;
     if (room.state.webSockets.length || roomHasState(room)) {
       rooms.set(id, newRoom(id));
       return;
@@ -290,6 +291,7 @@ function rejectUpgrade(socket, status) {
   socket.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,()=>socket.destroy());
 }
 function joinRoom(id, role, mux, ua, req, socket) {
+  if (draining) return rejectUpgrade(socket, 503);
   let r = rooms.get(id);
   if (!r) {
     const path = roomDatabase(id);
@@ -456,6 +458,22 @@ if (main) {
       : `could not listen on port ${port}: ${error.message}`));
     process.exit(1);
   });
+  if (database !== ":memory:") {
+    // Run between JS turns, not in the middle of a synchronous SQLite commit.
+    // Stop admitting work and wait for queued mutations before disconnecting
+    // upgraded sockets. A force kill or a power loss is not an orderly stop.
+    const shutdown = async () => {
+      if (draining) return;
+      draining = true;
+      server.close();
+      const closed = await Promise.allSettled([...rooms.values()].map(({ state }) => state.storage.close()));
+      const failed = closed.some(result => result.status === "rejected");
+      if (failed) console.error("relay: failed to close a persistent room");
+      process.exit(failed ? 1 : 0);
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  }
   server.listen(port, host, () => {
     const address = server.address().address;
     const formatted = address.includes(":") ? `[${address}]` : address;

@@ -114,6 +114,7 @@ See [room-budget-design.md](room-budget-design.md) and
 | `web/` | The browser app (no build step; one vendored file, `web/vendor/mermaid.min.js`) |
 | `dev.mjs`, `persistent-storage.mjs` | Node adapter, Docker entrypoint, and per-room SQLite storage; default local database is in-memory |
 | `Dockerfile` | Standalone Node relay image |
+| `recover-room.mjs` | Offline, copy-only recovery for a known interrupted room and its rollback journal |
 | `room-budget.mjs` | Bounded durable metadata-only lifecycle and credit authority |
 | `room-budget.test.mjs`, `room-bounds.test.mjs`, `room-bounds-wire.test.mjs` | SQLite/Worker state transitions and actual private dev-socket resource proofs |
 | `push.mjs` | Payload-free Web Push signed with VAPID (shared by the Worker and `dev.mjs`) |
@@ -357,6 +358,38 @@ relay.example.com {
 Caddy handles WebSocket upgrades. Do not expose the container's plain HTTP
 port publicly; configure Formless with
 `formless relay enable --url wss://relay.example.com`.
+
+### Orderly replacement and interrupted writes
+
+On Linux use `docker stop formless-relay` (or send SIGTERM/SIGINT to the
+standalone Node process) and wait for a successful exit. Persistent mode
+stops new admission and drains queued SQLite writes before exiting. Confirm
+the old process has stopped before starting its replacement. Do not use
+a forced kill for a routine upgrade.
+
+A crash or power loss can still leave a rollback journal. A matching filename
+does not establish journal ownership: the online adapter preserves the files
+and refuses that room with HTTP 503 rather than replaying an unknown journal.
+If you can establish that the room and journal are from **one interrupted
+write on your own stopped relay**, make a complete backup of the stopped
+volume. Keep the original untouched. With Node 24 and this repository on
+the host, run the following on that backup. Set `BACKUP_ROOM` to the full
+path of the `relay-<64 hex digits>.sqlite` file beside its `-journal` file.
+The output directory must not already exist.
+
+```sh
+node relay/recover-room.mjs "$BACKUP_ROOM" "$HOME/formless-recovered-room"
+```
+
+This tool uses SQLite to recover a **private copy**, checks integrity and
+the relay format, then writes a standalone database under its original room
+filename. It never installs the result. For a replacement volume, copy the
+other unaffected rooms from the backup and use only the recovered file for
+this room, not its old journal. Check that the relay user owns the files,
+then verify rejoining and subscriptions on the replacement before retiring
+the backup. This procedure cannot recover uncommitted changes. If the pair
+is uncertain, WAL/SHM files are present, or recovery is refused, keep the
+whole backup for offline investigation instead of deleting any sidecar.
 
 ### Notifications (Web Push)
 

@@ -2,13 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { b64u } from "./push.mjs";
 import { RoomBudget } from "./room-budget.mjs";
-import { PersistentStorage } from "./persistent-storage.mjs";
+import { PersistentStorage, reclaimRoomDatabase } from "./persistent-storage.mjs";
 import { deadline, deferred, endpoints, EndpointPeer, server } from "./test-bounded-wire.mjs";
 import { LIMITS } from "./web/transport.mjs";
 
@@ -114,6 +116,9 @@ test("preserves valid subscriptions across Node restarts and room-cap cleanup", 
     await relay.close();
   }
 
+  const priorRoom = roomDatabase(database, new URL(relay.base).pathname.split("/").pop());
+  assert.ok(existsSync(priorRoom));
+  assert.ok(!existsSync(priorRoom + "-journal"), "orderly shutdown left a rollback journal");
   relay = await server({ env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
   try {
     await subscribe(relay, {
@@ -267,4 +272,70 @@ test("reclaims an expired orphan room at capacity after a Node restart", { timeo
   await freshBrowser.settled();
   assert.equal(existsSync(orphanDatabase), false);
   assert.ok(existsSync(roomDatabase(database, freshRoom)));
+});
+
+test("a killed SQLite transaction is isolated online and recoverable from an offline copy", { timeout: 20000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "formless-relay-hot-"));
+  let relay;
+  t.after(async () => {
+    try { await relay?.close(); }
+    finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+  const database = join(directory, "relay.sqlite");
+  const room = "d".repeat(32);
+  const path = roomDatabase(database, room);
+  const key = "push:sentinel";
+  const sub = { endpoint: "https://fixture.invalid/before", keys: { auth: "fixture" } };
+  const storage = new PersistentStorage(() => {}, path);
+  await storage.put(key, sub);
+  await storage.close();
+  const before = readFileSync(path);
+
+  // Force dirty pages to spill, then interrupt an actual uncommitted write.
+  // This child owns only the throwaway room above. No shutdown handler runs.
+  const interrupted = spawnSync(process.execPath, ["--input-type=module", "-e", [
+    'import { DatabaseSync } from "node:sqlite";',
+    'const db = new DatabaseSync(process.argv[1]);',
+    'db.exec("PRAGMA synchronous=FULL; PRAGMA cache_size=3; BEGIN IMMEDIATE; DELETE FROM relay_persistent_kv");',
+    'const insert = db.prepare("INSERT INTO relay_persistent_kv VALUES (?, ?)");',
+    'for (let i = 0; i < 20; i++) insert.run("uncommitted:" + i, JSON.stringify("x".repeat(16384)));',
+    'process.kill(process.pid, "SIGKILL");',
+  ].join("\n"), path], { timeout: 5000 });
+  assert.ifError(interrupted.error);
+  assert.notEqual(interrupted.status, 0);
+  const journalPath = path + "-journal";
+  const dirty = readFileSync(path);
+  const journal = readFileSync(journalPath);
+  assert.ok(!dirty.equals(before));
+  assert.equal(journal.subarray(0, 8).toString("hex"), "d9d505f920a163d7");
+  assert.equal(reclaimRoomDatabase(path, Date.now()), false);
+  relay = await server({ database });
+  await assert.rejects(relay.openRoom(room, "client"), /upgrade status 503/);
+  await relay.close();
+  relay = undefined;
+  assert.ok(readFileSync(path).equals(dirty));
+  assert.ok(readFileSync(journalPath).equals(journal));
+
+  const recovered = join(directory, "recovered");
+  const tool = fileURLToPath(new URL("./recover-room.mjs", import.meta.url));
+  const restore = source => spawnSync(process.execPath, [tool, source, recovered], { encoding: "utf8", timeout: 5000 });
+  const other = roomDatabase(database, "f".repeat(32));
+  copyFileSync(path, other);
+  copyFileSync(journalPath, other + "-journal");
+  assert.notEqual(restore(other).status, 0, "the recovered owner must match the exact filename");
+  assert.equal(existsSync(recovered), false);
+  assert.ok(readFileSync(other).equals(dirty));
+  assert.ok(readFileSync(other + "-journal").equals(journal));
+
+  const restored = restore(path);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.notEqual(restore(path).status, 0, "an existing output directory must never be overwritten");
+  assert.ok(readFileSync(path).equals(dirty));
+  assert.ok(readFileSync(journalPath).equals(journal));
+  const clean = new PersistentStorage(() => {}, join(recovered, basename(path)));
+  try { assert.deepEqual(await clean.list({ prefix: "" }), new Map([[key, sub]])); }
+  finally { await clean.close(); }
+  relay = await server({ database: join(recovered, "relay.sqlite") });
+  const peer = new EndpointPeer(await relay.openRoom(room, "client"), "client");
+  await peer.waitFor(() => peer.cid);
 });
