@@ -198,10 +198,10 @@ metadata rows. Omitted counts point to `--json`, which retains the existing
 complete detail contract. No new call inputs/outputs are added to these
 summaries; the existing schema/example sections remain. `--code` conflicts
 with JSON and writes only the exact current version source, preserving its
-trailing newline state; a missing current version is an error. This intentional
-human-detail layout change leaves fetching, metrics and security fields intact.
-The existing GetTool all-version payload remains until protocol selectors
-are addressed separately (#889).
+trailing newline state; a missing current version is an error. The human view
+requests current source and code-free history; `--code` requests only the
+current version. Only `--json` requests every version's source and metrics.
+Older daemons can still return the full history; the same output rules apply.
 
 #### Root and global flags
 

@@ -29,8 +29,11 @@ HOOK = r'''
       decisions.length = 0;
       addApproval({type: 'approval_requested', approval_id: 'fixture-approval',
         session_id: 'fixture-session', tool_name: 'fixture-tool', tool_id: 'fixture-tool',
-        version: 1, memory_mb: 64, capabilities: names.map(name => 'env:' + name),
-        already_allowed: []});
+        version: 1, memory_mb: 64,
+        capabilities: ['env:HOME'].concat(names.filter(name => name !== 'PATH').map(name => 'env:' + name)),
+        already_allowed: [], context: {environment: {declared_keys: ['HOME'],
+          invocation_keys: names, invocation_keys_incomplete: true, runtime_unknown: true,
+          missing_grants: names.filter(name => name === 'PATH')}}});
       renderApproval();
     }
   };
@@ -108,6 +111,15 @@ def check(page):
     click('always')
     decided('always')
 
+    queue('FOO', 'PATH')
+    environment = modal.locator('.environment-preview')
+    assert environment.get_by_text('Environment names declared for this Tool (values hidden):', exact=False).is_visible()
+    assert environment.get_by_text('FOO', exact=True).is_visible()
+    assert environment.locator('p').nth(1).text_content().endswith('FOO, PATH')
+    assert environment.get_by_text('Invocation environment-name preview is incomplete; additional keys may be omitted', exact=False).is_visible()
+    assert environment.get_by_text('If passed to a child process, PATH requires env:PATH', exact=False).is_visible()
+    assert environment.get_by_text('Names computed by its code are not known before execution', exact=False).is_visible()
+
 
 def main():
     handler = partial(QuietHandler, directory=str(ROOT / 'web'))
@@ -130,7 +142,7 @@ def main():
         finally:
             server.shutdown()
             thread.join(timeout=5)
-    print('PASS environment key labels, lasting scopes, and one-time confirmation')
+    print('PASS environment key labels, runtime guidance, lasting scopes, and one-time confirmation')
 
 
 if __name__ == '__main__':

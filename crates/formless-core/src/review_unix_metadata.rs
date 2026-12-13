@@ -612,6 +612,7 @@ pub(crate) fn remove_user_attribute_for_test(file: &std::fs::File, name: &str) -
     }
     let c_name = std::ffi::CString::new(name).context("Extended attribute name is malformed")?;
     use std::os::fd::AsRawFd;
+    // SAFETY: The fixture owns an open file and the validated attribute name is NUL-terminated.
     let rc = unsafe {
         #[cfg(target_os = "linux")]
         {
@@ -860,6 +861,7 @@ mod macos_acl {
     use std::os::fd::AsRawFd;
     // Darwin ABI (ACL_FIRST_ENTRY = 0). ENOENT means no ACL property. EINVAL
     // from acl_get_entry means the ACL has no first entry.
+    // SAFETY: these signatures use the Darwin ACL ABI with opaque pointer handles.
     unsafe extern "C" {
         fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
         fn acl_get_entry(
@@ -871,6 +873,7 @@ mod macos_acl {
     }
 
     pub(super) fn is_empty(file: &std::fs::File) -> Result<bool> {
+        // SAFETY: Darwin __error returns a writable, thread-local errno pointer used immediately.
         unsafe {
             *libc::__error() = 0;
         }

@@ -390,6 +390,49 @@ class ReleasePublication(unittest.TestCase):
                 self.assertIn(f"org.opencontainers.image.{label}=${{{{ github.{field} }}}}", text)
                 self.assertIn(f'index .Config.Labels "org.opencontainers.image.{label}"', text)
 
+    def test_release_cli_builds_always_enable_embedded_naming(self):
+        for file in (".github/workflows/ci.yml", ".github/workflows/release.yml",
+                     ".github/workflows/release-baseline.yml", "Dockerfile"):
+            with self.subTest(file=file):
+                commands = [line for line in (ROOT / file).read_text().splitlines()
+                            if "--release" in line and any(command in line for command in
+                                                          ("cargo build ", "cargo run ", "cargo chef cook "))]
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertIn("--features formless-bin/embedded-llm", command)
+        formula = (ROOT / "packaging/homebrew/formless.rb").read_text()
+        self.assertIn('"--features", "formless-core/embedded-llm"', formula)
+
+    def test_source_installer_enables_naming_for_checkout_git_and_older_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = ROOT / "scripts/install.sh"
+            standalone = root / "scripts/install.sh"
+            standalone.parent.mkdir()
+            shutil.copyfile(checkout, standalone)
+            cargo = root / "cargo"
+            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n')
+            cargo.chmod(0o755)
+            for script, version, feature in (
+                (checkout, "", "embedded-llm"),
+                (standalone, "", "embedded-llm"),
+                (standalone, "0.1.0", "formless-core/embedded-llm"),
+            ):
+                with self.subTest(script=script, version=version):
+                    env = {"HOME": tmp, "PATH": f"{tmp}:{os.environ['PATH']}",
+                           "PREFIX": str(root / "prefix"), "FORMLESS_FROM_SOURCE": "1",
+                           "FORMLESS_VERSION": version}
+                    subprocess.run(["sh", str(script)], capture_output=True, text=True,
+                                   check=True, timeout=10, env=env)
+                    args = (root / "args").read_text().splitlines()
+                    (root / "args").unlink()
+                    self.assertEqual(args[0], "install")
+                    self.assertIn("--locked", args)
+                    self.assertEqual(args[args.index("--features") + 1], feature)
+                    self.assertIn("--path" if script == checkout else "--git", args)
+                    if version:
+                        self.assertEqual(args[args.index("--tag") + 1], "v" + version)
+
     def test_release_uses_immutable_action_revisions(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         actions = re.findall(r"^\s*(?:- )?uses:\s+(\S+)", workflow, re.M)
@@ -417,7 +460,10 @@ class ReleasePublication(unittest.TestCase):
                     text=True,
                     timeout=5,
                 ).splitlines()
-                self.assertEqual(args, ["test", "--workspace", "--locked", *options])
+                self.assertEqual(
+                    args,
+                    ["test", "--workspace", "--locked", "--features", "formless-bin/embedded-llm", *options],
+                )
 
     def test_rpm_install_smoke_test_includes_documentation(self):
         for filename, step in (

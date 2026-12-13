@@ -73,7 +73,7 @@ jobs:
             echo "FORMLESS_DATA_DIR=$RUNNER_TEMP/formless-release-data"
             echo "FORMLESS_CONFIG_DIR=$RUNNER_TEMP/formless-release-config"
           } >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -81,17 +81,17 @@ jobs:
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot before-tests
       - if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features formless-bin/embedded-llm
       - name: Windows release smoke tests
         if: runner.os == 'Windows'
         run: |
-          cargo test --locked -p formless-core --test windows_pipe
+          cargo test --locked -p formless-core --features embedded-llm --test windows_pipe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p formless-bin --bin formless cli_help_tests
+          cargo test --locked -p formless-bin --features embedded-llm --bin formless cli_help_tests
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - run: cargo build --workspace --release --locked --features formless-bin/embedded-llm --target ${{ matrix.target }}
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
@@ -112,7 +112,7 @@ jobs:
           # The man page, from the target binary (or a host build when the
           # runner can't run the target).
           "target/${{ matrix.target }}/release/formless" man > "$name/formless.1" \
-            || cargo run -q --release --locked --bin formless -- man > "$name/formless.1"
+            || cargo run -q --release --locked --features formless-bin/embedded-llm --bin formless -- man > "$name/formless.1"
           # Optional signing: when the repository provides an Apple Developer ID
           # certificate via the standard signing secrets, sign here before notarization.
           tar -czf "$name.tar.gz" "$name"
@@ -207,11 +207,11 @@ jobs:
             # Inline gemm's FP16 asm into feature-enabled kernels without raising the CPU baseline.
             test_profile=(--config 'profile.test.package.gemm-f16.opt-level=3')
           fi
-          cargo test --workspace --locked "${test_profile[@]}"
+          cargo test --workspace --locked --features formless-bin/embedded-llm "${test_profile[@]}"
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --release --locked --bin formless
+      - run: cargo build --release --locked --features formless-bin/embedded-llm --bin formless
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
@@ -553,7 +553,7 @@ jobs:
             packaging-out/winget/*.yaml
           push-to-registry: false
           create-storage-record: false
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         id: release
         with:
           body_path: release-notes.md
@@ -741,7 +741,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # Match crates/formless-desktop/notices/TOOLCHAIN.json.
           toolchain: 1.100.0
@@ -806,7 +806,7 @@ jobs:
       - name: Tag the built commit without moving existing tags
         if: github.event_name == 'push'
         run: git push origin "HEAD:refs/tags/$RELEASE_ID"
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && format('dry-run-{0}-{1}', github.run_id, github.run_attempt) || env.RELEASE_ID }}
           target_commitish: ${{ github.sha }}
