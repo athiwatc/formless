@@ -7171,9 +7171,10 @@ platform APIs leave the feature inactive and do not retry automatically.
   first render can pause input even if the script is already cached, so
   opening or scrolling the transcript does not start it. After loading,
   newly built diagrams render automatically on unrestricted connections;
-  existing source views stay put. Short transcripts, live output (including
-  a reply ending at its closing fence), Canvas and comparison previews do not
-  require this extra tap.
+  existing source views stay put. A reply that finishes below the mounted
+  window while you read earlier messages counts as saved history when you
+  return. Short transcripts, followed live output (including a reply ending at
+  its closing fence), Canvas and comparison previews do not require this extra tap.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest

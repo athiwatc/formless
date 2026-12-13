@@ -6204,6 +6204,12 @@
         wanted.push(historyRender.banner);
       }
       const window = historyWindow(box), cache = window.cache || {};
+      // Keep the live exemption through lazy body construction only for the
+      // followed window. A later visit to omitted replies is history, not live.
+      if (S.liveReplyBodies) {
+        const live = S.follow && !viewportPrinting ? window.rows.filter(m => S.liveReplyBodies.has(m)) : [];
+        S.liveReplyBodies = live.length ? new WeakSet(live) : null;
+      }
       if (!("lastUser" in cache)) {
         const newest = [...S.messages].reverse();
         cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
@@ -6307,7 +6313,7 @@
           open("system-note", m.created_at).push(messageBody(m, (n) => n.append(h("div", { class: "bubble" }, m.content))));
         } else {
           open("assistant", m.created_at).push(messageBody(m, (n, longHistory) => {
-            const justCompleted = S.liveReplyBodies?.delete(m);
+            const justCompleted = S.liveReplyBodies?.delete(m) && S.follow;
             let served = null;
             try { served = JSON.parse(m.meta || "{}").model; } catch (_) {}
             if (served && served.name) n.append(h("div", { class: "muted sent-from", title: "The Session asked for " + (served.requested || "another model") }, "via " + served.name + " (" + (served.via || "fallback") + ")"));
@@ -12849,7 +12855,7 @@
       case "message_complete": {
         // A final fence may still be plain streaming text until this event.
         // Appends have no run ID, so only match an actual streamed prefix.
-        const liveReply = here && S.view === "chat" && !S.sessionSnapshot && ev.message.role === "assistant" &&
+        const liveReply = here && S.follow && S.view === "chat" && !S.sessionSnapshot && ev.message.role === "assistant" &&
           S.liveRun?.id && !S.liveRun.ended && (ev.type === "message_complete"
             ? ev.run_id === S.liveRun.id
             : S.streamingRun === S.liveRun.id && S.streaming && ev.message.content?.startsWith(S.streaming));
