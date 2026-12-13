@@ -1433,10 +1433,16 @@ pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
 
 // Reject unsupported built-ins before a line can reach a pending prompt,
 // template or message. A double slash is an explicit literal.
-fn plain_command_rejection(command: &str) -> Option<&'static str> {
+fn plain_command_rejection(command: &str, reject_mcp_typos: bool) -> Option<&'static str> {
+    // Input still rejects MCP-like typos, but reply unescaping needs a command boundary.
     if command
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/mcp"))
+        && (reject_mcp_typos
+            || command[4..]
+                .chars()
+                .next()
+                .is_none_or(|ch| ch == ':' || ch.is_whitespace()))
     {
         return Some(
             "MCP commands are not available in plain mode; use the full TUI, web, or CLI.",
@@ -1457,7 +1463,7 @@ fn plain_prompt_for_line<'a>(
     prompts: &'a mut VecDeque<Prompt>,
     command: &str,
 ) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
-    if let Some(reason) = plain_command_rejection(command) {
+    if let Some(reason) = plain_command_rejection(command, true) {
         return Err(reason);
     }
     Ok(prompts.front_mut())
@@ -1476,7 +1482,7 @@ fn plain_question_reply(question: &Question, text: &str) -> QuestionAnswer {
     while command.starts_with("//") {
         command = &command[1..];
     }
-    let answer = if plain_command_rejection(command).is_some() {
+    let answer = if plain_command_rejection(command, false).is_some() {
         plain_literal_message(text)
     } else {
         text
@@ -2199,7 +2205,11 @@ mod tests {
             ("//remember example", "/remember example"),
             ("//forget example", "/forget example"),
             ("//mcp log", "/mcp log"),
+            ("//McP:server:prompt", "/McP:server:prompt"),
             ("//server/share", "//server/share"),
+            ("//mcp-server/share", "//mcp-server/share"),
+            ("//MCP/share", "//MCP/share"),
+            ("//mcpanything", "//mcpanything"),
             ("//jobs/data", "//jobs/data"),
             ("//jobsworth", "//jobsworth"),
             ("my answer", "my answer"),
