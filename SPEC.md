@@ -5936,6 +5936,12 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   switcher over Session names, tags and last messages from any view,
   newest first until you type. Enter opens the Session; Ctrl+N (Ctrl/⌘+
   Enter on the web) starts a new Session named after the typed text.
+  With a partial or archived-only sidebar, the connected TUI also reads up
+  to four pages of 100 active Session summaries per opening, independently
+  of the sidebar. It scores these alongside the loaded active rows locally
+  so a noncontiguous query still works. The picker indicates incomplete
+  results at the limit or when a read fails. A navigated choice stays bound
+  to its Session even if the next page reorders the matches.
   TUI model/wizard queries, list filters and the Session switcher share
   Ctrl+U clear and Ctrl+W/Alt+Backspace previous-word deletion. Only unmodified
   or Shift-modified characters enter queries; other Ctrl/Alt character chords
