@@ -1,9 +1,21 @@
+//! # Unsafe code inventory
+//!
+//! - `session_export_windows` owns Win32 token handles, SID strings and security
+//!   descriptors, reads ACLs and publishes private exports using native file APIs.
+//!   Its Windows tests inspect the file ACL and the expected security descriptor.
+//! - The Unix integration tests in `cli_attach` signal owned children, configure
+//!   a listener backlog, and open and own a PTY. The `colorblind` tests also open
+//!   a PTY. The `bundle_encoding` tests signal owned children and `user_commands`
+//!   creates a FIFO fixture with `mkfifo`.
+
 mod cli_artifacts;
 mod cli_attach;
 mod cli_commands;
 #[cfg(test)]
 mod cli_help_tests;
 mod cli_main_chat;
+#[cfg(test)]
+mod cli_mcp_json_tests;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
 mod cli_metrics;
@@ -51,7 +63,8 @@ use formless_core::daemon::{daemon_reachable, Daemon};
 use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
 use formless_protocol::{
-    ApprovalScope, Event, Question, QuestionAnswer, Request, SendMode, ServerMessage, SessionInfo,
+    ApprovalScope, Event, Question, QuestionAnswer, RegistryImpactAction, RegistryImpactPreview,
+    RegistryImpactTarget, Request, SendMode, ServerMessage, SessionInfo,
 };
 use formless_tui::local_timestamp;
 use serde_json::Value;
@@ -247,7 +260,7 @@ enum Cmd {
     },
     /// Scheduled jobs: prompts that run later or on a cron (SPEC §9.7)
     #[command(
-        after_help = "Examples:\n  formless jobs list\n  formless jobs preview \"every weekday at 9am\"\n  formless jobs history JOB_ID --limit 50 --json"
+        after_help = "Examples:\n  formless jobs list\n  formless jobs preview \"every weekday at 9am\"\n  formless jobs options JOB_ID --overlap queue\n  formless jobs history JOB_ID --limit 50 --json"
     )]
     Jobs {
         #[command(subcommand)]
@@ -284,7 +297,7 @@ enum Cmd {
     Man,
     /// External MCP servers (SPEC §7.9)
     #[command(
-        after_help = "Examples:\n  formless mcp list\n  formless mcp catalog\n  formless mcp tools SERVER_NAME\n  formless mcp prompts --json\n  formless mcp prompt SERVER NAME --arg key=value"
+        after_help = "Examples:\n  formless mcp list\n  formless mcp catalog\n  formless mcp catalog --json\n  formless mcp import --json\n  formless mcp log SERVER_NAME --json\n  formless mcp tools SERVER_NAME --json\n  formless mcp tool SERVER_NAME TOOL_NAME --on --json\n  formless mcp prompts --json\n  formless mcp prompt SERVER NAME --arg key=value"
     )]
     Mcp {
         #[command(subcommand)]
@@ -701,7 +714,7 @@ fn print_pairing_qr(url: &str) {
 enum RelayAction {
     /// Enable the relay (generates a pairing secret on first use) and print the browser URL
     Enable {
-        /// Relay websocket base URL (default: relay.url from config.toml)
+        /// Relay websocket origin (preflighted before saving; default: relay.url from config.toml)
         #[arg(long)]
         url: Option<String>,
         /// Generate a fresh pairing secret (invalidates old browser links)
@@ -811,10 +824,16 @@ enum ToolsAction {
         #[arg(long)]
         show_pinned: bool,
     },
-    /// Switch a Tool off: hidden from the agent and uncallable, nothing else changes
+    /// Preview the impact before switching a Tool off
     Disable {
         /// Tool name or ID
         name: String,
+        /// Skip dependency confirmation; the impact preview is still printed
+        #[arg(long)]
+        force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Switch a Tool back on
     Enable {
@@ -859,9 +878,12 @@ enum ToolsAction {
     Retire {
         /// Tool name or ID
         name: String,
-        /// Retire even when other Tools use it (required when not on a terminal)
+        /// Skip dependency confirmation; the impact preview is still printed
         #[arg(long)]
         force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Bring a retired Tool back
     Restore {
@@ -875,14 +897,23 @@ enum ToolsAction {
         /// Version number to make current; omit for the preceding version
         #[arg(long)]
         to: Option<i64>,
+        /// Skip dependency confirmation; the impact preview is still printed
+        #[arg(long)]
+        force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Delete a Tool and all its versions and history for good
     Purge {
         /// Tool name or ID
         name: String,
-        /// Required without a terminal to confirm on
+        /// Skip interactive and name confirmations; the impact preview is still printed
         #[arg(long)]
         force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Run a Tool directly; sensitive Capabilities are denied unless --yes
     Run {
@@ -1171,6 +1202,9 @@ enum JobsAction {
         /// POST the answer (JSON) to this URL
         #[arg(long)]
         webhook: Option<String>,
+        /// Print the created Job (including options and warning) as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Preview projected times for a recurring schedule
     #[command(
@@ -1184,9 +1218,47 @@ enum JobsAction {
         json: bool,
     },
     /// Fire a job now (its schedule is unchanged)
+    #[command(
+        long_about = "Fire a job now without changing its schedule. A manual firing succeeds when its Run starts or its message is accepted into the Session queue. Skipped, paused, and error results exit with status 1. --json prints one JSON object ({id, status}) before that exit."
+    )]
     Run {
         /// Scheduled job ID
         id: String,
+        /// Print the result as one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or change a job's overlap policy and delivery targets
+    Options {
+        /// Scheduled job ID
+        id: String,
+        /// When a firing overlaps: skip or queue
+        #[arg(long, value_parser = ["skip", "queue"])]
+        overlap: Option<String>,
+        /// Enable desktop notification delivery
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Disable desktop notification delivery
+        #[arg(long)]
+        no_notify: bool,
+        /// Set or replace the file delivery target
+        #[arg(long, conflicts_with = "clear_file")]
+        to_file: Option<String>,
+        /// Remove the file delivery target
+        #[arg(long)]
+        clear_file: bool,
+        /// Set or replace the webhook delivery target
+        #[arg(long, conflicts_with = "clear_webhook")]
+        webhook: Option<String>,
+        /// Remove the webhook delivery target
+        #[arg(long)]
+        clear_webhook: bool,
+        /// Remove all delivery targets
+        #[arg(long, conflicts_with_all = ["notify", "no_notify", "to_file", "clear_file", "webhook", "clear_webhook"])]
+        clear_delivery: bool,
+        /// Print the complete Job, including exact delivery targets, as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// A job's recent firings: time, trigger, outcome, cost, Session
     History {
@@ -1290,6 +1362,10 @@ fn parse_mcp_log_lines(value: &str) -> std::result::Result<usize, String> {
         .ok_or_else(|| "--lines must be between 1 and 1000".into())
 }
 
+fn mcp_json(value: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
 #[derive(Subcommand)]
 enum McpAction {
     /// Add a server: `add NAME -- COMMAND [ARGS]` (stdio), `add NAME --url
@@ -1358,7 +1434,11 @@ enum McpAction {
         server: String,
     },
     /// Popular servers you can add by name (`formless mcp add ID`)
-    Catalog,
+    Catalog {
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Find servers configured in Claude Desktop, Cursor or VS Code and
     /// add them (each command is shown and asked about first)
     Import {
@@ -1374,6 +1454,9 @@ enum McpAction {
         /// Explicitly replace servers whose sanitized name is already configured.
         #[arg(long)]
         replace: bool,
+        /// Print candidates as JSON without importing any servers
+        #[arg(long)]
+        json: bool,
     },
     /// The end of a stdio server's stderr log
     Log {
@@ -1382,11 +1465,17 @@ enum McpAction {
         /// Recent stderr log lines to show (minimum 1, maximum 1000)
         #[arg(long, default_value_t = 50, value_parser = parse_mcp_log_lines)]
         lines: usize,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// A server's tools, on or off, with their token cost
     Tools {
         /// Configured MCP server name
         name: String,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Report prompts from reachable enabled servers (discovery may be incomplete)
     #[command(
@@ -1425,6 +1514,9 @@ enum McpAction {
         /// Disable this server Tool
         #[arg(long)]
         off: bool,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1701,7 +1793,11 @@ fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
                     .collect()
             } else {
                 let tool = tool.ok_or_else(|| usage("name a Tool, or pass --all"))?;
-                let id = find_tool(paths, &tool)?.id;
+                let id = if tool.starts_with("hook:") {
+                    tool
+                } else {
+                    find_tool(paths, &tool)?.id
+                };
                 vec![(id, capability, scope_of(&scope)?, session)]
             };
             let mut seen = std::collections::HashSet::new();
@@ -2125,6 +2221,10 @@ enum DaemonAction {
         /// Never stop for being idle (how the login service runs it)
         #[arg(long)]
         stay: bool,
+        /// Open the Windows log in this process, rather than using shell redirection.
+        #[cfg(windows)]
+        #[arg(long, hide = true, requires = "stay")]
+        own_log: bool,
     },
     /// Start the daemon at login (launchd, systemd user unit or a Windows
     /// logon task), so scheduled jobs run on time
@@ -2484,6 +2584,21 @@ fn validate_tui_start(cli: &mut Cli) -> Result<()> {
     Ok(())
 }
 
+fn tracing_uses_ansi(_cmd: Option<&Cmd>, stderr_is_terminal: bool, color_allowed: bool) -> bool {
+    // The Windows managed daemon changes its stderr after tracing is set up.
+    // Choose based on its final file sink, even when launched from a console.
+    #[cfg(windows)]
+    if matches!(
+        _cmd,
+        Some(Cmd::Daemon {
+            action: DaemonAction::Serve { own_log: true, .. }
+        })
+    ) {
+        return false;
+    }
+    stderr_is_terminal && color_allowed
+}
+
 fn run_cli(mut cli: Cli) -> Result<()> {
     cli_attach::validate_runs_limit(&cli)?;
     validate_runs_filters(&cli)?;
@@ -2522,7 +2637,11 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
-            .with_ansi(std::io::stderr().is_terminal() && table::color_allowed())
+            .with_ansi(tracing_uses_ansi(
+                cli.cmd.as_ref(),
+                std::io::stderr().is_terminal(),
+                table::color_allowed(),
+            ))
             .init();
     }
     // Documentation needs no profile/config/daemon, even for invalid topics.
@@ -3380,7 +3499,7 @@ fn platform_upgrade_command(exe: &str, windows: bool) -> &'static str {
                 .to_ascii_lowercase()
                 .contains("/.cargo/bin/"))
     {
-        "cargo install --git https://github.com/athiwatc/formless --locked formless-bin --force"
+        "cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin --force"
     } else if windows && is_cargo_build_executable(exe) {
         WINDOWS_SOURCE_BUILD_UPGRADE_GUIDANCE
     } else if windows && is_winget_executable(exe) {
@@ -3501,9 +3620,26 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
+    use formless_core::relay_preflight::{preflight_relay, PushStatus};
     match action {
         RelayAction::Enable { url, rotate } => {
             let mut cfg = Config::load_file_only(&paths)?;
+            let requested_url = url.map(|url| url.trim_end_matches('/').to_string());
+            // A self-hosted relay.url stays unless --url replaces it (#897).
+            if let Some(url) = &requested_url {
+                cfg.relay.url = url.clone();
+            }
+            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            let preflight = requested_url
+                .as_deref()
+                .map(preflight_relay)
+                .transpose()
+                .map_err(|e| usage(format!("relay preflight failed: {e:#}")))?;
+            if let Some(checked) = &preflight {
+                cfg = Config::load_file_only(&paths)?;
+                cfg.relay.url = checked.websocket_origin.clone();
+                cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            }
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3512,13 +3648,15 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
                 ensure_relay_secret(&paths)?
             };
             cfg.relay.enabled = true;
-            // A self-hosted relay.url stays unless --url replaces it (#897).
-            if let Some(url) = url {
-                cfg.relay.url = url.trim_end_matches('/').to_string();
-            }
-            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
             cfg.save(&paths)?;
             println!("relay:      enabled ({})", cfg.relay.url);
+            if let Some(preflight) = preflight {
+                if preflight.push == PushStatus::Ready {
+                    println!("push:       ready");
+                } else {
+                    eprintln!("warning: relay push notifications are {}; configure VAPID keys if desired (see relay/README.md)", preflight.push);
+                }
+            }
             println!(
                 "browser:    {}",
                 formless_core::relay::browser_url(&cfg.relay, &secret)
@@ -3624,7 +3762,16 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
 
 fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
     match action {
-        DaemonAction::Serve { stay } => {
+        DaemonAction::Serve {
+            stay,
+            #[cfg(windows)]
+            own_log,
+        } => {
+            #[cfg(windows)]
+            if own_log {
+                formless_core::logs::reopen_stdio(&paths).context("open daemon log")?;
+                std::env::set_var(formless_core::logs::DAEMON_LOG_ENV, "1");
+            }
             if stay {
                 std::env::set_var(formless_core::daemon::STAY_ENV, "1");
             }
@@ -3649,7 +3796,7 @@ fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
                     #[cfg(windows)]
                     interrupt.recv().await;
                 };
-                let d = Arc::new(Daemon::new(paths)?);
+                let d = Arc::new(Daemon::new_for_serving(paths)?);
                 let serve = d.clone().serve();
                 tokio::pin!(serve);
                 tokio::select! {
@@ -3775,9 +3922,13 @@ fn print_daemon_status(v: &serde_json::Value) {
         );
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         println!(
-            "memory:      {}  ·  cpu {}% (total {})",
+            "memory:      {}  ·  CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -4060,7 +4211,7 @@ fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
     }
     // Jobs that will not fire on schedule (SPEC §9.7).
     if let (Ok(cfg), true) = (Config::load(paths), paths.db_file().exists()) {
-        let active = formless_core::Store::open(&paths.db_file())
+        let active = formless_core::Store::open_reader(&paths.db_file())
             .and_then(|s| s.has_active_jobs())
             .unwrap_or(false);
         if active && !cfg.daemon.keep_alive_for_jobs {
@@ -4864,7 +5015,7 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
             });
         }
     }
-    match Store::open(&paths.db_file()) {
+    match Store::open_reader(&paths.db_file()) {
         Ok(store) => {
             if let Ok((n, bytes)) = formless_core::artifacts::usage(&store) {
                 say!(
@@ -5075,7 +5226,9 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
         cfg.provider.fallback_models.join(", ")
     );
     if !quiet && formless_core::config::ProviderCfg::is_auto_model(&cfg.provider.model) {
-        match Store::open(&paths.db_file()).and_then(|store| doctor_auto_routing(&store, &cfg)) {
+        match Store::open_reader(&paths.db_file())
+            .and_then(|store| doctor_auto_routing(&store, &cfg))
+        {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");
@@ -7061,6 +7214,17 @@ enum SessionsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Print a stored model comparison and its fork results in model order as JSON
+    Comparison {
+        /// Comparison ID returned when starting the model comparison
+        comparison_id: String,
+    },
+    /// Print one stored model comparison result and its sibling Run IDs as JSON
+    ComparisonResult {
+        /// Original Run ID of the comparison fork
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run_id: String,
+    },
     /// Compare stored branch messages and recorded local usage (no model call)
     Compare {
         /// First Session ID or unambiguous prefix, in comparison order
@@ -7271,6 +7435,20 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |r| formless_tui::client::request_once(&paths, r);
     match action {
+        SessionsAction::Comparison { comparison_id } => {
+            let result = daemon(Request::GetComparison { comparison_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
+        SessionsAction::ComparisonResult { run_id } => {
+            let result = daemon(Request::GetComparisonFork { run_id })?;
+            println!(
+                "{}",
+                escape_json_terminal_controls(&serde_json::to_string_pretty(&result)?)
+            );
+        }
         SessionsAction::Usage { id, json } => {
             let session = find_session(&paths, &id)?;
             cli_session_usage::write_report(
@@ -8460,6 +8638,87 @@ fn format_job_history_duration(started_at: &str, finished_at: Option<&str>) -> S
     }
 }
 
+fn job_delivery_patch(
+    clear: bool,
+    notify: Option<bool>,
+    file: Option<Option<String>>,
+    webhook: Option<Option<String>>,
+) -> Option<serde_json::Value> {
+    if clear {
+        return Some(serde_json::json!({}));
+    }
+    let mut patch = serde_json::Map::new();
+    if let Some(enabled) = notify {
+        patch.insert(
+            "notify".into(),
+            if enabled {
+                serde_json::Value::Bool(true)
+            } else {
+                serde_json::Value::Null
+            },
+        );
+    }
+    if let Some(file) = file {
+        patch.insert(
+            "file".into(),
+            file.map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(webhook) = webhook {
+        patch.insert(
+            "webhook".into(),
+            webhook
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    (!patch.is_empty()).then_some(serde_json::Value::Object(patch))
+}
+
+fn job_options_request(
+    id: String,
+    overlap: Option<String>,
+    deliver: Option<serde_json::Value>,
+) -> Request {
+    match deliver {
+        Some(deliver) => Request::PatchJobOptions {
+            id,
+            overlap,
+            deliver,
+        },
+        None => Request::SetJobOptions {
+            id,
+            overlap,
+            deliver: None,
+        },
+    }
+}
+
+fn job_delivery_summary(delivery: &serde_json::Value) -> String {
+    let mut targets = Vec::new();
+    if delivery["notify"] == true {
+        targets.push("notification".to_string());
+    }
+    if delivery["file"].as_str().is_some() {
+        targets.push("file configured".to_string());
+    }
+    if delivery["webhook"].as_str().is_some() {
+        targets.push("webhook configured".to_string());
+    }
+    if targets.is_empty() {
+        "none".into()
+    } else {
+        targets.join(", ")
+    }
+}
+
+fn job_run_failed(result: &serde_json::Value) -> bool {
+    !result["status"].as_str().is_some_and(|status| {
+        status.starts_with("started in session ") || status.starts_with("accepted in session ")
+    })
+}
+
 fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |req: Request| formless_tui::client::request_once(&paths, req);
@@ -8521,6 +8780,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             notify,
             to_file,
             webhook,
+            json,
         } => {
             let mut deliver = serde_json::Map::new();
             if notify {
@@ -8541,6 +8801,10 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 overlap,
                 deliver: (!deliver.is_empty()).then(|| deliver.into()),
             })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&j)?);
+                return Ok(());
+            }
             println!(
                 "scheduled {} ({})",
                 j["id"].as_str().unwrap_or_default(),
@@ -8576,9 +8840,74 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 }
             }
         }
-        JobsAction::Run { id } => {
+        JobsAction::Run { id, json } => {
             let r = daemon(Request::RunJobNow { id: id.clone() })?;
-            println!("{id}: {}", r["status"].as_str().unwrap_or_default());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("{id}: {}", r["status"].as_str().unwrap_or_default());
+            }
+            if job_run_failed(&r) {
+                std::io::stdout().flush()?;
+                exit_cli(1);
+            }
+        }
+        JobsAction::Options {
+            id,
+            overlap,
+            notify,
+            no_notify,
+            to_file,
+            clear_file,
+            webhook,
+            clear_webhook,
+            clear_delivery,
+            json,
+        } => {
+            let file = to_file
+                .map(|file| {
+                    Some(
+                        std::path::absolute(&file)
+                            .unwrap_or_else(|_| file.into())
+                            .display()
+                            .to_string(),
+                    )
+                })
+                .or_else(|| clear_file.then_some(None));
+            let webhook = webhook.map(Some).or_else(|| clear_webhook.then_some(None));
+            let deliver = job_delivery_patch(
+                clear_delivery,
+                if notify {
+                    Some(true)
+                } else if no_notify {
+                    Some(false)
+                } else {
+                    None
+                },
+                file,
+                webhook,
+            );
+            let updated = if overlap.is_some() || deliver.is_some() {
+                daemon(job_options_request(id.clone(), overlap, deliver))?
+            } else {
+                let jobs = daemon(Request::ListJobs)?;
+                jobs.as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|job| job["id"] == id)
+                    .cloned()
+                    .with_context(|| format!("no job '{id}'"))?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!("{}", id);
+                println!(
+                    "  overlap: {}",
+                    updated["overlap"].as_str().unwrap_or("skip")
+                );
+                println!("  delivery: {}", job_delivery_summary(&updated["deliver"]));
+            }
         }
         JobsAction::History { id, limit, json } => {
             let limit = usize::from(limit);
@@ -8825,6 +9154,9 @@ mod mcp_import_compat_tests {
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
@@ -8905,6 +9237,12 @@ mod mcp_tool_listing_output_tests {
 
     #[test]
     fn output_distinguishes_prefix_tools_from_find_tools_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(
+                &serde_json::json!({"enabled": false, "off_no_longer_offered": true})
+            ),
+            "off, no longer offered (turn on to forget)"
+        );
         assert_eq!(
             mcp_tool_access_label(&serde_json::json!({
                 "enabled": true,
@@ -9176,8 +9514,12 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 tbl.print();
             }
         }
-        McpAction::Catalog => {
+        McpAction::Catalog { json } => {
             let list = daemon(Request::McpCatalog)?;
+            if json {
+                println!("{}", mcp_json(&list)?);
+                return Ok(());
+            }
             let mut tbl = Table::new(&["ID", "SERVER", "WHAT IT DOES", "COMMAND / URL", "NEEDS"]);
             for e in list.as_array().into_iter().flatten() {
                 let mut needs: Vec<String> = e["params"]
@@ -9238,6 +9580,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             copy_secrets,
             allow_unresolved,
             replace,
+            json,
         } => {
             let cwd = std::env::current_dir()
                 .ok()
@@ -9246,6 +9589,10 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 cwd,
                 include_errors: true,
             })?;
+            if json {
+                println!("{}", mcp_json(&list)?);
+                return Ok(());
+            }
             for error in list["errors"].as_array().into_iter().flatten() {
                 println!(
                     "{}: {}",
@@ -9366,21 +9713,36 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 }
             }
         }
-        McpAction::Log { name, lines } => {
+        McpAction::Log { name, lines, json } => {
             let r = daemon(Request::McpServerLog {
                 name,
                 lines: Some(lines),
             })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
-            if tail.is_empty() {
-                println!("(no output in {})", r["file"].as_str().unwrap_or_default());
+            if let Some(message) = r["message"].as_str() {
+                println!("{message}");
+            } else if let Some(file) = r["file"].as_str() {
+                if let Some(bytes) = r["bytes"].as_u64() {
+                    println!("{file} ({bytes} bytes)");
+                }
+                if tail.is_empty() {
+                    println!("(no output in {file})");
+                }
             }
             for l in tail {
                 println!("{}", l.as_str().unwrap_or_default());
             }
         }
-        McpAction::Tools { name } => {
+        McpAction::Tools { name, json } => {
             let r = daemon(Request::ListMcpTools { name: name.clone() })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             let mut tbl = Table::new(&["TOOL", "ON", "ACCESS", "TOKENS", "DESCRIPTION"]);
             for tool in r["tools"].as_array().into_iter().flatten() {
                 let on = tool["enabled"] == true;
@@ -9418,6 +9780,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             tool,
             on,
             off,
+            json,
         } => {
             if on == off {
                 return Err(usage("pass --on or --off"));
@@ -9427,7 +9790,20 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 tool: tool.clone(),
                 enabled: on,
             })?;
-            println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
+            println!(
+                "{name}: {tool} is {}",
+                if on && r["sync_pending"] == true {
+                    "pending server sync"
+                } else if on {
+                    "allowed"
+                } else {
+                    "off"
+                }
+            );
             if !on {
                 for message in mcp_tool_disable_messages(&r) {
                     println!("{message}");
@@ -9454,7 +9830,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             println!("Logged in to '{server}'.");
         }
         McpAction::Logout { server } => {
-            for line in formless_core::mcp_auth::logout(&paths, &server) {
+            for line in formless_core::mcp_auth::logout(&paths, &server)? {
                 println!("{line}");
             }
             println!("Deleted stored OAuth tokens for '{server}'.");
@@ -9638,17 +10014,44 @@ fn naming_model_status(paths: &Paths, cfg: &Config) -> String {
 }
 
 /// `tools disable|enable`.
-fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
+fn set_tool_disabled(
+    paths: &Paths,
+    name: &str,
+    disabled: bool,
+    force: bool,
+    json: bool,
+) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    request_once(
+    let preview = if disabled {
+        Some(registry_impact(
+            paths,
+            &tool.id,
+            RegistryImpactTarget::Tool,
+            RegistryImpactAction::Disable,
+        )?)
+    } else {
+        None
+    };
+    if let Some(preview) = &preview {
+        print_registry_impact(preview, json)?;
+        confirm_registry_impact(
+            preview,
+            force,
+            "Switch it off anyway? [y/N] ",
+            "not switched off",
+        )?;
+    }
+    let result = request_once(
         paths,
         Request::SetToolDisabled {
-            id: tool.id,
+            id: tool.id.clone(),
             disabled,
         },
     )?;
-    if disabled {
+    if json {
+        println!("{}", lifecycle_json_output(preview.as_ref(), &result)?);
+    } else if disabled {
         println!(
             "switched off {}: the agent can't find or call it until `formless tools enable {}`",
             tool.name, tool.name
@@ -9659,16 +10062,207 @@ fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
     Ok(())
 }
 
+fn registry_impact(
+    paths: &Paths,
+    id: &str,
+    target: RegistryImpactTarget,
+    action: RegistryImpactAction,
+) -> Result<RegistryImpactPreview> {
+    let value = formless_tui::client::request_once(
+        paths,
+        Request::PreviewRegistryImpact {
+            id: id.to_string(),
+            target,
+            action,
+        },
+    )?;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn print_registry_impact(preview: &RegistryImpactPreview, json: bool) -> Result<()> {
+    use std::io::IsTerminal;
+
+    if preview.module_sources_incomplete {
+        return Err(usage(RegistryImpactPreview::INCOMPLETE_WARNING));
+    }
+    if json {
+        // Keep stdout machine-readable while still showing the impact before
+        // an interactive confirmation.
+        if std::io::stdin().is_terminal() {
+            eprintln!("{}", serde_json::to_string_pretty(preview)?);
+        }
+        return Ok(());
+    }
+    println!(
+        "Impact preview: {} {}",
+        preview.name,
+        impact_action_name(preview.action)
+    );
+    if preview.dependents.is_empty() {
+        println!("  dependent Tools: none");
+    } else {
+        println!("  dependent Tools: {}", impact_dependency_count(preview));
+        for dependent in &preview.dependents {
+            let path_index = 0;
+            let path = dependent
+                .paths
+                .get(path_index)
+                .map(|path| {
+                    registry_impact_path(
+                        path,
+                        dependent
+                            .path_provenance
+                            .get(path_index)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                        &dependent.derived_from,
+                    )
+                })
+                .unwrap_or_else(|| dependent.name.clone());
+            let versions = dependent
+                .versions
+                .iter()
+                .map(|version| format!("v{version}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "    {path}{}",
+                if versions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({versions})")
+                }
+            );
+        }
+    }
+    if preview.sessions.is_empty() {
+        println!("  affected Sessions: none");
+    } else {
+        println!("  affected Sessions: {}", preview.sessions.len());
+        for session in &preview.sessions {
+            println!(
+                "    {} — listed: {}; pinned: {}",
+                session.name,
+                session.listed_tools.join(", "),
+                session.pinned_tools.join(", ")
+            );
+        }
+    }
+    if !preview.recent_invocations.is_empty() {
+        println!(
+            "  Retained Invocations in the last 30 days: {}",
+            preview
+                .recent_invocations
+                .iter()
+                .map(|entry| format!("{} {}", entry.count, entry.tool))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !preview.store_namespaces.is_empty() {
+        println!("  store data:");
+        for namespace in &preview.store_namespaces {
+            let disposition = if namespace.deleted {
+                "deleted by purge"
+            } else {
+                "retained"
+            };
+            let users = if namespace.used_by.is_empty() {
+                String::new()
+            } else {
+                format!("; used by {}", namespace.used_by.join(", "))
+            };
+            println!(
+                "    {}: {} keys, {} bytes ({disposition}{users})",
+                namespace.name, namespace.key_count, namespace.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn registry_impact_path(
+    path: &[String],
+    provenance: &[Vec<String>],
+    fallback: &[String],
+) -> String {
+    let path_text = path.join(" → ");
+    let edge_sources = provenance
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sources)| {
+            Some(format!(
+                "{}→{}: {}",
+                path.get(index)?,
+                path.get(index + 1)?,
+                sources.join("+")
+            ))
+        })
+        .collect::<Vec<_>>();
+    let source_text = if edge_sources.is_empty() {
+        fallback.join(", ")
+    } else {
+        edge_sources.join("; ")
+    };
+    if source_text.is_empty() {
+        path_text
+    } else {
+        format!("{path_text} [{source_text}]")
+    }
+}
+
+fn lifecycle_json_output(
+    impact: Option<&RegistryImpactPreview>,
+    result: &serde_json::Value,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(
+        &serde_json::json!({"impact": impact, "result": result}),
+    )?)
+}
+
+fn impact_dependency_count(preview: &RegistryImpactPreview) -> usize {
+    preview.dependents.len()
+}
+
+fn impact_action_name(action: RegistryImpactAction) -> &'static str {
+    match action {
+        RegistryImpactAction::Retire => "retire",
+        RegistryImpactAction::Purge => "purge",
+        RegistryImpactAction::Rollback => "rollback",
+        RegistryImpactAction::Disable => "disable",
+        RegistryImpactAction::Delete => "delete",
+    }
+}
+
+fn confirm_registry_impact(
+    preview: &RegistryImpactPreview,
+    force: bool,
+    question: &str,
+    refusal: &str,
+) -> Result<()> {
+    if preview.dependents.is_empty() || force {
+        return Ok(());
+    }
+    use std::io::IsTerminal;
+    let count = impact_dependency_count(preview);
+    eprintln!("{} Tools call this", count);
+    if !std::io::stdin().is_terminal() {
+        return Err(usage(&format!(
+            "{refusal}: pass --force to confirm without a terminal"
+        )));
+    }
+    if !confirm(question)? {
+        return Err(usage(refusal));
+    }
+    Ok(())
+}
+
 /// `tools pin|unpin`: pinning says what it costs per request.
 fn set_tool_pinned(paths: &Paths, name: &str, pinned: bool) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    let detail: formless_protocol::ToolDetail = serde_json::from_value(request_once(
-        paths,
-        Request::GetTool {
-            id: tool.id.clone(),
-        },
-    )?)?;
+    let detail: formless_protocol::ToolDetail =
+        serde_json::from_value(request_once(paths, Request::get_tool(tool.id.clone()))?)?;
     request_once(
         paths,
         Request::SetToolPinned {
@@ -9795,8 +10389,21 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         }
         ToolsAction::Show { name, json, code } => {
             let tool = find_tool(&paths, &name)?;
-            let d: formless_protocol::ToolDetail =
-                serde_json::from_value(request_once(&paths, Request::GetTool { id: tool.id })?)?;
+            use formless_protocol::RegistryVersions;
+            let versions = if json {
+                RegistryVersions::All
+            } else if code {
+                RegistryVersions::Current
+            } else {
+                RegistryVersions::History
+            };
+            let d: formless_protocol::ToolDetail = serde_json::from_value(request_once(
+                &paths,
+                Request::GetTool {
+                    id: tool.id,
+                    versions,
+                },
+            )?)?;
             if code {
                 std::io::stdout().write_all(cli_tool_detail::current_source(&d)?.as_bytes())?;
                 return Ok(());
@@ -9830,8 +10437,10 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             println!("undone: {}", v["undone"].as_str().unwrap_or_default());
             Ok(())
         }
-        ToolsAction::Disable { name } => set_tool_disabled(&paths, &name, true),
-        ToolsAction::Enable { name } => set_tool_disabled(&paths, &name, false),
+        ToolsAction::Disable { name, force, json } => {
+            set_tool_disabled(&paths, &name, true, force, json)
+        }
+        ToolsAction::Enable { name } => set_tool_disabled(&paths, &name, false, false, false),
         ToolsAction::Pin { name } => set_tool_pinned(&paths, &name, true),
         ToolsAction::Unpin { name } => set_tool_pinned(&paths, &name, false),
         ToolsAction::Tag { name, tags, clear } => {
@@ -9854,9 +10463,16 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             println!("{name}: {tags}");
             Ok(())
         }
-        ToolsAction::Retire { name, force } => set_tool_retired(&paths, &name, true, force),
-        ToolsAction::Restore { name } => set_tool_retired(&paths, &name, false, false),
-        ToolsAction::Rollback { name, to } => {
+        ToolsAction::Retire { name, force, json } => {
+            set_tool_retired(&paths, &name, true, force, json)
+        }
+        ToolsAction::Restore { name } => set_tool_retired(&paths, &name, false, false, false),
+        ToolsAction::Rollback {
+            name,
+            to,
+            force,
+            json,
+        } => {
             let tool = find_tool(&paths, &name)?;
             let version = to.unwrap_or(tool.current_version - 1);
             if version < 1 || version == tool.current_version {
@@ -9866,27 +10482,44 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                 );
                 exit_cli(2);
             }
-            request_once(
+            let preview = registry_impact(
+                &paths,
+                &tool.id,
+                RegistryImpactTarget::Tool,
+                RegistryImpactAction::Rollback,
+            )?;
+            print_registry_impact(&preview, json)?;
+            confirm_registry_impact(
+                &preview,
+                force,
+                "Roll it back anyway? [y/N] ",
+                "not rolled back",
+            )?;
+            let result = request_once(
                 &paths,
                 Request::RollbackTool {
                     id: tool.id.clone(),
                     version,
                 },
             )?;
-            println!("{} now runs v{version}", tool.name);
+            if json {
+                println!("{}", lifecycle_json_output(Some(&preview), &result)?);
+            } else {
+                println!("{} now runs v{version}", tool.name);
+            }
             Ok(())
         }
-        ToolsAction::Purge { name, force } => {
+        ToolsAction::Purge { name, force, json } => {
             use std::io::{BufRead, IsTerminal, Write};
             let tool = find_tool(&paths, &name)?;
-            let dependents = tool_dependents(&paths, &tool.id);
-            if !dependents.is_empty() {
-                eprintln!(
-                    "warning: {} is used by {}; their calls to it will fail",
-                    tool.name,
-                    dependents.join(", ")
-                );
-            }
+            let preview = registry_impact(
+                &paths,
+                &tool.id,
+                RegistryImpactTarget::Tool,
+                RegistryImpactAction::Purge,
+            )?;
+            print_registry_impact(&preview, json)?;
+            confirm_registry_impact(&preview, force, "Purge it anyway? [y/N] ", "not purged")?;
             if !force {
                 if !std::io::stdin().is_terminal() {
                     eprintln!(
@@ -9907,13 +10540,17 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                     exit_cli(2);
                 }
             }
-            request_once(
+            let result = request_once(
                 &paths,
                 Request::PurgeTool {
                     id: tool.id.clone(),
                 },
             )?;
-            println!("purged {}", tool.name);
+            if json {
+                println!("{}", lifecycle_json_output(Some(&preview), &result)?);
+            } else {
+                println!("purged {}", tool.name);
+            }
             Ok(())
         }
         ToolsAction::Import { file, yes } => {
@@ -10038,43 +10675,31 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// Tools whose code calls this one (SPEC §10.4).
-fn tool_dependents(paths: &Paths, id: &str) -> Vec<String> {
-    formless_tui::client::request_once(paths, Request::GetTool { id: id.into() })
-        .ok()
-        .and_then(|v| serde_json::from_value(v["used_by"].clone()).ok())
-        .unwrap_or_default()
-}
-
-/// Retire or restore a Tool by name or id. Retiring one that others call
-/// warns, and asks on a terminal.
-fn set_tool_retired(paths: &Paths, name: &str, retire: bool, force: bool) -> Result<()> {
+/// Retire or restore a Tool by name or id.
+fn set_tool_retired(
+    paths: &Paths,
+    name: &str,
+    retire: bool,
+    force: bool,
+    json: bool,
+) -> Result<()> {
     let tool = find_tool(paths, name)?;
     let id = tool.id.clone();
-    let dependents = if retire {
-        tool_dependents(paths, &id)
+    let preview = if retire {
+        Some(registry_impact(
+            paths,
+            &id,
+            RegistryImpactTarget::Tool,
+            RegistryImpactAction::Retire,
+        )?)
     } else {
-        Vec::new()
+        None
     };
-    if !dependents.is_empty() {
-        eprintln!(
-            "warning: {} is used by {}; their calls to it will fail until it is restored",
-            tool.name,
-            dependents.join(", ")
-        );
-        use std::io::IsTerminal;
-        if !force {
-            if !std::io::stdin().is_terminal() {
-                return Err(usage(
-                    "not retired: pass --force to retire a Tool others use when not on a terminal",
-                ));
-            }
-            if !confirm("Retire it anyway? [y/N] ")? {
-                return Err(usage("not retired"));
-            }
-        }
+    if let Some(preview) = &preview {
+        print_registry_impact(preview, json)?;
+        confirm_registry_impact(preview, force, "Retire it anyway? [y/N] ", "not retired")?;
     }
-    formless_tui::client::request_once(
+    let result = formless_tui::client::request_once(
         paths,
         if retire {
             Request::RetireTool { id }
@@ -10082,11 +10707,15 @@ fn set_tool_retired(paths: &Paths, name: &str, retire: bool, force: bool) -> Res
             Request::RestoreTool { id }
         },
     )?;
-    println!(
-        "{} {}",
-        if retire { "retired" } else { "restored" },
-        tool.name
-    );
+    if json {
+        println!("{}", lifecycle_json_output(preview.as_ref(), &result)?);
+    } else {
+        println!(
+            "{} {}",
+            if retire { "retired" } else { "restored" },
+            tool.name
+        );
+    }
     Ok(())
 }
 
@@ -10896,6 +11525,22 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn owned_daemon_log_disables_ansi_even_with_a_color_terminal() {
+        use super::{tracing_uses_ansi, Cli};
+        use clap::Parser;
+
+        let managed =
+            Cli::try_parse_from(["formless", "daemon", "serve", "--stay", "--own-log"]).unwrap();
+        let foreground = Cli::try_parse_from(["formless", "daemon", "serve", "--stay"]).unwrap();
+
+        assert!(!tracing_uses_ansi(managed.cmd.as_ref(), true, true));
+        assert!(tracing_uses_ansi(foreground.cmd.as_ref(), true, true));
+        assert!(!tracing_uses_ansi(foreground.cmd.as_ref(), false, true));
+        assert!(!tracing_uses_ansi(foreground.cmd.as_ref(), true, false));
+    }
+
     #[test]
     fn voice_speak_is_plain_only() {
         use clap::Parser;
@@ -11846,6 +12491,38 @@ mod tests {
     }
 
     #[test]
+    fn doctor_does_not_migrate_an_existing_database() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            formless_core::Paths::from_dirs(root.path().join("data"), root.path().join("config"))
+                .unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.db_file(), []).unwrap();
+
+        let before = std::fs::read(paths.db_file()).unwrap();
+        let _ = super::doctor_json(&paths).unwrap();
+
+        assert_eq!(std::fs::read(paths.db_file()).unwrap(), before);
+        assert!(!paths.db_file().with_extension("db-wal").exists());
+        assert!(!paths.db_file().with_extension("db-shm").exists());
+    }
+
+    #[test]
+    fn doctor_does_not_create_a_database_for_a_fresh_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            formless_core::Paths::from_dirs(root.path().join("data"), root.path().join("config"))
+                .unwrap();
+        assert!(!paths.db_file().exists());
+
+        let report = super::doctor_json(&paths).unwrap();
+
+        assert!(!paths.db_file().exists());
+        assert_eq!(report["db_present"], false);
+        assert!(report["run_files"].is_null());
+    }
+
+    #[test]
     fn run_file_coverage_stays_on_stderr_in_shipped_cli_fixture() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -12494,6 +13171,8 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
                 "--git",
                 "https://github.com/athiwatc/formless",
                 "--locked",
+                "--features",
+                "embedded-llm",
                 "formless-bin",
             ]
         );
@@ -12919,6 +13598,112 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             format_job_history_duration("not a timestamp", Some(started_at)),
             "-"
         );
+    }
+
+    #[test]
+    fn job_options_edits_send_only_changed_targets() {
+        assert_eq!(
+            super::job_delivery_patch(false, Some(false), Some(None), None),
+            Some(serde_json::json!({"notify": null, "file": null}))
+        );
+        assert_eq!(
+            super::job_delivery_patch(false, None, None, Some(None)),
+            Some(serde_json::json!({"webhook": null}))
+        );
+        assert_eq!(
+            super::job_delivery_patch(true, None, None, None),
+            Some(serde_json::json!({}))
+        );
+        assert_eq!(super::job_delivery_patch(false, None, None, None), None);
+        assert_eq!(
+            super::job_delivery_summary(&serde_json::json!({
+                "webhook": "https://example.invalid/hook",
+                "future": "preserved"
+            })),
+            "webhook configured"
+        );
+    }
+
+    #[test]
+    fn job_options_delivery_edits_use_patch_request() {
+        assert!(matches!(
+            super::job_options_request(
+                "job".into(),
+                None,
+                Some(serde_json::json!({"notify": null}))
+            ),
+            Request::PatchJobOptions { deliver, .. }
+                if deliver == serde_json::json!({"notify": null})
+        ));
+        assert!(matches!(
+            super::job_options_request("job".into(), Some("queue".into()), None),
+            Request::SetJobOptions {
+                overlap: Some(overlap),
+                deliver: None,
+                ..
+            } if overlap == "queue"
+        ));
+    }
+
+    #[test]
+    fn manual_job_run_fails_unless_started_or_accepted() {
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "skipped: the previous firing is still running"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "paused: the target Session was deleted"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "error: could not persist a pause"
+        })));
+        assert!(!super::job_run_failed(&serde_json::json!({
+            "status": "started in session s"
+        })));
+        assert!(!super::job_run_failed(&serde_json::json!({
+            "status": "accepted in session s"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn jobs_cli_accepts_json_and_post_creation_option_edits() {
+        use clap::Parser;
+
+        for args in [
+            &[
+                "formless",
+                "jobs",
+                "add",
+                "check build",
+                "--at",
+                "in 30m",
+                "--json",
+            ][..],
+            &["formless", "jobs", "run", "job-id", "--json"],
+            &[
+                "formless",
+                "jobs",
+                "options",
+                "job-id",
+                "--overlap",
+                "queue",
+                "--no-notify",
+                "--clear-file",
+                "--json",
+            ],
+            &["formless", "jobs", "options", "job-id", "--clear-delivery"],
+        ] {
+            assert!(super::Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "jobs",
+            "options",
+            "job-id",
+            "--overlap",
+            "parallel",
+        ])
+        .is_err());
     }
 
     #[test]

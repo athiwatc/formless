@@ -1,15 +1,16 @@
 use anyhow::{anyhow, Context, Result};
 use formless_protocol::{
-    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
-    TopicFeatureInfo, TopicInfo,
+    MessageInfo, ModuleInfo, PromptProposalInfo, RegistryVersions, SearchHit, SessionInfo,
+    SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
+    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -27,6 +28,9 @@ mod pin_batch_tests;
 #[cfg(test)]
 #[path = "run_id_lookup_tests.rs"]
 mod run_id_lookup_tests;
+
+#[path = "storage_registry_versions.rs"]
+mod registry_versions;
 
 #[path = "short_ids.rs"]
 mod short_ids;
@@ -47,6 +51,26 @@ pub type GroupedUsage = (
 );
 
 pub(crate) type ImportedChatMessage = (String, String, Option<String>);
+
+#[derive(Default)]
+pub(crate) struct ModuleCodeSnapshot {
+    pub entries: Vec<(String, String)>,
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UserModuleEdit<'a> {
+    Save(&'a ModuleInfo),
+    Recover(&'a ModuleInfo),
+}
+
+impl<'a> UserModuleEdit<'a> {
+    pub(crate) fn target(self) -> &'a ModuleInfo {
+        match self {
+            Self::Save(module) | Self::Recover(module) => module,
+        }
+    }
+}
 
 pub struct ImportedChat {
     pub(crate) name: String,
@@ -463,7 +487,7 @@ fn run_id_prefix_end(prefix: &str) -> Option<String> {
 const SEARCH_RECENT_MESSAGES: usize = 10_000;
 const RECENT_SEARCH_SQL: &str =
     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at
-     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+     FROM messages m JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
      ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1";
 
 const SEARCH_READ_BYTES: usize = 16 * 1024;
@@ -1067,6 +1091,38 @@ CREATE TABLE IF NOT EXISTS tool_kv (
   updated_at TEXT NOT NULL, PRIMARY KEY (namespace, key));
 ";
 
+// Count existing data once and keep the profile admission check independent
+// of the number of keys. A rollback reverts both the payload and its charge.
+const SCHEMA_V85_TOOL_STORE_USAGE: &str = "
+CREATE TABLE IF NOT EXISTS tool_store_profile_usage (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  bytes INTEGER NOT NULL CHECK(bytes>=0));
+INSERT OR IGNORE INTO tool_store_profile_usage
+  SELECT 1, COALESCE(SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)),0)
+  FROM tool_kv WHERE namespace NOT GLOB 'harness:*';
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_insert AFTER INSERT ON tool_kv
+WHEN new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes+formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_delete AFTER DELETE ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes-formless_utf8_bytes(old.namespace)-formless_utf8_bytes(old.key)-formless_utf8_bytes(old.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_update AFTER UPDATE OF namespace, key, value ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*' OR new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage SET bytes=bytes
+    - CASE WHEN old.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(old.namespace)+formless_utf8_bytes(old.key)+formless_utf8_bytes(old.value) ELSE 0 END
+    + CASE WHEN new.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value) ELSE 0 END;
+END;
+";
+
 /// Full-text index over message content (SPEC §5.1 search), kept in step
 /// with `messages` by triggers and backfilled once.
 /// Orchestration scripts (SPEC §7.12). Nested Invocations link to theirs
@@ -1320,8 +1376,40 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap();
+    let run = store.create_run(&session.id).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject_event BEFORE INSERT ON model_events
+         BEGIN SELECT RAISE(ABORT, 'injected accounting failure'); END;",
+        )
+        .unwrap();
+    assert!(store.record_successful_step(&run, "fixture", 7).is_err());
+    assert_eq!(store.run_steps(&run).unwrap(), 0);
+    assert!(store.list_model_stats().unwrap().is_empty());
+    store
+        .conn
+        .execute_batch("DROP TRIGGER reject_event;")
+        .unwrap();
+    store.record_successful_step(&run, "fixture", 7).unwrap();
+    assert_eq!(store.run_steps(&run).unwrap(), 1);
+    assert_eq!(store.list_model_stats().unwrap()[0].successes, 1);
+
+    store
+        .conn
+        .execute("UPDATE runs SET steps='unreadable' WHERE id=?1", [&run])
+        .unwrap();
+    assert!(store.run_steps(&run).is_err());
+    assert!(store.run_steps("missing-run").is_err());
+}
+
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1629,7 +1717,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2002,6 +2090,7 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| Ok(c.execute_batch(SCHEMA_V85_TOOL_STORE_USAGE)?)),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2011,6 +2100,7 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
         return Err(anyhow!("unsupported backup schema v{version}"));
     }
     let conn = Connection::open_in_memory()?;
+    register_utf8_bytes(&conn)?;
     for (target, step) in MIGRATIONS {
         if target <= version {
             step(&conn)?;
@@ -2019,11 +2109,38 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
     Ok(conn)
 }
 
+fn register_utf8_bytes(conn: &Connection) -> Result<()> {
+    // SQLite's octet_length counts bytes in the database encoding. Rusqlite
+    // exposes TEXT as UTF-8, so this uses the same units as Rust's str::len
+    // even for restored UTF-16 profiles, including embedded NULs.
+    conn.create_scalar_function(
+        "formless_utf8_bytes",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Null => Ok(None),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Some(bytes.len() as i64)),
+            value => Err(rusqlite::Error::InvalidFunctionParameterType(
+                0,
+                value.data_type(),
+            )),
+        },
+    )?;
+    Ok(())
+}
+
 /// Bring the schema to [`SCHEMA_VERSION`] (SPEC §9.4). An existing
 /// database is backed up first; each step runs in its own transaction
 /// together with its version bump, so a failure leaves the database at
 /// the last completed version.
-fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
+fn migrate(
+    conn: &Connection,
+    file: Option<&Path>,
+    record_phase: &mut impl FnMut(&'static str, std::time::Instant),
+) -> Result<()> {
+    register_utf8_bytes(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
         return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
@@ -2033,12 +2150,17 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
             "database schema v{version} is newer than this build (v{SCHEMA_VERSION}); upgrade formless"
         ));
     }
+    let backup_started = std::time::Instant::now();
     let backup = if version > 0 && version < SCHEMA_VERSION {
         file.map(|f| backup_before_migration(conn, f, version))
             .transpose()?
     } else {
         None
     };
+    if backup.is_some() {
+        record_phase("migration_backup", backup_started);
+    }
+    let started = std::time::Instant::now();
     let result: Result<()> = (|| {
         for (target, step) in MIGRATIONS {
             if version < target {
@@ -2060,6 +2182,9 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
         } else {
             let _ = std::fs::remove_file(migration_receipt_path(file));
         }
+    }
+    if version < SCHEMA_VERSION {
+        record_phase("migration_steps", started);
     }
     result?;
     conn.execute_batch(DERIVED_INDEXES)
@@ -2228,9 +2353,88 @@ fn reusable_migration_backup(conn: &Connection, file: &Path) -> Option<PathBuf> 
     Some(backup)
 }
 
+#[test]
+fn interrupted_handle_notes_commit_once_per_session_and_survive_failed_recovery() {
+    let store = Store::open_in_memory().unwrap();
+    let mut sessions = [
+        store.create_session(None).unwrap(),
+        store.create_session(None).unwrap(),
+    ];
+    sessions.sort_by(|a, b| a.id.cmp(&b.id));
+    let [prior, session] = sessions;
+    store
+        .add_pending_handle("h0", &prior.id, "background-tool")
+        .unwrap();
+    for handle in ["h1", "h2"] {
+        store
+            .add_pending_handle(handle, &session.id, "background-tool")
+            .unwrap();
+    }
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_second_restart_note BEFORE INSERT ON messages
+         WHEN NEW.content LIKE 'Invocation h2 %' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    assert!(store.recover_pending_handle_notes().is_err());
+    assert_eq!(store.list_messages(&prior.id).unwrap().len(), 1);
+    assert_eq!(
+        store.pending_handle("h0").unwrap().unwrap().1,
+        "interrupted"
+    );
+    assert!(store.list_messages(&session.id).unwrap().is_empty());
+    for handle in ["h1", "h2"] {
+        assert_eq!(store.pending_handle(handle).unwrap().unwrap().1, "pending");
+    }
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_second_restart_note")
+        .unwrap();
+    store.recover_pending_handle_notes().unwrap();
+    store.recover_pending_handle_notes().unwrap();
+    assert_eq!(store.list_messages(&prior.id).unwrap().len(), 1);
+    assert_eq!(store.list_messages(&session.id).unwrap().len(), 2);
+    for handle in ["h1", "h2"] {
+        assert_eq!(
+            store.pending_handle(handle).unwrap().unwrap().1,
+            "interrupted"
+        );
+    }
+}
+
+/// Estimate the room needed for one compact copy. The current SQLite page
+/// image includes WAL changes and freelist pages need no space in the copy.
+fn migration_backup_bytes(conn: &Connection) -> Result<u64> {
+    let page_count: u64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let free_pages: u64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let page_size: u64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(page_count
+        .saturating_sub(free_pages)
+        .saturating_mul(page_size))
+}
+
+fn require_migration_backup_space(path: &Path, needed: u64, available: u64) -> Result<()> {
+    anyhow::ensure!(
+        available >= needed,
+        "insufficient space for a pre-migration backup next to {}: approximately {needed} bytes required, {available} bytes available; free space and retry",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Consistent copy (WAL included) next to the database, named after the
 /// version it holds and the time it was taken.
 fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Result<PathBuf> {
+    backup_before_migration_with_probe(conn, file, version, crate::housekeeping::available_space)
+}
+
+fn backup_before_migration_with_probe(
+    conn: &Connection,
+    file: &Path,
+    version: i64,
+    available_space: impl FnOnce(&Path) -> std::io::Result<u64>,
+) -> Result<PathBuf> {
     if let Some(backup) = reusable_migration_backup(conn, file) {
         return Ok(backup);
     }
@@ -2246,8 +2450,28 @@ fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Resu
             .unwrap_or("formless.db")
     );
     let dest = file.with_file_name(name);
+    let needed = migration_backup_bytes(conn)?;
+    // Check the snapshot's volume, not the target of a database symlink.
+    let available = std::path::absolute(&dest)
+        .and_then(|path| available_space(&path))
+        .with_context(|| format!(
+            "cannot check free space for the required pre-migration backup at {}; check access and retry",
+            dest.display()
+        ))?;
+    require_migration_backup_space(file, needed, available)?;
+    tracing::info!(
+        version,
+        estimated_bytes = needed,
+        "starting pre-migration database backup"
+    );
+    let started = std::time::Instant::now();
     conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
         .with_context(|| format!("back up database to {}", dest.display()))?;
+    tracing::info!(
+        version,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "finished pre-migration database backup"
+    );
     // Record the initial state too, so an interrupted attempt before its
     // first committed step can reuse the snapshot on restart.
     if let Err(error) = remember_migration_backup(conn, file, &dest) {
@@ -2329,7 +2553,7 @@ impl Drop for ScopedBusyTimeout<'_> {
     }
 }
 
-fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
+pub(crate) fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(error, _)
@@ -2385,6 +2609,13 @@ impl Drop for Store {
 
 impl Store {
     pub fn open(file: &Path) -> Result<Self> {
+        Self::open_with_startup_phases(file, |_, _| {})
+    }
+
+    pub(crate) fn open_with_startup_phases(
+        file: &Path,
+        mut record_phase: impl FnMut(&'static str, std::time::Instant),
+    ) -> Result<Self> {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -2406,7 +2637,7 @@ impl Store {
                 r.get::<_, i64>(0)
             })?;
             conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-            migrate(&conn, Some(file))?;
+            migrate(&conn, Some(file), &mut record_phase)?;
             Ok(conn)
         })();
         let conn = opened.map_err(|e| match corrupt_detail(&e) {
@@ -2465,8 +2696,10 @@ impl Store {
     /// An extra connection for reads only (the database must already be
     /// migrated). WAL lets it read while the main connection writes.
     pub fn open_reader(file: &Path) -> Result<Self> {
-        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
+        register_utf8_bytes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
             conn,
@@ -2481,7 +2714,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(MEMORY_PRAGMAS)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-        migrate(&conn, None)?;
+        migrate(&conn, None, &mut |_, _| {})?;
         Ok(Self {
             conn,
             rewrites: Default::default(),
@@ -2599,6 +2832,15 @@ impl Store {
         Ok(rows)
     }
 
+    pub(crate) fn count_sessions(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<SessionInfo>> {
         let mut stmt = self.ps("SELECT * FROM sessions WHERE id=?1")?;
         let mut rows = stmt.query_map(params![id], Self::row_session)?;
@@ -2665,13 +2907,43 @@ impl Store {
         Ok(ids)
     }
 
+    pub(crate) fn mark_comparison_fork(&self, id: &str, group: &str) -> Result<SessionInfo> {
+        let changed = self.ex(
+            "UPDATE sessions SET tags=json_insert(tags,'$[#]',?2) WHERE id=?1 AND forked_from IS NOT NULL",
+            params![id, format!("comparison:{group}")],
+        )?;
+        anyhow::ensure!(changed == 1, "fork disappeared");
+        self.get_session(id)?.context("fork disappeared")
+    }
+
+    pub(crate) fn is_comparison_fork(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.forked_from IS NOT NULL
+             AND EXISTS(SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:cmp1:*'))",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Normalised tags: trimmed, lowercase, without `#`, unique, sorted.
     pub fn set_session_tags(&self, id: &str, tags: &[String]) -> Result<Option<SessionInfo>> {
         let mut clean: Vec<String> = tags
             .iter()
             .map(|t| t.trim().trim_start_matches('#').to_lowercase())
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.starts_with("comparison:cmp1:"))
             .collect();
+        // Only admission creates comparison provenance. Ordinary tag edits
+        // must neither remove the marker nor turn other forks into comparisons.
+        if let Some(session) = self.get_session(id)? {
+            if session.forked_from.is_some() {
+                clean.extend(
+                    session
+                        .tags
+                        .into_iter()
+                        .filter(|tag| tag.starts_with("comparison:cmp1:")),
+                );
+            }
+        }
         clean.sort();
         clean.dedup();
         self.ex(
@@ -2806,10 +3078,22 @@ impl Store {
 
     /// Hide a Session for its undo window (SPEC §5.1).
     pub fn soft_delete_session(&self, id: &str) -> Result<bool> {
-        Ok(self.ex(
-            "UPDATE sessions SET deleted_at=?2 WHERE id=?1 AND deleted_at IS NULL",
-            params![id, now()],
-        )? > 0)
+        Ok(self.mark_session_deleted(id)?.is_some())
+    }
+
+    pub(crate) fn mark_session_deleted(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "UPDATE sessions SET deleted_at=?2 WHERE id=?1 AND deleted_at IS NULL RETURNING deleted_at",
+            params![id, now()], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn session_deletion_matches(&self, id: &str, stamp: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at=?2)",
+            params![id, stamp],
+            |row| row.get(0),
+        )?)
     }
 
     /// Undo a soft delete still in its window.
@@ -2838,11 +3122,17 @@ impl Store {
 
     /// Soft-deleted Sessions whose window ended before `cutoff` (RFC 3339).
     pub fn sessions_deleted_before(&self, cutoff: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1")?;
+        Ok(self
+            .expired_session_deletions(cutoff)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub(crate) fn expired_session_deletions(&self, cutoff: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.ps("SELECT id, deleted_at FROM sessions WHERE deleted_at <= ?1")?;
         let rows = stmt
-            .query_map(params![cutoff], |r| r.get(0))?
+            .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -3558,6 +3848,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// Read the last checkpoint and the messages covered by the next one from
+    /// one snapshot. Callers format the transcript after releasing the reader.
+    pub(crate) fn compaction_slice(
+        &self,
+        session_id: &str,
+        through: i64,
+    ) -> Result<(String, Vec<MessageInfo>)> {
+        self.read_transaction(|st| {
+            let (summary, after) = st.latest_checkpoint(session_id)?.unwrap_or_default();
+            let mut stmt = st.conn.prepare(
+                "SELECT * FROM messages WHERE session_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq",
+            )?;
+            let messages = stmt
+                .query_map(params![session_id, after, through], Self::row_msg)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((summary, messages))
+        })
+    }
+
     /// Messages with `seq > after`, in order (incremental context builds).
     pub fn list_messages_after(&self, session_id: &str, after: i64) -> Result<Vec<MessageInfo>> {
         let mut stmt = self
@@ -3811,6 +4120,8 @@ impl Store {
         limit: usize,
     ) -> Result<formless_protocol::SearchResults> {
         let query = query.trim();
+        let comparisons = query.strip_prefix("in:comparisons ");
+        let query = comparisons.unwrap_or(query).trim();
         if query.is_empty() {
             return Ok(formless_protocol::SearchResults {
                 hits: Vec::new(),
@@ -3831,7 +4142,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY CASE WHEN m.rowid IN \
                            (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?3) \
@@ -3845,7 +4156,7 @@ impl Store {
                     (
                         "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         JOIN search_sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
                          ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                             .to_owned(),
@@ -3906,7 +4217,7 @@ impl Store {
                 }
                 let sql = format!(
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
-                     FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     FROM messages m JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE {}",
                     conditions.join(" AND ")
                 );
@@ -3926,7 +4237,7 @@ impl Store {
                 (
                     "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                      FROM messages_fts f JOIN messages m ON m.rowid=f.rowid \
-                     JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     JOIN search_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE messages_fts MATCH ?1 \
                      ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
                         .to_owned(),
@@ -3938,6 +4249,14 @@ impl Store {
                 (RECENT_SEARCH_SQL.to_owned(), None)
             }
         };
+        // Apply the scope before ranking or limiting FTS and fallback results.
+        let sql = format!(
+            "WITH search_sessions AS (SELECT id,name,deleted_at FROM sessions s
+             WHERE (s.forked_from IS NOT NULL AND EXISTS
+                 (SELECT 1 FROM json_each(s.tags) WHERE value GLOB 'comparison:cmp1:*')) = {})
+             {sql}",
+            i32::from(comparisons.is_some())
+        );
         let mut stmt = self.ps(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         let needle = search_words(query).next().unwrap_or(query).to_lowercase();
@@ -4114,6 +4433,312 @@ impl Store {
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
+    /// Only inspect the original Runs on tagged forks, not copied prompts.
+    /// A crash can leave a terminal Run without its comparison snapshot. Rebuild
+    /// that snapshot using the Run's own message boundaries and no model calls.
+    pub(crate) fn recover_comparison_notices(&self) -> Result<BTreeMap<String, (String, bool)>> {
+        let mut stmt = self.ps(
+            "SELECT json_extract(m.meta,'$.comparison.comparison_id'), s.forked_from, r.id,
+                    json_extract(m.meta,'$.comparison.result') IS NULL,
+                    COALESCE(json_extract(m.meta,'$.comparison.notice_ack'),0)
+             FROM sessions s CROSS JOIN runs r ON r.session_id=s.id
+             CROSS JOIN messages m ON m.id=r.start_message_id AND m.session_id=s.id
+             WHERE s.forked_from IS NOT NULL AND s.deleted_at IS NULL
+               AND instr(s.tags,'comparison:cmp1:')>0 AND json_valid(m.meta)
+               AND json_extract(m.meta,'$.comparison.run_id')=r.id
+               AND json_extract(m.meta,'$.comparison.notice_pending')=1",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut pending = BTreeMap::new();
+        for (group, origin, run, missing, ack_required) in rows {
+            if missing {
+                let Some(receipt) = self.comparison_fork(&run)? else {
+                    continue;
+                };
+                let Some(metric) = self.run_metric(&run)? else {
+                    continue;
+                };
+                let Some(model) = receipt["forks"]
+                    .as_array()
+                    .and_then(|forks| forks.iter().find(|f| f["run_id"] == run))
+                    .and_then(|f| f["model"].as_str())
+                else {
+                    continue;
+                };
+                // Only a finalized boundary can attribute an answer. An
+                // interrupted Run must never borrow a later turn's response.
+                let answer = self.ps(
+                    "SELECT a.id, a.meta FROM runs r JOIN messages a ON a.session_id=r.session_id
+                     WHERE r.id=?1 AND a.seq>r.start_message_seq AND a.seq<=r.end_message_seq
+                       AND a.role='assistant' AND a.content<>''
+                     ORDER BY a.seq DESC LIMIT 1"
+                )?.query_row([&run], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?))).optional()?;
+                let served_model = answer
+                    .as_ref()
+                    .and_then(|(_, meta)| serde_json::from_str::<Value>(meta.as_deref()?).ok())
+                    .and_then(|meta| serde_json::from_value(meta["model"].clone()).ok());
+                self.record_comparison_result(
+                    &run,
+                    &formless_protocol::ComparisonResult {
+                        model: model.to_owned(),
+                        session_id: metric.session_id,
+                        status: metric.status,
+                        served_model,
+                        answer: String::new(),
+                        duration_ms: metric.duration_ms,
+                        tokens: metric.prompt_tokens + metric.completion_tokens,
+                        steps: metric.steps,
+                        // Do not re-price historical usage with today's configuration.
+                        cost: None,
+                    },
+                    answer.as_ref().map(|(id, _)| id.as_str()),
+                )?;
+            }
+            if !pending.contains_key(&group) {
+                if let Some(target) = self.comparison_notice_target(&origin, &group)? {
+                    pending.insert(group, (target, ack_required));
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    /// An origin can disappear while its comparisons are still running. Elect
+    /// the first visible surviving member in the original model order instead.
+    pub(crate) fn comparison_notice_target(
+        &self,
+        origin: &str,
+        group: &str,
+    ) -> Result<Option<String>> {
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at IS NULL)",
+            [origin],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(Some(origin.to_owned()));
+        }
+        for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+            let target = self
+                .ps(
+                    "SELECT s.id FROM runs r JOIN sessions s ON r.session_id=s.id
+                 JOIN messages m ON m.id=r.start_message_id AND m.session_id=s.id
+                 WHERE r.id=?1 AND s.deleted_at IS NULL AND json_valid(m.meta)
+                   AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?
+                .query_row(params![run, group], |r| r.get::<_, String>(0))
+                .optional()?;
+            if target.is_some() {
+                return Ok(target);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Preserve the normal busy timeout on the first ACK. Later attempts
+    /// must not multiply that timeout while holding the shared writer.
+    pub(crate) fn acknowledge_comparison_notice(&self, group: &str, retry: bool) -> Result<()> {
+        let _timeout = retry
+            .then(|| ScopedBusyTimeout::nonblocking(&self.conn))
+            .transpose()?;
+        self.dispatch_comparison_notice(group, || true)?;
+        Ok(())
+    }
+
+    /// Clear every original receipt atomically. For acknowledged delivery,
+    /// call only after the owning client reports presentation. Legacy callers
+    /// roll back the provisional claim if no queue accepts the notice.
+    /// True means this or an earlier dispatch consumed the group notice.
+    pub(crate) fn dispatch_comparison_notice(
+        &self,
+        group: &str,
+        enqueue: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut claimed = false;
+        for run in group.trim_start_matches("cmp1:").split('.').take(4) {
+            claimed |= self.ex(
+                "UPDATE messages SET meta=json_remove(meta,'$.comparison.notice_pending')
+                     WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+                       AND json_extract(meta,'$.comparison.run_id')=?1
+                       AND json_extract(meta,'$.comparison.comparison_id')=?2
+                       AND json_extract(meta,'$.comparison.notice_pending')=1",
+                params![run, group],
+            )? > 0;
+        }
+        if claimed && !enqueue() {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The opaque group ID contains the original ordered Run keys. It remains
+    /// usable after any subset of forks is removed without an orphaned index.
+    pub(crate) fn comparison_group(&self, id: &str) -> Result<Option<Value>> {
+        let Some(keys) = id.strip_prefix("cmp1:") else {
+            return Ok(None);
+        };
+        if keys.len() > 4 * 36 + 3 {
+            return Ok(None);
+        }
+        let runs: Vec<_> = keys.split('.').collect();
+        if !(2..=4).contains(&runs.len())
+            || runs
+                .iter()
+                .any(|key| key.len() != 36 || uuid::Uuid::parse_str(key).is_err())
+        {
+            return Ok(None);
+        }
+        self.read_transaction(|st| {
+            // Reserve room for the JSON envelope and tolerate worst-case string
+            // escaping before loading a group's answer bodies into memory.
+            let mut remaining = (formless_protocol::MAX_FRAME_BYTES - 4096) / 6;
+            let mut receipts = Vec::with_capacity(runs.len());
+            for run in &runs {
+                let raw: Option<i64> = st.ps(
+                    "SELECT COALESCE(length(CAST(m.meta AS BLOB)),0)+COALESCE(length(CAST(a.content AS BLOB)),0)
+                     FROM runs r JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+                     JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+                     LEFT JOIN messages a ON a.id=json_extract(m.meta,'$.comparison.answer_message_id')
+                        AND a.session_id=r.session_id AND a.role='assistant'
+                     WHERE r.id=?1 AND json_valid(m.meta) AND json_extract(m.meta,'$.comparison.comparison_id')=?2",
+                )?.query_row(params![run,id], |row|row.get(0)).optional()?;
+                let Some(raw) = raw else {
+                    receipts.push(None);
+                    continue;
+                };
+                remaining = remaining.checked_sub(usize::try_from(raw)?)
+                    .context("comparison exceeds the group reply size limit; use sessions comparison-result for individual Runs")?;
+                receipts.push(st.comparison_fork(run)?);
+            }
+            let Some(survivor) = receipts.iter().flatten().next() else {
+                return Ok(None);
+            };
+            let origin = survivor["origin"].clone();
+            let mut members = survivor["forks"]
+                .as_array()
+                .context("missing comparison members")?
+                .clone();
+            anyhow::ensure!(
+                members
+                    .iter()
+                    .map(|f| f["run_id"].as_str())
+                    .eq(runs.iter().map(|r| Some(*r))),
+                "inconsistent comparison membership"
+            );
+            for (member, receipt) in members.iter_mut().zip(receipts) {
+                if let Some(mut receipt) = receipt {
+                    member["run_status"] = receipt["run_status"].take();
+                    member["result"] = receipt["result"].take();
+                } else {
+                    member["run_status"] = json!("unavailable");
+                    member["result"] = Value::Null;
+                }
+            }
+            Ok(Some(
+                json!({"comparison_id":id,"origin":origin,"forks":members}),
+            ))
+        })
+    }
+
+    /// A fork owns its receipt through the exact prompt its Run started from.
+    /// Copies of the prompt in subsequent forks cannot become the Run's receipt.
+    pub(crate) fn comparison_fork(&self, run_id: &str) -> Result<Option<Value>> {
+        let row = self
+            .ps("SELECT r.status, json_extract(m.meta, '$.comparison')
+             FROM runs r JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+             JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+             WHERE r.id=?1 AND json_valid(m.meta)")?
+            .query_row([run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?;
+        let Some((status, Some(receipt))) = row else {
+            return Ok(None);
+        };
+        let mut receipt: Value = serde_json::from_str(&receipt)?;
+        if receipt["run_id"].as_str() != Some(run_id) {
+            return Ok(None);
+        }
+        if receipt["result"].is_object() {
+            // The report owns metrics, while the transcript owns answer text. Editing
+            // or deleting the answer must not leave an extra copy in the prompt.
+            let answer = match receipt["answer_message_id"].as_str() {
+                Some(id) => self
+                    .ps(
+                        "SELECT m.content FROM messages m JOIN runs r ON r.session_id=m.session_id
+                                     WHERE r.id=?1 AND m.id=?2 AND m.role='assistant'",
+                    )?
+                    .query_row(params![run_id, id], |r| r.get::<_, String>(0))
+                    .optional()?,
+                None => Some(String::new()),
+            };
+            receipt["result"]["answer"] = json!(answer);
+        }
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("notice_pending");
+            fields.remove("notice_ack");
+        }
+        receipt["run_status"] = json!(status);
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn record_comparison_prompt(
+        &self,
+        message: &mut MessageInfo,
+        receipt: &Value,
+    ) -> Result<()> {
+        let metadata: String = self
+            .ps(
+                "UPDATE messages SET meta=json_set(COALESCE(meta,'{}'),'$.comparison',json(?2))
+             WHERE id=?1 RETURNING meta",
+            )?
+            .query_row(params![message.id, receipt.to_string()], |r| r.get(0))?;
+        message.meta = Some(metadata);
+        Ok(())
+    }
+
+    pub(crate) fn record_comparison_result(
+        &self,
+        run_id: &str,
+        result: &formless_protocol::ComparisonResult,
+        answer_id: Option<&str>,
+    ) -> Result<()> {
+        let mut summary = serde_json::to_value(result)?;
+        summary
+            .as_object_mut()
+            .context("comparison result is not an object")?
+            .remove("answer");
+        let changed = self.ex(
+            "UPDATE messages SET meta=json_set(meta,'$.comparison.result',json(?2),'$.comparison.answer_message_id',?3)
+             WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+             AND json_extract(meta,'$.comparison.run_id')=?1
+             AND json_extract(meta,'$.comparison.result') IS NULL",
+            params![run_id, summary.to_string(), answer_id],
+        )?;
+        // An already saved result or a removed fork is an idempotent retry.
+        if changed == 0 {
+            if let Some(receipt) = self.comparison_fork(run_id)? {
+                anyhow::ensure!(
+                    !receipt["result"].is_null(),
+                    "comparison result not persisted"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn run_status(&self, run_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -4835,11 +5460,64 @@ impl Store {
         Ok(())
     }
 
+    /// A Run verdict applies to its completed primary task only. Compute it
+    /// inside the same write transaction as either the insert or the feedback,
+    /// so the order in which the two arrive does not change the result.
+    fn completed_primary_outcome(&self, session_id: &str, run_id: &str) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT CASE WHEN rating='bad' THEN 'rated_bad'
+                         WHEN followup IN ('edited','corrected') THEN followup
+                         ELSE 'completed' END
+             FROM runs WHERE id=?1 AND session_id=?2",
+            params![run_id, session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn sync_primary_feedback(&self, session_id: &str, run_id: &str) -> Result<()> {
+        let outcome = self.completed_primary_outcome(session_id, run_id)?;
+        // Child tasks have their own nonempty hash and independent verdict.
+        self.ex(
+            "UPDATE task_stats SET outcome=?3
+             WHERE run_id=?1 AND session_id=?2 AND task_hash=''
+               AND outcome IN ('completed','edited','corrected','rated_bad') AND outcome<>?3",
+            params![run_id, session_id, outcome],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_primary_task_with_id(
+        &self,
+        id: &str,
+        role: &str,
+        model: &str,
+        session_id: &str,
+        run_id: &str,
+        ms: i64,
+        tokens: i64,
+        turns: i64,
+        outcome: &str,
+    ) -> Result<()> {
+        self.transaction(|st| {
+            let verdict;
+            let outcome = if outcome == "completed" {
+                verdict = st.completed_primary_outcome(session_id, run_id)?;
+                &verdict
+            } else {
+                outcome
+            };
+            st.record_task_with_id(
+                id, role, model, session_id, run_id, "", ms, tokens, turns, outcome,
+            )
+        })
+    }
+
     /// The same task started again in the same Run: the earlier result was
     /// not good enough, so it no longer counts as good.
     pub fn mark_task_respawned(&self, role: &str, run_id: &str, task_hash: &str) -> Result<()> {
         self.ex(
-            "UPDATE task_stats SET outcome='respawned' WHERE role=?1 AND run_id=?2 AND task_hash=?3 AND outcome='completed'",
+            "UPDATE task_stats SET outcome='respawned' WHERE role=?1 AND run_id=?2 AND task_hash=?3 AND task_hash<>'' AND outcome='completed'",
             params![role, run_id, task_hash],
         )?;
         Ok(())
@@ -4915,17 +5593,18 @@ impl Store {
 
     /// One model call made in a Run (a step).
     pub fn run_steps(&self, run_id: &str) -> Result<i64> {
-        Ok(self
-            .conn
+        self.conn
             .query_row("SELECT steps FROM runs WHERE id=?1", params![run_id], |r| {
                 r.get(0)
             })
-            .unwrap_or(0))
+            .context("cannot read the Run's step count")
     }
 
     pub fn bump_run_steps(&self, run_id: &str) -> Result<()> {
-        self.conn
+        let changed = self
+            .conn
             .execute("UPDATE runs SET steps=steps+1 WHERE id=?1", params![run_id])?;
+        anyhow::ensure!(changed == 1, "missing Run while recording a provider step");
         Ok(())
     }
 
@@ -4933,19 +5612,21 @@ impl Store {
     /// goal: `edited` (the user edited and re-ran) or `corrected` (the next
     /// message reads like "that's wrong"). The first follow-up wins.
     pub fn mark_last_run_followup(&self, session_id: &str, followup: &str) -> Result<()> {
-        self.ex(
-            "UPDATE runs SET followup=?2 WHERE id=(SELECT id FROM runs WHERE session_id=?1
-               ORDER BY created_at DESC, rowid DESC LIMIT 1) AND followup=''",
-            params![session_id, followup],
-        )?;
-        // A primary role's task that the user corrected was not good
-        // (SPEC §4.6).
-        self.ex(
-            "UPDATE task_stats SET outcome=?2 WHERE run_id=(SELECT id FROM runs WHERE session_id=?1
-               ORDER BY created_at DESC, rowid DESC LIMIT 1) AND outcome='completed'",
-            params![session_id, followup],
-        )?;
-        Ok(())
+        self.transaction(|st| {
+            let changed: Option<String> = st
+                .conn
+                .query_row(
+                    "UPDATE runs SET followup=?2 WHERE id=(SELECT id FROM runs WHERE session_id=?1
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1) AND followup='' RETURNING id",
+                    params![session_id, followup],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(run_id) = changed {
+                st.sync_primary_feedback(session_id, &run_id)?;
+            }
+            Ok(())
+        })
     }
 
     /// Record what `path` held before a Run first changed it: `existed`
@@ -5064,9 +5745,9 @@ impl Store {
                 .unwrap_or(0))
         };
         Ok(serde_json::json!({
-            "messages": sum("SELECT SUM(length(content) + COALESCE(length(meta),0)) FROM messages")?,
-            "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
-            "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
+            "messages": sum("SELECT SUM(formless_utf8_bytes(content) + COALESCE(formless_utf8_bytes(meta),0)) FROM messages")?,
+            "invocations": sum("SELECT SUM(formless_utf8_bytes(input) + formless_utf8_bytes(output) + formless_utf8_bytes(error) + formless_utf8_bytes(served_models)) FROM invocations")?,
+            "tool_versions": sum("SELECT SUM(formless_utf8_bytes(code) + formless_utf8_bytes(input_schema) + formless_utf8_bytes(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
             "routing": self.routing_receipt_usage()?,
         }))
@@ -5283,7 +5964,11 @@ impl Store {
     /// Rate a Session's latest finished Run (or `run_id`): "good", "bad"
     /// or "" to clear, with an optional comment. A bad rating counts as
     /// the `rated_bad` outcome for Run metrics and the primary role's
-    /// routing stats (SPEC §8.7, §4.6). Returns the rated Run's id.
+    /// routing stats (SPEC §8.7, §4.6). Running, paused and resumed Runs
+    /// cannot receive a new rating, but an existing legacy rating on one may
+    /// be cleared. Default selection also considers newer unfinished Runs
+    /// with existing ratings; new ratings there are rejected instead of
+    /// falling through to an older finished Run. Returns the selected Run's id.
     pub fn rate_run(
         &self,
         session_id: &str,
@@ -5291,46 +5976,48 @@ impl Store {
         rating: &str,
         comment: Option<&str>,
     ) -> Result<Option<String>> {
-        use rusqlite::OptionalExtension;
-        let run_id: Option<String> = match run_id {
-            Some(r) => Some(r.to_string()),
-            None => self
+        self.transaction(|st| {
+            let prior: Option<(String, bool)> = st
                 .conn
                 .query_row(
-                    "SELECT id FROM runs WHERE session_id=?1 AND status!='running'
-                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    params![session_id],
-                    |r| r.get(0),
+                    "SELECT id, rating='bad' FROM runs WHERE session_id=?2
+                   AND id=COALESCE(?1, (SELECT id FROM runs WHERE session_id=?2
+                       AND (status NOT IN ('running','paused','resumed') OR rating<>'')
+                       ORDER BY created_at DESC, rowid DESC LIMIT 1))",
+                    params![run_id, session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?,
-        };
-        let Some(run_id) = run_id else {
-            return Ok(None);
-        };
-        let n = self.ex(
-            "UPDATE runs SET rating=?3, rating_comment=?4 WHERE id=?1 AND session_id=?2",
-            params![
-                run_id,
-                session_id,
-                rating,
-                comment.filter(|c| !c.trim().is_empty())
-            ],
-        )?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if rating == "bad" {
-            self.ex(
-                "UPDATE task_stats SET outcome='rated_bad' WHERE run_id=?1 AND outcome='completed'",
-                params![run_id],
+                .optional()?;
+            let Some((run_id, was_bad)) = prior else {
+                return Ok(None);
+            };
+            let changed = st.ex(
+                "UPDATE runs SET rating=?3, rating_comment=?4
+                 WHERE id=?1 AND session_id=?2
+                   AND (status NOT IN ('running','paused','resumed')
+                     OR (?3='' AND rating<>''))",
+                params![
+                    run_id,
+                    session_id,
+                    rating,
+                    comment.filter(|c| !c.trim().is_empty())
+                ],
             )?;
-        } else {
-            self.ex(
-                "UPDATE task_stats SET outcome='completed' WHERE run_id=?1 AND outcome='rated_bad'",
-                params![run_id],
-            )?;
-        }
-        Ok(Some(run_id))
+            if changed == 0 {
+                return Ok(None);
+            }
+            st.sync_primary_feedback(session_id, &run_id)?;
+            if was_bad && rating != "bad" {
+                // Older versions also changed completed child rows to rated_bad.
+                // Undo only that legacy transition, not native child outcomes.
+                st.ex(
+                    "UPDATE task_stats SET outcome='completed'
+                     WHERE run_id=?1 AND session_id=?2 AND task_hash<>'' AND outcome='rated_bad'",
+                    params![run_id, session_id],
+                )?;
+            }
+            Ok(Some(run_id))
+        })
     }
 
     /// Per-Run metrics, newest first.
@@ -5380,10 +6067,8 @@ impl Store {
             params![run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(
-            forecast_report_storage::covered_requests(expected, rows, known)
-                && main >= self.run_steps(run_id)?,
-        )
+        let steps = self.run_steps(run_id)?;
+        Ok(forecast_report_storage::covered_requests(expected, rows, known) && main >= steps)
     }
 
     /// Check coverage for a branch's allocated Runs in one statement.
@@ -5411,8 +6096,7 @@ impl Store {
             };
             let (expected, main) = read_counts(0)?;
             let (recorded, covered) = read_counts(1)?;
-            // Match run_steps' zero fallback for a missing or invalid value.
-            let steps: i64 = row.get(2).unwrap_or_default();
+            let steps: i64 = row.get(2).context("cannot read the Run's step count")?;
             complete &=
                 expected > 0 && expected == recorded && expected == covered && main >= steps;
         }
@@ -5728,6 +6412,52 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// Capture the old daemon's pending handles before accepting any new work.
+    pub(crate) fn restart_handles(&self) -> Result<Vec<(String, String, String)>> {
+        let mut query = self.ps(
+            "SELECT session_id, handle, tool_name FROM pending_handles WHERE status='pending' ORDER BY session_id, created_at, handle",
+        )?;
+        let handles = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(handles)
+    }
+
+    #[cfg(test)]
+    fn recover_pending_handle_notes(&self) -> Result<()> {
+        self.write_restart_notes(&self.restart_handles()?)
+    }
+
+    /// Keep the session's restart notices and the corresponding handle status
+    /// changes in the same commit, including when recovery itself is interrupted.
+    pub(crate) fn write_restart_notes(&self, handles: &[(String, String, String)]) -> Result<()> {
+        for session_handles in handles.chunk_by(|left, right| left.0 == right.0) {
+            self.transaction(|st| {
+                for (session_id, handle, tool) in session_handles {
+                    if st.ex(
+                        "UPDATE pending_handles SET status='interrupted' WHERE handle=?1 AND session_id=?2 AND status='pending'",
+                        params![handle, session_id],
+                    )? == 0 {
+                        continue;
+                    }
+                    let note = format!(
+                        "Invocation {handle} ({tool}) was interrupted by a daemon restart; its outcome \
+                         is unknown and it was not re-run. Check its side effects or run it again."
+                    );
+                    st.append_message(session_id, "system-note", &note)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// On daemon startup: every handle still pending lost its in-memory
@@ -6097,6 +6827,10 @@ impl Store {
     // --- Tools (SPEC §7, §8) ---
 
     pub(crate) fn tool_info(&self, id: &str) -> Result<Option<ToolInfo>> {
+        Ok(self.tool_info_with_metrics(id)?.map(|(info, _)| info))
+    }
+
+    fn tool_info_with_metrics(&self, id: &str) -> Result<Option<(ToolInfo, ToolMetricsInfo)>> {
         let mut stmt = self.ps("SELECT * FROM tools WHERE id=?1")?;
         let mut rows = stmt.query_map(params![id], |r| {
             Ok((
@@ -6167,27 +6901,30 @@ impl Store {
             rows
         };
         recent.reverse();
-        Ok(Some(ToolInfo {
-            id,
-            name,
-            title,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
-            pinned: pinned != 0,
-            disabled: disabled != 0,
-            description: crate::descriptions::screen(&description).text,
-            retired: retired != 0,
-            current_version,
-            capabilities,
-            memory_mb,
-            invocations: metrics.total,
-            success_rate: metrics.success_rate,
-            needs_attention: needs_attention != 0,
-            created_at,
-            updated_at,
-            last_used_at,
-            recent: recent.into_iter().collect(),
-            author,
-        }))
+        Ok(Some((
+            ToolInfo {
+                id,
+                name,
+                title,
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                pinned: pinned != 0,
+                disabled: disabled != 0,
+                description: crate::descriptions::screen(&description).text,
+                retired: retired != 0,
+                current_version,
+                capabilities,
+                memory_mb,
+                invocations: metrics.total,
+                success_rate: metrics.success_rate,
+                needs_attention: needs_attention != 0,
+                created_at,
+                updated_at,
+                last_used_at,
+                recent: recent.into_iter().collect(),
+                author,
+            },
+            metrics,
+        )))
     }
 
     /// Compare the reviewed generation while holding the very write boundary
@@ -6422,22 +7159,7 @@ impl Store {
         let Some(info) = self.tool_info(id)? else {
             return Ok(None);
         };
-        let v = self.conn.query_row(
-            "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 AND version=?2",
-            params![id, info.current_version],
-            |r| {
-                Ok(ToolVersionInfo {
-                    version: r.get(0)?,
-                    author: r.get(1)?,
-                    created_at: r.get(2)?,
-                    capabilities: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                    memory_mb: r.get::<_, i64>(4)? as u32,
-                    input_schema: r.get(5)?,
-                    output_schema: r.get(6)?,
-                    code: r.get(7)?,
-                })
-            },
-        ).optional()?;
+        let v = self.selected_tool_version(id, info.current_version)?;
         let Some(v) = v else {
             return Ok(None);
         };
@@ -6542,7 +7264,46 @@ impl Store {
         code: &str,
         author: &str,
     ) -> Result<(ModuleInfo, i64)> {
-        self.transaction(|st| st.create_module_version_locked(name, description, code, author))
+        self.transaction(|st| {
+            st.create_module_version_locked(name, description, code, author, None)
+        })
+    }
+
+    /// A recovery is never resolved by name. A new module may reuse the old name.
+    pub(crate) fn module_for_recovery(&self, id: &str, expected: i64) -> Result<ModuleInfo> {
+        let module = self.module_info(id)?.context("module not found")?;
+        self.check_missing_module_source(&module, expected)?;
+        Ok(module)
+    }
+
+    fn check_missing_module_source(&self, module: &ModuleInfo, expected: i64) -> Result<()> {
+        anyhow::ensure!(!module.retired, "cannot recover a retired module");
+        anyhow::ensure!(
+            expected > 0
+                && module.current_version == expected
+                && self
+                    .selected_module_version(&module.id, expected)?
+                    .is_none(),
+            "module changed or current source is present; reopen it and try again"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn update_module_code(
+        &self,
+        edit: UserModuleEdit<'_>,
+        code: &str,
+    ) -> Result<(ModuleInfo, i64)> {
+        self.transaction(|st| {
+            let module = edit.target();
+            st.create_module_version_locked(
+                &module.name,
+                &module.description,
+                code,
+                "user",
+                Some(edit),
+            )
+        })
     }
 
     fn create_module_version_locked(
@@ -6551,36 +7312,47 @@ impl Store {
         description: &str,
         code: &str,
         author: &str,
+        edit: Option<UserModuleEdit<'_>>,
     ) -> Result<(ModuleInfo, i64)> {
-        let before = self
-            .get_module_by_name(name)?
-            .map(|(info, _)| info.description);
+        let existing = self.module_info_by_name(name)?;
+        if let Some(edit) = edit {
+            anyhow::ensure!(
+                existing
+                    .as_ref()
+                    .is_some_and(|info| info.id == edit.target().id),
+                "module changed while validating; reopen it and try again"
+            );
+        }
+        let before = existing.as_ref().map(|info| info.description.as_str());
         let screened = crate::descriptions::screen(description);
         let raw_description = description;
         let description = screened.text.as_str();
         let lower = name.to_lowercase();
-        let existing: Option<(String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT id, retired FROM modules WHERE name_lower=?1",
-                params![lower],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .ok();
         let t = now();
-        let (module_id, version) = match existing {
-            Some((_, 1)) => {
+        let (module_id, version) = match existing.as_ref() {
+            Some(info) if info.retired => {
                 return Err(anyhow::anyhow!(
                     "a retired module named '{name}' exists; restore or purge it first"
                 ))
             }
-            Some((mid, _)) => {
+            Some(info) => {
+                if let Some(UserModuleEdit::Recover(expected)) = edit {
+                    // The smoke check ran outside the writer. Recheck the exact
+                    // missing version under the same lock as the append.
+                    anyhow::ensure!(!code.trim().is_empty(), "replacement source is required");
+                    self.check_missing_module_source(info, expected.current_version)?;
+                } else {
+                    self.selected_module_version(&info.id, info.current_version)?
+                        .context(
+                            "current module source is missing; reopen the module to recover it",
+                        )?;
+                }
                 let v: i64 = self.conn.query_row(
-                    "SELECT COALESCE(MAX(version),0)+1 FROM module_versions WHERE module_id=?1",
-                    params![mid],
+                    "SELECT MAX(COALESCE(MAX(version),0),?2)+1 FROM module_versions WHERE module_id=?1",
+                    params![info.id, info.current_version],
                     |r| r.get(0),
                 )?;
-                (mid, v)
+                (info.id.clone(), v)
             }
             None => {
                 let mid = uuid::Uuid::new_v4().to_string();
@@ -6599,14 +7371,17 @@ impl Store {
             "UPDATE modules SET description=?2, current_version=?3, updated_at=?4 WHERE id=?1",
             params![module_id, description, version, t],
         )?;
-        self.record_description_review(
-            "module",
-            name,
-            version,
-            author,
-            before.as_deref(),
-            raw_description,
-        )?;
+        self.record_description_review("module", name, version, author, before, raw_description)?;
+        if let Some(UserModuleEdit::Recover(expected)) = edit {
+            self.audit(
+                "user",
+                "module.recover",
+                &format!(
+                    "{name}: missing v{} replaced by v{version}",
+                    expected.current_version
+                ),
+            )?;
+        }
         Ok((
             self.module_info(&module_id)?.context("module vanished")?,
             version,
@@ -6675,31 +7450,76 @@ impl Store {
         let lower = name.to_lowercase();
         let patterns = ["requiremodule", "modules.load"]
             .map(|function| ["\"", "'", "`"].map(|q| format!("{function}({q}{lower}{q}")));
-        let mut stmt = self.ps("SELECT t.name, v.code FROM tools AS t
-             LEFT JOIN tool_versions AS v ON v.tool_id=t.id AND v.version=t.current_version
-             WHERE t.retired=0 ORDER BY t.name_lower")?;
-        let tools = stmt.query_map([], |r| {
-            let name: String = r.get(0)?;
-            // Keep reporting a missing current version, even for a Tool
-            // that would not have matched the module reference.
-            let code: String = r
-                .get::<_, Option<String>>(1)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            Ok((name, code))
-        })?;
-        let mut out = Vec::new();
-        for tool in tools {
-            let (name, code) = tool?;
-            let code = code.to_lowercase();
-            if patterns
+        Ok(self
+            .scan_module_dependency_versions(false, |code| {
+                let code = code.to_lowercase();
+                patterns
+                    .iter()
+                    .flatten()
+                    .any(|pattern| code.contains(pattern))
+            })?
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect())
+    }
+
+    /// Saved Tool versions that require a module, sharing the inventory used
+    /// by `module_dependents`.
+    pub(crate) fn lifecycle_module_dependency_versions(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let lower = name.to_lowercase();
+        self.scan_module_dependency_versions(true, |code| {
+            crate::tools::code_dependencies(code)
+                .1
                 .iter()
-                .flatten()
-                .any(|pattern| code.contains(pattern))
-            {
-                out.push(name);
+                .any(|module| module.to_lowercase() == lower)
+        })
+    }
+
+    fn scan_module_dependency_versions(
+        &self,
+        include_history: bool,
+        references_module: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, i64)>> {
+        // Only lifecycle impact needs previous versions. Keep normal detail
+        // reads on the current-version index and preserve the missing-row
+        // error from their LEFT JOIN even for non-matching Tools.
+        let mut stmt = self.ps(if include_history {
+            "SELECT t.id, t.name, v.version, v.code
+             FROM tools AS t
+             JOIN tool_versions AS v ON v.tool_id=t.id
+             ORDER BY t.name_lower, v.version"
+        } else {
+            "SELECT t.id, t.name, v.version, v.code
+             FROM tools AS t
+             LEFT JOIN tool_versions AS v ON v.tool_id=t.id AND v.version=t.current_version
+             WHERE t.retired=0 ORDER BY t.name_lower"
+        })?;
+        let rows = stmt.query_map([], |row| {
+            let version = row
+                .get::<_, Option<i64>>(2)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let code = row
+                .get::<_, Option<String>>(3)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                version,
+                code,
+            ))
+        })?;
+        rows.filter_map(|row| match row {
+            Ok((id, tool, version, code)) if references_module(&code) => {
+                Some(Ok((id, tool, version)))
             }
-        }
-        Ok(out)
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
     }
 
     /// A module by id, or else by name.
@@ -6707,17 +7527,29 @@ impl Store {
         if let Some(m) = self.module_info(id_or_name)? {
             return Ok(Some(m));
         }
-        Ok(self.get_module_by_name(id_or_name)?.map(|(m, _)| m))
+        self.module_info_by_name(id_or_name)
+    }
+
+    fn module_info_by_name(&self, name: &str) -> Result<Option<ModuleInfo>> {
+        // Metadata lookup must not materialize the current source when the
+        // caller asks for summaries or another version by name.
+        Ok(self.conn.query_row(
+            "SELECT id,name,description,current_version,retired,created_at,updated_at FROM modules WHERE name_lower=?1",
+            [name.to_lowercase()],
+            Self::module_row,
+        ).optional()?)
     }
 
     /// Delete a module with all its versions.
     pub fn delete_module(&self, id: &str) -> Result<()> {
-        self.ex(
-            "DELETE FROM module_versions WHERE module_id=?1",
-            params![id],
-        )?;
-        self.ex("DELETE FROM modules WHERE id=?1", params![id])?;
-        Ok(())
+        self.transaction(|st| {
+            st.ex(
+                "DELETE FROM module_versions WHERE module_id=?1",
+                params![id],
+            )?;
+            st.ex("DELETE FROM modules WHERE id=?1", params![id])?;
+            Ok(())
+        })
     }
 
     pub fn list_modules(&self) -> Result<Vec<ModuleInfo>> {
@@ -6751,29 +7583,42 @@ impl Store {
     }
 
     pub fn list_module_code(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.module_code_snapshot(false)?.entries)
+    }
+
+    pub(crate) fn lifecycle_module_code(&self) -> Result<ModuleCodeSnapshot> {
+        // Preserve known dependencies for inspection even after an interrupted deletion.
+        self.module_code_snapshot(true)
+    }
+
+    fn module_code_snapshot(&self, allow_incomplete: bool) -> Result<ModuleCodeSnapshot> {
         let mut stmt = self.ps(
             "SELECT m.id,m.name,m.description,m.current_version,m.retired,m.created_at,m.updated_at,v.code
              FROM modules m LEFT JOIN module_versions v ON v.module_id=m.id AND v.version=m.current_version
              ORDER BY m.name_lower",
         )?;
         let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut out = ModuleCodeSnapshot::default();
         while let Some(row) = rows.next()? {
             // The former id-list read propagated id conversion failures, while
             // module_info skipped unreadable metadata. Keep those distinct.
             let _: String = row.get(0)?;
             let Ok(info) = Self::module_row(row) else {
+                // A definitively retired row needs no current-source coverage.
+                out.incomplete |= !matches!(row.get::<_, bool>(4), Ok(true));
                 continue;
             };
             if info.retired {
                 continue;
             }
-            // LEFT JOIN keeps a missing current version visible as an error,
-            // rather than silently omitting an otherwise readable live module.
             if matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null) {
+                if allow_incomplete {
+                    out.incomplete = true;
+                    continue;
+                }
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
-            out.push((info.name, row.get(7)?));
+            out.entries.push((info.name, row.get(7)?));
         }
         Ok(out)
     }
@@ -6998,7 +7843,24 @@ impl Store {
         Ok(out)
     }
 
+    pub(crate) fn record_successful_step(
+        &self,
+        run_id: &str,
+        model: &str,
+        elapsed_ms: i64,
+    ) -> Result<()> {
+        self.transaction(|st| {
+            st.bump_run_steps(run_id)?;
+            st.record_model_outcome_locked(model, true, elapsed_ms)
+        })
+        .context("could not commit provider step accounting")
+    }
+
     pub fn record_model_outcome(&self, model: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
+        self.transaction(|st| st.record_model_outcome_locked(model, ok, elapsed_ms))
+    }
+
+    fn record_model_outcome_locked(&self, model: &str, ok: bool, elapsed_ms: i64) -> Result<()> {
         if model.trim().is_empty() || model.eq_ignore_ascii_case("auto") {
             return Ok(());
         }
@@ -7075,36 +7937,58 @@ impl Store {
     }
 
     pub fn tool_detail(&self, id: &str) -> Result<Option<formless_protocol::ToolDetail>> {
-        let Some(tool) = self.tool_info(id)? else {
+        self.tool_detail_for(id, RegistryVersions::All)
+    }
+
+    /// Select Tool source bodies at read time. An absent Tool returns
+    /// None; an absent exact version leaves versions empty, never current.
+    pub fn tool_detail_for(
+        &self,
+        id: &str,
+        selection: RegistryVersions,
+    ) -> Result<Option<formless_protocol::ToolDetail>> {
+        let Some((tool, metrics)) = self.tool_info_with_metrics(id)? else {
             return Ok(None);
         };
-        let versions = {
-            let mut stmt = self.ps(
-                "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 ORDER BY version",
-            )?;
-            let rows = stmt
-                .query_map(params![id], |r| {
-                    Ok(ToolVersionInfo {
-                        version: r.get(0)?,
-                        author: r.get(1)?,
-                        created_at: r.get(2)?,
-                        capabilities: serde_json::from_str(&r.get::<_, String>(3)?)
-                            .unwrap_or_default(),
-                        memory_mb: r.get::<_, i64>(4)? as u32,
-                        input_schema: r.get(5)?,
-                        output_schema: r.get(6)?,
-                        code: r.get(7)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+        let versions = self.project_tool_versions(&tool, selection)?;
+        let version_summaries = if matches!(
+            selection,
+            RegistryVersions::History | RegistryVersions::Summaries
+        ) {
+            self.tool_version_summaries(id)?
+        } else {
+            Vec::new()
         };
-        let metrics = self.tool_metrics(id, None)?;
-        let optimiser_attempts = self.list_attempts(id, 20)?;
         let version_metrics = versions
             .iter()
             .map(|v| Ok((v.version, self.tool_metrics(id, Some(v.version))?)))
             .collect::<Result<Vec<_>>>()?;
+        // A source inspector (including approval review) doesn't need to
+        // read or transfer unrelated invocation input/output or reviews.
+        if matches!(
+            selection,
+            RegistryVersions::Version(_) | RegistryVersions::Summaries
+        ) {
+            return Ok(Some(formless_protocol::ToolDetail {
+                tool,
+                versions,
+                version_summaries,
+                metrics,
+                version_metrics,
+                description_review: Default::default(),
+                description_reviews: Vec::new(),
+                optimiser_attempts: Vec::new(),
+                approval: None,
+                recent_calls: Vec::new(),
+                attention: Vec::new(),
+                example: None,
+                listing_tokens: 0,
+                uses: Vec::new(),
+                modules: Vec::new(),
+                used_by: Vec::new(),
+            }));
+        }
+        let optimiser_attempts = self.list_attempts(id, 20)?;
         let approval =
             self.get_approval(id)?
                 .map(|(caps, memory_mb)| formless_protocol::ApprovalGrant {
@@ -7154,6 +8038,7 @@ impl Store {
             description_reviews: self.description_reviews(Some("tool"), Some(&tool.name), 20)?,
             tool,
             versions,
+            version_summaries,
             metrics,
             optimiser_attempts,
             version_metrics,
@@ -7585,30 +8470,101 @@ impl Store {
 
     /// Store a JSON value, within the size caps.
     pub fn kv_set(&self, namespace: &str, key: &str, value: &Value) -> Result<()> {
+        self.kv_set_with_profile_limit(
+            namespace,
+            key,
+            value,
+            crate::config::DEFAULT_MAX_STORE_PROFILE_BYTES,
+        )
+    }
+
+    pub(crate) fn kv_set_with_profile_limit(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        limit_bytes: u64,
+    ) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
-            anyhow::bail!("store keys must be 1-256 characters");
+            anyhow::bail!("store keys must be 1-256 UTF-8 bytes");
         }
         let text = value.to_string();
         if text.len() > KV_MAX_VALUE {
-            anyhow::bail!("store value is larger than {} KB", KV_MAX_VALUE / 1024);
+            anyhow::bail!("store value is larger than {} KiB", KV_MAX_VALUE / 1024);
         }
-        let used: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(length(value)+length(key)),0) FROM tool_kv WHERE namespace=?1 AND key!=?2",
-            params![namespace, key],
-            |r| r.get(0),
-        )?;
-        if used + (text.len() + key.len()) as i64 > KV_MAX_NAMESPACE {
-            anyhow::bail!(
-                "store namespace is full ({} MB); delete keys first",
-                KV_MAX_NAMESPACE / 1024 / 1024
-            );
-        }
-        self.ex(
-            "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            params![namespace, key, text, now()],
-        )?;
-        Ok(())
+        let new_bytes = (text.len() + key.len()) as i64;
+        // Keep admission and the write under the same SQLite writer lock.
+        self.transaction(|st| {
+            let used: i64 = st.ps(
+                "SELECT COALESCE(SUM(formless_utf8_bytes(value)+formless_utf8_bytes(key)),0)
+                 FROM tool_kv WHERE namespace=?1 AND key!=?2",
+            )?.query_row(params![namespace, key], |r| r.get(0))?;
+            if used + new_bytes > KV_MAX_NAMESPACE {
+                anyhow::bail!(
+                    "store namespace is full ({} MiB); delete keys first",
+                    KV_MAX_NAMESPACE / 1024 / 1024
+                );
+            }
+            // Tool data has its own budget so filling it cannot block harness
+            // bookkeeping such as saving a registry Undo receipt.
+            if !namespace.starts_with("harness:") {
+                let used: i64 = st.ps(
+                    "SELECT bytes - COALESCE((
+                       SELECT formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)
+                       FROM tool_kv WHERE namespace=?1 AND key=?2
+                     ),0) FROM tool_store_profile_usage WHERE singleton=1",
+                )?.query_row(params![namespace, key], |r| r.get(0))?;
+                let projected = u64::try_from(used)? + new_bytes as u64 + namespace.len() as u64;
+                if projected > limit_bytes {
+                    anyhow::bail!("profile Tool store is full ({limit_bytes} bytes, tools.max_store_profile_bytes); delete keys first");
+                }
+            }
+            st.ex(
+                "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                params![namespace, key, text, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Logical Tool payload bytes, orphaned shared namespace count and bytes.
+    pub(crate) fn tool_store_usage(&self) -> Result<(i64, usize, i64)> {
+        self.read_transaction(|st| {
+            let mut specs = st.ps(
+                "SELECT DISTINCT cap.value FROM tool_versions v,
+                 json_each(CASE WHEN json_valid(v.capabilities) THEN v.capabilities ELSE '[]' END) cap
+                 WHERE cap.type='text'",
+            )?;
+            let declared: std::collections::HashSet<String> = specs
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| match row {
+                    Ok(spec) => spec.trim().strip_prefix("store:").map(|ns| Ok(ns.to_owned())),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut usage = st.ps(
+                "SELECT namespace, SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value))
+                 FROM tool_kv WHERE namespace NOT GLOB 'harness:*'
+                 GROUP BY namespace",
+            )?;
+            let mut rows = usage.query([])?;
+            let (mut total_bytes, mut orphaned_count, mut orphaned_bytes) = (0, 0, 0);
+            while let Some(row) = rows.next()? {
+                let namespace: String = row.get(0)?;
+                let bytes: i64 = row.get(1)?;
+                total_bytes += bytes;
+                if namespace
+                    .strip_prefix("shared:")
+                    .is_some_and(|shared| !declared.contains(shared))
+                {
+                    orphaned_count += 1;
+                    orphaned_bytes += bytes;
+                }
+            }
+            Ok((total_bytes, orphaned_count, orphaned_bytes))
+        })
     }
 
     pub fn kv_delete(&self, namespace: &str, key: &str) -> Result<bool> {
@@ -7650,6 +8606,73 @@ impl Store {
             )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Invocation edges with the caller version that produced the nested call.
+    pub fn lifecycle_nested_invocation_edges(&self) -> Result<Vec<(String, i64, String)>> {
+        let mut stmt = self.ps(
+            "SELECT DISTINCT parent.tool_id, parent.version, child.tool_id FROM invocations child
+             JOIN invocations parent ON parent.id=child.parent_id
+             ORDER BY parent.tool_id, parent.version, child.tool_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Recent Invocation counts, grouped by Tool id.
+    pub fn lifecycle_invocation_counts(&self, since: &str) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.ps(
+            "SELECT tool_id, COUNT(*) FROM invocations WHERE created_at>=?1 GROUP BY tool_id",
+        )?;
+        let rows = stmt.query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Loaded/pinned Tool rows across Sessions for lifecycle impact previews.
+    pub fn lifecycle_session_tools(
+        &self,
+    ) -> Result<Vec<(String, String, String, String, bool, bool)>> {
+        let mut stmt = self.ps("WITH membership AS (
+                 SELECT session_id, tool_id FROM session_tools
+                 UNION SELECT session_id, tool_id FROM invocations WHERE session_id IS NOT NULL
+             )
+             SELECT s.id, s.name, t.id, t.name,
+                    COALESCE(st.source!='unloaded', 1),
+                    st.pinned_def IS NOT NULL OR COALESCE(st.source='pinned', 0) OR t.user_pinned!=0
+             FROM membership m
+             JOIN sessions s ON s.id=m.session_id
+             JOIN tools t ON t.id=m.tool_id
+             LEFT JOIN session_tools st ON st.session_id=m.session_id AND st.tool_id=m.tool_id
+             WHERE s.deleted_at IS NULL
+             ORDER BY s.name COLLATE NOCASE, s.id, t.name_lower")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Aggregate Tool store metadata without reading or returning values.
+    pub fn lifecycle_store_namespaces(&self) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self.ps("SELECT namespace, COUNT(*),
+                    COALESCE(SUM(length(CAST(key AS BLOB))+length(CAST(value AS BLOB))),0)
+             FROM tool_kv GROUP BY namespace ORDER BY namespace")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every version of a Tool, oldest first, for lifecycle dependency previews.
+    pub fn lifecycle_tool_version_code(&self, id: &str) -> Result<Vec<(i64, String)>> {
+        let mut stmt =
+            self.ps("SELECT version, code FROM tool_versions WHERE tool_id=?1 ORDER BY version")?;
+        let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn purge_tool(&self, id: &str) -> Result<bool> {
@@ -8205,6 +9228,38 @@ impl Store {
                 |r| r.get(0),
             )
             .ok())
+    }
+
+    /// Names and even version numbers can recur after removal and reinstall.
+    pub(crate) fn skill_toggle_state(&self, name: &str) -> Result<Option<(String, i64, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,current_version,enabled FROM skills WHERE name=?1",
+                params![name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// Bind a reviewed disable or its user undo to the same installation.
+    /// The writer transaction keeps a replacement from racing the toggle.
+    pub(crate) fn set_reviewed_skill_enabled(
+        &self,
+        name: &str,
+        skill_id: &str,
+        version: i64,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.transaction(|st| {
+            if !st
+                .skill_toggle_state(name)?
+                .is_some_and(|(id, v, _)| id == skill_id && v == version)
+            {
+                return Ok(false);
+            }
+            st.set_skill_enabled(name, enabled)
+        })
     }
 
     /// Enabling also restores a retired skill.
@@ -9057,6 +10112,15 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn artifact_usage(&self) -> Result<(usize, u64)> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN bytes > 0 THEN bytes ELSE 0 END), 0) FROM artifacts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((count as usize, bytes as u64))
     }
 
     /// (session id, path, bytes) of one artifact.
@@ -9992,7 +11056,8 @@ pub fn estimate_tokens(text: &str) -> usize {
     crate::tokens::text(text)
 }
 
-pub type BuiltContext = (Vec<Value>, bool, i64);
+pub type BuiltContext<T = Vec<Value>> = (T, bool, i64);
+pub(crate) type SharedContext = BuiltContext<Arc<Vec<Value>>>;
 
 #[cfg(test)]
 #[path = "module_snapshot_tests.rs"]
@@ -10061,9 +11126,11 @@ pub struct ContextCache {
     /// (store rewrite count, checkpoint generation, up_to, system prompt).
     /// The generation invalidates local caching but never enters the wire.
     key: Option<(u64, String, i64, String)>,
-    ctx: Vec<Value>,
-    /// Token estimate per `ctx` element.
-    tokens: Vec<usize>,
+    ctx: Arc<Vec<Value>>,
+    base_system: Value,
+    total_tokens: usize,
+    system_tokens: usize,
+    last_tokens: usize,
     /// Seqs of the post-checkpoint messages, in order.
     live_seqs: Vec<i64>,
     /// User-message IDs represented as individual messages in the cached context.
@@ -10126,13 +11193,13 @@ impl ContextCache {
 
     /// Re-evaluate the decision with the complete calibrated prompt, including
     /// frozen schemas/images. A ratio below one can undo a raw heuristic trigger.
-    pub fn with_prompt_tokens(
+    pub fn with_prompt_tokens<T>(
         &self,
-        built: BuiltContext,
+        built: BuiltContext<T>,
         estimated: usize,
         window: u32,
         fraction: f64,
-    ) -> BuiltContext {
+    ) -> BuiltContext<T> {
         let (ctx, _, up_to) = built;
         match self.turn_cut() {
             Some(cut) if estimated as f64 > window as f64 * fraction => (ctx, true, cut),
@@ -10148,6 +11215,26 @@ impl ContextCache {
         context_tokens: u32,
         trigger_fraction: f64,
     ) -> Result<BuiltContext> {
+        let (context, needs, up_to) = self.build_shared(
+            store,
+            session_id,
+            system_prompt,
+            context_tokens,
+            trigger_fraction,
+            None,
+        )?;
+        Ok(((*context).clone(), needs, up_to))
+    }
+
+    pub(crate) fn build_shared(
+        &mut self,
+        store: &Store,
+        session_id: &str,
+        system_prompt: &str,
+        context_tokens: u32,
+        trigger_fraction: f64,
+        policy: Option<&crate::pipeline::CompiledRunOptions>,
+    ) -> Result<SharedContext> {
         let system_prompt =
             crate::main_topic_suggestions::system_prompt(store, session_id, system_prompt)?;
         let (checkpoint, summary, up_to) = store
@@ -10218,14 +11305,16 @@ impl ContextCache {
             }
             // A harness note right after a user message joins it, so strictly
             // alternating templates never see two user turns in a row.
-            if m.role == "system-note" {
-                if let Some(last) = self.ctx.last_mut().filter(|l| l["role"] == "user") {
+            if m.role == "system-note" && self.ctx.last().is_some_and(|last| last["role"] == "user")
+            {
+                if let Some(last) = Arc::make_mut(&mut self.ctx).last_mut() {
                     if let (Some(prev), Some(note)) =
                         (last["content"].as_str(), msg["content"].as_str())
                     {
                         last["content"] = json!(format!("{prev}\n\n{note}"));
                         let n = crate::tokens::value(last);
-                        *self.tokens.last_mut().expect("tokens track ctx") = n;
+                        self.total_tokens = self.total_tokens - self.last_tokens + n;
+                        self.last_tokens = n;
                         continue;
                     }
                 }
@@ -10253,20 +11342,27 @@ impl ContextCache {
         }
         // Plan state is read on every projection, outside the cached base and
         // persisted prompt. Forecasts, compaction and dispatch share this path.
-        let mut context = self.ctx.clone();
-        let mut tokens: usize = self.tokens.iter().sum();
-        if plan_context::append(store, session_id, &mut context)? {
-            let projected = crate::provenance::project(&context[..1]);
+        let mut header = self.base_system.clone();
+        let header_slice = std::slice::from_mut(&mut header);
+        let mut tokens = self.total_tokens;
+        if plan_context::append(store, session_id, header_slice)? {
+            let projected = crate::provenance::project(header_slice);
             tokens = tokens
-                .saturating_sub(self.tokens.first().copied().unwrap_or(0))
+                .saturating_sub(self.system_tokens)
                 .saturating_add(crate::tokens::value(&projected[0]));
+        }
+        if let Some(policy) = policy {
+            policy.project_context(header_slice)?;
+        }
+        if self.ctx[0] != header {
+            Arc::make_mut(&mut self.ctx)[0] = header;
         }
         let over = (tokens as f64) > (context_tokens as f64 * trigger_fraction);
         let (needs, compact_up_to) = match self.turn_cut() {
             Some(cut) if over => (true, cut),
             _ => (false, up_to),
         };
-        Ok((context, needs, compact_up_to))
+        Ok((Arc::clone(&self.ctx), needs, compact_up_to))
     }
 
     /// Where to compact: the end of a whole turn (just before a user
@@ -10289,10 +11385,16 @@ impl ContextCache {
     }
 
     fn push(&mut self, msg: Value) {
-        self.tokens.push(crate::tokens::value(
-            &crate::provenance::project(&[msg.clone()]).last().unwrap(),
-        ));
-        self.ctx.push(msg);
+        let projected = crate::provenance::project(std::slice::from_ref(&msg));
+        let tokens =
+            crate::tokens::value(projected.last().expect("projection includes the message"));
+        if self.ctx.is_empty() {
+            self.system_tokens = tokens;
+            self.base_system = msg.clone();
+        }
+        self.last_tokens = tokens;
+        self.total_tokens += tokens;
+        Arc::make_mut(&mut self.ctx).push(msg);
     }
 }
 
@@ -10711,6 +11813,23 @@ mod message_search_maintenance_tests {
 mod migration_failure_tests {
     use super::*;
 
+    #[test]
+    fn migration_backup_space_estimate_counts_live_pages_and_reports_a_shortfall() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum=NONE; CREATE TABLE fixtures(payload BLOB); INSERT INTO fixtures VALUES (zeroblob(131072));").unwrap();
+        let full = migration_backup_bytes(&conn).unwrap();
+        conn.execute("DELETE FROM fixtures", []).unwrap();
+        let compact = migration_backup_bytes(&conn).unwrap();
+        assert!(compact > 0 && compact < full);
+        let file = Path::new("fixture.db");
+        require_migration_backup_space(file, compact, compact).unwrap();
+        let error = require_migration_backup_space(file, compact, compact - 1).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("fixture.db"));
+        assert!(message.contains(&format!("{compact} bytes required")));
+        assert!(message.contains(&format!("{} bytes available", compact - 1)));
+    }
+
     #[cfg(unix)]
     mod unprivileged {
         include!(concat!(
@@ -10757,6 +11876,41 @@ mod migration_failure_tests {
                 .unwrap(),
             "preserved"
         );
+    }
+
+    #[test]
+    fn migration_space_refusals_leave_the_source_and_live_wal_unchanged() {
+        let (base, file) = failing_fixture();
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(PRAGMAS).unwrap();
+        conn.execute("UPDATE sessions SET name='in the WAL'", [])
+            .unwrap();
+        let wal = base.join("formless.db-wal");
+        let original = std::fs::read(&file).unwrap();
+        let changes = std::fs::read(&wal).unwrap();
+        assert!(!changes.is_empty());
+
+        for (probe, message) in [
+            (Ok(0), "0 bytes available"),
+            (
+                Err(std::io::Error::other("fixture probe unavailable")),
+                "cannot check free space",
+            ),
+        ] {
+            let error = backup_before_migration_with_probe(&conn, &file, 50, |dest| {
+                assert_eq!(dest.parent(), Some(base.as_path()));
+                assert_eq!(dest.extension().unwrap(), "bak");
+                probe
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error:#}");
+            assert!(backups(&base).is_empty());
+            assert!(!migration_receipt_path(&file).exists());
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert_eq!(std::fs::read(&wal).unwrap(), changes);
+        }
+        drop(conn);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -11599,6 +12753,73 @@ mod context_watermark_tests {
     }
 
     #[test]
+    fn shared_context_keeps_settled_content_between_steps() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store
+            .append_message_meta(&session, "user", "settled message", None)
+            .unwrap();
+        let mut cache = ContextCache::default();
+        let (first, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        let (same, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let settled = first[1]["content"].as_str().unwrap().as_ptr();
+        drop(first);
+        drop(same);
+
+        store
+            .append_message_meta(&session, "assistant", "new answer", None)
+            .unwrap();
+        let (appended, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended[1]["content"].as_str().unwrap().as_ptr(), settled);
+        assert_eq!(appended.len(), 3);
+
+        // A live provider snapshot must stay immutable during a concurrent build.
+        store
+            .append_message_meta(&session, "user", "concurrent request", None)
+            .unwrap();
+        let (concurrent, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended.len(), 3);
+        assert_eq!(concurrent.len(), 4);
+    }
+
+    #[test]
+    fn compaction_slice_reads_only_the_uncheckpointed_range() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store.conn.execute(
+            "WITH RECURSIVE seqs(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM seqs WHERE seq<20000)
+             INSERT INTO messages(id,session_id,seq,role,content,created_at)
+             SELECT printf('m%d',seq),?1,seq,'user',printf('message %d',seq),'fixture' FROM seqs",
+            [&session],
+        ).unwrap();
+        for end in [5000, 10000, 19994] {
+            store
+                .save_checkpoint(&session, &format!("through {end}"), end)
+                .unwrap();
+        }
+        let (summary, rows) = store.compaction_slice(&session, 19997).unwrap();
+        assert_eq!(summary, "through 19994");
+        assert_eq!(
+            rows.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [19995, 19996, 19997]
+        );
+        assert!(store
+            .compaction_slice(&session, 19990)
+            .unwrap()
+            .1
+            .is_empty());
+    }
+
+    #[test]
     fn context_cache_steer_ids_follow_turn_compaction() {
         let store = Store::open_in_memory().unwrap();
         let session = store.create_session(None).unwrap().id;
@@ -12323,6 +13544,328 @@ mod recent_failure_order_tests {
             assert_eq!(version, 1);
             assert_eq!(input, r#"{"text":"ไทย 日本語"}"#);
             assert_eq!(error, "ผิดพลาด\n詳細");
+        }
+    }
+}
+
+#[cfg(test)]
+mod primary_task_rating_tests {
+    use super::*;
+
+    fn primary_outcome(store: &Store, run_id: &str) -> String {
+        store
+            .conn
+            .query_row(
+                "SELECT outcome FROM task_stats WHERE run_id=?1 AND task_hash=''",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn record_primary(store: &Store, session_id: &str, run_id: &str, id: &str) {
+        store
+            .record_primary_task_with_id(
+                id,
+                "worker",
+                "model",
+                session_id,
+                run_id,
+                1,
+                1,
+                1,
+                "completed",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn run_feedback_and_child_respawns_are_isolated_even_for_the_same_role() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        let other = st.create_run(&sid).unwrap();
+        st.set_run_status(&other, "completed").unwrap();
+        record_primary(&st, &sid, &other, "unrelated");
+        let run = st.create_run(&sid).unwrap();
+        st.set_run_status(&run, "completed").unwrap();
+        let child_hash = "91e4b953ab1cd201";
+        st.record_task_with_id(
+            "child",
+            "worker",
+            "model",
+            &sid,
+            &run,
+            child_hash,
+            1,
+            1,
+            1,
+            "completed",
+        )
+        .unwrap();
+        record_primary(&st, &sid, &run, "primary");
+        let child_outcome = || {
+            st.conn
+                .query_row(
+                    "SELECT outcome FROM task_stats WHERE id='child'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+
+        st.mark_task_respawned("worker", &run, "").unwrap();
+        assert_eq!(primary_outcome(&st, &run), "completed");
+        st.rate_run(&sid, None, "bad", None).unwrap();
+        assert_eq!(primary_outcome(&st, &run), "rated_bad");
+        assert_eq!(child_outcome(), "completed");
+        st.mark_last_run_followup(&sid, "edited").unwrap();
+        st.mark_last_run_followup(&sid, "corrected").unwrap();
+        st.rate_run(&sid, Some(&run), "", None).unwrap();
+        assert_eq!(primary_outcome(&st, &run), "edited", "first follow-up wins");
+        assert_eq!(child_outcome(), "completed");
+
+        st.mark_task_respawned("worker", &run, child_hash).unwrap();
+        assert_eq!(child_outcome(), "respawned");
+        assert_eq!(primary_outcome(&st, &run), "edited");
+        st.rate_run(&sid, None, "good", None).unwrap();
+        assert_eq!(primary_outcome(&st, &run), "edited");
+        assert_eq!(child_outcome(), "respawned");
+        assert_eq!(primary_outcome(&st, &other), "completed");
+    }
+
+    #[test]
+    fn clearing_or_replacing_legacy_bad_rating_repairs_only_its_completed_children() {
+        for replacement in ["", "good"] {
+            let st = Store::open_in_memory().unwrap();
+            let sid = st.create_session(None).unwrap().id;
+            let other_sid = st.create_session(None).unwrap().id;
+            let run = st.create_run(&sid).unwrap();
+            st.set_run_status(&run, "completed").unwrap();
+            let other = st.create_run(&sid).unwrap();
+            st.set_run_status(&other, "completed").unwrap();
+            record_primary(&st, &sid, &run, "primary");
+
+            // Shape left by the old Run-wide downvote, followed by a correction.
+            st.ex(
+                "UPDATE runs SET rating='bad', followup='corrected' WHERE id=?1",
+                [&run],
+            )
+            .unwrap();
+            st.ex(
+                "UPDATE task_stats SET outcome='rated_bad' WHERE id='primary'",
+                [],
+            )
+            .unwrap();
+            let child = |id: &str, session: &str, parent: &str, outcome: &str| {
+                st.record_task_with_id(
+                    id,
+                    "worker",
+                    "model",
+                    session,
+                    parent,
+                    "child-hash",
+                    1,
+                    1,
+                    1,
+                    outcome,
+                )
+                .unwrap();
+            };
+            child("legacy", &sid, &run, "rated_bad");
+            child("other-run", &sid, &other, "rated_bad");
+            child("other-session", &other_sid, &run, "rated_bad");
+            let unchanged = [
+                "completed",
+                "respawned",
+                "failed",
+                "limit",
+                "edited",
+                "corrected",
+            ];
+            for outcome in unchanged {
+                child(outcome, &sid, &run, outcome);
+            }
+            let outcome = |id: &str| {
+                st.conn
+                    .query_row("SELECT outcome FROM task_stats WHERE id=?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .unwrap()
+            };
+            st.rate_run(&sid, Some(&run), "bad", None).unwrap();
+            assert_eq!(outcome("legacy"), "rated_bad");
+            st.rate_run(&sid, Some(&run), replacement, None).unwrap();
+            assert_eq!(outcome("legacy"), "completed");
+            assert_eq!(outcome("primary"), "corrected");
+            assert_eq!(outcome("other-session"), "rated_bad");
+            for expected in unchanged {
+                assert_eq!(outcome(expected), expected);
+            }
+
+            // An unrelated legacy row without a bad Run verdict is not rewritten.
+            assert_eq!(outcome("other-run"), "rated_bad");
+            st.rate_run(&sid, Some(&other), replacement, None).unwrap();
+            assert_eq!(outcome("other-run"), "rated_bad");
+            st.rate_run(&sid, Some(&run), "bad", None).unwrap();
+            assert_eq!(outcome("primary"), "rated_bad");
+            assert_eq!(
+                outcome("legacy"),
+                "completed",
+                "new downvotes exclude children"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_task_update_failure_rolls_back_run_feedback_and_allows_retry() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        let run = st.create_run(&sid).unwrap();
+        st.set_run_status(&run, "completed").unwrap();
+        record_primary(&st, &sid, &run, "primary");
+        st.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_feedback BEFORE UPDATE ON task_stats
+             BEGIN SELECT RAISE(ABORT,'fixture update failure'); END;",
+            )
+            .unwrap();
+        assert!(st.rate_run(&sid, None, "bad", Some("fixture")).is_err());
+        st.transaction(|nested| {
+            assert!(nested.mark_last_run_followup(&sid, "edited").is_err());
+            Ok(())
+        })
+        .unwrap();
+        let unchanged: bool = st
+            .conn
+            .query_row(
+                "SELECT rating='' AND rating_comment IS NULL AND followup='' FROM runs WHERE id=?1",
+                params![run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
+        assert_eq!(primary_outcome(&st, &run), "completed");
+        st.conn
+            .execute_batch("DROP TRIGGER reject_feedback")
+            .unwrap();
+        st.mark_last_run_followup(&sid, "corrected").unwrap();
+        assert_eq!(primary_outcome(&st, &run), "corrected");
+    }
+
+    #[test]
+    fn late_primary_task_insertion_and_unrating_preserve_corrections() {
+        for correction_first in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            let session_id = store.create_session(None).unwrap().id;
+            let run_id = store.create_run(&session_id).unwrap();
+            store.set_run_status(&run_id, "completed").unwrap();
+            if correction_first {
+                store
+                    .mark_last_run_followup(&session_id, "corrected")
+                    .unwrap();
+            }
+            store
+                .rate_run(&session_id, Some(&run_id), "bad", None)
+                .unwrap();
+            if !correction_first {
+                store.mark_last_run_followup(&session_id, "edited").unwrap();
+            }
+            record_primary(&store, &session_id, &run_id, "task");
+            assert_eq!(primary_outcome(&store, &run_id), "rated_bad");
+
+            store
+                .rate_run(&session_id, Some(&run_id), "", None)
+                .unwrap();
+            assert_eq!(
+                primary_outcome(&store, &run_id),
+                if correction_first {
+                    "corrected"
+                } else {
+                    "edited"
+                }
+            );
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let session_id = store.create_session(None).unwrap().id;
+        let run_id = store.create_run(&session_id).unwrap();
+        store.set_run_status(&run_id, "completed").unwrap();
+        store
+            .rate_run(&session_id, Some(&run_id), "bad", None)
+            .unwrap();
+        record_primary(&store, &session_id, &run_id, "task");
+        store
+            .mark_last_run_followup(&session_id, "corrected")
+            .unwrap();
+        assert_eq!(primary_outcome(&store, &run_id), "rated_bad");
+        store
+            .rate_run(&session_id, Some(&run_id), "", None)
+            .unwrap();
+        assert_eq!(primary_outcome(&store, &run_id), "corrected");
+    }
+
+    #[test]
+    fn inserted_primary_task_preserves_both_feedback_orders_for_each_correction() {
+        for followup in ["edited", "corrected"] {
+            for correction_first in [true, false] {
+                let store = Store::open_in_memory().unwrap();
+                let session_id = store.create_session(None).unwrap().id;
+                let run_id = store.create_run(&session_id).unwrap();
+                store.set_run_status(&run_id, "completed").unwrap();
+                record_primary(&store, &session_id, &run_id, "task");
+
+                if correction_first {
+                    store.mark_last_run_followup(&session_id, followup).unwrap();
+                    assert_eq!(primary_outcome(&store, &run_id), followup);
+                    store
+                        .rate_run(&session_id, Some(&run_id), "bad", None)
+                        .unwrap();
+                } else {
+                    store
+                        .rate_run(&session_id, Some(&run_id), "bad", None)
+                        .unwrap();
+                    store.mark_last_run_followup(&session_id, followup).unwrap();
+                }
+
+                let run_outcome = store.run_metric(&run_id).unwrap().unwrap().outcome;
+                assert_eq!(run_outcome, "rated_bad");
+                assert_eq!(primary_outcome(&store, &run_id), run_outcome);
+
+                store
+                    .rate_run(&session_id, Some(&run_id), "", None)
+                    .unwrap();
+                assert_eq!(
+                    store.run_metric(&run_id).unwrap().unwrap().outcome,
+                    followup
+                );
+                assert_eq!(primary_outcome(&store, &run_id), followup);
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_rating_before_primary_task_insertion_restores_unrated_outcome() {
+        for (followup, expected) in [
+            ("", "completed"),
+            ("edited", "edited"),
+            ("corrected", "corrected"),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let session_id = store.create_session(None).unwrap().id;
+            let run_id = store.create_run(&session_id).unwrap();
+            store.set_run_status(&run_id, "completed").unwrap();
+            if !followup.is_empty() {
+                store.mark_last_run_followup(&session_id, followup).unwrap();
+            }
+            store
+                .rate_run(&session_id, Some(&run_id), "bad", None)
+                .unwrap();
+            store
+                .rate_run(&session_id, Some(&run_id), "", None)
+                .unwrap();
+            record_primary(&store, &session_id, &run_id, "task");
+
+            assert_eq!(primary_outcome(&store, &run_id), expected);
         }
     }
 }

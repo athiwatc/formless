@@ -222,6 +222,7 @@ mod platform_a11y {
     /// More than any real tree here; stops a cycle from running away.
     const MAX_ELEMENTS: usize = 5_000;
 
+    // SAFETY: callers supply a live AppKit object and a registered selector.
     unsafe fn responds(object: *mut Object, selector: Sel) -> bool {
         let responds: BOOL = msg_send![object, respondsToSelector: selector];
         responds != NO
@@ -229,6 +230,8 @@ mod platform_a11y {
 
     /// An attribute as text: a string as it is, anything else by its
     /// description. `None` if the element has no such attribute or it is nil.
+    // SAFETY: callers use object-valued, zero-argument accessibility attributes.
+    // The returned string owns its UTF8String bytes while we copy them.
     unsafe fn text(object: *mut Object, selector: Sel) -> Option<String> {
         if !responds(object, selector) {
             return None;
@@ -250,6 +253,7 @@ mod platform_a11y {
     /// adapter's elements all implement every selector and say which ones
     /// are meant through `isAccessibilitySelectorAllowed:`; an attribute
     /// read without asking that would be an answer nobody is given.
+    // SAFETY: object is live for the query and the selector is passed by value.
     unsafe fn allowed(object: *mut Object, selector: Sel) -> bool {
         if !responds(object, selector) {
             return false;
@@ -262,6 +266,7 @@ mod platform_a11y {
     }
 
     /// How many elements an array-valued attribute holds, if it applies.
+    // SAFETY: callers pass only zero-argument NSArray-valued attributes of a live element.
     unsafe fn count(object: *mut Object, selector: Sel) -> Option<usize> {
         if !allowed(object, selector) {
             return None;
@@ -273,6 +278,7 @@ mod platform_a11y {
         Some(msg_send![array, count])
     }
 
+    // SAFETY: callers pass only zero-argument selectors with the Objective-C BOOL return ABI.
     unsafe fn flag(object: *mut Object, selector: Sel) -> Option<bool> {
         if !responds(object, selector) {
             return None;
@@ -281,6 +287,8 @@ mod platform_a11y {
         Some(value != NO)
     }
 
+    // SAFETY: each received element is nil or a live accessibility object. The walk
+    // stays on the main thread and uses children within their array's lifetime.
     unsafe fn walk_element(element: *mut Object, depth: usize, out: &mut String, left: &mut usize) {
         if element.is_null() || *left == 0 {
             return;
@@ -385,9 +393,9 @@ mod platform_a11y {
         let view = handle.ns_view.as_ptr().cast::<Object>();
         let mut out = String::new();
         let mut left = MAX_ELEMENTS;
-        // Safety: this runs on the main thread, inside a window update, with
-        // the window's own view. Every message is sent only to an object
-        // that says it responds to it.
+        // SAFETY: the window update holds its AppKit view live on the main
+        // thread. NSView.window and NSWindow.contentView return borrowed
+        // objects used synchronously within this walk.
         unsafe {
             // The platform adapter attaches to the window's content view,
             // which need not be the view GPUI draws into.

@@ -17,6 +17,8 @@ pub struct ProfileLock {
 fn directory(create: bool) -> Result<PathBuf> {
     #[cfg(unix)]
     let path = {
+        // SAFETY: This matches the C signature uid_t getuid(void) on Linux
+        // and macOS, where uid_t is an unsigned 32-bit integer.
         unsafe extern "C" {
             fn getuid() -> u32;
         }
@@ -49,6 +51,8 @@ fn directory(create: bool) -> Result<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // SAFETY: This matches the C signature uid_t getuid(void) on Linux
+            // and macOS, where uid_t is an unsigned 32-bit integer.
             unsafe extern "C" {
                 fn getuid() -> u32;
             }

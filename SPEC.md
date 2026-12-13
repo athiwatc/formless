@@ -2008,8 +2008,8 @@ pasting paths.
 
 ### 5.10 Comparing models
 
-- `/compare MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
-  models, prompt?}`, 2–4 models) forks the Session once per model, sets
+- `/compare-models MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
+  models, prompt?, ack_notice?}`, 2–4 models) forks the Session once per model, sets
   each fork's model, and asks the prompt there, or, without one, the
   last standalone user turn again (forked just before it); steer messages
   are not prompts. Comparisons are refused while the original Session has
@@ -2017,13 +2017,62 @@ pasting paths.
   excluding an unfinished turn and everything after it.
   Each fork starts a full Run with tools against the original Session's
   shared working directory, so tool side effects can happen once per model.
-  The original Session is left as it was.
+  Compare checks the selected models against their providers’ listings before
+  launching any Run. A missing model or unavailable listing leaves no forks.
+  If two entries resolve to the same provider and model, including through
+  aliases, roles or automatic routing, the whole comparison is rejected
+  before any Run starts. The same model ID on different providers is allowed.
+  Before launching the Runs, the daemon reports their count, the configured
+  dollar thresholds across all forks, and the per-fork step limit. Unpriced
+  usage is excluded from dollar limits. Each fork inherits the originating
+  Session’s current `/limit` override for its comparison Run. The originating
+  Session keeps its override for its own next Run.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the
-  fork's id to continue there. The TUI opens a pager with the figures and
+  fork's id to continue there. Each result captures its admitted Run at finish,
+  even if the user continues chatting in that fork before the other models
+  finish. All fallible Run preparation and launch checks run inside one
+  transaction. If any fails, the caller receives the error, the batch rolls back
+  and no fork, Run, or partial comparison is published.
+  The TUI opens a pager with the figures and
   the answers in columns (stacked when narrow); the web a dialog with one
-  column per model and "Continue in this Session".
+  column per model and "Continue in this Session". Both clients let the user
+  keep one fork and confirm soft deletion of the others.
+  `formless sessions comparison COMPARISON_ID` retrieves the group in model
+  order. Forks whose receipts were removed appear as unavailable while at least
+  one member survives. The group ID in the admission response is opaque.
+  Each accepted fork's comparison prompt records the origin and sibling Run IDs.
+  `formless sessions comparison-result RUN_ID` reads its current Run status and
+  the result saved at completion. A surviving fork remains readable after
+  origin deletion or daemon restart. If the origin is deleted, the first
+  surviving fork receives its notice. A restart recovers interrupted Runs
+  without starting them again; their results say interrupted, not completed.
+  Removing the answer from the transcript removes its text from the report.
+  Each comparison has one durable notice identified by its comparison ID.
+  A failed result write is retried before delivery, never reported as a
+  completed, empty answer. The TUI and web request `ack_notice: true`.
+  After `Subscribe` advertises `comparison_ack_v1`, a client watching one
+  Session sends `WatchComparisonNotices {session_id}`. Only one such client
+  receives the offer at a time. It installs the pager or dialog, posts a
+  retrieval note if a pager is already open, or shows the `error` if the group
+  cannot fit. It then replies to `ack_required: true`
+  with `AckComparisonNotice {comparison_id}`. Only that connection's ACK
+  can retire the notice, in one transaction across the original receipts.
+  A disconnect, subscription change or daemon restart before commit permits
+  redelivery of that same ID, not another model request.
+  Transport is at-least-once, not exactly-once display: the TUI and web
+  remember the last 128 presented IDs in memory and re-ACK a replay without
+  reopening the report. A different device, client restart or eviction can
+  show it again. ACK means the client presented the notice, not that the user
+  read it. Legacy requests without `ack_notice` retain first successful queue
+  handoff semantics and may miss a popup after disconnect. Stored reports
+  remain independently retrievable in both modes.
+- Comparison forks record the originating Session and a shared
+  `comparison:<id>` tag. The Sessions list marks these forks, and normal
+  searches omit them. Use `in:comparisons QUERY` to search just these forks.
+  Their Runs retain ordinary usage accounting and are excluded from routing
+  observations and task statistics.
 
 ## 6. Invocations: async by design
 
@@ -2315,6 +2364,31 @@ pattern (§4.4).
   Session). Retirement is instant and global (uncallable everywhere), data
   retained, restorable from the Tool browser. **Purge** (permanent deletion
   of code, history, and metric tallies) is user-only, from the TUI.
+- **Lifecycle impact preview:** `PreviewRegistryImpact` is a read-only daemon
+  request used before retire, purge, rollback, switch-off and module delete or
+  rollback. It reports direct and transitive dependent Tools (from literal code
+  references and recorded nested Invocations), including affected Tool
+  versions and per-edge provenance for each dependency path, Sessions that list
+  or pin the affected Tools, counts of retained Invocations from the last 30 days, and
+  affected Tool-store namespace key/byte totals. Module previews include saved
+  consumer versions; module-browser `used_by` remains the current active
+  consumer list. It never returns store keys or values;
+  purge marks only the target Tool's `tool:<id>` namespace for deletion, while
+  shared namespaces and other Tool data are retained. Only literal shared
+  namespace declarations can be attributed to Tools. The CLI, TUI and web
+  show this preview before the lifecycle request; dependent Tools require an
+  explicit second confirmation. `retire_tool` returns the preview with
+  `requires_confirmation` when dependent Tools exist and retires only after a
+  confirming call with the matching one-use token. The token is bound to the
+  Session, Tool and preview, expires after five minutes, and cannot be replaced
+  by setting `confirm=true` on the first call. Retirement reasons must contain
+  at least eight non-whitespace characters. The preview itself changes no
+  registry, Session or store state. If current module sources are unavailable,
+  the read-only preview marks known results `module_sources_incomplete`.
+  Clients warn instead of confirming, and the daemon refuses these changes.
+  Agent retirement clears pending confirmation and reports no module names.
+  Only explicit user recovery (§7.7) can replace a missing current source.
+  Reads, previews, ordinary edits, agent creation and imports never repair it.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 
@@ -2578,10 +2652,17 @@ pattern (§4.4).
     state.
     - `store` gates the Tool's own namespace, and `store:<ns>` gates a
       shared namespace other Tools can name too.
-    - Limits: 64 KB per value, 5 MB per namespace, keys of 1–256
-      characters, and `list` returns at most 1000 keys.
+    - Limits: 64 KiB per serialized JSON value, 5 MiB of keys and values
+      per namespace, and `tools.max_store_profile_bytes` (default 50 MiB)
+      across a profile's Tool and test namespaces, including the stored
+      namespace names. Lowering the profile limit preserves existing data and
+      allows reads and deletes. Keys are 1–256 UTF-8 bytes, and `list`
+      returns at most 1000 keys. Delete keys to make room when a quota is
+      reached.
     - Values live in the `tool_kv` table (schema v23). They are never
       exported in bundles, and purging a Tool deletes its own namespace.
+      `formless storage` reports the count and size of shared namespaces
+      that no stored Tool version declares. Their values are retained.
     - Smoke tests and replay use an in-memory store that is thrown away.
   - Rejected Promises still unhandled when `run` completes fail the
     Invocation with the rejection message, including floating nested calls
@@ -2628,24 +2709,50 @@ pattern (§4.4).
   current version with `requireModule(name)` (modules may require other
   modules; loading is smoke-tested at creation). LLM calls from inside
   Tools are §7.5's gated `llm` Capability.
-- Modules in the UIs: `GetModule {id|name}` returns a `ModuleDetail`: the
-  module, its versions oldest first with code and author, and `used_by`,
-  the active Tools whose current code loads it.
+- Registry detail (#889): `GetTool {id, versions}` and `GetModule {id, versions}`
+  accept these projections. The module ID may also be a module name.
+  - `"current"` (new client default) loads just the current source, with
+    the normal detail including dependencies and, for Tools, current-version
+    and all-time metrics.
+  - `"history"` adds `version_summaries`, oldest first: `version`, `author`,
+    `created_at` and source `size_bytes`. Tool entries add the retained call
+    count and, when available, success rate (successes ÷ successes and
+    failures). Other per-version metrics accompany only loaded bodies.
+  - `"summaries"` returns this metadata without sources; module reports
+    include `used_by` (active Tools loading the module). Tool summaries
+    and exact reads omit the dependency, review and invocation panels.
+  - `{"version":N}` returns only that source in `versions`. A missing version
+    is a not-found error, not a request for the latest version.
+  - `"all"` returns the original full detail. Omitted selectors identify
+    legacy wire clients and retain that response. When a legacy daemon
+    ignores a selector, clients derive history from `versions` and select
+    source by exact ID and version.
+- Modules in the UIs: `GetModule` with `"history"` returns a `ModuleDetail`
+  with the current code, summaries and `used_by`.
 
   - **Editing:** `UpdateModuleCode` saves new code as a new version
     (author `user`) through the same syntax and load check as
     `create_module`. Module code needs no `run()`.
+  - **Missing source:** if the current version is absent, module detail flags
+    `current_source_missing`. A projection omitting source is not evidence of
+    loss. TUI and web mark the missing version and open an empty replacement
+    editor, never a previous body. Save uses `RecoverMissingModuleSource
+    {id, expected_current_version, code}`, not an ordinary edit. Nonblank
+    source must pass the same syntax and load checks. The writer rechecks
+    the active ID and exact absent version, then appends a new user version
+    and records `module.recover` atomically. A stale request is refused.
   - **Rollback:** `RollbackModule {id, version}` makes an earlier
     version's code current again, as a new version.
   - **Deleting:** `DeleteModule` removes the module and its versions
     (`ModuleDeleted`).
   - **TUI:** `/modules` lists them. `/module NAME` shows the detail in the
-    Tools view, and adds `edit` (the code editor, Ctrl+S saves),
-    `rollback N` and `delete`. Deleting a module Tools load needs the
+    Tools view, and adds `version N` (read that version), `edit` (the
+    code editor, Ctrl+S saves), `rollback N` and `delete`. Deleting a module Tools load needs the
     command twice.
-  - **Web:** each module under Tools opens to its versions (click one to
-    roll back), used by, code, "Edit code" and "Delete". Delete warns,
-    naming the Tools that load it.
+  - **Web:** each module under Tools shows the current code, version
+    selector, dependents, "Edit code" and "Delete". Selecting a previous
+    version loads it for review; rollback is a separate action. Delete
+    warns, naming the Tools that load it.
 - Sub-agents (v2; v2.2 makes them a Capability only): a Tool with the
   `agent` Capability calls `agents.run(task, {system, model, role})` to run a
   sub-agent. Its provider loop runs over the same Tools and ends on a final
@@ -2781,9 +2888,25 @@ None ship by default (principle 1).
 - **Config:** `[mcp.servers.<name>]` in `config.toml`: `command`, `args`,
   `cwd`, `env` (literal values), `env_keys` (daemon variables passed
   through; never `FORMLESS_*`), `disabled`, `disabled_tools` (the
-  server's own names of tools to leave out); `mcp.idle_secs` (300).
-- **stdio transport:** the daemon spawns the server in its own process
-  group with a minimal environment (as `process.run`, §7.4), speaks
+  server's own names of tools to leave out); `mcp.idle_secs` (300) and
+  `mcp.request_timeout_secs` (60). Changing the request timeout creates a
+  fresh connection on next use; existing calls keep their original deadline.
+  Invocations retain their expected server identity, not authority to restore
+  an earlier configuration. A removed, disabled or replaced server is refused
+  on a stale Run without starting it or displacing a current connection.
+- **stdio transport:** the daemon spawns the server in its own supervised
+  process group with a minimal environment (as `process.run`, §7.4); Linux
+  sets `PR_SET_PDEATHSIG` on the direct child, and Windows assigns the child
+  to a kill-on-close Job Object. Normal stop and idle reaping close stdin,
+  allow a short grace period, send `SIGTERM` to a Unix process group, then
+  kill the remaining group and reap the direct child; Windows terminates the
+  Job Object after the stdin grace period. Linux's parent-death signal applies
+  only to the direct child, so descendants may survive a daemon crash; crash
+  cleanup on non-Linux Unix platforms is best effort, and descendants that
+  detach from their process group or Job Object cannot be guaranteed to stop.
+  If the stdin writer remains held past the stop timeout, shutdown skips the
+  grace period and force-terminates the tree.
+  The daemon speaks
   newline-delimited JSON-RPC (`initialize`, `tools/list`, `tools/call`),
   answers the server's `ping`, and writes its stderr to
   `<data>/mcp/<name>.log`. Before a write would exceed 2 MB, the daemon
@@ -2791,9 +2914,14 @@ None ship by default (principle 1).
   older oversized logs, which `formless storage` also reports. Log views read up
   to the final 1 MB. Servers start on first use, stop after
   `idle_secs` without calls, and a crashed server is simply started again
-  on the next call (the failed call is a failed Invocation, never a hung
-  Run). Cancelling an Invocation sends `notifications/cancelled`.
-- **Registry:** at daemon start each enabled server's tools are listed into
+  on the next call. Each request, including initialization, is bounded by
+  `request_timeout_secs`; request expirations are classified `mcp-timeout`
+  and send `notifications/cancelled`. Legacy SSE endpoint discovery uses the
+  same bound. Its persistent event-stream GET has connect and discovery bounds,
+  but no read/total timeout; POST requests have connect/read/total deadlines.
+  Cancelling an Invocation also sends that notification.
+- **Registry:** at daemon start, enabled servers initialize independently.
+  A stalled handshake does not block a healthy peer from listing tools into
   the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
   When a name needs sanitizing, truncating, or escaping a reserved separator,
   a stable hash of the original pair distinguishes its registry entry within
@@ -2808,8 +2936,9 @@ None ship by default (principle 1).
   reports that it is retired. They are found, listed, pinned and
   **measured** like Tools, but
   run on the server, and the optimiser never rewrites them. Failures are
-  classified `mcp-transport` (server unreachable, failed to start, died)
-  or `mcp-tool-error` (the tool reported `isError`); `find_tools` warns
+  classified `mcp-transport` (server unreachable, failed to start, died),
+  `mcp-timeout` (request deadline expired), or `mcp-tool-error` (the tool
+  reported `isError`); `find_tools` warns
   about any Tool measured below 50% success over 5+ calls, so the agent can
   prefer another or build its own. The `mcp__` prefix is reserved.
 - **Wrapped MCP tools.** A Tool wraps an MCP tool when it has called it
@@ -2844,8 +2973,9 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed. Normal login requests a browser open without printing the
-  authorization URL. If no browser appears, press Ctrl+C to cancel the
+  removed. If the daemon cannot lock or clear that local login, removal fails
+  and the server stays configured. Normal login requests a browser open
+  without printing the authorization URL. If no browser appears, press Ctrl+C to cancel the
   waiting login before rerunning `formless mcp login <server> --no-browser`.
   This explicit manual mode prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
@@ -2854,15 +2984,39 @@ None ship by default (principle 1).
   metrics kept), `RestartMcpServer`, and the `McpServersChanged` event.
   CLI: `formless mcp add NAME -- CMD [ARGS]` / `add NAME --url URL
   [--header K=V]`, `remove`, `list` (state, tool count, last error),
-  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
-  Settings view lists servers with Restart/Remove.
+  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); plain mode
+  lists MCP commands in `/help` and rejects `/mcp*` instead of forwarding them
+  to the model; the web Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
-  (running), `idle` (starts on first use), `failed` (the last start or
-  call failed) or `auth needed` (the error is a 401 / missing login).
+  (running without a recorded error), `idle` (starts on first use),
+  `failed` (the latest start, sync, or call failed) or `auth needed` (an
+  HTTP request or its local OAuth credential path has a structured
+  auth-required failure, such as a resource-server 401/403, a stored login
+  bound to a different URL, a missing refresh token, or structured
+  `invalid_grant`). A missing stored login alone does not make a server
+  `auth needed`. The separate `logged_in` flag reports whether OAuth
+  credentials are stored; it does not determine server state.
+  `last_error_at` is the Unix timestamp in seconds;
+  `last_error_http_status` records an HTTP response status when present and
+  `last_error_requires_auth` records the structured auth-required
+  classification, which can also come from local OAuth credential checks.
+  Idle eviction, explicit stops and connection-identity changes clear
+  the error.
+  Filter-only `disabled_tools` edits do not change connection identity or,
+  by themselves, clear an error; a successful re-sync clears it. On a
+  connection-identity change, old tool definitions are retired; a server
+  that was running is synced against the new config, while an idle server
+  stays unstarted. A dead connection is
+  reaped immediately, but its fresh error remains visible until the idle
+  interval expires; a successful sync/call also clears it. Error text does
+  not determine the state.
   `McpServerLog {name, lines?}` returns the end of the server's stderr
-  log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
-  `auth needed`.
+  log with its path and byte size for stdio servers. Returned lines are
+  redacted before display. A remote HTTP server reports that it has no
+  stderr log. Removing or replacing a server clears its old log.
+  Clients expose this via `formless mcp log NAME [--json]`, TUI `/mcp log NAME`
+  in the pager, and the web Log button for stdio. The web shows Login
+  (the `formless mcp login` command) only for HTTP servers in `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
   server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
@@ -2875,19 +3029,29 @@ None ship by default (principle 1).
   sums definitions in a fresh Session prefix;
   `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
   from that prefix. Membership and costs reflect the registry even if a
-  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME [--json]`, TUI
   `/mcp tools NAME`, and the web Tools dialog show these distinctions.
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
-  registry Tool. When disabling, its response includes `sync_pending` and
+  registry Tool. The daemon checks the exact server tool name before saving a
+  preference. A still-active registry Tool can be turned off by its exact name
+  even if it is absent from the current listing or the server is offline.
+  Calls already admitted may finish. Later calls, including nested
+  calls through `tools.call` and pinned definitions, fail as “switched off by
+  the user” even if registry sync failed. A listing identifies disabled names
+  the server no longer offers. Turning one on forgets that stored preference.
+  The response reports whether registry sync is pending for either toggle.
+  When disabling, its response includes `sync_pending` and
   `affected_sessions` with each non-archived Session's pinned definition cost.
   After successful sync, new Sessions reflect the availability change
   immediately; an existing Session keeps its pinned definition until its
   next actual compaction, when the cached prefix is rebuilt. Replacement
   filler may occupy freed prefix slots, so disabling a Tool does not guarantee
   a net reduction in prefix tokens. If sync is pending, new Sessions do not
-  reflect the availability change until sync succeeds. CLI, TUI, and web
-  report this timing and the affected Session costs.
+  reflect the availability change until sync succeeds. A successful
+  `ListMcpTools` retries pending filter changes without republishing unrelated
+  Tools. CLI, TUI, and web report this timing and the affected Session costs.
+  CLI `formless mcp tool NAME TOOL --on|--off [--json]` updates the preference.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
@@ -2922,7 +3086,8 @@ None ship by default (principle 1).
   placeholders (e.g. `path`) and adds it like `AddMcpServer`, reporting the
   environment variables it needs and whether it needs `formless mcp
   login`. CLI `formless mcp catalog` and `formless mcp add ID [--param
-  k=v]` (no command or URL means a catalog id); TUI `/mcp catalog`, `/mcp
+  k=v]` (no command or URL means a catalog id); `mcp catalog --json` returns
+  the daemon's catalog value unchanged; TUI `/mcp catalog`, `/mcp
   add ID [k=v]`; web Catalog dialog. Nothing is added without the user
   choosing it.
   Secret parameters use a masked terminal/form input or CLI `--param-env
@@ -2938,22 +3103,31 @@ None ship by default (principle 1).
   Candidates expose fields containing unresolved placeholders in
   `unresolved`; `missing_env` remains a legacy alias. The default response
   remains the legacy candidate array; clients opt into
-  `{safe_import: true, candidates: [...], errors: [{source, message}]}`
-  with `include_errors: true`. New clients can still list a legacy array,
-  but only import when `safe_import` is true; older daemons return the array
-  and require an update before import. The default array remains compatible
-  with old clients, whose import requests default to refusing unresolved
-  placeholders and replacement. Absent expected config files are ignored,
-  while other read failures and parse failures are reported per source.
-  Sanitized-name collisions receive unique numeric suffixes.
-  Candidate JSON never contains env/header values. Adding uses a ten-minute
-  opaque daemon-side candidate reference, re-reading its source file and
-  original name and rejecting changes since review. Importing unresolved
-  placeholders or replacing an existing server is refused by default;
-  `allow_unresolved: true` or `replace: true` must be explicit.
+  `{safe_import: true, candidates: [...], errors: [...], searched: [...]}`
+  with `include_errors: true`. That response includes per-source errors and
+  searched source/file pairs even when there are no candidates. New clients
+  can still list a legacy array, but only import when `safe_import` is true;
+  older daemons return the array and require an update before import. The
+  default array remains compatible with old clients, whose import requests
+  default to refusing unresolved placeholders and replacement. Absent
+  expected config files are ignored, while other read failures and parse
+  failures are reported per source. Sanitized-name collisions receive unique
+  numeric suffixes that also avoid configured server names. A replacement
+  must still match the destination reviewed by the user when it is saved.
+  Candidate JSON never contains env/header values. Adding
+  uses a ten-minute opaque daemon-side candidate reference, re-reading its
+  source file and original name and rejecting changes since review. Importing
+  unresolved placeholders or replacing an existing server is refused by
+  default; `allow_unresolved: true` or `replace: true` must be explicit.
   Replacing or removing a server clears its stored resource approval, and
-  disabled servers retire their registered tools.
-  Clients disclose each env/header key with a value and explain plaintext
+  disabled servers retire their registered tools. The web Import dialog
+  passes the current Session's working directory and displays searched source
+  paths when there are no candidates. CLI `formless mcp import --json`
+  requests and returns the daemon's safe candidate result unchanged as a
+  list-only dry run; `--yes` does not import candidates in JSON mode. CLI
+  `mcp catalog`, `mcp log`, `mcp tools` and `mcp tool` also accept `--json`
+  and preserve their daemon values. Clients disclose each env/header key
+  with a value and explain plaintext
   `config.toml` storage; skipping values is the default and leaves env names
   available for manual setup. CLI
   `formless mcp import [--yes] [--copy-secrets] [--allow-unresolved] [--replace]`
@@ -3300,8 +3474,15 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
     sensitive.
   - `mcp`: `mcp.add` / `mcp.remove`.
   - `skills`: `skills.add` (a folder, git URL or zip, validated before
-    install and enabled because the approval was the review),
-    `skills.remove` and `skills.enable`.
+    install) leaves every version disabled. The user reviews the installed
+    body and files with `GetSkill` and enables it separately. The install approval
+    shows the source verbatim. Agent-proposed URLs must omit user information,
+    query parameters and fragments. Optional `subdir` must be null or a
+    displayable, secret-free relative directory (maximum 1024 bytes); empty
+    and `.` select the root. `skills.remove` removes a Skill, and `skills.enable`
+    accepts `enabled: false` to disable one. A disable and its user undo are
+    bound to that installation's ID and version. Old records without identity
+    cannot be undone; the user can inspect and explicitly toggle the current Skill.
   - `models`: `models.set` for the model keys (`provider.model`,
     effort, context tokens, fallback and routing lists).
   - `providers`: `providers.upsert` (the endpoint must answer before
@@ -3488,7 +3669,9 @@ safety bounds are stated explicitly.
 ### 8.5 Promotion
 
 - **Automatic bar:** evaluate Candidate and baseline on the **same held-out
-  unique inputs**. Require at least `optimiser.replay_min_holdout` samples
+  unique inputs**. Each arm must accept the recorded input under its own schema.
+  Candidate results must satisfy both the baseline and Candidate output schemas.
+  Require at least `optimiser.replay_min_holdout` samples
   (default 20, range 2–512), Candidate success ≥ `promotion_margin_points`
   (default 10 points) above baseline, zero regressions on previously-successful
   replays, and a two-sided exact paired McNemar test with p ≤
@@ -3574,16 +3757,27 @@ wanted. Each Run therefore records:
 - the user's own **rating** (schema v50, `runs.rating` /
   `rating_comment`): `RateRun {session_id, run_id?, rating, comment?}`
   with `good`, `bad` or `""` to clear, on the latest finished Run by
-  default. The TUI has `/good [comment]`, `/bad [comment]` and `/unrate`;
+  default. Default selection also includes a newer unfinished Run if it has
+  an existing legacy rating, regardless of the requested rating; new ratings
+  on that Run are refused rather than targeting an older finished Run. Running,
+  paused and resumed Runs cannot receive new ratings, but an existing legacy
+  rating on one may be cleared. The TUI has
+  `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
   comment).
 
 A Run's **outcome** is `rated_bad` after a 👎 (an explicit verdict
 outranks inferred ones), else its follow-up when it has one, otherwise
 its status. A 👎 also marks the primary role's `task_stats` row
-`rated_bad`, so routing stops counting it as a success (§4.6); clearing
-it restores `completed`. The summary includes the 👍 / 👎 shares. The
-outcomes are used in three places:
+`rated_bad`, so routing stops counting it as a success (§4.6), even when
+the rating arrives before task insertion. Clearing it restores the
+outcome without the rating, including a later `edited` or `corrected`
+follow-up. Run ratings and follow-ups do not change the outcomes of
+sub-agent tasks in that Run, even when the role is the same. Clearing or
+replacing an older 👎 also restores any completed child tasks that older
+versions incorrectly marked `rated_bad` in that Run. The summary includes
+👍 as a non-additive rating annotation and 👎 as an outcome share.
+The outcomes are used in three places:
 
 - `RunMetrics` returns the recent Runs and a summary: outcome shares and
   averages. `formless runs [--json]` prints them, and the TUI Metrics
@@ -3738,10 +3932,24 @@ such as `read_file`, `read_text_file` and `file_read`.
   connection, so Settings reports the attached daemon's mode. Until the
   reply arrives the mode is shown as unknown. The web already reconnects
   on its own.
-- **Resource use.** `Status.resources` has the daemon's memory (RSS),
-  CPU % and CPU time (from `ps`; absent on Windows), the database and
-  artifact sizes, pending Invocations and uptime. `formless daemon status`
-  prints them (`--json` for everything), the TUI's `/status` and the web's
+- **Resource use.** `Status` returns version and health fields with cached
+  `resources`: daemon memory (RSS), CPU % and CPU time (from `ps`), database
+  and artifact sizes, pending Invocations and uptime. The daemon refreshes
+  this snapshot at most once per second; concurrent polls share an in-flight
+  sample.
+  `cpu_percent` is not current or interval utilization. The accompanying
+  `cpu_percent_semantics` value identifies the daemon's `ps` convention:
+  `lifetime_average` on Linux (procps `ps` divides CPU time by elapsed process
+  lifetime), `decaying_average` on macOS (Darwin `ps` averages over up to a
+  minute of previous real time), and `best_effort` on other Unix systems.
+  The CLI, TUI and web label the value from this metadata; missing or unknown
+  metadata is shown as best-effort. `memory_bytes`, `cpu_percent` and
+  `cpu_time` are best-effort on Unix: if `ps` cannot be started or produces no
+  usable row, they are absent, and unparseable numeric values are `null`;
+  Windows returns no process fields. The other resource fields are available
+  on both. Session totals use `COUNT(*)`, and artifact totals use `COUNT(*)`
+  and `SUM()` rather than loading the rows. `formless daemon status` prints
+  these details (`--json` for everything), the TUI's `/status` and the web's
   `/status` show them.
 
 ### 9.2 Concurrency
@@ -3836,7 +4044,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   rejected, they use the daemon's reported range to retry at the highest
   common version. Additive changes (an optional field, a new
   request or event type) keep the version: peers ignore unknown fields,
-  clients skip events they can't parse, and the daemon answers a request
+  and clients can skip well-formed events with an unknown type. Desktop
+  continues reading subsequent replies, but still rejects malformed frames
+  and known events with invalid payloads. The daemon answers a request
   type it doesn't know with an `unsupported:` error carrying the request
   id and a `{"code": "unsupported", "type": …}` result. A request that
   fails to parse keeps its id when the id is readable. Removing or
@@ -3960,11 +4170,17 @@ such as `read_file`, `read_text_file` and `file_read`.
   exceeds `daemon.log_max_bytes`, the daemon shifts numbered history, renames
   the live file to `.1`, then reopens stdout/stderr on a fresh `daemon.log`.
   This rename-and-reopen behavior also works on Windows, so new output does
-  not remain in `.1`. With `log_keep = 0`, no history is kept: when the live
-  log exceeds its size cap, Unix unlinks it and reopens stdio, while Windows
-  truncates a regular live log in place. Symlink paths are unlinked rather
-  than followed. Setting `daemon.log_max_bytes = 0` disables size-triggered
-  rotation.
+  not remain in `.1`. With `log_keep = 0`, no numbered history is kept.
+  Once the live log exceeds `daemon.log_max_bytes`, Unix unlinks the live
+  name and reopens stdio. Windows requests removal of the opened live
+  name without truncating the underlying file. On an unsupported extended
+  deletion request it attempts a non-replacing rename to the single
+  `daemon.log.discard-pending` slot and marks the renamed link for deletion
+  after its handles close. If marking fails the daemon still reopens the
+  live log; the preserved entry blocks subsequent fallback renames even
+  after restart. The daemon never reclaims an unidentified pending entry.
+  See the Windows install guide for manual recovery. Setting
+  `daemon.log_max_bytes = 0` disables size-triggered rotation.
 - **SQLite** holds Sessions, Runs, Tool metadata/versions index,
   Invocations, metrics tallies, compaction checkpoints, approvals, audit
   events. Schema is versioned; the daemon auto-migrates on start and takes a
@@ -3997,7 +4213,29 @@ such as `read_file`, `read_text_file` and `file_read`.
    and `audit(created_at)`.
 
 Schema upgrades snapshot the database before any step, then commit each step
-and its version bump together. A failure leaves the last completed version
+and its version bump together. Before a fresh snapshot, the daemon estimates
+the space required from live SQLite pages, including changes in the WAL, and
+compares it with free space on the backup destination volume. A shortfall
+reports the required and available bytes; an unavailable space check reports
+the probe error instead. Both stop the upgrade before taking a new snapshot
+or applying migration steps. A verified snapshot from an interrupted attempt
+can still be reused. The log records the estimate and copy duration.
+Startup logs and the Status field `startup_phases_ms` report completed phases,
+including database open (which includes migration backup and steps), orphan recovery,
+expired-session cleanup, initial MCP sync and time to first accepted client.
+Restart notices and expired-session cleanup yield to the first connection,
+or start after a short grace period on unattended daemons. Transcript snapshots,
+edits, Session deletion and work that uses existing Session history (including
+scheduled delivery) await interrupted-handle recovery. This includes CWD
+changes, review comments, Canvas saves and Topic MCP conversation access.
+Metadata-only actions (restore, rename, tags, archive, pin, model and instructions)
+remain available. A failed notice write can be retried without gating diagnostics
+or shutdown. Maintenance retains its separate idle checks and can still report
+busy while handles are pending.
+Each Session's notices and matching handle updates commit together. A restored
+or newly re-deleted Session keeps its undo window.
+
+A failed migration leaves the last completed version
 and preserves existing rows. A small atomic receipt binds the failed database's
 SHA-256 fingerprint to its original pre-upgrade snapshot and that snapshot's
 SHA-256. An unchanged retry reuses this verified recovery point; a changed
@@ -4211,6 +4449,8 @@ refresh a cache, nightly cleanup.
 
 - **Creating:**
   - The agent uses `schedule_run({prompt, cron? | at?, session_id?})`.
+    This tool does not accept natural-language recurring schedules or
+    overlap and delivery options.
     `cron` is a 5-field expression in local time (`*`, lists, ranges,
     `/step`; month/weekday fields also accept case-insensitive three-letter
     names such as `JAN-MAR` and `MON,WED,FRI`, including in ranges/lists/steps;
@@ -4246,6 +4486,8 @@ refresh a cache, nightly cleanup.
     SCHEDULE [--json]` requests the same read-only preview without creating or
     updating a Job. A successful preview does not guarantee that `jobs add`
     will accept the prompt or target, or that a Job will fire.
+    With `--json`, `jobs add` prints the created Job object, including any
+    keep-alive warning.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -4285,6 +4527,15 @@ refresh a cache, nightly cleanup.
   Either way a Session never holds more than 5 queued messages: further
   firings are skipped. Skips are recorded in the history and audit-logged
   `job.skip`.
+  `SetJobOptions {id, overlap, deliver}` changes supplied options without
+  changing omitted ones; a supplied delivery object replaces the target set,
+  and an empty object clears it. `PatchJobOptions {id, overlap, deliver}`
+  atomically patches named delivery targets against the latest saved set:
+  null target values remove them, and an empty object clears all targets.
+  `formless jobs options ID` reads the current
+  overlap and delivery settings and can change either setting or individual
+  delivery targets after creation. Its `--json` output contains the complete
+  Job, including exact delivery targets.
 - **History:** every firing is a `job_runs` row: trigger (`schedule` or
   `manual`), outcome (the Run's final status, or `skipped`), duration,
   cost, Session and details. `JobRuns {id}`, `formless jobs history ID`,
@@ -4297,7 +4548,11 @@ refresh a cache, nightly cleanup.
   web "Run now") fires a job at once under the same overlap rules; its
   schedule is unchanged. A successful manual retry records its outcome in
   history; it does not resume a paused schedule or clear its pause reason.
-- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`; `jobs add --notify
+  `formless jobs run ID --json` prints one `{id, status}` object. A manual
+  firing exits 0 when its Run starts or its message is accepted into the
+  Session queue; skipped, paused and error results exit 1 in both human and
+  JSON modes.
+- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`, `PatchJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
   and/or a JSON POST (`job_id, prompt, status, answer, session_id`).
@@ -4315,15 +4570,20 @@ refresh a cache, nightly cleanup.
   prints; `GetSettings.jobs_warning`, `/jobs`, the web Jobs section and
   `formless doctor` say it too.
 - **Clients:**
-  - CLI: `formless jobs list|add|run|history|enable|disable|rm`
+  - CLI: `formless jobs list|add|run|options|history|enable|disable|rm`;
+    `list --json` and `options ID --json` include overlap and delivery.
   - TUI: `/jobs`, `/jobs enable|disable|run|history|rm ID`
   - web: the Settings "Jobs" section (approve, enable, run now, history,
-    delete).
+    delete). Its New Job form accepts the prompt, Session and schedule, but
+    does not set overlap or delivery; use the CLI to edit those options.
 
 ### 9.8 Hooks
 
 Hooks let users enforce policy and automate workflows. Each is a
 `[[hooks]]` entry in `config.toml`, and everything runs daemon-side.
+Each hook requires exactly one action, `run_tool` or `command`. Only
+`pre_tool` and `post_tool` accept `tool` and `capability` filters. Formless
+reports invalid hooks by their config index when loading the profile.
 
 ```toml
 [[hooks]]
@@ -4337,8 +4597,13 @@ run_tool = "network_policy"     # a registry Tool, or…
 ```
 
 - **Input:** a hook gets the event as JSON: event, tool, arguments, the
-  Tool's Capabilities, Session and Run. post_tool adds the result
-  (clipped to 4000 characters) and `ok`; run_end has the Run's `status`.
+  Tool's Capabilities, Session and Run. `post_tool` adds the final `result`
+  (clipped to 4000 characters) and the success flag `ok`. The flag comes
+  from the call outcome, not the output text: even a result starting with
+  `error:` can be a success. When a Tool call returns a pending handle
+  (§6.2), the hook waits for the Invocation
+  to finish and receives its output or error once, even if the caller
+  never collects the handle. `run_end` has the Run's `status`.
   A Tool hook gets it as input, and a command gets it on stdin.
   For Tool calls, the `capabilities` payload and filter use scopes bound to the
   call arguments. A binding failure keeps the declared list for the hook.
@@ -4347,22 +4612,35 @@ run_tool = "network_policy"     # a registry Tool, or…
   After a command exits, Formless gives its output pipes a short grace
   period to drain and then stops any remaining processes in the hook's
   process group. A hook that reaches its timeout also stops the group.
+  Interrupting the Run terminates an active command hook and its process
+  group immediately, including while its output pipes are draining.
 - **pre_tool:**
   - Runs before every matching call, built-ins included.
   - A Tool hook returning `{deny: true, reason}`, or a command exiting
     non-zero (its output is the reason), denies the call. The model sees
     `error: denied by a pre_tool hook: <reason>`.
   - Hooks run in order, and the first denial wins.
-- **post_tool and run_end:** automation only. Their results are logged
-  and never change the call.
+- A nonzero exit, timeout, spawn error, refused approval or failed hook Tool
+  records a `hook.failed` audit entry with the config index, event, Session,
+  Run and, for Tool calls, the Tool name.
+
+  | Hook point | Effect of failure |
+  | --- | --- |
+  | `pre_tool` | Deny the call and return the reason. |
+  | `post_tool` | Preserve the call outcome and continue with later hooks. |
+  | `run_end` | Preserve the Run status and continue with later hooks. The Session can start its next queued message while these hooks run. |
+
 - **Trust:**
   - Hook Tools run through the normal approval rules.
   - With approvals off (`security.secure = false`, the default) a hook
     command runs without asking like any Tool, logged as
     `hook.run_unasked`. With them on, a command runs without asking only
     when `trusted = true`. Otherwise
-    the user approves it once per daemon lifetime, and an unapproved
-    pre_tool command fails closed by denying its call.
+    the user chooses one firing, the current Session, one hour, or the
+    remaining daemon lifetime (Always). Grants identify the full configured
+    hook, including event, filters and exact argument boundaries. The
+    Approvals list shows live hook grants; revoke them by their hook ID.
+    An unapproved pre_tool command denies its call.
   - Hooks run outside model turns, so they never trigger themselves, and
     every denial is audit-logged.
 
@@ -4731,6 +5009,11 @@ run_tool = "network_policy"     # a registry Tool, or…
 
 ### 10.3 Approvals (modal)
 
+The TUI `/approvals` pager and the web Approvals view list remembered denials.
+Use `/approvals forget CAPABILITY` in the TUI or **Forget** beside a web
+denial to remove that exact denial. The web view also displays the shared
+daemon security report.
+
 - **Plain-language summary.** Code means little to non-programmers, so a
   Tool's approval also shows what it does in a few plain sentences: what
   it reads, what it changes or sends, anything risky.
@@ -4927,6 +5210,29 @@ run_tool = "network_policy"     # a registry Tool, or…
   current grant. Clients mark those Capabilities "already allowed" and the
   rest "new". It also carries `code_preview`, the first 15 lines of the
   Tool's code, so the user sees what they are trusting.
+- **Environment evidence.** For a Tool with a `process` Capability,
+  `ApprovalRequested.context.environment` carries display-only names, never
+  values:
+  - `declared_keys` lists the Tool's declared `env:` Capability keys.
+  - `invocation_keys` lists names visible in the invocation's `env` object,
+    when present.
+  - `invocation_keys_incomplete` is true when bounded scanning cannot
+    establish every visible invocation key name, including when the input is
+    unavailable. Clients warn that additional names may be omitted and that
+    omitted steering keys need matching grants only if passed to a child
+    process.
+  - `missing_grants` lists previewed invocation keys that can change which
+    program runs or loads (§7.4) but lack their matching `env:<KEY>` Capability.
+    The preview does not establish that Tool code passes a key to a child
+    process; clients say that such a process call is denied only if the key is
+    passed without its matching grant.
+  - `runtime_unknown` is true because Tool code may compute additional child
+    environment names at run time. Clients explain that those names are not
+    known before execution and that steering keys need their matching grant
+    only when passed to a child process.
+  The call preview shows only names under `env` and `headers`, including in
+  secondary URL, body and path evidence. Non-object values are hidden in
+  full; an `env` value that is not an object makes the key preview incomplete.
 - **Grants and revoking:** a Tool's detail (`GetTool`) includes its
   accumulated grant (`approval`: Capabilities and memory).
   `RevokeApproval {tool_id, capability?}` removes one Capability spec or
@@ -4934,9 +5240,10 @@ run_tool = "network_policy"     # a registry Tool, or…
   audit-logged. Clients: TUI `/revoke NAME [CAPABILITY]` and the Tool
   detail's "Approved" list; web Tool detail × per item and "Revoke all".
 
-- **Reading before trusting (TUI).** In the approval, `v` opens the
-  Tool's full code for that version in the pager, numbered and
-  highlighted (`ApprovalRequested.tool_id` identifies the Tool). `?`
+- **Reading before trusting.** In an approval, `v` in the TUI and
+  "Full code" on the web request only the Tool ID and version being
+  approved. Neither substitutes a different body or opens a stale reply
+  after the approval changes. The TUI pager numbers and highlights code. `?`
   explains each capability in plain words under it, e.g. "fs:write:/x —
   can create, overwrite or delete files under /x".
 - **Typing while an approval is open (TUI).** The approval stays on
@@ -4952,7 +5259,10 @@ run_tool = "network_policy"     # a registry Tool, or…
   `/rename auto` (web: "Suggest name") re-runs the namer on the last few
   user messages and offers its name for editing before it's applied;
   `/rename NAME` sets it directly.
-- **Automatic names.** After each Run an "Untitled" Session is named from
+- **Automatic names.** Release binaries include the embedded naming model runtime.
+  Local Cargo builds use heuristic titles by default. Enable the binary crate's
+  `embedded-llm` feature to use a configured naming model. After each Run an
+  "Untitled" Session is named from
   its first substantive user message (a trivial opener such as "hi" is
   skipped once something follows it; a long message contributes its head
   and its tail). Names record their source (schema v56
@@ -5133,6 +5443,11 @@ run_tool = "network_policy"     # a registry Tool, or…
   history (author, timestamps, replaced-version stats), Invocation tallies,
   optimiser history, `needs attention` flags. Actions: rollback, restore
   (retired), purge (confirmed, user-only), export/import, audit log view.
+  Selecting a previous version loads its code, without rolling back.
+  In the TUI, `b` opens the version picker; `v` reads the selected code
+  and `d` compares it to the displayed current version. Only Enter followed
+  by a second confirmation rolls back. The web loads the previous-version
+  diff on expansion.
   Tool JS is editable in the TUI (v2): `E` in the Tools view opens the
   current version's code; Ctrl+S saves it as a new immutable version
   (author `user`, same schemas/Capabilities) through the usual syntax +
@@ -5420,7 +5735,7 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Block content must be
   indented more deeply than its key, so sibling keys remain subject to validation.
   Malformed templates are excluded with a stable diagnostic, never executed.
-  Valid project templates override global templates. Built-in slash roots always win, including their subcommands; `/help` groups custom commands
+  Global templates take precedence over project templates. The TUI labels their sources and stages project expansions as literal drafts for review before sending or attachment intake. Plain mode displays a project expansion and requires confirmation before sending it. Built-in slash roots always win, including their subcommands; `/help` groups custom commands
   under **Yours** and identifies shadowed files.
   The shared Core loader supplies the TUI palette/help, plain-client expansion/help and
   `formless commands list [--json]`. JSON contains command metadata, diagnostics
@@ -5623,7 +5938,11 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
     `/recap` shows the recorded recap, and `/docs` prints guide addresses.
     `/quit` and `/exit` leave Runs going in the daemon. Ordinary text is a
     message (a steer while a Run is active); unknown slash commands are
-    reported locally. Begin with `//` to send a literal leading slash.
+    reported locally. Unsupported `/skill:NAME`, `/remember`, `/forget` and
+    `/jobs` commands are rejected before they can answer a pending question
+    or approval. Begin a message with `//` to send a literal leading slash.
+    In question replies, add one leading slash to quote a rejected command
+    (`//jobs` answers `/jobs`); other replies such as `//server/share` stay literal.
     The client opens the most recent Session. See [the plain-client
     reference](docs/plain.md) for launch forms and current command usage.
   - `formless chat [--session ID | --new]` is the same line-mode client
@@ -5946,7 +6265,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
-| `formless jobs` | `list`, `add`, `run`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts and inspect their history. |
+| `formless jobs` | `list`, `add`, `run`, `options`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts, overlap/delivery options and history; `add`/`run` accept `--json`. |
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless mcp` | `add`, `remove`, `list`, `test`, `login`, `logout`, `catalog`, `import`, `log`, `tools`, `tool`, `prompts`, `prompt` | Manage external MCP servers and inspect their tools/logs. |
 | `formless metrics` | `--since DURATION`, `--json` | Read recorded model, Tool and built-in statistics through independent reports at one cutoff. |
@@ -6161,6 +6480,9 @@ previous headless Run's Session.
 
   Then it checks again, re-running the provider probe. A daemon that
   simply isn't running isn't flagged, since it starts on demand.
+- Doctor opens its local database with query-only access and never applies
+  schema migrations. Missing or incompatible diagnostic data is unavailable;
+  a diagnostic never repairs the database as a side effect.
 - `formless doctor --json` prints the report as one JSON object: version,
   OS and arch, profile and dirs, provider (base URL, model, API style, tool
   mode, auth mode, whether a credential is present), relay, naming, whether
@@ -6516,7 +6838,11 @@ platform APIs leave the feature inactive and do not retry automatically.
   but derive a new room. Reload the browser after updating; existing opt-in
   push subscriptions re-register only after a current authenticated handshake,
   never by copying old-room state or requesting new notification permission.
-  Hosted deployment is a separate operation. Frames remain version 2: each
+  Hosted deployment is a separate operation. `GET /health` reports
+  `service: "formless-relay"`, `version: 2`, `mux: 1`, and push readiness.
+  `formless relay enable --url` preflights that contract before saving an
+  explicit relay origin; push being off or misconfigured warns without
+  preventing relay use. Frames remain version 2: each
   browser connection opens with a handshake (`{"v":2,"hello":<16 random
   bytes>}` from each side) and derives a session key with HKDF-SHA256
   over the pairing key, salted with both nonces. Each side proves it holds
@@ -6640,11 +6966,46 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Message links and Find:** the message menu copies
+  `#s=<session-id>&m=<seq>&i=<message-id>` without a pairing key or message
+  text, including for persisted system notes. A link to a replaced message
+  reports it unavailable, even if Edit & re-run reused the sequence. Existing
+  links without `i` still resolve by sequence. In a connected browser, the
+  link or a Session search result opens the destination, expands its Tool
+  details and briefly highlights the message. Find in Session (Ctrl/Cmd+F
+  or the Find control) searches the
+  rendered message text and Tool inputs/results, including unmounted rows.
+  Previous/Next moves between occurrences. Back dismisses the top dialog or
+  mobile Sessions or Activity drawer before returning to a previous Session or
+  view in this tab. Back and Forward skip deleted Sessions and dismissed dialogs.
+  **Long transcripts:** the web client mounts a sliding window of 16 messages
+  for Sessions with at least 64 messages. Scroll or use the earlier/later
+  controls to move the window. Keyboard activation focuses the nearest
+  newly visible message, not an empty spacer. When viewport observation is
+  available, message bodies are built near the visible area, across animation frames.
+  Without it, the same window is rendered eagerly. Print and PDF output
+  temporarily render all loaded messages, including unvisited rows, then
+  restore the screen window. Browser Find in Page can only search mounted,
+  rendered content; it does not search the omitted ranges. While reading
+  earlier messages, **New output** still returns to a completed answer
+  outside the mounted window. Collapsed historical Tool calls and results
+  build their full payload the first time they open.
+  In these long transcripts, saved replies show Mermaid source and a
+  **Render diagram** button until this page has loaded the renderer. The
+  first render can pause input even if the script is already cached, so
+  opening or scrolling the transcript does not start it. After loading,
+  newly built diagrams render automatically on unrestricted connections;
+  existing source views stay put. Short transcripts, live output (including
+  a reply ending at its closing fence), Canvas and comparison previews do not
+  require this extra tap.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest
-  and icons to its content-derived build ID. Installation fetches the full
-  pinned shell, including Mermaid, and caches it only when every response's
+  and icons to its content-derived build ID. Installation fetches the pinned
+  shell, including Mermaid unless the browser reports data saving or a slow
+  connection (slow-2g, 2g, or 3g). On those connections, diagrams show their
+  source and offer **Render diagram**; the renderer is fetched on demand.
+  Installation caches the selected assets only when every response's
   `x-formless-build-id` matches the worker; a failed or mixed-build install is
   rejected and its partial cache is discarded. Current-build shell assets are
   served cache-first with background revalidation, and a response from another
@@ -6887,7 +7248,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `provider.base_url` | — (wizard) | Verbatim endpoint base (§4.1) |
 | `provider.preset` | — (endpoint inferred) | Preset ID selected by setup; an explicit ID takes precedence over matching the endpoint (§4.2) |
 | `relay.enabled` | `false` | Dial out to the hosted Relay on daemon start (§12) |
-| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
+| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket origin (no credentials, path, query, or fragment) |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
 | `provider.utility_model` | unset | Cheaper model for compaction, approval summaries, skill distillation and prompt proposals when their task-specific models are unset; utility failure retries once with the main model (§4.2) |
@@ -6935,6 +7296,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tools.max_random_bytes` | 1048576 | Largest decoded `randomBytes(n)` result; excess is an error (§7.5) |
 | `tools.fetch_connect_timeout_secs` | 10 | Tool `fetch`/`fetchChunks` connection deadline, clamped to 1–86400 seconds; applies to shared and DNS-pinned clients. DNS admission/resolution waits on each hop are bounded by the smaller of this budget and the remaining total deadline |
 | `tools.fetch_timeout_secs` | 60 | Total Tool HTTP deadline across DNS waits, redirects and response-body reads, clamped to 1–86400 seconds; trickling data does not reset it. Cancellation returns promptly and HTTP workers retain this deadline. OS DNS uses one fixed pool of four workers with at most sixteen queued lookups: expired queued work is skipped and late results discarded. OS lookups cannot be forcibly cancelled; a stalled lookup may retain one of those four fixed workers, while fetch callers still stop waiting at their deadlines. Timeout errors say `fetch timed out`, distinct from connection failures |
+| `tools.max_store_profile_bytes` | 52428800 | Combined persistent Tool store payload budget in bytes (§7.5). Zero disables writes. |
 | `tools.max_read_bytes` | 67108864 | Largest `fs.read` or `fetch` body (64 MB): larger fails as a resource error pointing to `fs.readChunks` / `fetchChunks` (§7.5) |
 | `tools.max_process_output_bytes` | 16777216 | `process.run` keeps this much of stdout and of stderr (16 MB); the rest is read and dropped, and the result says `truncated: true` |
 | `tools.max_log_bytes` | 1048576 | All `log` lines of one Invocation (1 MB); later lines are dropped after one marker line |
@@ -6984,6 +7346,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `compaction.trigger_fraction` | 0.8 | Fraction of the context window at which compaction starts (§11) |
 | `memory.confirm_writes` | `never` | Ask before keeping a note the agent writes: `never`, `sensitive` (personal details) or `always` (§7.11) |
 | `mcp.idle_secs` | 300 | Stop an MCP server process after this long without calls; it restarts on the next one (§7.9) |
+| `mcp.request_timeout_secs` | 60 | Maximum wait in seconds (minimum 1) for one MCP request, including initialization; expiry cancels the request (§7.9) |
 | `tui.queue_key` | Ctrl+Enter | Kept for compatibility; queueing is Ctrl+Enter (kitty protocol), Ctrl+J or Alt+Enter (§10.5) |
 | `tui.vim_mode` | false | Normal/Insert editing in composer and internal Tool editor; /vim toggles it persistently, Insert Esc enters Normal, Normal Esc stops a Run and editor Ctrl+Q explicitly cancels (§10.2) |
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |
@@ -7505,6 +7868,7 @@ configuration interface): `FORMLESS_CLIPBOARD_CHILD_FIXTURE`,
 `FORMLESS_TEST_MAINTENANCE_CONFIG`, `FORMLESS_TEST_MAINTENANCE_DATA`,
 `FORMLESS_TEST_MAINTENANCE_ISOLATION`, `FORMLESS_TEST_MAINTENANCE_OPERATION`,
 `FORMLESS_TEST_OWNERSHIP_CONFIG`, `FORMLESS_TEST_OWNERSHIP_DATA`,
+`FORMLESS_TEST_RELEASE_CASE` (fixed loopback response for the CLI release check),
 `FORMLESS_TEST_PANIC_MARKER`, `FORMLESS_TEST_CONFIG_EDIT_ARGS` (JSON CLI
 arguments for the test-only config-edit subprocess, which uses a fake editor to
 verify unknown-key warnings), `FORMLESS_TEST_DOCTOR_ARGS` (JSON CLI arguments for
@@ -7662,9 +8026,8 @@ and sorted active Tool dependents without code bodies. `--version N` emits
 exactly that stored source, preserving its existing trailing newline; missing
 versions are usage errors. `--json` returns the complete existing ModuleDetail
 and conflicts with `--version`. Invalid versions/conflicts fail before contact.
-GetModule still fetches every version's code even for metadata-only output;
-client projection does not reduce backend work (see #889). No module mutation
-is exposed by these commands.
+The CLI requests `summaries`, one exact version, or `all` respectively.
+No module mutation is exposed by these commands.
 
 `usage [--by day|model|provider|purpose|role|session] [--since DURATION] [--json]`
 reads the existing full-range UsageByDay aggregation once, independently of
@@ -7716,10 +8079,10 @@ metadata rows. Omitted counts point to `--json`, which retains the existing
 complete detail contract. No new call inputs/outputs are added to these
 summaries; the existing schema/example sections remain. `--code` conflicts
 with JSON and writes only the exact current version source, preserving its
-trailing newline state; a missing current version is an error. This intentional
-human-detail layout change leaves fetching, metrics and security fields intact.
-The existing GetTool all-version payload remains until protocol selectors
-are addressed separately (#889).
+trailing newline state; a missing current version is an error. The human view
+requests current source and code-free history; `--code` requests only the
+current version. Only `--json` requests every version's source and metrics.
+Older daemons can still return the full history; the same output rules apply.
 
 Run inspection includes recorded cache-read, cache-write and reasoning token
 counts. The human `runs show` report derives duration from the stored timestamps,
