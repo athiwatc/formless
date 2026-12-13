@@ -2372,6 +2372,8 @@ pattern (§4.4).
   the read-only preview marks known results `module_sources_incomplete`.
   Clients warn instead of confirming, and the daemon refuses these changes.
   Agent retirement clears pending confirmation and reports no module names.
+  An authorized save with replacement source can append a new version to an
+  active module with missing source; reads and previews never repair it.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 

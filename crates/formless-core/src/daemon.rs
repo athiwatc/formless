@@ -14075,8 +14075,8 @@ impl Daemon {
             "const module = {{exports:{{}}}};\n{code}\n;function run() {{}}"
         ))
         .map_err(|e| anyhow!("syntax check failed: {e}"))?;
-        // Smoke: actually load the candidate through requireModule.
-        let mut modules = (*self.module_code()).clone();
+        // Smoke-test against available sources, including dependencies of a replacement.
+        let mut modules = self.with_reader(|st| Ok(st.lifecycle_module_code()?.entries))?;
         modules.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         modules.push((name.to_string(), code.clone()));
         let modules = Arc::new(modules);

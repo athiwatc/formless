@@ -7250,35 +7250,26 @@ impl Store {
         code: &str,
         author: &str,
     ) -> Result<(ModuleInfo, i64)> {
-        let before = self
-            .get_module_by_name(name)?
-            .map(|(info, _)| info.description);
+        let existing = self.module_info_by_name(name)?;
+        let before = existing.as_ref().map(|info| info.description.as_str());
         let screened = crate::descriptions::screen(description);
         let raw_description = description;
         let description = screened.text.as_str();
         let lower = name.to_lowercase();
-        let existing: Option<(String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT id, retired FROM modules WHERE name_lower=?1",
-                params![lower],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .ok();
         let t = now();
-        let (module_id, version) = match existing {
-            Some((_, 1)) => {
+        let (module_id, version) = match existing.as_ref() {
+            Some(info) if info.retired => {
                 return Err(anyhow::anyhow!(
                     "a retired module named '{name}' exists; restore or purge it first"
                 ))
             }
-            Some((mid, _)) => {
+            Some(info) => {
                 let v: i64 = self.conn.query_row(
-                    "SELECT COALESCE(MAX(version),0)+1 FROM module_versions WHERE module_id=?1",
-                    params![mid],
+                    "SELECT MAX(COALESCE(MAX(version),0),?2)+1 FROM module_versions WHERE module_id=?1",
+                    params![info.id, info.current_version],
                     |r| r.get(0),
                 )?;
-                (mid, v)
+                (info.id.clone(), v)
             }
             None => {
                 let mid = uuid::Uuid::new_v4().to_string();
@@ -7297,14 +7288,7 @@ impl Store {
             "UPDATE modules SET description=?2, current_version=?3, updated_at=?4 WHERE id=?1",
             params![module_id, description, version, t],
         )?;
-        self.record_description_review(
-            "module",
-            name,
-            version,
-            author,
-            before.as_deref(),
-            raw_description,
-        )?;
+        self.record_description_review("module", name, version, author, before, raw_description)?;
         Ok((
             self.module_info(&module_id)?.context("module vanished")?,
             version,
@@ -7450,11 +7434,15 @@ impl Store {
         if let Some(m) = self.module_info(id_or_name)? {
             return Ok(Some(m));
         }
+        self.module_info_by_name(id_or_name)
+    }
+
+    fn module_info_by_name(&self, name: &str) -> Result<Option<ModuleInfo>> {
         // Metadata lookup must not materialize the current source when the
         // caller asks for summaries or another version by name.
         Ok(self.conn.query_row(
             "SELECT id,name,description,current_version,retired,created_at,updated_at FROM modules WHERE name_lower=?1",
-            [id_or_name.to_lowercase()],
+            [name.to_lowercase()],
             Self::module_row,
         ).optional()?)
     }

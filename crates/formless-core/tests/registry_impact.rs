@@ -36,8 +36,11 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
     let (root, paths) = fixture_paths("interrupted-module-deletion");
     let store = Store::open(&paths.db_file()).unwrap();
     let target = tool(&store, "target", "function run() { return true; }");
-    let (orphan, _) = store
+    store
         .create_module_version("abandoned", "fixture", "module.exports = 1;", "fixture")
+        .unwrap();
+    let (orphan, missing_version) = store
+        .create_module_version("abandoned", "fixture", "module.exports = 2;", "fixture")
         .unwrap();
     store
         .create_module_version(
@@ -52,13 +55,12 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
         "caller",
         "function run() { return requireModule('wrapper')(); }",
     );
-    rusqlite::Connection::open(paths.db_file())
-        .unwrap()
-        .execute(
-            "DELETE FROM module_versions WHERE module_id=?1",
-            [&orphan.id],
-        )
-        .unwrap();
+    let conn = rusqlite::Connection::open(paths.db_file()).unwrap();
+    conn.execute(
+        "DELETE FROM module_versions WHERE module_id=?1",
+        [&orphan.id],
+    )
+    .unwrap();
     assert!(store.list_module_code().is_err());
 
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths).unwrap());
@@ -106,7 +108,72 @@ async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_delet
     }
     let unchanged = store.get_tool_by_name("target").unwrap().unwrap().0;
     assert!(!unchanged.retired && !unchanged.disabled);
-    assert!(store.find_module(&orphan.id).unwrap().is_some());
+    assert!(store.get_module_by_name("abandoned").is_err());
+    let detail = daemon
+        .handle(Request::GetModule {
+            id: orphan.id.clone(),
+            versions: formless_protocol::RegistryVersions::All,
+        })
+        .await
+        .unwrap();
+    assert_eq!(detail["module"]["current_version"], missing_version);
+    assert!(detail["versions"].as_array().unwrap().is_empty());
+    assert!(store.module_versions(&orphan.id).unwrap().is_empty());
+
+    let save = |code: &str| Request::UpdateModuleCode {
+        id: orphan.id.clone(),
+        code: code.into(),
+    };
+    let bad = daemon.handle(save("module.exports = {")).await.unwrap_err();
+    assert!(bad.to_string().contains("syntax check failed"));
+    let bad = daemon
+        .handle(save("module.exports = requireModule('missing_module');"))
+        .await
+        .unwrap_err();
+    assert!(bad.to_string().contains("module smoke test failed"));
+    assert!(store.module_versions(&orphan.id).unwrap().is_empty());
+
+    let code = "module.exports = requireModule('wrapper');";
+    let saved = daemon.handle(save(code)).await.unwrap();
+    assert_eq!(saved["version"], missing_version + 1);
+    let (repaired, source) = store.get_module_by_name("abandoned").unwrap().unwrap();
+    assert_eq!(repaired.id, orphan.id);
+    assert!(!repaired.retired);
+    assert_eq!(source, code);
+    let versions = store.module_versions(&orphan.id).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].0, missing_version + 1);
+
+    let preview = daemon
+        .handle(Request::PreviewRegistryImpact {
+            id: target.id.clone(),
+            target: RegistryImpactTarget::Tool,
+            action: RegistryImpactAction::Retire,
+        })
+        .await
+        .unwrap();
+    assert!(preview.get("module_sources_incomplete").is_none());
+    assert_eq!(preview["dependents"][0]["id"], caller.id);
+    daemon
+        .handle(Request::RetireTool { id: target.id })
+        .await
+        .unwrap();
+
+    conn.execute("UPDATE modules SET retired=1 WHERE id=?1", [&orphan.id])
+        .unwrap();
+    conn.execute(
+        "DELETE FROM module_versions WHERE module_id=?1",
+        [&orphan.id],
+    )
+    .unwrap();
+    let refused = daemon
+        .handle(save("module.exports = 4;"))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("a retired module"));
+    assert!(store.find_module(&orphan.id).unwrap().unwrap().retired);
+    assert!(store.module_versions(&orphan.id).unwrap().is_empty());
+    drop(conn);
     drop(daemon);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
