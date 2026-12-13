@@ -10747,8 +10747,10 @@
     const option = s => h("option", { value: s.id }, s.name);
     const session = h("select", null, h("option", { value: "" }, "A new Session each time"),
       S.sessions.filter(s => !s.archived).map(option));
+    const current = () => !catalog || catalogCurrent(catalog);
+    const changed = "The connection changed. Close and reopen New job.";
     const selectedSession = () => {
-      if (catalog && !catalogCurrent(catalog)) throw new Error("The connection changed. Close and reopen New job.");
+      if (!current()) throw new Error(changed);
       return session.value || null;
     };
     const more = catalog?.cursor ? h("button", { type: "button", class: "btn small", onclick: async () => {
@@ -10799,16 +10801,18 @@
         preview.textContent = "Previewing schedule…";
         preview.className = "muted";
         preview.setAttribute("role", "status");
+        const currentPreview = () => seq === previewSeq && current();
         previewTimer = setTimeout(async () => {
+          if (!currentPreview()) return;
           try {
             const result = await request({ type: "preview_schedule", schedule: s.cron });
-            if (seq !== previewSeq) return;
+            if (!currentPreview()) return;
             const next = Array.isArray(result.next) ? result.next : [];
             preview.textContent = "Runs " + describeCron(result.cron) + " (" + result.cron + ")" + (next.length ? " · Next: " + next.join(", ") : "");
             preview.className = "muted";
             preview.setAttribute("role", "status");
           } catch (e) {
-            if (seq !== previewSeq) return;
+            if (!currentPreview()) return;
             preview.textContent = "Schedule preview failed: " + (e.message || String(e));
             preview.className = "error";
             preview.setAttribute("role", "alert");
@@ -10826,12 +10830,40 @@
     const body = h("div", { class: "try-form" }, field("Task", prompt), field("Schedule", when),
       fields.time, fields.day, fields.at, fields.cron, preview, field("Session", session), ...(more ? [more] : []),
       h("p", { class: "muted" }, "It runs with the Session's model; pick a Session set to the model or Role you want."));
-    const j = await ask({ title: "New job", body, ok: "Schedule", saveRequest: () => {
-      const task = recordValue(prompt, "The job needs a task.");
-      const s = schedule();
-      if (!s.cron && !s.at) recordValue(when.value === "once" ? at : cron, "Pick when it runs.");
-      return { type: "add_job", prompt: task, session_id: selectedSession(), cron: s.cron || null, at: s.at || null };
+    let task, selected;
+    let j;
+    const result = await ask({ title: "New job", body, ok: "Continue", saveRequest: () => {
+      task = recordValue(prompt, "The job needs a task.");
+      const sessionId = selectedSession();
+      selected = schedule();
+      if (when.value === "once") {
+        if (!selected.at) recordValue(at, "Pick when it runs.");
+        return { type: "add_job", prompt: task, session_id: sessionId, cron: null, at: selected.at };
+      }
+      if (!selected.cron) recordValue(cron, "Pick when it runs.");
+      return { type: "preview_schedule", schedule: selected.cron };
     } });
+    ++previewSeq;
+    if (previewTimer !== null) clearTimeout(previewTimer);
+    if (selected?.at) {
+      j = result;
+    } else {
+      const preview = result;
+      if (!preview) return;
+      if (!current()) return note(changed, true);
+      if (!preview.cron) return note("Could not preview the job schedule: the daemon returned no resolved cron.", true);
+      const assumptions = preview.assumptions || [];
+      const next = preview.next || [];
+      const details = [
+        "Original schedule: " + (preview.schedule || selected.cron),
+        "Resolved cron: " + preview.cron,
+        "Assumptions: " + (assumptions.length ? assumptions.join("; ") : "none"),
+        "Next runs: " + (next.length ? next.join(", ") : "none projected"),
+      ].join("\n");
+      j = await ask({ title: "Confirm job schedule", text: details, ok: "Schedule", saveRequest: () => ({
+        type: "add_job", prompt: task, session_id: selectedSession(), cron: selected.cron, at: null,
+      }) });
+    }
     if (j) { note("Scheduled: next run " + uiFormat(new Date(j.next_run))); refreshSettings(); }
   }
   /** A labelled form field for ask() bodies. */

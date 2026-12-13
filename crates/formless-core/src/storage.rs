@@ -1627,7 +1627,7 @@ fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 85;
+pub const SCHEMA_VERSION: i64 = 86;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1935,7 +1935,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 83] = [
+const MIGRATIONS: [(i64, MigrationStep); 84] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2309,6 +2309,14 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
     (85, |c| Ok(c.execute_batch(SCHEMA_V85_TOOL_STORE_USAGE)?)),
+    (86, |c| {
+        add_column(c, "jobs", "schedule_text TEXT")?;
+        c.execute(
+            "UPDATE jobs SET schedule_text=cron WHERE schedule_text IS NULL AND cron IS NOT NULL",
+            [],
+        )?;
+        Ok(())
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -5468,6 +5476,7 @@ impl Store {
             session_id: r.get("session_id")?,
             source_session_id: r.get("source_session_id")?,
             cron: r.get("cron")?,
+            schedule_text: r.get("schedule_text")?,
             next_run: r.get("next_run")?,
             last_run: r.get("last_run")?,
             last_status: r.get("last_status")?,
@@ -5587,15 +5596,51 @@ impl Store {
         approved: bool,
         author: &str,
     ) -> Result<formless_protocol::JobInfo> {
+        self.create_job_with_schedule(prompt, session_id, cron, next_run, approved, author, cron)
+    }
+
+    pub fn create_job_with_schedule(
+        &self,
+        prompt: &str,
+        session_id: Option<&str>,
+        cron: Option<&str>,
+        next_run: &str,
+        approved: bool,
+        author: &str,
+        schedule_text: Option<&str>,
+    ) -> Result<formless_protocol::JobInfo> {
         let created = now();
         let id = insert_short_id('j', "job", uuid::Uuid::new_v4, |id| {
             self.ex(
-                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)
+                "INSERT INTO jobs(id,prompt,session_id,cron,schedule_text,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, prompt, session_id, cron, next_run, approved, author, created],
+                params![
+                    id,
+                    prompt,
+                    session_id,
+                    cron,
+                    schedule_text.or(cron),
+                    next_run,
+                    approved,
+                    author,
+                    created
+                ],
             )
         })?;
         self.get_job(&id)?.context("job vanished")
+    }
+
+    pub fn update_job_schedule(
+        &self,
+        id: &str,
+        schedule_text: &str,
+        cron: &str,
+        next_run: &str,
+    ) -> Result<bool> {
+        Ok(self.ex(
+            "UPDATE jobs SET schedule_text=?2,cron=?3,next_run=?4 WHERE id=?1 AND cron IS NOT NULL",
+            params![id, schedule_text, cron, next_run],
+        )? > 0)
     }
 
     pub fn get_job(&self, id: &str) -> Result<Option<formless_protocol::JobInfo>> {
@@ -5676,12 +5721,19 @@ impl Store {
         })
     }
 
-    /// Record a job's run; `next_run` None ends a one-shot job.
-    pub fn job_ran(&self, id: &str, status: &str, next_run: Option<&str>) -> Result<()> {
+    /// Record a firing and advance its schedule only if the snapshot is current.
+    pub fn job_ran(
+        &self,
+        job: &formless_protocol::JobInfo,
+        status: &str,
+        next_run: Option<&str>,
+    ) -> Result<()> {
         self.ex(
-            "UPDATE jobs SET last_run=?2, last_status=?3, next_run=?4,
-               enabled=CASE WHEN ?4 IS NULL THEN 0 ELSE enabled END WHERE id=?1",
-            params![id, now(), status, next_run],
+            "UPDATE jobs SET last_run=?2, last_status=?3,
+               next_run=CASE WHEN cron IS ?4 AND next_run IS ?5 THEN ?6 ELSE next_run END,
+               enabled=CASE WHEN cron IS ?4 AND next_run IS ?5 AND ?6 IS NULL THEN 0 ELSE enabled END
+             WHERE id=?1",
+            params![job.id, now(), status, job.cron, job.next_run, next_run],
         )?;
         Ok(())
     }
@@ -14388,3 +14440,204 @@ mod session_selection_store;
 #[cfg(test)]
 #[path = "storage_full_tests.rs"]
 mod storage_full_tests;
+
+#[cfg(test)]
+mod job_schedule_migration_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_text_migration_backfills_existing_cron() {
+        let conn = schema_at(85).unwrap();
+        conn.execute(
+            "INSERT INTO jobs(id,prompt,cron,next_run,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                "legacy-job",
+                "synthetic prompt",
+                "0 9 * * 1-5",
+                "2026-12-07T09:00:00Z",
+                "2026-12-01T00:00:00Z"
+            ],
+        )
+        .unwrap();
+        let (_, migration) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == 86)
+            .unwrap();
+        migration(&conn).unwrap();
+        let schedule_text: String = conn
+            .query_row(
+                "SELECT schedule_text FROM jobs WHERE id='legacy-job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(schedule_text, "0 9 * * 1-5");
+    }
+
+    #[test]
+    fn v85_schedule_backfill_rolls_back_and_can_be_retried() {
+        let conn = schema_at(85).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=85;
+             INSERT INTO jobs(id,prompt,cron,next_run,created_at)
+               VALUES('j','legacy','0 9 * * 1-5','2031-01-01T09:00:00Z','2026-12-01T00:00:00Z');
+             CREATE TEMP TRIGGER stop_backfill BEFORE UPDATE ON jobs
+               BEGIN SELECT RAISE(ABORT, 'synthetic backfill failure'); END;",
+        )
+        .unwrap();
+        let err = migrate(&conn, None, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("synthetic backfill failure"));
+        let version = || {
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(version(), 85);
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('jobs') WHERE name='schedule_text'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0);
+        conn.execute_batch("DROP TRIGGER stop_backfill;").unwrap();
+        migrate(&conn, None, &mut |_, _| {}).unwrap();
+        assert_eq!(version(), SCHEMA_VERSION);
+        let source: String = conn
+            .query_row("SELECT schedule_text FROM jobs WHERE id='j'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(source, "0 9 * * 1-5");
+    }
+
+    #[test]
+    fn v84_upgrade_preserves_sessions_messages_jobs_and_options() {
+        let dir = std::env::temp_dir().join(format!("fl-v84-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v84.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (target, step) in MIGRATIONS {
+                if target <= 84 {
+                    step(&conn).unwrap();
+                }
+            }
+            conn.execute_batch("PRAGMA user_version=84;").unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id,name,model,reasoning_effort,created_at,updated_at) VALUES('s1','kept session','synthetic-model','high','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(id,session_id,seq,role,content,created_at) VALUES('m1','s1',1,'user','kept message','2026-12-01T00:00:01Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at,overlap,deliver) VALUES('j1','kept job','s1','0 9 * * 1-5','2026-12-07T09:00:00Z',1,1,'user','2026-12-01T00:00:00Z','queue','{\"notify\":true}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let backup = newest_backup(&path).expect("pre-migration backup was retained");
+        let backup_conn =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let backup_version: i64 = backup_conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backup_version, 84);
+        let integrity: String = backup_conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let backup_data: (String, String, String) = backup_conn
+            .query_row(
+                "SELECT sessions.name, messages.content, jobs.cron
+                 FROM sessions
+                 JOIN messages ON messages.session_id = sessions.id
+                 JOIN jobs ON jobs.session_id = sessions.id
+                 WHERE sessions.id = 's1' AND messages.id = 'm1' AND jobs.id = 'j1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            backup_data,
+            (
+                "kept session".into(),
+                "kept message".into(),
+                "0 9 * * 1-5".into()
+            )
+        );
+        drop(backup_conn);
+
+        let session: (String, Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT name,model,reasoning_effort FROM sessions WHERE id='s1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            session,
+            (
+                "kept session".into(),
+                Some("synthetic-model".into()),
+                Some("high".into())
+            )
+        );
+
+        let message: (String, i64, String) = store
+            .conn
+            .query_row(
+                "SELECT session_id,seq,content FROM messages WHERE id='m1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(message, ("s1".into(), 1, "kept message".into()));
+
+        let job: (String, String, String, String, String, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT prompt,cron,schedule_text,next_run,overlap,deliver FROM jobs WHERE id='j1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            job,
+            (
+                "kept job".into(),
+                "0 9 * * 1-5".into(),
+                "0 9 * * 1-5".into(),
+                "2026-12-07T09:00:00Z".into(),
+                "queue".into(),
+                Some("{\"notify\":true}".into())
+            )
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

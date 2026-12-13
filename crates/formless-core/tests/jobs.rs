@@ -98,7 +98,7 @@ fn job_store_due_and_lifecycle() {
         .collect();
     assert_eq!(ids, vec![due.id.clone()], "only enabled, approved and due");
     assert!(store.has_active_jobs().unwrap());
-    store.job_ran(&due.id, "started", None).unwrap();
+    store.job_ran(&due, "started", None).unwrap();
     let after = store.get_job(&due.id).unwrap().unwrap();
     assert!(!after.enabled && after.next_run.is_none(), "one-shot ends");
     store.set_job_enabled(&unapproved.id, true).unwrap();
