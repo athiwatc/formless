@@ -525,7 +525,15 @@ impl Store {
             let since =
                 crate::routing_policy::window_start(now, pcfg.routing_window_days)?.timestamp_millis();
             let endpoint = crate::tokens::provider_key(provider, pcfg);
-            let mut query=store.ps("SELECT r.payload,t.outcome,run.rating,run.followup FROM routing_tasks r JOIN task_stats t ON t.id=r.id LEFT JOIN runs run ON run.id=t.run_id WHERE r.role=?1 AND r.provider=?2 AND r.endpoint=?3 AND r.final=1 AND r.finished_at_ms>=?4 AND r.finished_at_ms<=?5 ORDER BY r.id")?;
+            // The primary task uses the empty hash. A child in the same Run
+            // is scored by its own receipt and outcome, never the Run verdict.
+            let mut query = store.ps(
+                "SELECT r.payload,t.outcome,run.rating,run.followup FROM routing_tasks r
+                 JOIN task_stats t ON t.id=r.id
+                 LEFT JOIN runs run ON run.id=t.run_id AND run.session_id=t.session_id AND t.task_hash=''
+                 WHERE r.role=?1 AND r.provider=?2 AND r.endpoint=?3 AND r.final=1
+                   AND r.finished_at_ms>=?4 AND r.finished_at_ms<=?5 ORDER BY r.id",
+            )?;
             let mut rows = query.query(params![
                 role,
                 provider,
@@ -1937,7 +1945,12 @@ mod feedback_race_tests {
     use super::*;
     #[test]
     fn bad_run_rating_before_exact_task_metadata_is_not_lost_or_borrowed() {
-        for feedback in ["bad", "corrected"] {
+        for (feedback, task_hash, expected_good) in [
+            ("bad", "", 0),
+            ("corrected", "", 0),
+            ("bad", "91e4b953ab1cd201", 1),
+            ("corrected", "91e4b953ab1cd201", 1),
+        ] {
             let st = Store::open_in_memory().unwrap();
             let cfg = crate::Config::default();
             let sid = st.create_session(None).unwrap().id;
@@ -1998,7 +2011,7 @@ mod feedback_race_tests {
                 "actual",
                 &sid,
                 &run,
-                "",
+                task_hash,
                 1,
                 0,
                 1,
@@ -2010,8 +2023,8 @@ mod feedback_race_tests {
                 .unwrap();
             assert_eq!(stats[0].samples, 1);
             assert_eq!(
-                stats[0].good, 0,
-                "durable negative feedback predates row insertion"
+                stats[0].good, expected_good,
+                "only primary task metadata inherits {feedback}"
             );
         }
     }
