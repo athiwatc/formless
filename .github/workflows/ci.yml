@@ -134,9 +134,12 @@ jobs:
       - name: Windows profile rename refusal (mock credentials)
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-bin --bin formless tests::profile_rename_cli_refuses_running_daemon_and_case_collision -- --exact
-      - name: Release check
+      - name: Release check (CLI and loopback responses)
         if: steps.changes.outputs.run_smoke == 'true'
-        run: .\target\debug\formless.exe update check --json
+        run: |
+          .\target\debug\formless.exe update check --json --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p formless-bin --bin formless update_http::tests::update_check_json_cli -- --exact
 
   build-test:
     name: Build and test (${{ matrix.platform }})
