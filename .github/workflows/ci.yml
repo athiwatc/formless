@@ -115,7 +115,7 @@ jobs:
         run: cargo test --locked -p formless-core --test logs
       - name: Windows log rotation compatibility fallback
         if: steps.changes.outputs.run_smoke == 'true'
-        run: cargo test --locked -p formless-core --lib logs::windows_rotation_fallback -- --test-threads=1
+        run: cargo test --locked -p formless-core --lib logs::windows_rotation_fallback -- --include-ignored --test-threads=1
       - name: Detached daemon rotation and long profile paths
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-bin --test windows_long_daemon -- --test-threads=1

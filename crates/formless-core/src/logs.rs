@@ -473,6 +473,46 @@ mod windows_rotation_fallback {
         assert_eq!(fs::read(f.pending()).unwrap(), b"keep the pending data");
     }
 
+    // Required by hosted Windows smoke. A local Windows account may lack
+    // Developer Mode or the permission to create a real file symlink.
+    #[test]
+    #[ignore = "needs Windows file symlink creation; required in Windows CI"]
+    fn zero_retention_and_fallback_remove_the_symlink_without_changing_its_target() {
+        use std::os::windows::fs::symlink_file;
+
+        for force_fallback in [false, true] {
+            let f = TempLog::new();
+            let paths = Paths::from_dirs(f.0.join("data"), f.0.join("config")).unwrap();
+            let target = f.0.join("unrelated.log");
+            let live = paths.log_file();
+            let pending = paths.data_dir.join(PENDING_LOG_NAME);
+            let contents = b"unrelated log\0keep these bytes";
+            fs::write(&target, contents).unwrap();
+            symlink_file(&target, &live).unwrap();
+            assert!(fs::symlink_metadata(&live).unwrap().is_symlink());
+
+            if force_fallback {
+                discard_live_log_with(&live, unsupported).unwrap();
+            } else {
+                assert!(rotate_if_needed(&paths, 1, 0).unwrap());
+            }
+            for removed in [&live, &pending] {
+                assert_eq!(
+                    fs::symlink_metadata(removed).unwrap_err().kind(),
+                    io::ErrorKind::NotFound
+                );
+            }
+            assert_eq!(fs::read(&target).unwrap(), contents);
+            open_daemon_log(&paths)
+                .unwrap()
+                .write_all(b"fresh log")
+                .unwrap();
+            assert!(fs::symlink_metadata(&live).unwrap().is_file());
+            assert_eq!(fs::read(&live).unwrap(), b"fresh log");
+            assert_eq!(fs::read(&target).unwrap(), contents);
+        }
+    }
+
     #[test]
     fn preserved_pending_slot_blocks_until_operator_archives_then_retry_succeeds() {
         let f = TempLog::new();
