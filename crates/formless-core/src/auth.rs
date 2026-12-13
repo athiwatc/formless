@@ -807,6 +807,22 @@ pub fn parse_token_response(
     })
 }
 
+fn known_oauth_error(error: &str) -> Option<&'static str> {
+    [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "access_denied",
+        "temporarily_unavailable",
+        "server_error",
+    ]
+    .into_iter()
+    .find(|known| *known == error)
+}
+
 fn sanitized_oauth_error(body: &[u8], submitted_secrets: &[&str]) -> String {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
     let mut parts = Vec::new();
@@ -815,19 +831,7 @@ fn sanitized_oauth_error(body: &[u8], submitted_secrets: &[&str]) -> String {
         if let Some(error) = value["error"].as_str() {
             // Classify raw protocol values before masking free text. A short
             // submitted value must not corrupt the standard failure category.
-            classification = [
-                "invalid_request",
-                "invalid_client",
-                "invalid_grant",
-                "unauthorized_client",
-                "unsupported_grant_type",
-                "invalid_scope",
-                "access_denied",
-                "temporarily_unavailable",
-                "server_error",
-            ]
-            .into_iter()
-            .find(|known| *known == error);
+            classification = known_oauth_error(error);
             if classification.is_none() {
                 parts.push(error.to_string());
             }
@@ -967,6 +971,39 @@ pub fn logout_provider(paths: &Paths, cfg: &ProviderCfg) -> Vec<String> {
     out
 }
 
+#[derive(Debug)]
+pub(crate) struct OAuthTokenFailure {
+    pub code: Option<String>,
+    pub http_status: u16,
+    message: String,
+}
+
+impl OAuthTokenFailure {
+    pub(crate) fn new(code: Option<String>, http_status: u16, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            http_status,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for OAuthTokenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OAuthTokenFailure {}
+
+pub(crate) fn oauth_error_code(error: &anyhow::Error) -> Option<String> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<OAuthTokenFailure>()
+            .and_then(|failure| failure.code.clone())
+    })
+}
+
 async fn token_request(
     cfg: &AuthCfg,
     standard_params: Vec<(&str, &str)>,
@@ -1032,10 +1069,20 @@ async fn token_request(
         known.extend(basic_credential.as_deref());
         known.extend(query_values.iter().map(String::as_str));
         let detail = sanitized_oauth_error(&body, &known);
-        if detail.is_empty() {
-            bail!("OAuth token endpoint returned {status}");
-        }
-        bail!("OAuth token endpoint returned {status}: {detail}");
+        let code = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value["error"]
+                    .as_str()
+                    .and_then(known_oauth_error)
+                    .map(str::to_string)
+            });
+        let message = if detail.is_empty() {
+            format!("OAuth token endpoint returned {status}")
+        } else {
+            format!("OAuth token endpoint returned {status}: {detail}")
+        };
+        return Err(OAuthTokenFailure::new(code, status.as_u16(), message).into());
     }
     let value: Value =
         serde_json::from_slice(&body).context("OAuth token response is not valid JSON")?;

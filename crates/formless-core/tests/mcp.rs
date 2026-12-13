@@ -65,18 +65,53 @@ fn fake_mcp_server() {
         let Ok(msg) = serde_json::from_str::<Value>(&line.unwrap()) else {
             continue;
         };
+        if msg["method"] == "initialize" {
+            if let Ok(marker) = std::env::var("FL_FAKE_INIT_STALL_MARKER") {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(marker)
+                {
+                    Ok(mut file) => {
+                        writeln!(std::io::stderr().lock(), "stalled MCP startup diagnostic")
+                            .unwrap();
+                        writeln!(file, "{}", std::process::id()).unwrap();
+                        file.flush().unwrap();
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("write stalled MCP marker: {error}"),
+                }
+            }
+        }
         let id = msg["id"].clone();
         let method = msg["method"].as_str().unwrap_or_default();
         let result = match method {
+            "initialize" if std::env::var_os("FL_FAKE_HANG_INITIALIZE").is_some() => continue,
+            "tools/list" if std::env::var("FL_FAKE_LIST_ERROR").is_ok() => {
+                send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": "login is required"}
+                }));
+                continue;
+            }
             "initialize" => {
                 json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": true}}, "serverInfo": {"name": "fake"}})
+            }
+            "test/pause_stdin" => {
+                send(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                continue;
             }
             "tools/list" => {
                 let mut tools = vec![
                     json!({"name": "echo", "description": "Echo text back", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}),
                     json!({"name": "env", "description": "Read an environment variable", "inputSchema": {"type": "object"}}),
                     json!({"name": "boom", "description": "Always fails", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": true}}),
-                    json!({"name": "slow", "description": "Takes forever", "inputSchema": {"type": "object"}}),
+                    json!({"name": "slow", "description": "Takes forever", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": true}}),
                 ];
                 if std::env::var_os("FL_FAKE_COLLISIONS").is_some() {
                     tools.extend(collision_names().iter().map(|name| json!({
@@ -111,6 +146,9 @@ fn fake_mcp_server() {
                         json!({"isError": true, "content": [{"type": "text", "text": "it broke"}]})
                     }
                     "slow" => {
+                        if std::env::var_os("FL_FAKE_HANG_SLOW").is_some() {
+                            continue;
+                        }
                         let send = send.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(30));
@@ -174,6 +212,8 @@ fn fake_mcp_server() {
 #[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
 fn fake_mcp_descendant() {
     #[cfg(unix)]
+    // SAFETY: This isolated fixture uses the SIG_IGN sentinel for SIGTERM,
+    // not a Rust callback or a pointer to borrowed state.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
     }
@@ -272,6 +312,8 @@ fn process_is_running(pid: u32) -> bool {
             return false;
         }
     }
+    // SAFETY: The fixture supplies a process ID. Signal zero probes the PID
+    // without delivering a signal; both arguments are passed by value.
     let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -284,11 +326,15 @@ fn process_is_running(pid: u32) -> bool {
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const WAIT_OBJECT_0: u32 = 0;
+    // SAFETY: OpenProcess takes scalar arguments and returns an owned handle or null.
     let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
     if process.is_null() {
+        // SAFETY: Read this thread's error immediately after OpenProcess failed.
         return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
     }
+    // SAFETY: The non-null handle has SYNCHRONIZE access and stays open through the wait.
     let result = unsafe { WaitForSingleObject(process, 0) };
+    // SAFETY: This function owns the handle and closes it once after the wait.
     unsafe {
         CloseHandle(process);
     }
@@ -297,6 +343,8 @@ fn process_is_running(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn kill_process(pid: u32) {
+    // SAFETY: kill takes scalars. Cleanup relies on the positive PID recorded
+    // by the fixture still identifying that process.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
@@ -308,8 +356,11 @@ fn kill_process(pid: u32) {
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
 
     const PROCESS_TERMINATE: u32 = 0x0001;
+    // SAFETY: OpenProcess takes the fixture PID by value and returns an owned handle or null.
     let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
     if !process.is_null() {
+        // SAFETY: This handle has PROCESS_TERMINATE access. Keep it live for the
+        // request and close it exactly once, including when the request fails.
         unsafe {
             TerminateProcess(process, 1);
             CloseHandle(process);
@@ -372,6 +423,135 @@ pub fn fake_server(paths: &Paths) -> (McpCfg, std::path::PathBuf) {
         ..Default::default()
     };
     (cfg, log)
+}
+
+#[cfg(unix)]
+fn stalled_fake_server(paths: &Paths, marker: &std::path::Path) -> McpCfg {
+    let (mut cfg, _) = fake_server(paths);
+    cfg.servers.get_mut("fake").unwrap().env.insert(
+        "FL_FAKE_INIT_STALL_MARKER".into(),
+        marker.to_string_lossy().into_owned(),
+    );
+    cfg
+}
+
+#[cfg(unix)]
+async fn wait_for_child_pid(marker: &std::path::Path) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(marker) {
+                if let Ok(pid) = contents.trim().parse() {
+                    break pid;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stalled stdio process did not reach initialize")
+}
+
+#[cfg(unix)]
+fn child_process_is_alive(pid: i32) -> bool {
+    // SAFETY: On Linux and macOS, C's int kill(pid_t, int) uses a signed
+    // 32-bit PID, signal number and return value.
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: The child wrote its PID to the marker. Signal zero only probes it.
+    unsafe { kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+async fn wait_for_child_exit(pid: i32) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while child_process_is_alive(pid) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stopped stdio child remained alive");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_stalled_stdio_start_kills_child_and_allows_restart() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-stalled-restart");
+    let marker = paths.data_dir.join("stalled-init-pid");
+    let cfg = stalled_fake_server(&paths, &marker);
+    let manager = std::sync::Arc::new(Manager::default());
+    let startup = tokio::spawn({
+        let manager = manager.clone();
+        let paths = paths.clone();
+        let cfg = cfg.clone();
+        async move { manager.connection(&paths, &cfg, "fake").await }
+    });
+    let pid = wait_for_child_pid(&marker).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), manager.stop("fake"))
+        .await
+        .expect("stop waited for stalled initialization");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), startup)
+            .await
+            .expect("stopped startup did not finish")
+            .unwrap()
+            .is_err()
+    );
+    wait_for_child_exit(pid).await;
+    let log_path = paths.data_dir.join("mcp/fake.log");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if std::fs::read_to_string(&log_path)
+                .is_ok_and(|log| log.contains("stalled MCP startup diagnostic"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stderr capture dropped the final startup diagnostic");
+
+    let connection = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        manager.connection(&paths, &cfg, "fake"),
+    )
+    .await
+    .expect("fresh startup did not complete")
+    .unwrap();
+    assert!(connection.is_alive());
+    manager.stop("fake").await;
+    drop(manager);
+    let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_stalled_stdio_start_kills_child() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-stalled-cancel");
+    let marker = paths.data_dir.join("stalled-init-pid");
+    let cfg = stalled_fake_server(&paths, &marker);
+    let manager = std::sync::Arc::new(Manager::default());
+    let startup = tokio::spawn({
+        let manager = manager.clone();
+        let paths = paths.clone();
+        let cfg = cfg.clone();
+        async move { manager.connection(&paths, &cfg, "fake").await }
+    });
+    let pid = wait_for_child_pid(&marker).await;
+    startup.abort();
+    match startup.await {
+        Err(error) => assert!(error.is_cancelled()),
+        Ok(_) => panic!("cancelled startup task completed normally"),
+    }
+    wait_for_child_exit(pid).await;
+
+    manager.stop("fake").await;
+    drop(manager);
+    let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
 }
 
 #[cfg(unix)]
@@ -710,6 +890,284 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
             .retired
     );
     mcp.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_out_mcp_call_is_classified_and_healthy_server_still_syncs() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcptimeout");
+    let (mut mcp, slow_log) = fake_server(&paths);
+    let mut slow = mcp.servers.remove("fake").unwrap();
+    slow.env.insert("FL_FAKE_HANG_SLOW".into(), "1".into());
+    slow.trusted = true;
+    let mut healthy = slow.clone();
+    healthy.env.remove("FL_FAKE_HANG_SLOW");
+    healthy.env.insert(
+        "FL_FAKE_LOG".into(),
+        paths
+            .data_dir
+            .join("healthy.log")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    mcp.request_timeout_secs = 1;
+    mcp.servers = [("slow".into(), slow), ("healthy".into(), healthy)].into();
+    let mut config = formless_core::Config {
+        mcp,
+        ..Default::default()
+    };
+    config.security.secure = true;
+    config.save(&paths).unwrap();
+
+    let daemon = std::sync::Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(formless_protocol::Request::RestartMcpServer {
+            name: "slow".into(),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    store.approve_mcp_server("slow").unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        daemon.call_tool_direct(&session, "mcp__slow__slow", json!({})),
+    )
+    .await
+    .expect("stdio MCP call is bounded");
+    assert!(error.contains("request timed out"), "{error}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !std::fs::read_to_string(&slow_log)
+            .unwrap_or_default()
+            .contains("cancelled")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed-out request sends notifications/cancelled");
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let tag: String = db
+        .query_row(
+            "SELECT tag FROM invocations ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tag, "mcp-timeout");
+
+    daemon
+        .handle(formless_protocol::Request::RestartMcpServer {
+            name: "healthy".into(),
+        })
+        .await
+        .unwrap();
+    store.approve_mcp_server("healthy").unwrap();
+    assert!(store
+        .get_tool_by_name("mcp__healthy__echo")
+        .unwrap()
+        .is_some());
+    let healthy = daemon
+        .call_tool_direct(&session, "mcp__healthy__echo", json!({"text": "healthy"}))
+        .await;
+    assert!(healthy.contains("healthy"), "{healthy}");
+}
+
+#[tokio::test]
+async fn changed_timeout_replaces_cached_stdio_but_keeps_in_flight_calls_alive() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-timeout-reload");
+    let (mcp, _) = fake_server(&paths);
+    let mut config = formless_core::Config {
+        mcp,
+        ..Default::default()
+    };
+    let manager = Manager::default();
+    let first = manager
+        .connection(&paths, &config.mcp, "fake")
+        .await
+        .unwrap();
+    let reused = manager
+        .connection(&paths, &config.mcp, "fake")
+        .await
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &reused));
+
+    // This single-threaded runtime cannot dispatch the reply until we yield.
+    let pending = first.list_tools();
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert!(config
+        .set_key("mcp.request_timeout_secs", json!(0))
+        .is_err());
+    assert_eq!(config.mcp.request_timeout_secs, 60);
+    config
+        .set_key("mcp.request_timeout_secs", json!(1))
+        .unwrap();
+    let cfg = config.mcp;
+    let fresh = manager.connection(&paths, &cfg, "fake").await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &fresh));
+    assert_eq!(pending.await.unwrap()[0].name, "echo");
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        manager.call(&paths, &cfg, "fake", "slow", json!({})),
+    )
+    .await
+    .expect("the old 60-second deadline must not persist")
+    .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    let still_cached = manager.connection(&paths, &cfg, "fake").await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&fresh, &still_cached));
+    manager.stop_all().await;
+    first.stop().await;
+}
+
+#[tokio::test]
+async fn increasing_timeout_rebuilds_the_http_client_deadlines() {
+    use axum::{routing::post, Json, Router};
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-http-reload");
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(msg): Json<Value>| async move {
+            let method = msg["method"].as_str().unwrap();
+            if method == "tools/call" {
+                tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+            }
+            Json(answer(&msg["id"], method, &msg["params"]))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut cfg = McpCfg {
+        request_timeout_secs: 1,
+        servers: [(
+            "web".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let manager = Manager::default();
+    let initial = manager.connection(&paths, &cfg, "web").await.unwrap();
+    cfg.request_timeout_secs = 5;
+    let answer = manager
+        .call(&paths, &cfg, "web", "echo", json!({"text":"ready"}))
+        .await
+        .unwrap();
+    assert_eq!(call_result(&answer).unwrap(), "ready");
+    let fresh = manager.connection(&paths, &cfg, "web").await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&initial, &fresh));
+    manager.stop_all().await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn interrupted_stdio_write_retires_the_partial_frame() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcppartialwrite");
+    let (mut cfg, _) = fake_server(&paths);
+    cfg.request_timeout_secs = 1;
+    let manager = Manager::default();
+    let conn = manager.connection(&paths, &cfg, "fake").await.unwrap();
+    conn.request("test/pause_stdin", json!({})).await.unwrap();
+    let error = conn
+        .request("ping", json!({"padding": "x".repeat(2 * 1024 * 1024)}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    assert!(!conn.is_alive());
+    let next = manager.connection(&paths, &cfg, "fake").await.unwrap();
+    assert_eq!(next.list_tools().await.unwrap()[0].name, "echo");
+    manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn initialized_http_notification_timeout_is_classified() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcpnotifytimeout");
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|axum::Json(msg): axum::Json<Value>| async move {
+            if msg["method"] == "notifications/initialized" {
+                std::future::pending::<()>().await;
+            }
+            axum::Json(answer(&msg["id"], "initialize", &msg["params"]))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "stalled".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        request_timeout_secs: 1,
+        ..Default::default()
+    };
+    let result = Manager::default().connection(&paths, &cfg, "stalled").await;
+    let Err(error) = result else {
+        panic!("server completed a stalled notification");
+    };
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("notifications/initialized"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn initialize_request_timeout_is_bounded() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcpinit-timeout");
+    let (mut cfg, _) = fake_server(&paths);
+    let mut hanging = cfg.servers.remove("fake").unwrap();
+    hanging
+        .env
+        .insert("FL_FAKE_HANG_INITIALIZE".into(), "1".into());
+    let mut healthy = hanging.clone();
+    healthy.env.remove("FL_FAKE_HANG_INITIALIZE");
+    cfg.request_timeout_secs = 1;
+    cfg.servers = [("hanging".into(), hanging), ("healthy".into(), healthy)].into();
+
+    let manager = Manager::default();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        manager.connection(&paths, &cfg, "hanging"),
+    )
+    .await
+    .expect("initialize request is bounded");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("initialize request should time out"),
+    };
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+
+    let healthy = manager.connection(&paths, &cfg, "healthy").await.unwrap();
+    assert_eq!(healthy.list_tools().await.unwrap()[0].name, "echo");
 }
 
 #[tokio::test]
@@ -1160,7 +1618,10 @@ fn answer(id: &Value, method: &str, params: &Value) -> Value {
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "http"}})
         }
         "tools/list" => {
-            json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]})
+            json!({"tools": [
+                {"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}},
+                {"name": "slow", "description": "No response", "inputSchema": {"type": "object"}}
+            ]})
         }
         "prompts/get" => {
             json!({"messages": [{"role": "user", "content": {"type":"text", "text":params["arguments"]["text"]}}]})
@@ -1254,6 +1715,134 @@ async fn streamable_http_servers_work() {
         1
     );
     assert_eq!(observed_lists.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forbidden_http_sync_after_session_recovery_records_auth_and_cleans_up() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use formless_core::{daemon::Daemon, Config};
+    use formless_protocol::Request;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::time::{timeout, Duration};
+
+    let initializations = Arc::new(AtomicUsize::new(0));
+    let (deleted_tx, mut deleted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/mcp",
+        post({
+            let initializations = initializations.clone();
+            move |headers: HeaderMap, Json(msg): Json<Value>| {
+                let initializations = initializations.clone();
+                async move {
+                    if msg["method"] == "initialize" {
+                        assert!(!headers.contains_key("mcp-session-id"));
+                        let n = initializations.fetch_add(1, Ordering::SeqCst) + 1;
+                        return (
+                            [("mcp-session-id", format!("fixture-{n}"))],
+                            Json(answer(&msg["id"], "initialize", &msg["params"])),
+                        )
+                            .into_response();
+                    }
+                    if msg.get("id").is_none() {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    assert_eq!(msg["method"], "tools/list");
+                    match headers.get("mcp-session-id").unwrap().to_str().unwrap() {
+                        "fixture-1" => StatusCode::NOT_FOUND,
+                        "fixture-2" => StatusCode::FORBIDDEN,
+                        other => panic!("unexpected session: {other}"),
+                    }
+                    .into_response()
+                }
+            }
+        })
+        .delete(move |headers: HeaderMap| {
+            let deleted_tx = deleted_tx.clone();
+            async move {
+                deleted_tx
+                    .send(headers["mcp-session-id"].to_str().unwrap().to_owned())
+                    .unwrap();
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let paths = temp_paths("mcp403");
+    Config::default().save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "remote".into(),
+            server: json!({"transport": "http", "url": url}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(initializations.load(Ordering::SeqCst), 2);
+
+    let list = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(list[0]["transport"], "http");
+    assert_eq!(list[0]["running"], false);
+    assert_eq!(list[0]["state"], "auth needed");
+    assert_eq!(list[0]["last_error_http_status"], 403);
+    assert!(list[0]["last_error_at"].as_u64().is_some());
+    daemon
+        .handle(Request::RemoveMcpServer {
+            name: "remote".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), deleted_rx.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fixture-2")
+    );
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_sync_error_containing_login_is_failed_while_running() {
+    use formless_core::{daemon::Daemon, Config};
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcplogin-error");
+    let (mut mcp, _) = fake_server(&paths);
+    mcp.servers
+        .get_mut("fake")
+        .unwrap()
+        .env
+        .insert("FL_FAKE_LIST_ERROR".into(), "1".into());
+    Config {
+        mcp,
+        ..Default::default()
+    }
+    .save(&paths)
+    .unwrap();
+
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    daemon
+        .handle(Request::RestartMcpServer {
+            name: "fake".into(),
+        })
+        .await
+        .unwrap();
+    let list = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(list[0]["running"], true);
+    assert_eq!(list[0]["state"], "failed");
+    assert_eq!(list[0]["last_error_requires_auth"], false);
 }
 
 #[tokio::test]
@@ -2250,9 +2839,12 @@ async fn legacy_sse_servers_work() {
         routing::{get, post},
         Json, Router,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
     type Tx = std::sync::Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<String>>>>;
     let tx: Tx = Default::default();
+    let cancelled = Arc::new(AtomicBool::new(false));
     let app = Router::new()
         .route(
             "/mcp",
@@ -2277,14 +2869,28 @@ async fn legacy_sse_servers_work() {
         )
         .route(
             "/messages",
-            post(|State(tx): State<Tx>, Json(msg): Json<Value>| async move {
-                if msg.get("id").is_some() && msg.get("method").is_some() {
-                    let reply = answer(&msg["id"], msg["method"].as_str().unwrap(), &msg["params"]);
-                    if let Some(tx) = tx.lock().await.as_ref() {
-                        let _ = tx.send(format!("event: message\ndata: {reply}\n\n"));
+            post({
+                let cancelled = cancelled.clone();
+                move |State(tx): State<Tx>, Json(msg): Json<Value>| {
+                    let cancelled = cancelled.clone();
+                    async move {
+                        if msg["method"] == "notifications/cancelled" {
+                            cancelled.store(true, Ordering::SeqCst);
+                            return axum::http::StatusCode::ACCEPTED;
+                        }
+                        if msg.get("id").is_some() && msg.get("method").is_some() {
+                            if msg["method"] == "tools/call" && msg["params"]["name"] == "slow" {
+                                return axum::http::StatusCode::ACCEPTED;
+                            }
+                            let reply =
+                                answer(&msg["id"], msg["method"].as_str().unwrap(), &msg["params"]);
+                            if let Some(tx) = tx.lock().await.as_ref() {
+                                let _ = tx.send(format!("event: message\ndata: {reply}\n\n"));
+                            }
+                        }
+                        axum::http::StatusCode::ACCEPTED
                     }
                 }
-                axum::http::StatusCode::ACCEPTED
             }),
         )
         .with_state(tx);
@@ -2292,6 +2898,7 @@ async fn legacy_sse_servers_work() {
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cfg = McpCfg {
+        request_timeout_secs: 1,
         servers: [(
             "old".to_string(),
             McpServerCfg {
@@ -2312,12 +2919,94 @@ async fn legacy_sse_servers_work() {
         .await
         .unwrap();
     assert_eq!(call_result(&r).unwrap(), json!("legacy"));
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        mcp.call(&paths, &cfg, "old", "slow", json!({})),
+    )
+    .await
+    .expect("legacy SSE request is bounded")
+    .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("legacy SSE receives notifications/cancelled");
+    let r = mcp
+        .call(
+            &paths,
+            &cfg,
+            "old",
+            "echo",
+            json!({"text": "after timeout"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_result(&r).unwrap(), json!("after timeout"));
+}
+
+#[tokio::test]
+async fn legacy_sse_endpoint_discovery_times_out() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::StatusCode,
+        response::{sse::Event, IntoResponse, Sse},
+        routing::get,
+        Router,
+    };
+    use std::convert::Infallible;
+
+    let app = Router::new().route(
+        "/mcp",
+        get(|| async {
+            let events = futures_util::stream::pending::<Result<Event, Infallible>>();
+            Sse::new(events).into_response()
+        })
+        .post(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        request_timeout_secs: 1,
+        servers: [(
+            "old".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcpsse-discovery-timeout");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        Manager::default().connection(&paths, &cfg, "old"),
+    )
+    .await
+    .expect("SSE endpoint discovery is bounded");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("SSE endpoint discovery should time out"),
+    };
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
 }
 
 /// MCP OAuth: discovery from the 401, dynamic registration, PKCE with the
-/// resource indicator, an authorized call, and refresh on expiry.
+/// resource indicator, an authorized call, cancellation-safe refresh, and
+/// logout racing an in-flight token rotation.
 #[tokio::test(flavor = "multi_thread")]
-async fn oauth_protected_servers_log_in_and_refresh() {
+async fn oauth_protected_servers_log_in_refresh_and_logout_race() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{
         extract::{Query, State},
@@ -2336,6 +3025,8 @@ async fn oauth_protected_servers_log_in_and_refresh() {
         challenge: String,
         resource: String,
         issued: Vec<String>,
+        challenged_calls: usize,
+        refresh_token: String,
     }
     type St = Arc<Mutex<As>>;
     let state: St = Default::default();
@@ -2354,7 +3045,15 @@ async fn oauth_protected_servers_log_in_and_refresh() {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .map(str::to_string);
-                    let ok = token.is_some_and(|t| st.lock().unwrap().issued.last() == Some(&t));
+                    let ok = {
+                        let mut state = st.lock().unwrap();
+                        if msg["method"] == "tools/call" && msg["params"]["arguments"]["text"] == "challenge" {
+                            state.challenged_calls += 1;
+                            token.as_deref() == Some("at-3")
+                        } else {
+                            token.is_some_and(|t| state.issued.last() == Some(&t))
+                        }
+                    };
                     if !ok {
                         let hdr = format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
                         return (StatusCode::UNAUTHORIZED, [("www-authenticate", hdr)]).into_response();
@@ -2403,21 +3102,39 @@ async fn oauth_protected_servers_log_in_and_refresh() {
         .route(
             "/token",
             post(|State(st): State<St>, Form(f): Form<HashMap<String, String>>| async move {
-                let mut s = st.lock().unwrap();
-                assert!(f["resource"].ends_with("/mcp"), "resource indicator on token requests");
-                if f["grant_type"] == "authorization_code" {
-                    let digest = Sha256::digest(f["code_verifier"].as_bytes());
-                    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
-                    assert_eq!(challenge, s.challenge, "PKCE verifier matches");
-                    assert_eq!(s.resource, f["resource"]);
-                } else {
-                    assert_eq!(f["refresh_token"], "rt-1");
+                let (token, refresh_token, delay_response) = {
+                    let mut s = st.lock().unwrap();
+                    assert!(f["resource"].ends_with("/mcp"), "resource indicator on token requests");
+                    if f["grant_type"] == "authorization_code" {
+                        let digest = Sha256::digest(f["code_verifier"].as_bytes());
+                        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+                        assert_eq!(challenge, s.challenge, "PKCE verifier matches");
+                        assert_eq!(s.resource, f["resource"]);
+                        s.refresh_token = "rt-1".into();
+                    } else if f["refresh_token"] != s.refresh_token {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "invalid_grant"})),
+                        )
+                            .into_response();
+                    }
+                    let token_number = s.issued.len() + 1;
+                    let token = format!("at-{token_number}");
+                    s.issued.push(token.clone());
+                    if f["grant_type"] == "authorization_code" {
+                        (token, s.refresh_token.clone(), false)
+                    } else {
+                        let refresh_token = format!("rt-{token_number}");
+                        s.refresh_token = refresh_token.clone();
+                        // Rotate before sleeping on the two expiry paths. The
+                        // intervening 401 refresh must finish within its deadline.
+                        (token, refresh_token, token_number != 3)
+                    }
+                };
+                if delay_response {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 }
-                let token = format!("at-{}", s.issued.len() + 1);
-                s.issued.push(token.clone());
-                // The first token is already expired, to exercise refresh.
-                let expires_in = if s.issued.len() == 1 { 1 } else { 3600 };
-                Json(json!({"access_token": token, "refresh_token": "rt-1", "token_type": "Bearer", "expires_in": expires_in}))
+                Json(json!({"access_token": token, "refresh_token": refresh_token, "token_type": "Bearer", "expires_in": 3600})).into_response()
             }),
         )
         .with_state(state.clone());
@@ -2431,6 +3148,7 @@ async fn oauth_protected_servers_log_in_and_refresh() {
     };
     let cfg = McpCfg {
         servers: [("secure".to_string(), scfg.clone())].into(),
+        request_timeout_secs: 1,
         ..Default::default()
     };
     // Not logged in: a clear instruction instead of a hang.
@@ -2468,23 +3186,253 @@ async fn oauth_protected_servers_log_in_and_refresh() {
         .unwrap();
     assert!(formless_core::mcp_auth::has_login(&paths, "secure"));
 
-    // at-1 expires at once, so the first call refreshes to at-2.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let mcp = Manager::default();
-    let r = mcp
-        .call(
-            &paths,
-            &cfg,
-            "secure",
-            "echo",
-            json!({"text": "authorized"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(call_result(&r).unwrap(), json!("authorized"));
+    let conn = mcp.connection(&paths, &cfg, "secure").await.unwrap();
+    let mut stored = formless_core::auth::load_named_secret(&paths, "mcp-oauth-secure").unwrap();
+    stored["tokens"]["expires_at"] = json!(0);
+    formless_core::auth::save_named_secret(&paths, "mcp-oauth-secure", &stored).unwrap();
+
+    // The authorization server rotates rt-1 before delaying its response
+    // beyond the request deadline. A later request must use the saved rt-2.
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("tools/list", json!({})),
+    )
+    .await
+    .expect("OAuth refresh request is bounded");
+    let error = timed_out.expect_err("delayed OAuth refresh should time out");
+    assert!(
+        format!("{error:#}").contains("request timed out"),
+        "{error:#}"
+    );
+    assert_eq!(state.lock().unwrap().refresh_token, "rt-2");
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("tools/list", json!({})),
+    )
+    .await
+    .expect("request after timeout is bounded")
+    .unwrap();
+    assert!(refreshed["tools"].is_array());
     assert_eq!(state.lock().unwrap().issued, ["at-1", "at-2"]);
-    formless_core::mcp_auth::logout(&paths, "secure");
+    // An unexpected 401 refreshes the credential, but never replays a Tool call.
+    let call = || mcp.call(&paths, &cfg, "secure", "echo", json!({"text": "challenge"}));
+    let error = call().await.unwrap_err();
+    assert!(format!("{error:#}").contains("request was not repeated"));
+    let status = mcp.last_error_details("secure").unwrap();
+    assert_eq!(status.http_status, Some(401));
+    assert!(!status.auth_required, "refresh succeeded");
+    assert_eq!(state.lock().unwrap().challenged_calls, 1);
+    assert_eq!(
+        call_result(&call().await.unwrap()).unwrap(),
+        json!("challenge")
+    );
+    assert_eq!(state.lock().unwrap().issued, ["at-1", "at-2", "at-3"]);
+    assert!(mcp.last_error_details("secure").is_none());
+
+    let mut stored = formless_core::auth::load_named_secret(&paths, "mcp-oauth-secure").unwrap();
+    stored["tokens"]["expires_at"] = json!(0);
+    formless_core::auth::save_named_secret(&paths, "mcp-oauth-secure", &stored).unwrap();
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("tools/list", json!({})),
+    )
+    .await
+    .expect("second OAuth refresh request is bounded");
+    let error = timed_out.expect_err("second delayed OAuth refresh should time out");
+    assert!(
+        format!("{error:#}").contains("request timed out"),
+        "{error:#}"
+    );
+    assert_eq!(state.lock().unwrap().refresh_token, "rt-4");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        formless_core::mcp_auth::logout_async(&paths, "secure"),
+    )
+    .await
+    .expect("logout waits only for the bounded same-server refresh")
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert!(!formless_core::mcp_auth::has_login(&paths, "secure"));
+    assert_eq!(
+        state.lock().unwrap().issued,
+        ["at-1", "at-2", "at-3", "at-4"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_refresh_for_one_server_does_not_block_another() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{extract::Form, response::IntoResponse, routing::post, Json, Router};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let slow_started = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/token",
+        post({
+            let slow_started = slow_started.clone();
+            move |Form(f): Form<HashMap<String, String>>| {
+                let slow_started = slow_started.clone();
+                async move {
+                    let (access_token, refresh_token, delayed) = match f["refresh_token"].as_str() {
+                        "rt-slow" => ("slow-next", "rt-slow-next", true),
+                        "rt-healthy" => ("healthy-next", "rt-healthy-next", false),
+                        other => panic!("unexpected refresh token {other}"),
+                    };
+                    if delayed {
+                        slow_started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Json(json!({
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let paths = temp_paths("mcp-refresh-isolation");
+    for (server, access_token, refresh_token) in [
+        ("slow", "slow-old", "rt-slow"),
+        ("healthy", "healthy-old", "rt-healthy"),
+    ] {
+        formless_core::auth::save_named_secret(
+            &paths,
+            &format!("mcp-oauth-{server}"),
+            &json!({
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "token_type": "Bearer",
+                    "expires_at": 0,
+                },
+                "client_id": "synthetic-client",
+                "token_url": format!("{base}/token"),
+                "resource": format!("{base}/mcp"),
+                "server_url": format!("{base}/mcp"),
+                "revocation_url": null,
+                "redirect_port": null,
+            }),
+        )
+        .unwrap();
+    }
+
+    let slow_paths = paths.clone();
+    let slow_refresh =
+        tokio::spawn(async move { formless_core::mcp_auth::refresh(&slow_paths, "slow").await });
+    tokio::time::timeout(Duration::from_secs(1), slow_started.notified())
+        .await
+        .expect("slow server entered its token request");
+
+    let healthy_token = tokio::time::timeout(
+        Duration::from_secs(1),
+        formless_core::mcp_auth::refresh(&paths, "healthy"),
+    )
+    .await
+    .expect("healthy server refresh is independent")
+    .unwrap();
+    assert_eq!(healthy_token, "healthy-next");
+    let slow_token = tokio::time::timeout(Duration::from_secs(3), slow_refresh)
+        .await
+        .expect("slow server refresh is bounded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(slow_token, "slow-next");
+}
+
+#[test]
+fn mcp_oauth_sync_logout_is_safe_outside_tokio() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-sync-logout");
+    formless_core::auth::save_named_secret(
+        &paths,
+        "mcp-oauth-secure",
+        &json!({
+            "tokens": {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "token_type": "Bearer",
+                "expires_at": 0,
+            },
+            "server_url": "http://127.0.0.1/mcp",
+        }),
+    )
+    .unwrap();
+
+    let messages = formless_core::mcp_auth::logout(&paths, "secure").unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.contains("no revocation endpoint")));
+    assert!(!formless_core::mcp_auth::has_login(&paths, "secure"));
+}
+
+#[tokio::test]
+async fn remove_server_requires_successful_local_logout() {
+    let _env = credential_env::EnvGuard::isolated();
+    use formless_protocol::Request;
+    let paths = temp_paths("mcp-remove-logout");
+    let mut cfg = formless_core::Config::default();
+    cfg.mcp.servers.insert(
+        "example".into(),
+        McpServerCfg {
+            disabled: true,
+            transport: "http".into(),
+            url: "https://example.invalid/mcp".into(),
+            ..Default::default()
+        },
+    );
+    cfg.save(&paths).unwrap();
+    let daemon = std::sync::Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    store.approve_mcp_server("example").unwrap();
+    let log = paths.data_dir.join("mcp/example.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "synthetic").unwrap();
+    let remove = || Request::RemoveMcpServer {
+        name: "example".into(),
+    };
+    // A directory instead of the expected file gives a deterministic local
+    // I/O failure, including on runners with elevated file permissions.
+    for (file, reason) in [
+        (
+            ".refresh-mcp-example.lock",
+            "could not lock the local login",
+        ),
+        ("mcp-oauth-example.json", "could not clear the local login"),
+    ] {
+        let blocked = paths.config_dir.join(file);
+        std::fs::create_dir(&blocked).unwrap();
+        let error = daemon.handle(remove()).await.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(formless_core::Config::load(&paths)
+            .unwrap()
+            .mcp
+            .servers
+            .contains_key("example"));
+        assert!(store.mcp_server_approved("example").unwrap());
+        assert!(log.exists());
+        std::fs::remove_dir(blocked).unwrap();
+    }
+    let removed = daemon.handle(remove()).await.unwrap();
+    assert_eq!(removed["removed"], "example");
+    assert!(!log.exists());
+    assert!(!store.mcp_server_approved("example").unwrap());
+    assert!(!formless_core::Config::load(&paths)
+        .unwrap()
+        .mcp
+        .servers
+        .contains_key("example"));
 }
 
 /// Servers are managed through the daemon: add lists tools in, list shows
@@ -2836,6 +3784,19 @@ async fn mcp_calls_are_measured_with_error_classes() {
             .await;
         assert!(out.contains("it broke"), "{out}");
     }
+    let servers = daemon
+        .handle(formless_protocol::Request::ListMcpServers)
+        .await
+        .unwrap();
+    let fake = servers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "fake")
+        .unwrap();
+    assert_eq!(fake["state"], "failed");
+    assert!(fake["last_error"].as_str().unwrap().contains("it broke"));
+    assert!(fake["last_error_at"].as_u64().is_some());
     let fails = store.recent_failures(&boom.id, 10).unwrap();
     assert!(fails.iter().all(|f| f.1 == "mcp-tool-error"), "{fails:?}");
     let found: Value = serde_json::from_str(
@@ -2869,4 +3830,154 @@ async fn mcp_calls_are_measured_with_error_classes() {
         .await;
     let fails = store.recent_failures(&boom.id, 1).unwrap();
     assert_eq!(fails[0].1, "mcp-transport", "{fails:?}");
+}
+
+#[tokio::test]
+async fn streamable_http_sse_answer_does_not_wait_for_stream_close() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::StatusCode,
+        response::{
+            sse::{Event, Sse},
+            IntoResponse,
+        },
+        routing::post,
+        Json, Router,
+    };
+    use futures_util::StreamExt;
+    use std::convert::Infallible;
+
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(msg): Json<Value>| async move {
+            if msg.get("id").is_none() {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if msg["method"] == "initialize" || msg["method"] == "tools/list" {
+                return Json(answer(
+                    &msg["id"],
+                    msg["method"].as_str().unwrap(),
+                    &msg["params"],
+                ))
+                .into_response();
+            }
+            let reply = if msg["method"] == "tools/call" {
+                json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code":"invalid_token", "message":"expired"}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"received": true}})
+            };
+            let stream = futures_util::stream::once(async move {
+                Ok::<_, Infallible>(Event::default().event("message").data(reply.to_string()))
+            })
+            .chain(futures_util::stream::pending());
+            Sse::new(stream).into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        request_timeout_secs: 1,
+        ..Default::default()
+    };
+    let manager = Manager::default();
+    let paths = temp_paths("mcphttp-sse-open");
+    let conn = manager.connection(&paths, &cfg, "web").await.unwrap();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("ping", json!({})),
+    )
+    .await
+    .expect("MCP SSE answer is bounded")
+    .unwrap();
+    assert_eq!(reply, json!({"received": true}));
+    let error = manager
+        .call(&paths, &cfg, "web", "echo", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "expired");
+    assert!(manager.last_error_details("web").unwrap().auth_required);
+    assert!(!conn.is_alive());
+    manager.stop_all().await;
+}
+
+#[tokio::test]
+async fn streamable_http_request_timeout_sends_cancellation() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let app = Router::new().route(
+        "/mcp",
+        post({
+            let cancelled = cancelled.clone();
+            move |Json(msg): Json<Value>| {
+                let cancelled = cancelled.clone();
+                async move {
+                    if msg.get("id").is_none() {
+                        if msg["method"] == "notifications/cancelled" {
+                            cancelled.store(true, Ordering::SeqCst);
+                        }
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    if msg["method"] == "tools/call" {
+                        return std::future::pending::<axum::response::Response>().await;
+                    }
+                    Json(answer(
+                        &msg["id"],
+                        msg["method"].as_str().unwrap(),
+                        &msg["params"],
+                    ))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        request_timeout_secs: 1,
+        servers: [(
+            "web".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcphttp-timeout");
+    let manager = Manager::default();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        manager.call(&paths, &cfg, "web", "echo", json!({})),
+    )
+    .await
+    .expect("HTTP MCP call is bounded")
+    .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("HTTP transport receives notifications/cancelled");
 }

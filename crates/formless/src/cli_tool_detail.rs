@@ -21,7 +21,8 @@ pub(super) fn current_source(detail: &ToolDetail) -> Result<&str> {
 
 pub(super) fn history(detail: &ToolDetail) -> String {
     use std::fmt::Write;
-    let mut versions = detail.versions.iter().collect::<Vec<_>>();
+    let history = detail.history();
+    let mut versions = history.iter().collect::<Vec<_>>();
     versions.sort_by_key(|version| std::cmp::Reverse(version.version));
     let mut out = String::from("versions (newest first):\n");
     if versions.is_empty() {
