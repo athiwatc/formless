@@ -2610,9 +2610,10 @@ pattern (§4.4).
     - `store` gates the Tool's own namespace, and `store:<ns>` gates a
       shared namespace other Tools can name too.
     - Limits: 64 KiB per serialized JSON value, 5 MiB of keys and values
-      per namespace, and 50 MiB across a profile's Tool and test
-      namespaces, including the stored namespace names. Keys are 1–256
-      UTF-8 bytes, and `list`
+      per namespace, and `tools.max_store_profile_bytes` (default 50 MiB)
+      across a profile's Tool and test namespaces, including the stored
+      namespace names. Lowering the profile limit preserves existing data and
+      allows reads and deletes. Keys are 1–256 UTF-8 bytes, and `list`
       returns at most 1000 keys. Delete keys to make room when a quota is
       reached.
     - Values live in the `tool_kv` table (schema v23). They are never
@@ -3791,10 +3792,24 @@ such as `read_file`, `read_text_file` and `file_read`.
   connection, so Settings reports the attached daemon's mode. Until the
   reply arrives the mode is shown as unknown. The web already reconnects
   on its own.
-- **Resource use.** `Status.resources` has the daemon's memory (RSS),
-  CPU % and CPU time (from `ps`; absent on Windows), the database and
-  artifact sizes, pending Invocations and uptime. `formless daemon status`
-  prints them (`--json` for everything), the TUI's `/status` and the web's
+- **Resource use.** `Status` returns version and health fields with cached
+  `resources`: daemon memory (RSS), CPU % and CPU time (from `ps`), database
+  and artifact sizes, pending Invocations and uptime. The daemon refreshes
+  this snapshot at most once per second; concurrent polls share an in-flight
+  sample.
+  `cpu_percent` is not current or interval utilization. The accompanying
+  `cpu_percent_semantics` value identifies the daemon's `ps` convention:
+  `lifetime_average` on Linux (procps `ps` divides CPU time by elapsed process
+  lifetime), `decaying_average` on macOS (Darwin `ps` averages over up to a
+  minute of previous real time), and `best_effort` on other Unix systems.
+  The CLI, TUI and web label the value from this metadata; missing or unknown
+  metadata is shown as best-effort. `memory_bytes`, `cpu_percent` and
+  `cpu_time` are best-effort on Unix: if `ps` cannot be started or produces no
+  usable row, they are absent, and unparseable numeric values are `null`;
+  Windows returns no process fields. The other resource fields are available
+  on both. Session totals use `COUNT(*)`, and artifact totals use `COUNT(*)`
+  and `SUM()` rather than loading the rows. `formless daemon status` prints
+  these details (`--json` for everything), the TUI's `/status` and the web's
   `/status` show them.
 
 ### 9.2 Concurrency
@@ -4393,8 +4408,13 @@ run_tool = "network_policy"     # a registry Tool, or…
 ```
 
 - **Input:** a hook gets the event as JSON: event, tool, arguments, the
-  Tool's Capabilities, Session and Run. post_tool adds the result
-  (clipped to 4000 characters) and `ok`; run_end has the Run's `status`.
+  Tool's Capabilities, Session and Run. `post_tool` adds the final `result`
+  (clipped to 4000 characters) and the success flag `ok`. The flag comes
+  from the call outcome, not the output text: even a result starting with
+  `error:` can be a success. When a Tool call returns a pending handle
+  (§6.2), the hook waits for the Invocation
+  to finish and receives its output or error once, even if the caller
+  never collects the handle. `run_end` has the Run's `status`.
   A Tool hook gets it as input, and a command gets it on stdin.
   For Tool calls, the `capabilities` payload and filter use scopes bound to the
   call arguments. A binding failure keeps the declared list for the hook.
@@ -4403,6 +4423,8 @@ run_tool = "network_policy"     # a registry Tool, or…
   After a command exits, Formless gives its output pipes a short grace
   period to drain and then stops any remaining processes in the hook's
   process group. A hook that reaches its timeout also stops the group.
+  Interrupting the Run terminates an active command hook and its process
+  group immediately, including while its output pipes are draining.
 - **pre_tool:**
   - Runs before every matching call, built-ins included.
   - A Tool hook returning `{deny: true, reason}`, or a command exiting
@@ -7002,6 +7024,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tools.max_random_bytes` | 1048576 | Largest decoded `randomBytes(n)` result; excess is an error (§7.5) |
 | `tools.fetch_connect_timeout_secs` | 10 | Tool `fetch`/`fetchChunks` connection deadline, clamped to 1–86400 seconds; applies to shared and DNS-pinned clients. DNS admission/resolution waits on each hop are bounded by the smaller of this budget and the remaining total deadline |
 | `tools.fetch_timeout_secs` | 60 | Total Tool HTTP deadline across DNS waits, redirects and response-body reads, clamped to 1–86400 seconds; trickling data does not reset it. Cancellation returns promptly and HTTP workers retain this deadline. OS DNS uses one fixed pool of four workers with at most sixteen queued lookups: expired queued work is skipped and late results discarded. OS lookups cannot be forcibly cancelled; a stalled lookup may retain one of those four fixed workers, while fetch callers still stop waiting at their deadlines. Timeout errors say `fetch timed out`, distinct from connection failures |
+| `tools.max_store_profile_bytes` | 52428800 | Combined persistent Tool store payload budget in bytes (§7.5). Zero disables writes. |
 | `tools.max_read_bytes` | 67108864 | Largest `fs.read` or `fetch` body (64 MB): larger fails as a resource error pointing to `fs.readChunks` / `fetchChunks` (§7.5) |
 | `tools.max_process_output_bytes` | 16777216 | `process.run` keeps this much of stdout and of stderr (16 MB); the rest is read and dropped, and the result says `truncated: true` |
 | `tools.max_log_bytes` | 1048576 | All `log` lines of one Invocation (1 MB); later lines are dropped after one marker line |

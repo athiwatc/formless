@@ -4168,6 +4168,7 @@ async fn a_panicking_run_frees_its_session() {
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
     // Hold the failed Run's end hook open while its queued message runs.
+    let started = paths.data_dir.join("started-hook");
     let release = paths.data_dir.join("release-hook");
     let mut config = formless_core::Config::load(&paths).unwrap();
     config.hooks.push(formless_core::config::HookCfg {
@@ -4175,9 +4176,16 @@ async fn a_panicking_run_frees_its_session() {
         command: vec![
             "sh".into(),
             "-c".into(),
-            r#"while [ ! -f "$1" ]; do sleep 0.05; done"#.into(),
+            r#"case "$(cat)" in
+                *'"status":"paused"'*)
+                    printf started > "$2"
+                    while [ ! -f "$1" ]; do sleep 0.05; done
+                    exit 1 ;;
+            esac"#
+                .into(),
             "fixture".into(),
             release.to_string_lossy().into_owned(),
+            started.to_string_lossy().into_owned(),
         ],
         trusted: true,
         timeout_secs: Some(30),
@@ -4204,7 +4212,7 @@ async fn a_panicking_run_frees_its_session() {
     })
     .await;
     let mut paused = None;
-    loop {
+    let paused_run = loop {
         let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
             .await
             .expect("timed out")
@@ -4212,17 +4220,43 @@ async fn a_panicking_run_frees_its_session() {
             .unwrap();
         match serde_json::from_str::<ServerMessage>(&line) {
             Ok(ServerMessage::Event(Event::RunPaused { error, .. })) => paused = Some(error),
-            Ok(ServerMessage::Event(Event::RunFinished { status, .. })) => {
+            Ok(ServerMessage::Event(Event::RunFinished { status, run_id, .. })) => {
                 assert_eq!(status, "paused");
-                break;
+                break run_id;
             }
             _ => {}
         }
-    }
+    };
     assert!(paused.unwrap().contains("internal error"));
-    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), c.run_to_finish()).await;
+    // A missing or skipped hook must not make the queue assertion pass.
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        c.run_to_finish().await
+    })
+    .await;
     std::fs::write(release, b"done").unwrap();
-    assert_eq!(queued.expect("run_end hook held the queue"), "fine");
+    assert_eq!(
+        queued.expect("run_end hook did not start or held the queue"),
+        "fine"
+    );
+    let store = Store::open(&paths.db_file()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let failures = store.list_audit(Some("hook.failed"), None, 20).unwrap();
+            if failures.iter().any(|entry| {
+                let row: Value = serde_json::from_str(&entry.detail).unwrap();
+                row["event"] == "run_end" && row["run_id"] == paused_run && row["session_id"] == id
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failed run_end hook was not attributed to the paused Run");
+    drop(store);
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "hello again".into(),

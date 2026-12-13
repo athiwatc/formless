@@ -28,6 +28,32 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  relay:
+    name: Relay push tests and Worker build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install and audit locked relay tooling
+        run: |
+          npm ci --ignore-scripts --no-audit
+          npm audit
+      - name: Test push notifications
+        run: node --test push.test.mjs
+      - name: Bundle the relay Worker and static assets
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: ./node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/relay-bundle"
+
   windows-smoke:
     name: Windows daemon and console smoke
     runs-on: windows-latest
@@ -36,7 +62,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -55,7 +81,9 @@ jobs:
             fi
           fi
           echo "run_smoke=$run_smoke" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
         if: steps.changes.outputs.run_smoke == 'true'
       - name: Windows login service command parsing
         if: steps.changes.outputs.run_smoke == 'true'
@@ -122,7 +150,7 @@ jobs:
           "${ci_privilege[@]}" apt-get "${archive[@]}" update
           "${ci_privilege[@]}" apt-get "${archive[@]}" install -y --no-install-recommends build-essential fish libdbus-1-dev pkg-config poppler-utils python3 python3-venv
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -146,11 +174,12 @@ jobs:
             echo "FORMLESS_CONFIG_DIR=$ci_dir/config"
           } >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
 
@@ -176,7 +205,7 @@ jobs:
         if: steps.cargo-cache-stage.outputs.ready == 'true'
         id: cargo-cache
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             .formless-ci-cargo-cache/cache
@@ -320,7 +349,7 @@ jobs:
 
       - name: Upload tested release binary and generated assets
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: formless-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: ${{ env.CI_DIR }}/dist/
@@ -329,7 +358,7 @@ jobs:
 
       - name: Upload diagnostic logs
         if: ${{ !cancelled() && env.CI_DIR != '' && (failure() || github.event_name == 'workflow_dispatch') }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-logs-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.CI_DIR }}/logs/
@@ -359,7 +388,7 @@ jobs:
       - name: Save Cargo dependency cache
         if: steps.cargo-cache-save.outputs.staged == 'true'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             .formless-ci-cargo-cache/cache

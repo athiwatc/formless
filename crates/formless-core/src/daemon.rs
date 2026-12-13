@@ -1645,6 +1645,15 @@ impl MessageSearchMaintenance {
     }
 }
 
+const RESOURCE_CACHE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct ResourceCacheState {
+    resources: Option<Value>,
+    sampled_at: Option<std::time::Instant>,
+    sampling: bool,
+}
+
 struct ComparedRun {
     run_id: String,
     session_id: String,
@@ -1783,6 +1792,8 @@ pub struct Daemon {
     /// Read-only connections for client queries (lists, search, exports),
     /// so a slow read never holds up writes behind the main store lock.
     readers: Vec<StdMutex<Store>>,
+    resource_cache: Arc<tokio::sync::Mutex<ResourceCacheState>>,
+    resource_cache_changed: tokio::sync::watch::Sender<()>,
     pub(crate) runs: Arc<StdMutex<HashMap<String, RunCtl>>>,
     /// Runs whose terminal snapshot/event publication has not finished yet.
     run_publications: StdMutex<HashMap<(String, String), usize>>,
@@ -1821,6 +1832,8 @@ pub struct Daemon {
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
+    /// Each outstanding registry post-hook call holds one additional reference.
+    registry_post_hooks: Arc<()>,
     pipeline_keys: StdMutex<HashMap<SendKey, pipeline_daemon::CachedPipeline>>,
     input_taint: crate::approval_preview::TaintIndex,
     #[cfg(test)]
@@ -2105,6 +2118,8 @@ impl Daemon {
             paths,
             store: Arc::new(StdMutex::new(store)),
             readers,
+            resource_cache: Arc::new(tokio::sync::Mutex::new(ResourceCacheState::default())),
+            resource_cache_changed: tokio::sync::watch::channel(()).0,
             runs: Arc::new(StdMutex::new(HashMap::new())),
             run_publications: StdMutex::new(Default::default()),
             approvals: Arc::new(StdMutex::new(HashMap::new())),
@@ -2132,6 +2147,7 @@ impl Daemon {
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
+            registry_post_hooks: Arc::new(()),
             pipeline_keys: StdMutex::new(Default::default()),
             input_taint: Arc::new(StdMutex::new(Default::default())),
             #[cfg(test)]
@@ -3030,6 +3046,143 @@ impl Daemon {
         Ok(topic)
     }
 
+    async fn status_response(self: &Arc<Self>) -> Result<serde_json::Value> {
+        let auth = self.config().map(|cfg| {
+            let status = crate::auth::auth_status(&self.paths, &cfg.provider);
+            json!({
+                "mode": status.mode,
+                "credential_present": status.credential_present,
+                "has_refresh_token": status.has_refresh_token,
+                "expires_at": status.expires_at,
+            })
+        });
+        let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
+        running.sort();
+        let on_disk = build_id();
+        let stale = !on_disk.is_empty() && on_disk != self.build;
+        let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
+        let (missing, model_checked_at, model_checks_skipped) =
+            self.model_listing_health.locked().report();
+        let mut status = json!({
+            "rate_limits": crate::provider::rate_limits(),
+            "attachment_limits": self.attachment_limits,
+            "missing_models": missing,
+            "model_listing_checked_at": model_checked_at,
+            "model_listing_checks_skipped": model_checks_skipped,
+            "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
+            "protocol": PROTOCOL_VERSION,
+            "min_protocol": MIN_PROTOCOL_VERSION,
+            "max_protocol": PROTOCOL_VERSION,
+            "features": formless_protocol::FEATURES,
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": self.build,
+            // The binary on disk was replaced since start-up (§9.3).
+            "stale": stale,
+            // The approval mode this daemon enforces now (§10.3).
+            "secure": secure,
+            "approval_help_seen": crate::onboarding::load(&self.paths)
+                .map(|seen| seen.approval_help).unwrap_or_default(),
+            "running_sessions": running,
+            "pid": std::process::id(),
+            "auth": auth.ok(),
+        });
+        let mut resources = self.cached_resources().await;
+        status["sessions"] = resources
+            .get("session_count")
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        if let Some(object) = resources.as_object_mut() {
+            object.remove("session_count");
+        }
+        status["resources"] = resources;
+        Ok(status)
+    }
+
+    async fn cached_resources(self: &Arc<Self>) -> Value {
+        let daemon = Arc::clone(self);
+        self.cached_resources_with(move || daemon.measure_resources())
+            .await
+    }
+
+    async fn cached_resources_with<F>(self: &Arc<Self>, sample: F) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        self.cached_resources_with_interval(RESOURCE_CACHE_INTERVAL, sample)
+            .await
+    }
+
+    async fn cached_resources_with_interval<F>(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+        sample: F,
+    ) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        loop {
+            let mut changed = self.resource_cache_changed.subscribe();
+            let mut cache = self.resource_cache.lock().await;
+            if cache.sampled_at.is_some_and(|at| at.elapsed() < interval) {
+                if let Some(resources) = &cache.resources {
+                    return resources.clone();
+                }
+            }
+            if cache.sampling {
+                drop(cache);
+                let _ = changed.changed().await;
+                continue;
+            }
+
+            cache.sampling = true;
+            let state = Arc::clone(&self.resource_cache);
+            let sender = self.resource_cache_changed.clone();
+            drop(cache);
+
+            let refresh = tokio::spawn(async move {
+                let resources = tokio::task::spawn_blocking(sample)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let mut cache = state.lock().await;
+                cache.resources = Some(resources.clone());
+                cache.sampled_at = Some(std::time::Instant::now());
+                cache.sampling = false;
+                drop(cache);
+                sender.send_replace(());
+                resources
+            });
+            return refresh.await.unwrap_or_else(|_| json!({}));
+        }
+    }
+
+    fn measure_resources(&self) -> Value {
+        let mut resources = crate::housekeeping::process_usage(std::process::id());
+        resources["session_count"] = json!(self
+            .with_reader(|store| store.count_sessions())
+            .unwrap_or(0));
+        resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
+        resources["artifacts_bytes"] = json!(self
+            .with_reader(crate::artifacts::usage)
+            .map(|(_, bytes)| bytes)
+            .unwrap_or(0));
+        resources["running_invocations"] = json!(self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.result.locked().is_none())
+            .count());
+        resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
+        resources["client_queues"] = json!(self
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()}))
+            .collect::<Vec<_>>());
+        resources
+    }
+
     /// Handle one request as a connected client's would be (in-process
     /// callers and tests; `Subscribe` needs a connection).
     /// Keep the large protocol dispatch state on the heap. Callers (including
@@ -3052,75 +3205,7 @@ impl Daemon {
                 "max_protocol": PROTOCOL_VERSION,
                 "features": formless_protocol::FEATURES,
             })),
-            Request::Status => {
-                let sessions = self.with_reader(|s| Ok(s.list_sessions()?.len()))?;
-                let auth = self.config().map(|cfg| {
-                    let status = crate::auth::auth_status(&self.paths, &cfg.provider);
-                    json!({
-                        "mode": status.mode,
-                        "credential_present": status.credential_present,
-                        "has_refresh_token": status.has_refresh_token,
-                        "expires_at": status.expires_at,
-                    })
-                });
-                let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
-                running.sort();
-                let on_disk = build_id();
-                let stale = !on_disk.is_empty() && on_disk != self.build;
-                let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
-                // Why the machine might be busy (SPEC §9.3).
-                let mut resources = crate::housekeeping::process_usage(std::process::id());
-                resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
-                resources["artifacts_bytes"] = json!(self
-                    .with_reader(|st| crate::artifacts::usage(st))
-                    .map(|(_, b)| b)
-                    .unwrap_or(0));
-                resources["running_invocations"] = json!(self
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|e| e.result.locked().is_none())
-                    .count());
-                resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
-                // How full each client's queue is (SPEC §9.3).
-                resources["client_queues"] = json!(self
-                    .subs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(
-                        |s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()})
-                    )
-                    .collect::<Vec<_>>());
-                let (missing, model_checked_at, model_checks_skipped) =
-                    self.model_listing_health.locked().report();
-                Ok(json!({
-                    "rate_limits": crate::provider::rate_limits(),
-                    "attachment_limits": self.attachment_limits,
-                    "missing_models": missing,
-                    "model_listing_checked_at": model_checked_at,
-                    "model_listing_checks_skipped": model_checks_skipped,
-                    "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
-                    "resources": resources,
-                    "protocol": PROTOCOL_VERSION,
-                    "min_protocol": MIN_PROTOCOL_VERSION,
-                    "max_protocol": PROTOCOL_VERSION,
-                    "features": formless_protocol::FEATURES,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "build": self.build,
-                    // The binary on disk was replaced since start-up (§9.3).
-                    "stale": stale,
-                    // The approval mode this daemon enforces now (§10.3).
-                    "secure": secure,
-                    "approval_help_seen": crate::onboarding::load(&self.paths)
-                        .map(|seen| seen.approval_help).unwrap_or_default(),
-                    "sessions": sessions,
-                    "running_sessions": running,
-                    "pid": std::process::id(),
-                    "auth": auth.ok(),
-                }))
-            }
+            Request::Status => self.status_response().await,
             Request::GetSettings => {
                 let mut v = self.config()?.settings_summary(&self.paths);
                 v["jobs_warning"] = json!(self.jobs_keep_alive_warning());
@@ -11377,6 +11462,18 @@ impl Daemon {
                 depth: 0,
             });
         }
+        let has_post_hook = cfg.hooks.iter().any(|hook| {
+            hook.event == "post_tool" && crate::hooks::matches(hook, &tc.name, &hook_caps)
+        });
+        // Acquire both leases before the worker can publish completion and
+        // release its own pipeline policy, including at the soft deadline.
+        let hook_lifetime = (!bootstrap && has_post_hook).then(|| {
+            (
+                self.pipeline_policies.locked().lookup(run_id),
+                self.registry_post_hooks.clone(),
+            )
+        });
+        let mut pending = None;
         let text = match tc.name.as_str() {
             crate::main_topic_suggestions::READ_TOPIC_CONTEXT
             | crate::main_topic_suggestions::PROPOSE_TOPIC => {
@@ -11762,17 +11859,20 @@ impl Daemon {
                 if denied.contains_key(&tc.id) {
                     return call_failed(format!("error: {}", self.denied_text(name)));
                 }
-                self.dispatch_pending(
-                    session_id,
-                    run_id,
-                    name,
-                    args.clone(),
-                    cfg,
-                    cancel_flag,
-                    cancel,
-                    agent_depth,
-                )
-                .await
+                let (text, entry) = self
+                    .dispatch_pending(
+                        session_id,
+                        run_id,
+                        name,
+                        args.clone(),
+                        cfg,
+                        cancel_flag,
+                        cancel,
+                        agent_depth,
+                    )
+                    .await;
+                pending = entry;
+                text
             }
         };
         if bootstrap {
@@ -11796,20 +11896,50 @@ impl Daemon {
                 elapsed_ms,
             });
         }
-        if !cancel.is_cancelled() && cfg.hooks.iter().any(|h| h.event == "post_tool") {
-            let result: String = text.chars().take(4000).collect();
-            self.run_tool_hooks(
-                "post_tool",
-                session_id,
-                run_id,
-                &tc.name,
-                &args,
-                &hook_caps,
-                Some(&result),
-                cfg,
-                cancel,
-            )
-            .await;
+        if !cancel.is_cancelled() && has_post_hook {
+            if let Some(entry) = pending {
+                let daemon = self.clone();
+                let cfg = cfg.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(crate::routing_task_observation::scope(
+                    entry.routing_task.clone(),
+                    async move {
+                        let _lifetime = hook_lifetime;
+                        if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await
+                        {
+                            daemon
+                                .run_tool_hooks(
+                                    "post_tool",
+                                    &entry.session_id,
+                                    &entry.run_id,
+                                    &entry.tool_name,
+                                    &args,
+                                    &hook_caps,
+                                    Some((ok, &result)),
+                                    &cfg,
+                                    &cancel,
+                                )
+                                .await;
+                        }
+                    },
+                ));
+            } else {
+                // The call owns its outcome. A successful Tool can return the
+                // same text as an error, including the "error:" prefix (§4).
+                let ok = !CALL_FAILED.with(std::cell::Cell::get);
+                self.run_tool_hooks(
+                    "post_tool",
+                    session_id,
+                    run_id,
+                    &tc.name,
+                    &args,
+                    &hook_caps,
+                    Some((ok, &text)),
+                    cfg,
+                    cancel,
+                )
+                .await;
+            }
         }
         text
     }
@@ -11851,7 +11981,7 @@ impl Daemon {
         tool: &str,
         args: &Value,
         caps: &[String],
-        result: Option<&str>,
+        result: Option<(bool, &str)>,
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -11862,9 +11992,9 @@ impl Daemon {
             "event": event, "tool": tool, "arguments": args,
             "capabilities": caps, "session_id": session_id, "run_id": run_id,
         });
-        if let Some(r) = result {
-            payload["result"] = json!(r);
-            payload["ok"] = json!(!r.starts_with("error:"));
+        if let Some((ok, text)) = result {
+            payload["result"] = json!(text.chars().take(4000).collect::<String>());
+            payload["ok"] = json!(ok);
         }
         for (index, h) in cfg
             .hooks
@@ -12000,10 +12130,8 @@ impl Daemon {
                 }
             }
         }
-        if cancel.is_cancelled() {
-            return (false, "interrupted".into());
-        }
-        crate::hooks::run_resolved_command(cmd, &program, args, payload, timeout).await
+        crate::hooks::run_command_until_cancelled(cmd, &program, args, payload, timeout, cancel)
+            .await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
@@ -12333,10 +12461,11 @@ impl Daemon {
     ) -> Option<(bool, String)> {
         let wait = async {
             loop {
+                let notified = entry.notify.notified();
                 if let Some(r) = entry.result.locked().clone() {
                     return r;
                 }
-                entry.notify.notified().await;
+                notified.await;
             }
         };
         tokio::select! {
@@ -12363,15 +12492,18 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         agent_depth: usize,
-    ) -> String {
+    ) -> (String, Option<Arc<PendingEntry>>) {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
-                return call_correction(
-                    format!("error: no tool named '{name}'"),
-                    CorrectionClass::UnknownTool,
+                return (
+                    call_correction(
+                        format!("error: no tool named '{name}'"),
+                        CorrectionClass::UnknownTool,
+                    ),
+                    None,
                 )
             }
-            Err(error) => return call_failed(format!("error: {error}")),
+            Err(error) => return (call_failed(format!("error: {error}")), None),
             Ok(Some(_)) => {}
         }
         let handle = uuid::Uuid::new_v4().to_string();
@@ -12462,11 +12594,7 @@ impl Daemon {
             Some((ok, text)) => {
                 entry.delivered.store(true, Ordering::SeqCst);
                 self.forget_pending(&handle);
-                if ok {
-                    text
-                } else {
-                    call_failed(text)
-                }
+                (if ok { text } else { call_failed(text) }, None)
             }
             None => {
                 let _ = self.with_store(|st| st.add_pending_handle(&handle, session_id, name));
@@ -12477,13 +12605,13 @@ impl Daemon {
                     handle: handle.clone(),
                     tool_name: name.to_string(),
                 });
-                json!({
+                (json!({
                     "status": "pending",
                     "invocation_id": handle,
                     "tool": name,
                     "note": format!("still running after {}s; not terminated. Use await_invocation to wait, check_invocation to poll, abandon_invocation to drop it, or continue other work - the result will also be delivered when it completes.", cfg.tools.pending_threshold_secs)
                 })
-                .to_string()
+                .to_string(), Some(entry))
             }
         }
     }
@@ -20010,16 +20138,18 @@ impl Daemon {
         }
     }
 
+    fn pending_work_in_flight(&self) -> bool {
+        self.pending
+            .locked()
+            .values()
+            .any(|entry| entry.result.locked().is_none())
+            || Arc::strong_count(&self.registry_post_hooks) > 1
+    }
+
     /// Would shutting down now interrupt anything? A Run, a held Tool
     /// call, or an attached client (which would see the connection drop).
     fn nothing_in_flight(&self) -> bool {
-        let held = self
-            .pending
-            .lock()
-            .unwrap()
-            .values()
-            .any(|e| e.result.locked().is_none());
-        !held
+        !self.pending_work_in_flight()
             && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
@@ -20085,12 +20215,6 @@ impl Daemon {
             if grace == u64::MAX {
                 continue; // idle-close disabled (used by explicit foreground serve in tests)
             }
-            let pending_running = self
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .any(|e| e.result.locked().is_none());
             let jobs_waiting = self.config().is_ok_and(|c| c.daemon.keep_alive_for_jobs)
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
@@ -20099,7 +20223,7 @@ impl Daemon {
                 self.forecast_admission.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             );
-            let busy = pending_running
+            let busy = self.pending_work_in_flight()
                 || stay
                 || jobs_waiting
                 || maintenance_in_flight
@@ -21134,17 +21258,30 @@ impl HostOps for NestedOps {
         value: Option<&Value>,
     ) -> std::result::Result<Value, String> {
         let ns = self.store_namespace(namespace);
-        self.daemon
-            .with_store(|st| match op {
-                "get" => Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null)),
-                "set" => st
-                    .kv_set(&ns, key, value.unwrap_or(&Value::Null))
-                    .map(|_| Value::Null),
-                "delete" => Ok(json!(st.kv_delete(&ns, key)?)),
-                "list" => Ok(json!(st.kv_list(&ns, key)?)),
-                other => Err(anyhow!("unknown store op {other}")),
-            })
-            .map_err(|e| e.to_string())
+        match op {
+            "set" => self.daemon.config().and_then(|cfg| {
+                self.daemon.with_store(|st| {
+                    st.kv_set_with_profile_limit(
+                        &ns,
+                        key,
+                        value.unwrap_or(&Value::Null),
+                        cfg.tools.max_store_profile_bytes,
+                    )?;
+                    Ok(Value::Null)
+                })
+            }),
+            "get" => self
+                .daemon
+                .with_store(|st| Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null))),
+            "delete" => self
+                .daemon
+                .with_store(|st| Ok(json!(st.kv_delete(&ns, key)?))),
+            "list" => self
+                .daemon
+                .with_store(|st| Ok(json!(st.kv_list(&ns, key)?))),
+            other => Err(anyhow!("unknown store op {other}")),
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn kv_contains(&self, namespace: &str, key: &str) -> std::result::Result<bool, String> {
@@ -26339,6 +26476,10 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+#[path = "status_resource_tests.rs"]
+mod status_resource_tests;
 
 #[cfg(test)]
 mod invalid_config_session_retention_tests {
