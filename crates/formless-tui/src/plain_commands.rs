@@ -69,6 +69,7 @@ mod tests {
         std::fs::write(global.join("workflow.md"), "Global $ARGUMENTS").unwrap();
         std::fs::write(global.join("help.md"), "---\ndescription: not closed").unwrap();
         std::fs::write(global.join("exit.md"), "---\ndescription: not closed").unwrap();
+        std::fs::write(global.join("stop.md"), "Stop template").unwrap();
         for builtin in ["retry", "limit", "good", "bad", "unrate", "queue"] {
             std::fs::write(
                 global.join(format!("{builtin}.md")),
@@ -96,7 +97,7 @@ mod tests {
                 expand(&snapshot, "/literal").unwrap(),
                 Some((user_commands::Source::Project, "/quit".into()))
             );
-            for builtin in ["/help", "/exit", "/quit", "/switch 1"] {
+            for builtin in ["/help", "/exit", "/quit", "/stop", "/switch 1"] {
                 assert_eq!(expand(&snapshot, builtin).unwrap(), None);
             }
             for builtin in [

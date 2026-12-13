@@ -7572,12 +7572,7 @@ impl Daemon {
                     .context(RequestFailure::not_found("comparison fork not found"))
             }),
             Request::SetStepMode { session_id, on } => {
-                let mut set = self.step_sessions.locked();
-                if on {
-                    set.insert(session_id.clone());
-                } else {
-                    set.remove(&session_id);
-                }
+                self.set_step_mode(&session_id, on);
                 Ok(json!({"session_id": session_id, "on": on}))
             }
             Request::DisableStepModeIfIdle { session_id } => {
@@ -7621,7 +7616,9 @@ impl Daemon {
                     .unwrap()
                     .remove(&step_id)
                     .context(RequestFailure::not_found("that step is no longer waiting"))?;
-                let _ = tx.decision.send((action.clone(), arguments));
+                let _ = tx
+                    .decision
+                    .send(step_inventory::Reply::Decision(action.clone(), arguments));
                 Ok(json!({"step_id": step_id, "action": action}))
             }
             Request::ImportAll { bundle } => Box::pin(self.import_all(&bundle)).await,
@@ -11855,6 +11852,16 @@ impl Daemon {
                 d = rx => d.ok(),
                 _ = cancel.cancelled() => None,
             };
+            let decision = match decision {
+                Some(step_inventory::Reply::Decision(action, arguments)) => {
+                    if action == "all" {
+                        self.step_sessions.locked().remove(session_id);
+                    }
+                    Some((action, arguments))
+                }
+                Some(step_inventory::Reply::ModeOff) => Some(("all".to_string(), None)),
+                None => None,
+            };
             if let Some((action, _)) = &decision {
                 waiting.outcome = action.clone();
             }
@@ -11876,10 +11883,7 @@ impl Daemon {
                         tc.arguments = a;
                     }
                 }
-                "all" => {
-                    self.step_sessions.locked().remove(session_id);
-                    all = true;
-                }
+                "all" => all = true,
                 _ => {}
             }
         }
@@ -25345,6 +25349,7 @@ fn is_control(req: &Request) -> bool {
             | Request::CancelInvocation { .. }
             | Request::AbandonInvocation { .. }
             | Request::ApprovalDecision { .. }
+            | Request::StepDecision { .. }
             | Request::PromotionDecision { .. }
             | Request::AnswerQuestion { .. }
             | Request::HarnessPermissionDecision { .. }
