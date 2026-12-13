@@ -86,7 +86,7 @@ Build from source with Rust stable, Cargo, and a C compiler. On Linux, also
 install `pkg-config` and the D-Bus development headers. See the
 [build requirements](docs/usage.md#requirements) for details.
 
-Install with `cargo install --git https://github.com/athiwatc/formless --locked formless-bin`,
+Install with `cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin`,
 then run `formless` to start the daemon and open the setup wizard.
 
 For prebuilt binaries, check [GitHub Releases](https://github.com/athiwatc/formless/releases)

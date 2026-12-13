@@ -100,6 +100,7 @@ function setup(names, extras = {}) {
     assert.ok(start >= 0 && end > start, 'approval text helpers');
     vm.runInContext(source.slice(start, end), context);
   }
+  if (names.includes('renderApproval')) dependencies.push('approvalSource');
   const implementations = names.includes('applyIncomingShare') ? [...names, 'applyIncomingShareRecord'] : names;
   vm.runInContext([...new Set([...dependencies, ...implementations])].map(fn).join('\n'), context);
   return context;
@@ -1421,6 +1422,22 @@ test('approval decisions stay pending until confirmed; failures remain retryable
   assert.equal(c.S.approvals.length, 0); assert.equal(c.S.batchAnswers.b[1], 'once');
   assert.equal(notes.filter(x => x.startsWith('approved ')).length, 1);
 });
+test('only a confirmed Always deny points to Forget in web Approvals', async () => {
+  const notes = [], sent = [];
+  const c = setup(['decide'], {
+    request: async req => { sent.push(req); return { resolved: req.approval_id !== 'gone' }; },
+    renderApproval() {}, renderStatus() {}, note: x => notes.push(x), isRunning: () => false,
+    isBroad: () => false, pickedPaths: () => ({}),
+  });
+  c.S.approvalHelpSeen = true;
+  for (const [id, remember] of [['gone', true], ['once', false], ['remember', true]]) {
+    c.S.approvals = [{ kind: 'tool', id, tool_id: 'reader-id', tool_name: 'reader' }];
+    await c.decide(false, 'always', remember);
+  }
+  assert.deepEqual(sent.map(req => req.remember_denial), [true, false, true]);
+  assert.equal(notes.filter(line => line.includes('Remembered denials')).length, 1);
+  assert.match(notes.at(-1), /Approvals.*Remembered denials.*Forget/);
+});
 test('a stale approval response cannot be reported as an accepted denial', async () => {
   const notes = [];
   const c = setup(['decide'], { request: async () => ({ resolved: false }), renderApproval() {}, renderStatus() {},
@@ -1810,6 +1827,30 @@ function liveSetup(extras = {}) {
   c.S.running = new Set(); c.S.approvals = []; c.S.questions = []; c.S.liveTools = [];
   return { c, wait };
 }
+test('comparison watch follows only the current, capable subscription', async () => {
+  const sent = [], replies = [deferred(), deferred(), deferred()];
+  let n = 0;
+  const { c, wait } = liveSetup({ request: async req => {
+    if (req.type === 'subscribe') return replies[n++].promise;
+    if (req.type === 'watch_comparison_notices') sent.push(req.session_id);
+    return {};
+  } });
+  const opening = [c.openSession('A'), c.openSession('B')];
+  replies[0].resolve({ conn: 1, comparison_ack_v1: true }); // stale
+  replies[1].resolve({ conn: 2 }); // legacy
+  wait.resolve({ messages: [], running: false, pending_events: [] });
+  await Promise.all(opening);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  assert.equal(c.S.conn, 2);
+  const fresh = c.openSession('B');
+  replies[2].resolve({ conn: 3, comparison_ack_v1: true });
+  await fresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['B']);
+  assert.equal(c.S.conn, 3);
+});
+
 test('same-session foreground refresh preserves unsent text in a message edit', async () => {
   const { c, wait } = liveSetup();
   c.S.current = 'A';
@@ -2027,6 +2068,126 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
     assert.equal(imported.skip_secrets, skipSecrets); assert.equal(imported.server, undefined);
     assert.equal(imported.allow_unresolved, false); assert.equal(imported.replace, false);
   }
+});
+
+test('import dialog uses the current Session cwd and reports searched locations when empty', async () => {
+  let request, table;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      request = req;
+      assert.equal(req.include_errors, true);
+      return {
+        safe_import: true,
+        candidates: [],
+        errors: [{ source: 'Cursor (project)', message: 'could not read /synthetic/other/.cursor/mcp.json' }],
+        searched: [{ source: 'Cursor (project)', file: '/synthetic/other/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.sessions = [
+    { id: 'A', cwd: '/synthetic/project' },
+    { id: 'B', cwd: '/synthetic/other' },
+  ];
+  c.S.current = 'B';
+  await c.showMcpImport();
+  assert.equal(request.cwd, '/synthetic/other');
+  assert.match(plainText(table), /no MCP servers found/);
+  assert.match(plainText(table), /Searched: Cursor \(project\): \/synthetic\/other\/\.cursor\/mcp\.json/);
+  assert.match(plainText(table), /could not read \/synthetic\/other\/\.cursor\/mcp\.json/);
+});
+
+test('empty import displays searched locations even without errors or a current Session', async () => {
+  let table, cwd;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      cwd = req.cwd;
+      return {
+        safe_import: true, candidates: [], errors: [],
+        searched: [{ source: 'Cursor', file: '/synthetic/home/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.current = null;
+  await c.showMcpImport();
+  assert.equal(cwd, null);
+  assert.match(plainText(table), /no MCP servers found\. Searched: Cursor: \/synthetic\/home\/\.cursor\/mcp\.json/);
+});
+
+test('import uses Main Chat outside the sessions page and discards stale project results', async () => {
+  for (const change of ['session', 'cwd', 'channel']) {
+    let request;
+    const c = setup(['showMcpImport'], {
+      h: node,
+      modal: () => assert.fail('stale results must not be displayed'),
+      act: async req => {
+        request = req;
+        if (change === 'session') c.S.current = 'B';
+        else if (change === 'cwd') c.S.mainChat.cwd = '/synthetic/new';
+        else c.S.channel = {};
+        return { safe_import: true, candidates: [{ name: 'stale' }], errors: [] };
+      },
+    });
+    c.S.sessions = [];
+    c.S.current = 'main';
+    c.S.mainChat = { id: 'main', cwd: '/synthetic/main' };
+    await c.showMcpImport();
+    assert.equal(request.cwd, '/synthetic/main');
+  }
+});
+
+test('import confirms the reviewed project path and submits only its candidate reference', async () => {
+  let table, submitted;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.cwd, '/synthetic/current');
+        return { safe_import: true, candidates: [{
+          candidate_id: 'reviewed', name: 'db', source: 'Cursor (project)',
+          target: 'fixture', file: req.cwd + '/.cursor/mcp.json',
+        }] };
+      }
+      submitted = req;
+      return { disabled: true };
+    },
+    ask: async opts => {
+      assert.match(plainText(opts.body), /From \/synthetic\/current\/\.cursor\/mcp\.json/);
+      return true;
+    },
+  });
+  c.S.current = 'B';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/other' }, { id: 'B', cwd: '/synthetic/current' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(submitted.type, 'import_mcp_candidate');
+  assert.equal(submitted.candidate_id, 'reviewed');
+  assert.equal(submitted.file, undefined);
+  assert.equal(submitted.cwd, undefined);
+});
+
+test('import does not submit a reviewed candidate after a Session switch during confirmation', async () => {
+  let table, message;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    toast: text => { message = text; },
+    act: async req => {
+      assert.equal(req.type, 'mcp_import_candidates');
+      return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'fixture' }] };
+    },
+    ask: async () => { c.S.current = 'B'; return true; },
+  });
+  c.S.current = 'A';
+  c.S.sessions = [{ id: 'A', cwd: '/synthetic/A' }, { id: 'B', cwd: '/synthetic/B' }];
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({});
+  assert.match(message, /Reopen MCP import/);
 });
 
 test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
@@ -3329,12 +3490,16 @@ test('invocation served-model details use the actual mechanism label', () => {
   assert.equal(context.servedModelText({ name: 'picked-model', via: 'routing:picked-model' }), 'via picked-model (routing:picked-model)');
 });
 
-test('model comparison event labels a fork with its served model', () => {
-  const shown = [];
+test('model comparison labels served models and confirms deletion of sibling forks', async () => {
+  const shown = [], deleted = [];
+  let confirmed = false;
   const c = setup(['onEvent'], {
     h: (tag, attrs, ...children) => ({ tag, attrs, children }),
     modal: (title, body) => shown.push({ title, body }),
     markdown: content => content,
+    ask: async () => confirmed,
+    act: async req => { deleted.push(req.id); return true; },
+    refreshSessions() {},
     branchSummaryEvent() {},
     notifyFor() {},
   });
@@ -3347,6 +3512,45 @@ test('model comparison event labels a fork with its served model', () => {
   assert.equal(shown[0].title, 'Compare: requested → served (via fallback) vs unchanged');
   assert.ok(plainText(shown[0].body.children[0][0]).includes('requested → served (via fallback)'));
   assert.ok(plainText(shown[0].body.children[0][1]).includes('unchanged'));
+  const keep = shown[0].body.children[0][0].children.at(-1).attrs.onclick;
+  const event = {currentTarget: {closest: () => ({})}};
+  await keep(event);
+  assert.deepEqual(deleted, []);
+  confirmed = true;
+  await keep(event);
+  assert.deepEqual(deleted, ['other']);
+
+  c.onEvent({type: 'comparison_ready', session_id: 'A', results: [
+    {model: 'alpha', session_id: 'A', status: 'completed', duration_ms: 1},
+    {model: 'beta', session_id: 'B', status: 'unavailable', duration_ms: 0},
+  ]});
+  const [adopted, missing] = shown[1].body.children[0];
+  assert.equal(adopted.children.at(-1), null, 'cannot delete the adopted report destination');
+  assert.equal(missing.children.at(-2), null, 'cannot continue in a removed fork');
+  assert.equal(missing.children.at(-1), null, 'cannot keep a removed fork');
+});
+
+test('comparison ACK follows presentation, ignores other Sessions and retries only the receipt on replay', () => {
+  const events = [];
+  const c = setup(['onEvent'], {
+    h: node, markdown: text => text, notifyFor() {},
+    modal: title => events.push(title),
+    note: text => events.push(text),
+    request: async req => events.push([req.type, req.comparison_id, c.S.conn]),
+  });
+  const ready = {type:'comparison_ready', session_id:'A', comparison_id:'cmp1:g', ack_required:true, results:[
+    {model:'alpha',session_id:'fork1',status:'completed',duration_ms:1},
+    {model:'beta',session_id:'fork2',status:'paused',duration_ms:1}
+  ]};
+  c.S.conn = 1;
+  c.onEvent({...ready, session_id:'B'});
+  assert.deepEqual(events, []);
+  c.onEvent(ready);
+  c.S.conn = 2;
+  c.onEvent(ready);
+  assert.deepEqual(events, ['Compare: alpha vs beta', ['ack_comparison_notice','cmp1:g',1], ['ack_comparison_notice','cmp1:g',2]]);
+  c.onEvent({...ready, comparison_id:'cmp1:large', error:'Read individual Runs', results:[]});
+  assert.deepEqual(events.slice(-2), ['Read individual Runs', ['ack_comparison_notice','cmp1:large',2]]);
 });
 
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
@@ -3368,12 +3572,13 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true, comparison_id:"cmp1:example"};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
   assert.equal(prompts.length,1);
   assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt',ack_notice:true}]);
   assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(notes.some(text => text.includes('formless sessions comparison cmp1:example')));
   assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
   assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
@@ -4580,4 +4785,34 @@ test('removed attachment rows do not allocate late playback object URLs', async 
   await playback;
   assert.deepEqual(created, []);
   assert.equal(row.children.some(child => child.tag === 'audio'), false);
+});
+
+test('Approvals forgets only the selected denial after confirmation and reloads the security report', async () => {
+  const requests = [], rows = [];
+  let confirmed = false, denied = true;
+  const c = setup(['refreshDenialOverview'], {
+    denialOverviewSeq: 0, S: { view: 'approvals', storageScope: 'local', ws: {} },
+    request: async req => {
+      requests.push({...req});
+      if (req.type === 'list_denials') return denied ? [{capability:'fs:read:/fixture',tool_name:'Reader'}] : [];
+      if (req.type === 'security_status') return {report: denied ? 'Always denied: 1' : 'Always denied: 0'};
+      assert.equal(req.type, 'forget_denial');
+      denied = false;
+      return {forgotten:1};
+    },
+    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    ask: async () => confirmed,
+  });
+  c.$('denial-overview').open = true;
+  c.$('remembered-denials').append = node => rows.push(node);
+  await c.refreshDenialOverview();
+  const forget = rows[0].children.find(node => node.tag === 'button').attrs.onclick;
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 1');
+  await forget();
+  assert.equal(requests.length, 2);
+  confirmed = true;
+  await forget();
+  assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
+  assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
 });

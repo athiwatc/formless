@@ -423,6 +423,7 @@ fn cancellation_is_run_specific_and_ctrl_c_only_detaches() {
         assert!(follow.try_wait().unwrap().is_none());
         // Only this fixture's owned observer receives SIGINT.
         assert_eq!(
+            // SAFETY: The fixture owns this unreaped child, keeping its PID reserved while delivering SIGINT.
             unsafe { libc::kill(follow.id() as libc::pid_t, libc::SIGINT) },
             0
         );
@@ -670,6 +671,7 @@ fn ctrl_c_detaches_while_snapshot_reply_is_pending() {
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let started = Instant::now();
     assert_eq!(
+        // SAFETY: The fixture owns this unreaped child, keeping its PID reserved while delivering SIGINT.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
         0
     );
@@ -691,6 +693,7 @@ fn broad_session_grant_requires_actual_tty_double_confirmation_even_with_yes() {
     fn tty_approve(f: &Fixture, id: &str, answers: &[u8]) -> Output {
         let (mut master, mut slave) = (-1, -1);
         assert_eq!(
+            // SAFETY: The two distinct outputs are writable; null optional pointers request the default PTY settings.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -703,7 +706,9 @@ fn broad_session_grant_requires_actual_tty_double_confirmation_even_with_yes() {
             0
         );
         // The PTY exists only for this owned CLI stdin, not the test runner.
+        // SAFETY: Successful openpty returned a new owned master descriptor; this File takes it exactly once.
         let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        // SAFETY: Successful openpty returned a separate owned slave descriptor; this File takes it exactly once.
         let slave = unsafe { std::fs::File::from_raw_fd(slave) };
         let mut cmd = f.command(&["approvals", "approve", id, "--session", "--yes", "--json"]);
         cmd.stdin(Stdio::from(slave));
@@ -1026,6 +1031,7 @@ fn ctrl_c_detaches_during_a_saturated_private_socket_connect() {
     let listener = std::os::unix::net::UnixListener::bind(f.paths.socket_path()).unwrap();
     // Linux allows one pending connection with backlog zero. Hold that sole
     // slot without accepting, so the observer blocks in the OS connect call.
+    // SAFETY: listener keeps this socket descriptor open for the duration of listen.
     assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
     let _full = std::os::unix::net::UnixStream::connect(f.paths.socket_path()).unwrap();
     let mut child = f
@@ -1036,6 +1042,7 @@ fn ctrl_c_detaches_during_a_saturated_private_socket_connect() {
     assert!(child.try_wait().unwrap().is_none());
     let started = Instant::now();
     assert_eq!(
+        // SAFETY: The fixture owns this unreaped child, keeping its PID reserved while delivering SIGINT.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
         0
     );

@@ -8,7 +8,7 @@ platform app-dirs (SPEC §9.4).
 
 1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`), and
    move the `CHANGELOG.md` entries under `## X.Y.Z - date`.
-2. Run `cargo test --workspace --locked`, and
+2. Run `cargo test --workspace --locked --features formless-bin/embedded-llm`, and
    run `scripts/release-check.sh vX.Y.Z` and `scripts/release-notes.sh vX.Y.Z`.
 3. Tag and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 4. `.github/workflows/release.yml` then:
