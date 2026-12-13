@@ -196,6 +196,25 @@ test("install caches only assets whose build header matches the worker", async (
   assert.equal(skipped, 1);
 });
 
+test("install defers Mermaid on a data-saving or slow connection", async () => {
+  for (const connection of [{ saveData: true }, { effectiveType: "3g" }]) {
+    const fetched = [];
+    const listeners = workerListeners({
+      self: { navigator: { connection } },
+      fetch: async path => {
+        fetched.push(path);
+        return new Response(path, { headers: { "x-formless-build-id": BUILD_ID } });
+      },
+      caches: { open: async () => ({ put: async () => {} }) },
+    });
+    let installed;
+    listeners.install({ waitUntil: promise => { installed = promise; } });
+    await installed;
+    assert.ok(fetched.includes("/app.js?v=" + BUILD_ID));
+    assert.ok(fetched.every(path => !path.includes("mermaid")));
+  }
+});
+
 test("activation claims clients, preserves previous caches and offers reload", async () => {
   const messages = [];
   let claimed = 0, lifetime;
