@@ -293,6 +293,13 @@ fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, Stri
 }
 
 #[derive(Clone)]
+struct CallOrigin {
+    source: Option<String>,
+    tool: String,
+    call: String,
+}
+
+#[derive(Clone)]
 enum Pending {
     MainBackendSubscription,
     CanvasList {
@@ -442,6 +449,13 @@ enum Pending {
     },
     GetSession,
     GetSessionMetadataOnly,
+    /// Some(origin) checks an off-page ID; None is the subscribed transcript.
+    ToolCallSession {
+        serial: u64,
+        session_id: String,
+        at: String,
+        lookup: Option<CallOrigin>,
+    },
     TopicCapability {
         epoch: u64,
     },
@@ -2322,9 +2336,6 @@ struct App {
     usage_rows: Vec<UsageRow>,
     /// The selected recent call in the Tool detail (`[`/`]`).
     call_idx: Option<usize>,
-    /// After opening a Session from a Tool call: focus the call made at
-    /// or after this time once the transcript loads.
-    jump_to: Option<String>,
     /// Open rollback version picker (Tools view, `b`).
     rollback_pick: Option<RollbackPick>,
     lifecycle_review: Option<LifecycleImpactReview>,
@@ -2882,7 +2893,6 @@ impl App {
             usage_rows: Vec::new(),
             range_tools: HashMap::new(),
             call_idx: None,
-            jump_to: None,
             rollback_pick: None,
             lifecycle_review: None,
             model_overlay: None,
@@ -3803,14 +3813,24 @@ impl App {
         if let Some(c) = &self.client {
             let state_read = match &req {
                 Request::GetSession { id }
-                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                    if matches!(
+                        &kind,
+                        Pending::GetSession
+                            | Pending::GetSessionMetadataOnly
+                            | Pending::ToolCallSession { lookup: None, .. }
+                    ) =>
                 {
                     Some((id.clone(), self.run_state_revision))
                 }
                 _ => None,
             };
             let retry_activity_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id }
+                    if matches!(
+                        kind,
+                        Pending::GetSession | Pending::ToolCallSession { lookup: None, .. }
+                    ) =>
+                {
                     Some((id.clone(), self.retry_activity_revision, HashSet::new()))
                 }
                 _ => None,
@@ -3903,6 +3923,9 @@ impl App {
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
+            if self.stale_call_jump(&kind) {
+                continue;
+            }
             if let Pending::SessionListPage { generation, .. } = &kind {
                 if *generation != self.session_page_generation {
                     continue;
@@ -4219,6 +4242,15 @@ impl App {
                     let Some(kind) = self.pending.remove(&id) else {
                         continue;
                     };
+                    if matches!(&kind, Pending::ToolCallSession { .. }) {
+                        if lost || self.stale_call_jump(&kind) {
+                            continue;
+                        }
+                        if !ok || result.is_none() {
+                            self.notes.push("that call's Session is unavailable".into());
+                            continue;
+                        }
+                    }
                     if let Pending::QueuedSave {
                         session_id,
                         edit,
@@ -6725,19 +6757,49 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
+                        kind @ (Pending::GetSession
+                        | Pending::GetSessionMetadataOnly
+                        | Pending::ToolCallSession { .. }) => {
+                            // Leaving Chat or scrolling supersedes the focus, not the
+                            // current Session's first subscribed snapshot.
                             let preserve_chat_position =
-                                matches!(&kind, Pending::GetSessionMetadataOnly);
+                                matches!(&kind, Pending::GetSessionMetadataOnly)
+                                    || matches!(&kind, Pending::ToolCallSession { serial, .. } if
+                                    *serial != self.search_serial || self.view != View::Chat
+                                    || self.chat_scroll_top.is_some() || self.call_focus.is_some());
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
                                 continue;
                             }
-                            if let Some(session) = result
-                                .get("session")
-                                .cloned()
-                                .and_then(|value| serde_json::from_value::<SessionInfo>(value).ok())
+                            let session = result.get("session").cloned().and_then(|value| {
+                                serde_json::from_value::<SessionInfo>(value).ok()
+                            });
+                            let messages = result.get("messages").cloned().and_then(|value| {
+                                serde_json::from_value::<Vec<MessageInfo>>(value).ok()
+                            });
+                            if let Pending::ToolCallSession {
+                                session_id,
+                                at,
+                                lookup,
+                                ..
+                            } = &kind
                             {
+                                let Some(found) = session.as_ref().filter(|s| {
+                                    s.id == *session_id
+                                        && messages.as_ref().is_some_and(|v| {
+                                            v.iter().all(|m| m.session_id == *session_id)
+                                        })
+                                }) else {
+                                    self.notes.push("that call's Session is unavailable".into());
+                                    continue;
+                                };
+                                if lookup.is_some() {
+                                    self.open_call_session(found.clone(), at.clone());
+                                    continue;
+                                }
+                            }
+                            if let Some(session) = session {
                                 if self.is_current(&session.id) {
                                     self.current_session_info = Some(session);
                                 }
@@ -6765,26 +6827,24 @@ impl App {
                                     &completed_compaction_runs,
                                 );
                             }
-                            if let Some(msgs) = result.get("messages").cloned() {
-                                if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
-                                    self.input.invalidate_history();
-                                    self.replace_messages(v);
-                                    if let Some(at) = self.jump_to.take() {
-                                        self.focus_call_at(&at);
-                                    }
-                                    // Edits arrive as reloads: drop renders of old content.
-                                    if restore_state {
-                                        self.live_tools.retain(|call| {
-                                            call.status == "running" && call.handle.is_some()
-                                        });
-                                    }
-                                    let search_jump = self.search_jump.take();
-                                    if !preserve_chat_position {
-                                        self.follow_chat_bottom();
-                                    }
-                                    self.search_jump = search_jump;
-                                    self.loaded_search_jump(id);
+                            if let Some(v) = messages {
+                                self.input.invalidate_history();
+                                self.replace_messages(v);
+                                // Edits arrive as reloads: drop renders of old content.
+                                if restore_state {
+                                    self.live_tools.retain(|call| {
+                                        call.status == "running" && call.handle.is_some()
+                                    });
                                 }
+                                let search_jump = self.search_jump.take();
+                                if !preserve_chat_position {
+                                    self.follow_chat_bottom();
+                                    if let Pending::ToolCallSession { at, .. } = &kind {
+                                        self.focus_call_at(at);
+                                    }
+                                }
+                                self.search_jump = search_jump;
+                                self.loaded_search_jump(id);
                             }
                             self.run_banner = result["unfinished_run"].as_object().map(|r| {
                                 (
@@ -7427,6 +7487,7 @@ impl App {
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
+        self.retire_call_jumps(|_, _| true);
         self.voice.reset();
         let next_session = self
             .sessions
@@ -8830,6 +8891,13 @@ impl App {
                 {
                     self.cancel_rename();
                 }
+                if self.pending.values().any(|kind| {
+                    matches!(kind, Pending::ToolCallSession { session_id, lookup: Some(_), .. }
+                        if *session_id == id && !self.stale_call_jump(kind))
+                }) {
+                    self.notes.push("that call's Session is unavailable".into());
+                }
+                self.retire_call_jumps(|session, _| session == id);
                 let selected = self.selected_session().map(|s| s.id.clone());
                 self.sessions.retain(|s| s.id != id);
                 self.running_sessions.remove(&id);
@@ -12055,6 +12123,11 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // A later Tools action supersedes an unresolved jump, even if it
+        // returns to the original selection. Keep subscribed reads alive.
+        if self.view == View::Tools {
+            self.retire_call_jumps(|_, lookup| lookup);
+        }
         // Higher-priority dialogs keep their keys and cancel any intent.
         let mcp_submit = self.input.mcp_submit.take();
         if key.code == KeyCode::Esc {
@@ -12992,19 +13065,7 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('J') => {
-                        if let Some(call) = self.selected_call() {
-                            match call.session_id {
-                                Some(id) if self.sessions.iter().any(|s| s.id == id) => {
-                                    self.jump_to = Some(call.created_at);
-                                    self.switch_session(id.clone());
-                                    self.request(Pending::GetSession, Request::GetSession { id });
-                                    self.view = View::Chat;
-                                }
-                                _ => self.notes.push("that call's Session is gone".into()),
-                            }
-                        }
-                    }
+                    KeyCode::Char('J') => self.jump_to_call(),
                     KeyCode::Char('e') => {
                         if let Some(tool) = self.selected_tool().cloned() {
                             self.request(Pending::ExportTool, Request::ExportTool { id: tool.id });
@@ -19044,6 +19105,127 @@ impl App {
             return None;
         }
         d.recent_calls.get(self.call_idx?).cloned()
+    }
+
+    /// The Session catalog is a page, not proof of deletion. Resolve a
+    /// missing row by the exact ID from this selected invocation only.
+    fn jump_to_call(&mut self) {
+        let (Some(call), Some(tool)) = (self.selected_call(), self.selected_tool()) else {
+            return;
+        };
+        let Some(id) = call.session_id.filter(|id| !id.trim().is_empty()) else {
+            self.notes.push("that call's Session is unavailable".into());
+            return;
+        };
+        if self.client.is_none() || self.offline.is_some() {
+            self.notes.push("offline; retry after reconnecting".into());
+            return;
+        }
+        if let Some(session) = self
+            .current_session()
+            .filter(|s| s.id == id)
+            .or_else(|| self.sessions.iter().find(|s| s.id == id))
+            .cloned()
+        {
+            self.open_call_session(session, call.created_at);
+            return;
+        }
+        let origin = CallOrigin {
+            source: self.current.clone(),
+            tool: tool.id.clone(),
+            call: call.id,
+        };
+        self.request(
+            Pending::ToolCallSession {
+                serial: self.search_serial,
+                session_id: id.clone(),
+                at: call.created_at,
+                lookup: Some(origin),
+            },
+            Request::GetSession { id },
+        );
+    }
+
+    fn retire_call_jumps(&mut self, retire: impl Fn(&str, bool) -> bool) {
+        self.pending.retain(|request, kind| {
+            let Pending::ToolCallSession {
+                session_id, lookup, ..
+            } = kind
+            else {
+                return true;
+            };
+            if !retire(session_id, lookup.is_some()) {
+                return true;
+            }
+            self.pending_since.remove(request);
+            self.run_state_reads.remove(request);
+            self.retry_activity_reads.remove(request);
+            false
+        });
+    }
+
+    fn stale_call_jump(&self, pending: &Pending) -> bool {
+        let Pending::ToolCallSession {
+            serial,
+            session_id,
+            at,
+            lookup,
+        } = pending
+        else {
+            return false;
+        };
+        if self.offline.is_some() || self.client.is_none() {
+            return true;
+        }
+        match lookup {
+            Some(origin) => {
+                *serial != self.search_serial
+                    || self.view != View::Tools
+                    || self.current != origin.source
+                    || self.pager.is_some()
+                    || self.editor.is_some()
+                    || self.selected_tool().is_none_or(|t| t.id != origin.tool)
+                    || self.selected_call().is_none_or(|c| {
+                        c.id != origin.call
+                            || c.session_id.as_ref() != Some(session_id)
+                            || c.created_at != *at
+                    })
+            }
+            None => !self.is_current(session_id),
+        }
+    }
+
+    fn open_call_session(&mut self, session: SessionInfo, at: String) {
+        let id = session.id.clone();
+        // Retire older reads of this target so they cannot undo the jump.
+        self.run_state_reads.retain(|request, (target, _)| {
+            if *target != id {
+                return true;
+            }
+            self.pending.remove(request);
+            self.pending_since.remove(request);
+            self.retry_activity_reads.remove(request);
+            false
+        });
+        if !self.is_current(&id) {
+            self.replace_messages(Vec::new());
+        }
+        self.call_focus = None;
+        self.scroll_to_focus = false;
+        self.switch_session(id.clone());
+        self.current_session_info = Some(session);
+        self.view = View::Chat;
+        // Subscribe before the authoritative transcript read, including
+        // when the off-page existence check just returned a snapshot.
+        self.request(
+            Pending::ToolCallSession {
+                serial: self.search_serial,
+                session_id: id.clone(),
+                at,
+                lookup: None,
+            },
+            Request::GetSession { id },
+        );
     }
 
     /// A past call's full input, output and error in the pager.
@@ -26491,7 +26673,6 @@ mod tests {
             usage_rows: Vec::new(),
             range_tools: HashMap::new(),
             call_idx: None,
-            jump_to: None,
             rollback_pick: None,
             lifecycle_review: None,
             model_overlay: None,
@@ -40948,8 +41129,7 @@ mod tests {
         assert!(render(&mut app, 140, 30).contains("read_file"));
     }
 
-    #[test]
-    fn tool_detail_lists_recent_calls_to_open_and_jump_to() {
+    fn call_jump_fixture() -> App {
         let mut app = test_app();
         let tool = ToolInfo {
             id: "t".into(),
@@ -41032,7 +41212,12 @@ mod tests {
             attention: vec!["the last 3 calls failed: timeout after 30s".into()],
         });
         app.view = View::Tools;
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app
+    }
+
+    #[test]
+    fn tool_detail_lists_recent_calls_to_open_and_jump_to() {
+        let mut app = call_jump_fixture();
         let screen = render(&mut app, 140, 40);
         assert!(screen.contains("Recent calls"), "{screen}");
         assert!(screen.contains("Why it needs attention"), "{screen}");
@@ -41051,23 +41236,249 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("\"url\": \"https://example.com\"")));
-        // J opens the Session, focusing the call made then.
+        // A known Session uses only the normal subscribed snapshot.
+        let (tx, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('J')));
         assert_eq!(app.view, View::Chat);
         assert_eq!(app.current.as_deref(), Some("s1"));
-        app.messages = vec![MessageInfo {
-            generated_by: None,
-            id: "m1".into(),
-            session_id: "s1".into(),
-            seq: 1,
-            role: "tool".into(),
-            content: "timeout".into(),
-            created_at: "2026-01-01T10:05:01Z".into(),
-            meta: Some(r#"{"tool_call_id":"call_9"}"#.into()),
-        }];
-        let at = app.jump_to.take().unwrap();
-        app.focus_call_at(&at);
+        let load = call_jump_subscribed_read(&sent);
+        call_jump_reply(&mut app, &tx, load, Some(call_jump_result("call_9")));
         assert_eq!(app.call_focus.as_deref(), Some("call_9"));
+        assert!(app.scroll_to_focus);
+    }
+
+    fn off_page_call_jump() -> (
+        App,
+        mpsc::Sender<ServerMessage>,
+        mpsc::Receiver<String>,
+        u64,
+    ) {
+        let mut app = call_jump_fixture();
+        app.sessions.clear();
+        app.session_page_cursor = Some("more".into());
+        app.current = Some("source".into());
+        app.current_session_info = None;
+        app.call_idx = Some(0);
+        app.input.set("kept");
+        let (tx, sent) = lifecycle_test_transport(&mut app);
+        app.key(key(KeyCode::Char('J')));
+        let lookup: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(lookup.request,Request::GetSession{id} if id=="s1"));
+        assert!(sent.try_recv().is_err());
+        assert_eq!(app.view, View::Tools);
+        assert_eq!(app.current.as_deref(), Some("source"));
+        (app, tx, sent, lookup.id)
+    }
+
+    fn call_jump_subscribed_read(sent: &mpsc::Receiver<String>) -> u64 {
+        let mut subscribed = false;
+        let mut load = None;
+        for line in sent.try_iter() {
+            let r: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            match r.request {
+                Request::Subscribe {
+                    sessions: Some(ids),
+                    ..
+                } => {
+                    assert!(!subscribed);
+                    assert_eq!(ids, ["s1"]);
+                    subscribed = true;
+                }
+                Request::ContextUsage { session_id } => assert_eq!(session_id, "s1"),
+                Request::RunMetrics {
+                    session_id: Some(id),
+                    ..
+                } => assert_eq!(id, "s1"),
+                Request::PendingApprovals => {}
+                Request::GetSession { id } => {
+                    assert!(subscribed && load.is_none());
+                    assert_eq!(id, "s1");
+                    load = Some(r.id);
+                }
+                other => panic!("unexpected action on Tool jump: {other:?}"),
+            }
+        }
+        load.expect("subscribed Session read")
+    }
+
+    fn call_jump_result(call: &str) -> serde_json::Value {
+        serde_json::json!({
+            "session":{"id":"s1","name":"Research","created_at":"2026-01-01","updated_at":"2026-01-01"},
+            "messages":[
+                {"id":"m0","session_id":"s1","seq":1,"role":"tool","content":"early",
+                 "created_at":"2026-01-01T10:04:59Z","meta":"{\"tool_call_id\":\"before\"}"},
+                {"id":"m1","session_id":"s1","seq":2,"role":"tool","content":"timeout",
+                 "created_at":"2026-01-01T10:05:01Z","meta":serde_json::json!({"tool_call_id":call}).to_string()}
+            ]
+        })
+    }
+
+    fn call_jump_reply(
+        app: &mut App,
+        tx: &mpsc::Sender<ServerMessage>,
+        id: u64,
+        result: Option<serde_json::Value>,
+    ) {
+        tx.send(ServerMessage::Response {
+            id,
+            ok: result.is_some(),
+            result,
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+    }
+
+    #[test]
+    fn call_jump_off_page_subscribes_before_focusing_only_the_exact_load() {
+        let (mut app, tx, sent, lookup) = off_page_call_jump();
+        call_jump_reply(&mut app, &tx, lookup, Some(call_jump_result("probe")));
+        let load = call_jump_subscribed_read(&sent);
+        assert_eq!(app.view, View::Chat);
+        assert_eq!(app.current_session().unwrap().name, "Research");
+        assert_eq!(app.drafts["source"].input.expanded(), "kept");
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.session_page_cursor.as_deref(), Some("more"));
+        assert!(app.call_focus.is_none() && app.messages.is_empty());
+        app.request(
+            Pending::GetSessionMetadataOnly,
+            Request::GetSession { id: "s1".into() },
+        );
+        let other: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        call_jump_reply(&mut app, &tx, other.id, Some(call_jump_result("other")));
+        assert!(app.call_focus.is_none() && !app.scroll_to_focus);
+        call_jump_reply(&mut app, &tx, load, Some(call_jump_result("call_9")));
+        assert_eq!(app.call_focus.as_deref(), Some("call_9"));
+        assert!(app.scroll_to_focus);
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn call_jump_missing_malformed_or_mismatched_lookup_preserves_source() {
+        let mut wrong_target = call_jump_result("wrong");
+        wrong_target["session"]["id"] = "different".into();
+        let mut mixed = call_jump_result("mixed");
+        mixed["messages"][1]["session_id"] = "other".into();
+        for result in [
+            None,
+            Some(serde_json::json!({})),
+            Some(wrong_target),
+            Some(mixed),
+        ] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            call_jump_reply(&mut app, &tx, lookup, result);
+            assert_eq!(app.view, View::Tools);
+            assert_eq!(app.current.as_deref(), Some("source"));
+            assert_eq!(app.input.expanded(), "kept");
+            assert!(app.notes.last().unwrap().contains("unavailable"));
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn call_jump_deletion_new_selection_newer_lookup_or_reconnect_retires_old_reply() {
+        for case in [
+            "delete",
+            "selection",
+            "owner",
+            "newer",
+            "view",
+            "reconnect",
+            "timeout",
+        ] {
+            let (mut app, mut tx, mut sent, lookup) = off_page_call_jump();
+            match case {
+                "delete" => {
+                    app.on_event(Event::SessionDeleted { id: "s1".into() });
+                    assert!(app.notes.last().unwrap().contains("unavailable"));
+                }
+                "selection" => {
+                    app.key(key(KeyCode::Char(']')));
+                    app.key(key(KeyCode::Char('[')));
+                    assert_eq!(app.call_idx, Some(0));
+                }
+                "owner" => {
+                    app.tool_detail.as_mut().unwrap().recent_calls[0].id = "different".into()
+                }
+                "timeout" => {
+                    app.pending_since.insert(
+                        lookup,
+                        Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
+                    );
+                }
+                "newer" => {
+                    app.key(key(KeyCode::Char('J')));
+                    let next: RequestEnvelope =
+                        serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                    assert_ne!(next.id, lookup);
+                }
+                "view" => {
+                    app.open_view(View::Chat);
+                    app.open_view(View::Tools);
+                    sent.try_iter().for_each(drop); // ordinary Tools refresh
+                }
+                "reconnect" => {
+                    app.daemon_lost();
+                    app.offline = None;
+                    (tx, sent) = lifecycle_test_transport(&mut app);
+                }
+                _ => unreachable!(),
+            }
+            call_jump_reply(&mut app, &tx, lookup, Some(call_jump_result("late")));
+            assert_eq!(app.current.as_deref(), Some("source"), "{case}");
+            assert_eq!(app.input.expanded(), "kept");
+            assert!(
+                app.call_focus.is_none() && sent.try_recv().is_err(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_jump_disconnect_before_dispatch_does_not_switch_or_subscribe() {
+        let (mut app, tx, sent, lookup) = off_page_call_jump();
+        tx.send(ServerMessage::Response {
+            id: lookup,
+            ok: true,
+            result: Some(call_jump_result("late")),
+            error: None,
+        })
+        .unwrap();
+        drop(tx);
+        app.drain_daemon();
+        assert!(app.offline.is_some() && sent.try_recv().is_err());
+        assert_eq!(app.current.as_deref(), Some("source"));
+        assert_eq!(app.input.expanded(), "kept");
+    }
+
+    #[test]
+    fn call_jump_late_snapshot_cannot_steal_a_new_view_or_another_session() {
+        for case in ["view", "scroll", "switch", "mismatch"] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            call_jump_reply(&mut app, &tx, lookup, Some(call_jump_result("probe")));
+            let load = call_jump_subscribed_read(&sent);
+            let mut result = call_jump_result("late");
+            match case {
+                "view" => app.open_view(View::Tools),
+                "scroll" => app.chat_scroll_top = Some(3),
+                "switch" => {
+                    app.switch_session("other".into());
+                    app.switch_session("s1".into());
+                }
+                "mismatch" => result["session"]["id"] = "wrong".into(),
+                _ => unreachable!(),
+            }
+            call_jump_reply(&mut app, &tx, load, Some(result));
+            assert!(app.call_focus.is_none() && !app.scroll_to_focus, "{case}");
+            match case {
+                "view" => {
+                    assert_eq!(app.view, View::Tools);
+                    assert_eq!(app.messages.len(), 2);
+                }
+                "scroll" => assert_eq!(app.chat_scroll_top, Some(3)),
+                _ => assert!(app.messages.is_empty(), "{case}"),
+            }
+        }
     }
 
     #[test]
