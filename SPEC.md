@@ -2985,7 +2985,15 @@ None ship by default (principle 1).
   `/mcp tools NAME`, and the web Tools dialog show these distinctions.
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
-  registry Tool. When disabling, its response includes `sync_pending` and
+  registry Tool. The daemon checks the exact server tool name before saving a
+  preference. A still-active registry Tool can be turned off by its exact name
+  even if it is absent from the current listing or the server is offline.
+  Calls already admitted may finish. Later calls, including nested
+  calls through `tools.call` and pinned definitions, fail as “switched off by
+  the user” even if registry sync failed. A listing identifies disabled names
+  the server no longer offers. Turning one on forgets that stored preference.
+  The response reports whether registry sync is pending for either toggle.
+  When disabling, its response includes `sync_pending` and
   `affected_sessions` with each non-archived Session's pinned definition cost.
   After successful sync, new Sessions reflect the availability change
   immediately; an existing Session keeps its pinned definition until its
@@ -3418,8 +3426,15 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
     sensitive.
   - `mcp`: `mcp.add` / `mcp.remove`.
   - `skills`: `skills.add` (a folder, git URL or zip, validated before
-    install and enabled because the approval was the review),
-    `skills.remove` and `skills.enable`.
+    install) leaves every version disabled. The user reviews the installed
+    body and files with `GetSkill` and enables it separately. The install approval
+    shows the source verbatim. Agent-proposed URLs must omit user information,
+    query parameters and fragments. Optional `subdir` must be null or a
+    displayable, secret-free relative directory (maximum 1024 bytes); empty
+    and `.` select the root. `skills.remove` removes a Skill, and `skills.enable`
+    accepts `enabled: false` to disable one. A disable and its user undo are
+    bound to that installation's ID and version. Old records without identity
+    cannot be undone; the user can inspect and explicitly toggle the current Skill.
   - `models`: `models.set` for the model keys (`provider.model`,
     effort, context tokens, fallback and routing lists).
   - `providers`: `providers.upsert` (the endpoint must answer before
@@ -3694,16 +3709,27 @@ wanted. Each Run therefore records:
 - the user's own **rating** (schema v50, `runs.rating` /
   `rating_comment`): `RateRun {session_id, run_id?, rating, comment?}`
   with `good`, `bad` or `""` to clear, on the latest finished Run by
-  default. The TUI has `/good [comment]`, `/bad [comment]` and `/unrate`;
+  default. Default selection also includes a newer unfinished Run if it has
+  an existing legacy rating, regardless of the requested rating; new ratings
+  on that Run are refused rather than targeting an older finished Run. Running,
+  paused and resumed Runs cannot receive new ratings, but an existing legacy
+  rating on one may be cleared. The TUI has
+  `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
   comment).
 
 A Run's **outcome** is `rated_bad` after a 👎 (an explicit verdict
 outranks inferred ones), else its follow-up when it has one, otherwise
 its status. A 👎 also marks the primary role's `task_stats` row
-`rated_bad`, so routing stops counting it as a success (§4.6); clearing
-it restores `completed`. The summary includes the 👍 / 👎 shares. The
-outcomes are used in three places:
+`rated_bad`, so routing stops counting it as a success (§4.6), even when
+the rating arrives before task insertion. Clearing it restores the
+outcome without the rating, including a later `edited` or `corrected`
+follow-up. Run ratings and follow-ups do not change the outcomes of
+sub-agent tasks in that Run, even when the role is the same. Clearing or
+replacing an older 👎 also restores any completed child tasks that older
+versions incorrectly marked `rated_bad` in that Run. The summary includes
+👍 as a non-additive rating annotation and 👎 as an outcome share.
+The outcomes are used in three places:
 
 - `RunMetrics` returns the recent Runs and a summary: outcome shares and
   averages. `formless runs [--json]` prints them, and the TUI Metrics
@@ -3970,7 +3996,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   rejected, they use the daemon's reported range to retry at the highest
   common version. Additive changes (an optional field, a new
   request or event type) keep the version: peers ignore unknown fields,
-  clients skip events they can't parse, and the daemon answers a request
+  and clients can skip well-formed events with an unknown type. Desktop
+  continues reading subsequent replies, but still rejects malformed frames
+  and known events with invalid payloads. The daemon answers a request
   type it doesn't know with an `unsupported:` error carrying the request
   id and a `{"code": "unsupported", "type": …}` result. A request that
   fails to parse keeps its id when the id is readable. Removing or
@@ -4094,11 +4122,17 @@ such as `read_file`, `read_text_file` and `file_read`.
   exceeds `daemon.log_max_bytes`, the daemon shifts numbered history, renames
   the live file to `.1`, then reopens stdout/stderr on a fresh `daemon.log`.
   This rename-and-reopen behavior also works on Windows, so new output does
-  not remain in `.1`. With `log_keep = 0`, no history is kept: when the live
-  log exceeds its size cap, Unix unlinks it and reopens stdio, while Windows
-  truncates a regular live log in place. Symlink paths are unlinked rather
-  than followed. Setting `daemon.log_max_bytes = 0` disables size-triggered
-  rotation.
+  not remain in `.1`. With `log_keep = 0`, no numbered history is kept.
+  Once the live log exceeds `daemon.log_max_bytes`, Unix unlinks the live
+  name and reopens stdio. Windows requests removal of the opened live
+  name without truncating the underlying file. On an unsupported extended
+  deletion request it attempts a non-replacing rename to the single
+  `daemon.log.discard-pending` slot and marks the renamed link for deletion
+  after its handles close. If marking fails the daemon still reopens the
+  live log; the preserved entry blocks subsequent fallback renames even
+  after restart. The daemon never reclaims an unidentified pending entry.
+  See the Windows install guide for manual recovery. Setting
+  `daemon.log_max_bytes = 0` disables size-triggered rotation.
 - **SQLite** holds Sessions, Runs, Tool metadata/versions index,
   Invocations, metrics tallies, compaction checkpoints, approvals, audit
   events. Schema is versioned; the daemon auto-migrates on start and takes a
@@ -4367,6 +4401,8 @@ refresh a cache, nightly cleanup.
 
 - **Creating:**
   - The agent uses `schedule_run({prompt, cron? | at?, session_id?})`.
+    This tool does not accept natural-language recurring schedules or
+    overlap and delivery options.
     `cron` is a 5-field expression in local time (`*`, lists, ranges,
     `/step`; month/weekday fields also accept case-insensitive three-letter
     names such as `JAN-MAR` and `MON,WED,FRI`, including in ranges/lists/steps;
@@ -4402,6 +4438,8 @@ refresh a cache, nightly cleanup.
     SCHEDULE [--json]` requests the same read-only preview without creating or
     updating a Job. A successful preview does not guarantee that `jobs add`
     will accept the prompt or target, or that a Job will fire.
+    With `--json`, `jobs add` prints the created Job object, including any
+    keep-alive warning.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -4441,6 +4479,15 @@ refresh a cache, nightly cleanup.
   Either way a Session never holds more than 5 queued messages: further
   firings are skipped. Skips are recorded in the history and audit-logged
   `job.skip`.
+  `SetJobOptions {id, overlap, deliver}` changes supplied options without
+  changing omitted ones; a supplied delivery object replaces the target set,
+  and an empty object clears it. `PatchJobOptions {id, overlap, deliver}`
+  atomically patches named delivery targets against the latest saved set:
+  null target values remove them, and an empty object clears all targets.
+  `formless jobs options ID` reads the current
+  overlap and delivery settings and can change either setting or individual
+  delivery targets after creation. Its `--json` output contains the complete
+  Job, including exact delivery targets.
 - **History:** every firing is a `job_runs` row: trigger (`schedule` or
   `manual`), outcome (the Run's final status, or `skipped`), duration,
   cost, Session and details. `JobRuns {id}`, `formless jobs history ID`,
@@ -4453,7 +4500,11 @@ refresh a cache, nightly cleanup.
   web "Run now") fires a job at once under the same overlap rules; its
   schedule is unchanged. A successful manual retry records its outcome in
   history; it does not resume a paused schedule or clear its pause reason.
-- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`; `jobs add --notify
+  `formless jobs run ID --json` prints one `{id, status}` object. A manual
+  firing exits 0 when its Run starts or its message is accepted into the
+  Session queue; skipped, paused and error results exit 1 in both human and
+  JSON modes.
+- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`, `PatchJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
   and/or a JSON POST (`job_id, prompt, status, answer, session_id`).
@@ -4471,10 +4522,12 @@ refresh a cache, nightly cleanup.
   prints; `GetSettings.jobs_warning`, `/jobs`, the web Jobs section and
   `formless doctor` say it too.
 - **Clients:**
-  - CLI: `formless jobs list|add|run|history|enable|disable|rm`
+  - CLI: `formless jobs list|add|run|options|history|enable|disable|rm`;
+    `list --json` and `options ID --json` include overlap and delivery.
   - TUI: `/jobs`, `/jobs enable|disable|run|history|rm ID`
   - web: the Settings "Jobs" section (approve, enable, run now, history,
-    delete).
+    delete). Its New Job form accepts the prompt, Session and schedule, but
+    does not set overlap or delivery; use the CLI to edit those options.
 
 ### 9.8 Hooks
 
@@ -5837,7 +5890,11 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
     `/recap` shows the recorded recap, and `/docs` prints guide addresses.
     `/quit` and `/exit` leave Runs going in the daemon. Ordinary text is a
     message (a steer while a Run is active); unknown slash commands are
-    reported locally. Begin with `//` to send a literal leading slash.
+    reported locally. Unsupported `/skill:NAME`, `/remember`, `/forget` and
+    `/jobs` commands are rejected before they can answer a pending question
+    or approval. Begin a message with `//` to send a literal leading slash.
+    In question replies, add one leading slash to quote a rejected command
+    (`//jobs` answers `/jobs`); other replies such as `//server/share` stay literal.
     The client opens the most recent Session. See [the plain-client
     reference](docs/plain.md) for launch forms and current command usage.
   - `formless chat [--session ID | --new]` is the same line-mode client
@@ -6160,7 +6217,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
-| `formless jobs` | `list`, `add`, `run`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts and inspect their history. |
+| `formless jobs` | `list`, `add`, `run`, `options`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts, overlap/delivery options and history; `add`/`run` accept `--json`. |
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless mcp` | `add`, `remove`, `list`, `test`, `login`, `logout`, `catalog`, `import`, `log`, `tools`, `tool`, `prompts`, `prompt` | Manage external MCP servers and inspect their tools/logs. |
 | `formless metrics` | `--since DURATION`, `--json` | Read recorded model, Tool and built-in statistics through independent reports at one cutoff. |
@@ -6375,6 +6432,9 @@ previous headless Run's Session.
 
   Then it checks again, re-running the provider probe. A daemon that
   simply isn't running isn't flagged, since it starts on demand.
+- Doctor opens its local database with query-only access and never applies
+  schema migrations. Missing or incompatible diagnostic data is unavailable;
+  a diagnostic never repairs the database as a side effect.
 - `formless doctor --json` prints the report as one JSON object: version,
   OS and arch, profile and dirs, provider (base URL, model, API style, tool
   mode, auth mode, whether a credential is present), relay, naming, whether
@@ -6730,7 +6790,11 @@ platform APIs leave the feature inactive and do not retry automatically.
   but derive a new room. Reload the browser after updating; existing opt-in
   push subscriptions re-register only after a current authenticated handshake,
   never by copying old-room state or requesting new notification permission.
-  Hosted deployment is a separate operation. Frames remain version 2: each
+  Hosted deployment is a separate operation. `GET /health` reports
+  `service: "formless-relay"`, `version: 2`, `mux: 1`, and push readiness.
+  `formless relay enable --url` preflights that contract before saving an
+  explicit relay origin; push being off or misconfigured warns without
+  preventing relay use. Frames remain version 2: each
   browser connection opens with a handshake (`{"v":2,"hello":<16 random
   bytes>}` from each side) and derives a session key with HKDF-SHA256
   over the pairing key, salted with both nonces. Each side proves it holds
@@ -6854,11 +6918,38 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Message links and Find:** the message menu copies
+  `#s=<session-id>&m=<seq>&i=<message-id>` without a pairing key or message
+  text, including for persisted system notes. A link to a replaced message
+  reports it unavailable, even if Edit & re-run reused the sequence. Existing
+  links without `i` still resolve by sequence. In a connected browser, the
+  link or a Session search result opens the destination, expands its Tool
+  details and briefly highlights the message. Find in Session (Ctrl/Cmd+F
+  or the Find control) searches the
+  rendered message text and Tool inputs/results, including unmounted rows.
+  Previous/Next moves between occurrences. Back dismisses the top dialog or
+  mobile Sessions or Activity drawer before returning to a previous Session or
+  view in this tab. Back and Forward skip deleted Sessions and dismissed dialogs.
+  **Long transcripts:** the web client mounts a sliding window of 16 messages
+  for Sessions with at least 64 messages. Scroll or use the earlier/later
+  controls to move the window. Keyboard activation focuses the nearest
+  newly visible message, not an empty spacer. When viewport observation is
+  available, message bodies are built near the visible area, across animation frames.
+  Without it, the same window is rendered eagerly. Print and PDF output
+  temporarily render all loaded messages, including unvisited rows, then
+  restore the screen window. Browser Find in Page can only search mounted,
+  rendered content; it does not search the omitted ranges. While reading
+  earlier messages, **New output** still returns to a completed answer
+  outside the mounted window. Collapsed historical Tool calls and results
+  build their full payload the first time they open.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest
-  and icons to its content-derived build ID. Installation fetches the full
-  pinned shell, including Mermaid, and caches it only when every response's
+  and icons to its content-derived build ID. Installation fetches the pinned
+  shell, including Mermaid unless the browser reports data saving or a slow
+  connection (slow-2g, 2g, or 3g). On those connections, diagrams show their
+  source and offer **Render diagram**; the renderer is fetched on demand.
+  Installation caches the selected assets only when every response's
   `x-formless-build-id` matches the worker; a failed or mixed-build install is
   rejected and its partial cache is discarded. Current-build shell assets are
   served cache-first with background revalidation, and a response from another
@@ -7101,7 +7192,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `provider.base_url` | — (wizard) | Verbatim endpoint base (§4.1) |
 | `provider.preset` | — (endpoint inferred) | Preset ID selected by setup; an explicit ID takes precedence over matching the endpoint (§4.2) |
 | `relay.enabled` | `false` | Dial out to the hosted Relay on daemon start (§12) |
-| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
+| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket origin (no credentials, path, query, or fragment) |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
 | `provider.utility_model` | unset | Cheaper model for compaction, approval summaries, skill distillation and prompt proposals when their task-specific models are unset; utility failure retries once with the main model (§4.2) |
@@ -7721,6 +7812,7 @@ configuration interface): `FORMLESS_CLIPBOARD_CHILD_FIXTURE`,
 `FORMLESS_TEST_MAINTENANCE_CONFIG`, `FORMLESS_TEST_MAINTENANCE_DATA`,
 `FORMLESS_TEST_MAINTENANCE_ISOLATION`, `FORMLESS_TEST_MAINTENANCE_OPERATION`,
 `FORMLESS_TEST_OWNERSHIP_CONFIG`, `FORMLESS_TEST_OWNERSHIP_DATA`,
+`FORMLESS_TEST_RELEASE_CASE` (fixed loopback response for the CLI release check),
 `FORMLESS_TEST_PANIC_MARKER`, `FORMLESS_TEST_CONFIG_EDIT_ARGS` (JSON CLI
 arguments for the test-only config-edit subprocess, which uses a fake editor to
 verify unknown-key warnings), `FORMLESS_TEST_DOCTOR_ARGS` (JSON CLI arguments for

@@ -259,7 +259,7 @@ enum Cmd {
     },
     /// Scheduled jobs: prompts that run later or on a cron (SPEC §9.7)
     #[command(
-        after_help = "Examples:\n  formless jobs list\n  formless jobs preview \"every weekday at 9am\"\n  formless jobs history JOB_ID --limit 50 --json"
+        after_help = "Examples:\n  formless jobs list\n  formless jobs preview \"every weekday at 9am\"\n  formless jobs options JOB_ID --overlap queue\n  formless jobs history JOB_ID --limit 50 --json"
     )]
     Jobs {
         #[command(subcommand)]
@@ -713,7 +713,7 @@ fn print_pairing_qr(url: &str) {
 enum RelayAction {
     /// Enable the relay (generates a pairing secret on first use) and print the browser URL
     Enable {
-        /// Relay websocket base URL (default: relay.url from config.toml)
+        /// Relay websocket origin (preflighted before saving; default: relay.url from config.toml)
         #[arg(long)]
         url: Option<String>,
         /// Generate a fresh pairing secret (invalidates old browser links)
@@ -1183,6 +1183,9 @@ enum JobsAction {
         /// POST the answer (JSON) to this URL
         #[arg(long)]
         webhook: Option<String>,
+        /// Print the created Job (including options and warning) as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Preview projected times for a recurring schedule
     #[command(
@@ -1196,9 +1199,47 @@ enum JobsAction {
         json: bool,
     },
     /// Fire a job now (its schedule is unchanged)
+    #[command(
+        long_about = "Fire a job now without changing its schedule. A manual firing succeeds when its Run starts or its message is accepted into the Session queue. Skipped, paused, and error results exit with status 1. --json prints one JSON object ({id, status}) before that exit."
+    )]
     Run {
         /// Scheduled job ID
         id: String,
+        /// Print the result as one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or change a job's overlap policy and delivery targets
+    Options {
+        /// Scheduled job ID
+        id: String,
+        /// When a firing overlaps: skip or queue
+        #[arg(long, value_parser = ["skip", "queue"])]
+        overlap: Option<String>,
+        /// Enable desktop notification delivery
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Disable desktop notification delivery
+        #[arg(long)]
+        no_notify: bool,
+        /// Set or replace the file delivery target
+        #[arg(long, conflicts_with = "clear_file")]
+        to_file: Option<String>,
+        /// Remove the file delivery target
+        #[arg(long)]
+        clear_file: bool,
+        /// Set or replace the webhook delivery target
+        #[arg(long, conflicts_with = "clear_webhook")]
+        webhook: Option<String>,
+        /// Remove the webhook delivery target
+        #[arg(long)]
+        clear_webhook: bool,
+        /// Remove all delivery targets
+        #[arg(long, conflicts_with_all = ["notify", "no_notify", "to_file", "clear_file", "webhook", "clear_webhook"])]
+        clear_delivery: bool,
+        /// Print the complete Job, including exact delivery targets, as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// A job's recent firings: time, trigger, outcome, cost, Session
     History {
@@ -2161,6 +2202,10 @@ enum DaemonAction {
         /// Never stop for being idle (how the login service runs it)
         #[arg(long)]
         stay: bool,
+        /// Open the Windows log in this process, rather than using shell redirection.
+        #[cfg(windows)]
+        #[arg(long, hide = true, requires = "stay")]
+        own_log: bool,
     },
     /// Start the daemon at login (launchd, systemd user unit or a Windows
     /// logon task), so scheduled jobs run on time
@@ -2520,6 +2565,21 @@ fn validate_tui_start(cli: &mut Cli) -> Result<()> {
     Ok(())
 }
 
+fn tracing_uses_ansi(_cmd: Option<&Cmd>, stderr_is_terminal: bool, color_allowed: bool) -> bool {
+    // The Windows managed daemon changes its stderr after tracing is set up.
+    // Choose based on its final file sink, even when launched from a console.
+    #[cfg(windows)]
+    if matches!(
+        _cmd,
+        Some(Cmd::Daemon {
+            action: DaemonAction::Serve { own_log: true, .. }
+        })
+    ) {
+        return false;
+    }
+    stderr_is_terminal && color_allowed
+}
+
 fn run_cli(mut cli: Cli) -> Result<()> {
     cli_attach::validate_runs_limit(&cli)?;
     validate_runs_filters(&cli)?;
@@ -2558,7 +2618,11 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
-            .with_ansi(std::io::stderr().is_terminal() && table::color_allowed())
+            .with_ansi(tracing_uses_ansi(
+                cli.cmd.as_ref(),
+                std::io::stderr().is_terminal(),
+                table::color_allowed(),
+            ))
             .init();
     }
     // Documentation needs no profile/config/daemon, even for invalid topics.
@@ -3537,9 +3601,26 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
+    use formless_core::relay_preflight::{preflight_relay, PushStatus};
     match action {
         RelayAction::Enable { url, rotate } => {
             let mut cfg = Config::load_file_only(&paths)?;
+            let requested_url = url.map(|url| url.trim_end_matches('/').to_string());
+            // A self-hosted relay.url stays unless --url replaces it (#897).
+            if let Some(url) = &requested_url {
+                cfg.relay.url = url.clone();
+            }
+            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            let preflight = requested_url
+                .as_deref()
+                .map(preflight_relay)
+                .transpose()
+                .map_err(|e| usage(format!("relay preflight failed: {e:#}")))?;
+            if let Some(checked) = &preflight {
+                cfg = Config::load_file_only(&paths)?;
+                cfg.relay.url = checked.websocket_origin.clone();
+                cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            }
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3548,13 +3629,15 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
                 ensure_relay_secret(&paths)?
             };
             cfg.relay.enabled = true;
-            // A self-hosted relay.url stays unless --url replaces it (#897).
-            if let Some(url) = url {
-                cfg.relay.url = url.trim_end_matches('/').to_string();
-            }
-            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
             cfg.save(&paths)?;
             println!("relay:      enabled ({})", cfg.relay.url);
+            if let Some(preflight) = preflight {
+                if preflight.push == PushStatus::Ready {
+                    println!("push:       ready");
+                } else {
+                    eprintln!("warning: relay push notifications are {}; configure VAPID keys if desired (see relay/README.md)", preflight.push);
+                }
+            }
             println!(
                 "browser:    {}",
                 formless_core::relay::browser_url(&cfg.relay, &secret)
@@ -3660,7 +3743,16 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
 
 fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
     match action {
-        DaemonAction::Serve { stay } => {
+        DaemonAction::Serve {
+            stay,
+            #[cfg(windows)]
+            own_log,
+        } => {
+            #[cfg(windows)]
+            if own_log {
+                formless_core::logs::reopen_stdio(&paths).context("open daemon log")?;
+                std::env::set_var(formless_core::logs::DAEMON_LOG_ENV, "1");
+            }
             if stay {
                 std::env::set_var(formless_core::daemon::STAY_ENV, "1");
             }
@@ -4100,7 +4192,7 @@ fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
     }
     // Jobs that will not fire on schedule (SPEC §9.7).
     if let (Ok(cfg), true) = (Config::load(paths), paths.db_file().exists()) {
-        let active = formless_core::Store::open(&paths.db_file())
+        let active = formless_core::Store::open_reader(&paths.db_file())
             .and_then(|s| s.has_active_jobs())
             .unwrap_or(false);
         if active && !cfg.daemon.keep_alive_for_jobs {
@@ -4904,7 +4996,7 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
             });
         }
     }
-    match Store::open(&paths.db_file()) {
+    match Store::open_reader(&paths.db_file()) {
         Ok(store) => {
             if let Ok((n, bytes)) = formless_core::artifacts::usage(&store) {
                 say!(
@@ -5115,7 +5207,9 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
         cfg.provider.fallback_models.join(", ")
     );
     if !quiet && formless_core::config::ProviderCfg::is_auto_model(&cfg.provider.model) {
-        match Store::open(&paths.db_file()).and_then(|store| doctor_auto_routing(&store, &cfg)) {
+        match Store::open_reader(&paths.db_file())
+            .and_then(|store| doctor_auto_routing(&store, &cfg))
+        {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");
@@ -8525,6 +8619,87 @@ fn format_job_history_duration(started_at: &str, finished_at: Option<&str>) -> S
     }
 }
 
+fn job_delivery_patch(
+    clear: bool,
+    notify: Option<bool>,
+    file: Option<Option<String>>,
+    webhook: Option<Option<String>>,
+) -> Option<serde_json::Value> {
+    if clear {
+        return Some(serde_json::json!({}));
+    }
+    let mut patch = serde_json::Map::new();
+    if let Some(enabled) = notify {
+        patch.insert(
+            "notify".into(),
+            if enabled {
+                serde_json::Value::Bool(true)
+            } else {
+                serde_json::Value::Null
+            },
+        );
+    }
+    if let Some(file) = file {
+        patch.insert(
+            "file".into(),
+            file.map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(webhook) = webhook {
+        patch.insert(
+            "webhook".into(),
+            webhook
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    (!patch.is_empty()).then_some(serde_json::Value::Object(patch))
+}
+
+fn job_options_request(
+    id: String,
+    overlap: Option<String>,
+    deliver: Option<serde_json::Value>,
+) -> Request {
+    match deliver {
+        Some(deliver) => Request::PatchJobOptions {
+            id,
+            overlap,
+            deliver,
+        },
+        None => Request::SetJobOptions {
+            id,
+            overlap,
+            deliver: None,
+        },
+    }
+}
+
+fn job_delivery_summary(delivery: &serde_json::Value) -> String {
+    let mut targets = Vec::new();
+    if delivery["notify"] == true {
+        targets.push("notification".to_string());
+    }
+    if delivery["file"].as_str().is_some() {
+        targets.push("file configured".to_string());
+    }
+    if delivery["webhook"].as_str().is_some() {
+        targets.push("webhook configured".to_string());
+    }
+    if targets.is_empty() {
+        "none".into()
+    } else {
+        targets.join(", ")
+    }
+}
+
+fn job_run_failed(result: &serde_json::Value) -> bool {
+    !result["status"].as_str().is_some_and(|status| {
+        status.starts_with("started in session ") || status.starts_with("accepted in session ")
+    })
+}
+
 fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |req: Request| formless_tui::client::request_once(&paths, req);
@@ -8586,6 +8761,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             notify,
             to_file,
             webhook,
+            json,
         } => {
             let mut deliver = serde_json::Map::new();
             if notify {
@@ -8606,6 +8782,10 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 overlap,
                 deliver: (!deliver.is_empty()).then(|| deliver.into()),
             })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&j)?);
+                return Ok(());
+            }
             println!(
                 "scheduled {} ({})",
                 j["id"].as_str().unwrap_or_default(),
@@ -8641,9 +8821,74 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 }
             }
         }
-        JobsAction::Run { id } => {
+        JobsAction::Run { id, json } => {
             let r = daemon(Request::RunJobNow { id: id.clone() })?;
-            println!("{id}: {}", r["status"].as_str().unwrap_or_default());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("{id}: {}", r["status"].as_str().unwrap_or_default());
+            }
+            if job_run_failed(&r) {
+                std::io::stdout().flush()?;
+                exit_cli(1);
+            }
+        }
+        JobsAction::Options {
+            id,
+            overlap,
+            notify,
+            no_notify,
+            to_file,
+            clear_file,
+            webhook,
+            clear_webhook,
+            clear_delivery,
+            json,
+        } => {
+            let file = to_file
+                .map(|file| {
+                    Some(
+                        std::path::absolute(&file)
+                            .unwrap_or_else(|_| file.into())
+                            .display()
+                            .to_string(),
+                    )
+                })
+                .or_else(|| clear_file.then_some(None));
+            let webhook = webhook.map(Some).or_else(|| clear_webhook.then_some(None));
+            let deliver = job_delivery_patch(
+                clear_delivery,
+                if notify {
+                    Some(true)
+                } else if no_notify {
+                    Some(false)
+                } else {
+                    None
+                },
+                file,
+                webhook,
+            );
+            let updated = if overlap.is_some() || deliver.is_some() {
+                daemon(job_options_request(id.clone(), overlap, deliver))?
+            } else {
+                let jobs = daemon(Request::ListJobs)?;
+                jobs.as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|job| job["id"] == id)
+                    .cloned()
+                    .with_context(|| format!("no job '{id}'"))?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!("{}", id);
+                println!(
+                    "  overlap: {}",
+                    updated["overlap"].as_str().unwrap_or("skip")
+                );
+                println!("  delivery: {}", job_delivery_summary(&updated["deliver"]));
+            }
         }
         JobsAction::History { id, limit, json } => {
             let limit = usize::from(limit);
@@ -8890,6 +9135,9 @@ mod mcp_import_compat_tests {
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
@@ -8970,6 +9218,12 @@ mod mcp_tool_listing_output_tests {
 
     #[test]
     fn output_distinguishes_prefix_tools_from_find_tools_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(
+                &serde_json::json!({"enabled": false, "off_no_longer_offered": true})
+            ),
+            "off, no longer offered (turn on to forget)"
+        );
         assert_eq!(
             mcp_tool_access_label(&serde_json::json!({
                 "enabled": true,
@@ -9521,7 +9775,16 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 println!("{}", mcp_json(&r)?);
                 return Ok(());
             }
-            println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            println!(
+                "{name}: {tool} is {}",
+                if on && r["sync_pending"] == true {
+                    "pending server sync"
+                } else if on {
+                    "allowed"
+                } else {
+                    "off"
+                }
+            );
             if !on {
                 for message in mcp_tool_disable_messages(&r) {
                     println!("{message}");
@@ -10999,6 +11262,22 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn owned_daemon_log_disables_ansi_even_with_a_color_terminal() {
+        use super::{tracing_uses_ansi, Cli};
+        use clap::Parser;
+
+        let managed =
+            Cli::try_parse_from(["formless", "daemon", "serve", "--stay", "--own-log"]).unwrap();
+        let foreground = Cli::try_parse_from(["formless", "daemon", "serve", "--stay"]).unwrap();
+
+        assert!(!tracing_uses_ansi(managed.cmd.as_ref(), true, true));
+        assert!(tracing_uses_ansi(foreground.cmd.as_ref(), true, true));
+        assert!(!tracing_uses_ansi(foreground.cmd.as_ref(), false, true));
+        assert!(!tracing_uses_ansi(foreground.cmd.as_ref(), true, false));
+    }
+
     #[test]
     fn voice_speak_is_plain_only() {
         use clap::Parser;
@@ -11946,6 +12225,38 @@ mod tests {
         assert_eq!(facts["retained_bytes"], 0);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn doctor_does_not_migrate_an_existing_database() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            formless_core::Paths::from_dirs(root.path().join("data"), root.path().join("config"))
+                .unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.db_file(), []).unwrap();
+
+        let before = std::fs::read(paths.db_file()).unwrap();
+        let _ = super::doctor_json(&paths).unwrap();
+
+        assert_eq!(std::fs::read(paths.db_file()).unwrap(), before);
+        assert!(!paths.db_file().with_extension("db-wal").exists());
+        assert!(!paths.db_file().with_extension("db-shm").exists());
+    }
+
+    #[test]
+    fn doctor_does_not_create_a_database_for_a_fresh_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            formless_core::Paths::from_dirs(root.path().join("data"), root.path().join("config"))
+                .unwrap();
+        assert!(!paths.db_file().exists());
+
+        let report = super::doctor_json(&paths).unwrap();
+
+        assert!(!paths.db_file().exists());
+        assert_eq!(report["db_present"], false);
+        assert!(report["run_files"].is_null());
     }
 
     #[test]
@@ -13024,6 +13335,112 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             format_job_history_duration("not a timestamp", Some(started_at)),
             "-"
         );
+    }
+
+    #[test]
+    fn job_options_edits_send_only_changed_targets() {
+        assert_eq!(
+            super::job_delivery_patch(false, Some(false), Some(None), None),
+            Some(serde_json::json!({"notify": null, "file": null}))
+        );
+        assert_eq!(
+            super::job_delivery_patch(false, None, None, Some(None)),
+            Some(serde_json::json!({"webhook": null}))
+        );
+        assert_eq!(
+            super::job_delivery_patch(true, None, None, None),
+            Some(serde_json::json!({}))
+        );
+        assert_eq!(super::job_delivery_patch(false, None, None, None), None);
+        assert_eq!(
+            super::job_delivery_summary(&serde_json::json!({
+                "webhook": "https://example.invalid/hook",
+                "future": "preserved"
+            })),
+            "webhook configured"
+        );
+    }
+
+    #[test]
+    fn job_options_delivery_edits_use_patch_request() {
+        assert!(matches!(
+            super::job_options_request(
+                "job".into(),
+                None,
+                Some(serde_json::json!({"notify": null}))
+            ),
+            Request::PatchJobOptions { deliver, .. }
+                if deliver == serde_json::json!({"notify": null})
+        ));
+        assert!(matches!(
+            super::job_options_request("job".into(), Some("queue".into()), None),
+            Request::SetJobOptions {
+                overlap: Some(overlap),
+                deliver: None,
+                ..
+            } if overlap == "queue"
+        ));
+    }
+
+    #[test]
+    fn manual_job_run_fails_unless_started_or_accepted() {
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "skipped: the previous firing is still running"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "paused: the target Session was deleted"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "error: could not persist a pause"
+        })));
+        assert!(!super::job_run_failed(&serde_json::json!({
+            "status": "started in session s"
+        })));
+        assert!(!super::job_run_failed(&serde_json::json!({
+            "status": "accepted in session s"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn jobs_cli_accepts_json_and_post_creation_option_edits() {
+        use clap::Parser;
+
+        for args in [
+            &[
+                "formless",
+                "jobs",
+                "add",
+                "check build",
+                "--at",
+                "in 30m",
+                "--json",
+            ][..],
+            &["formless", "jobs", "run", "job-id", "--json"],
+            &[
+                "formless",
+                "jobs",
+                "options",
+                "job-id",
+                "--overlap",
+                "queue",
+                "--no-notify",
+                "--clear-file",
+                "--json",
+            ],
+            &["formless", "jobs", "options", "job-id", "--clear-delivery"],
+        ] {
+            assert!(super::Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "jobs",
+            "options",
+            "job-id",
+            "--overlap",
+            "parallel",
+        ])
+        .is_err());
     }
 
     #[test]

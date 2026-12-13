@@ -270,7 +270,7 @@ def markdown_block_cases(page, name):
 
 
 def committed_stream_cases(page, name):
-    for mode in ['complete','tool-step','background-event','background-snapshot']:
+    for mode in ['complete','tool-step','background-event','background-snapshot','background-window','background-live']:
         sid='commit-'+mode
         page.evaluate(r'''sid=>{const d=__stream816;__raf816.release();d.S.current=sid;d.S.view='chat';d.S.channel={};d.S.daemonOnline=true;
           d.S.sessions=[{id:sid,name:'Reading commit fixture',updated_at:'2026-11-02T12:00:00Z'},{id:'reading-away',name:'Away fixture',updated_at:'2026-11-02T12:00:00Z'}];
@@ -279,7 +279,11 @@ def committed_stream_cases(page, name):
           d.S.liveTools=[{invocationId:'reading-display-call',name:'fixture_display_work',version:1,arguments:'{}',status:'running',started:Date.now(),depth:0}];
           d.S.activity={label:'responding',since:Date.now()};
           d.S.streaming=Array.from({length:45},(_,i)=>'Unique paragraph '+i+': '+('Keep this paragraph at the same screen position while the answer is persisted. '.repeat(8))).join('\n\n')+'\n\n';
-          window.commitText816=d.S.streaming;window.commitUser816=d.S.messages[0];
+          if (sid==='commit-background-live') {
+            // An identical answer before this stream began is not its completion.
+            d.S.messages=Array.from({length:90},(_,i)=>({...d.S.messages[0],id:sid+'-old-'+i,seq:i+1,role:'assistant',content:i===88?d.S.streaming:'Old step '+i}));
+          }
+          window.commitText816=d.S.streaming;window.commitHistory816=d.S.messages;
           d.resetReadingSession(sid);d.renderChrome();d.paintHistory();d.scrollToBottom(true);
         }''',sid)
         settle(page);detach(page)
@@ -292,22 +296,42 @@ def committed_stream_cases(page, name):
         if mode.startswith('background'):
             page.evaluate('(sid)=>__stream816.openSession("reading-away")',sid);settle(page)
             check(page.evaluate('__stream816.S.current')=='reading-away',name+' '+mode+' actually switches away before commit')
+        if mode=='background-live':
+            # A live answer in the other Session replaces the original stream DOM.
+            page.evaluate("__stream816.onEvent({type:'message_delta',session_id:'reading-away',run_id:'away-run',delta:'Other answer'})")
+            page.wait_for_selector('#live .streaming')
         page.evaluate(r'''({sid,mode})=>{const d=__stream816;
           const meta=mode==='tool-step'?JSON.stringify({tool_calls:[{id:'display-call',function:{name:'fixture_display_only',arguments:'{}'}}]}):'{}';
           const message={id:sid+'-step',seq:2,role:'assistant',content:commitText816,meta,created_at:'2026-11-02T12:01:00Z'};
-          d.snapshots.set(sid,{session:d.S.sessions.find(s=>s.id===sid),messages:[commitUser816,message],queued_items:[],plan_items:[]});
-          if(mode!=='background-snapshot')d.onEvent({type:mode==='tool-step'?'message_appended':'message_complete',session_id:sid,message});
+          if (mode==='background-live') {
+            const unrelated={...message,id:sid+'-unrelated',seq:91,content:'Another step'};
+            d.snapshots.set(sid,{messages:[...commitHistory816,unrelated],running:true,pending_events:[],latest_run:{run_id:sid+'-run'}});
+            return;
+          }
+          // Completion was missed while away, and enough later steps arrived to put it outside the initial window.
+          const later=mode==='background-window' ? Array.from({length:70},(_,i)=>({...message,id:sid+'-later-'+i,seq:i+3,content:'Later step '+i})) : [];
+          d.snapshots.set(sid,{session:d.S.sessions.find(s=>s.id===sid),messages:[...commitHistory816,message,...later],queued_items:[],plan_items:[]});
+          if(mode!=='background-snapshot'&&mode!=='background-window')d.onEvent({type:mode==='tool-step'?'message_appended':'message_complete',session_id:sid,message});
         }''',{'sid':sid,'mode':mode})
         if mode.startswith('background'):
             page.evaluate('(sid)=>__stream816.openSession(sid)',sid)
         settle(page,150)
-        after=page.evaluate(r'''({sid,text})=>{const message=[...document.querySelectorAll('[data-message-id]')].find(e=>e.dataset.messageId===sid+'-step');
+        if mode=='background-live':
+            page.evaluate("sid=>__stream816.onEvent({type:'message_delta',session_id:sid,run_id:sid+'-run',delta:commitText816})",sid)
+            settle(page,150)
+        after=page.evaluate(r'''({sid,text,live})=>{const message=live ? document.querySelector('#live .streaming')
+            : [...document.querySelectorAll('[data-message-id]')].find(e=>e.dataset.messageId===sid+'-step');
           const block=message&&[...message.querySelectorAll('p')].find(e=>e.textContent===text);
-          return {exists:!!block,top:block?.getBoundingClientRect().top,follow:__stream816.S.follow,oldConnected:commitBlock816.isConnected,current:__stream816.S.current};}''',{'sid':sid,'text':before['text']})
-        check(after['exists'] and after['current']==sid,name+' '+mode+' maps to matching persisted paragraph')
-        check(after['top']==before['top'],name+' '+mode+f' pixel-identical live-to-history anchor ({before["top"]} → {after["top"]})')
+          return {exists:!!block,top:block?.getBoundingClientRect().top,follow:__stream816.S.follow,oldConnected:commitBlock816.isConnected,current:__stream816.S.current};}''',{'sid':sid,'text':before['text'],'live':mode=='background-live'})
+        check(after['exists'] and after['current']==sid,name+' '+mode+' maps to the matching paragraph')
+        check(after['top']==before['top'],name+' '+mode+f' pixel-identical restored anchor ({before["top"]} → {after["top"]})')
         check(after['follow'] is False,name+' '+mode+' preserves paused follow state')
         check(not after['oldConnected'],name+' '+mode+' really replaced the old live paragraph')
+        if mode=='background-window':
+            check(page.locator('#jump').is_visible(),name+' later steps are still unread after restoring a streamed bookmark')
+            page.locator('#jump').click()
+            page.wait_for_selector('[data-message-id="commit-background-window-later-69"] .md',state='visible',timeout=3000)
+            check(page.locator('#jump').is_hidden(),name+' New output reveals the latest step and clears the unread marker')
         if mode=='tool-step':
             check(page.evaluate('__stream816.S.running.has(__stream816.S.current)'),name+' Tool-call step commit is tested before Run completion')
 

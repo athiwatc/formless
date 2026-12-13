@@ -1147,7 +1147,7 @@
     const t = typeof ts === "number" ? ts : Date.parse(ts);
     return Number.isFinite(t) ? uiFormat(new Date(t), { hour: "2-digit", minute: "2-digit" }) : "";
   }
-  function turnTimestamp(ts, today) {
+  function turnTimestamp(ts, today, format = uiFormat) {
     if (typeof ts !== "number") {
       // Stored times use RFC 3339. Guard against Date treating incomplete
       // strings as dates or rolling an impossible day into the next month.
@@ -1163,9 +1163,9 @@
     const year = date.getUTCFullYear();
     if (!Number.isFinite(year) || year < 1 || year > 9999) return null;
     const clockOptions = { hour: "2-digit", minute: "2-digit" };
-    const visible = uiFormat(date, date.toDateString() === today
+    const visible = format(date, date.toDateString() === today
       ? clockOptions : { ...clockOptions, year: "numeric", month: "short", day: "numeric" });
-    const full = tr("Turn started") + " " + uiFormat(date, {
+    const full = tr("Turn started") + " " + format(date, {
       ...clockOptions, year: "numeric", month: "long", day: "numeric", second: "2-digit", timeZoneName: "shortOffset",
     });
     return h("time", { datetime: date.toISOString() },
@@ -1876,6 +1876,7 @@
       cancelEventRender();
     }
     S.view = view;
+    S.navigation?.changed();
     renderWakeLock();
     prefs.set("view", view);
     if (view === "tools") { refreshTools(); refreshModules(); }
@@ -2144,9 +2145,14 @@
         if (chrome) revealViewportControl(focused, chrome, safeViewportBounds(), { partial: true });
       }
     }, { newContent: false, geometryChanged });
+    if (geometryChanged) S.navigation?.layoutChanged();
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
+    // Session layout can settle before a resumed stream has a live block
+    // or before a reopened Tool has mounted its payload on toggle. Preserve
+    // that bookmark rather than adopting the temporary summary in its place.
+    const waiting = reading.anchor?.candidates.some(c => ((c.live && c.stream) || c.disclosure) && !c.node?.isConnected);
+    if (!S.follow && !waiting && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
     if (!viewportFrame) viewportFrame = requestAnimationFrame(syncViewport);
@@ -2162,8 +2168,25 @@
   document.addEventListener("focusin", scheduleViewportSync);
   document.addEventListener("focusout", scheduleViewportSync);
   document.addEventListener("visibilitychange", scheduleViewportSync);
-  window.addEventListener("beforeprint", () => { viewportPrinting = true; });
-  window.addEventListener("afterprint", () => { viewportPrinting = false; scheduleViewportSync(); });
+  // Print snapshots synchronously: neither a spacer nor an observer callback
+  // can supply an unvisited message once the browser starts paginating.
+  window.addEventListener("beforeprint", () => {
+    viewportPrinting = true;
+    if (historyRender.window) {
+      historyRender.window.printTop = $("transcript").scrollTop;
+      renderHistory();
+    }
+  });
+  window.addEventListener("afterprint", () => {
+    viewportPrinting = false;
+    const view = historyRender.window;
+    if (view && view.printTop != null) {
+      renderHistory();
+      if (!S.follow) writeReadingTop(view.printTop);
+      view.printTop = null;
+    }
+    scheduleViewportSync();
+  });
   $("view-chat").addEventListener("scroll", scheduleViewportSync, { passive: true });
   const viewportResize = new ResizeObserver(scheduleViewportSync);
   for (const node of [$("composer"), $("input"), $("app"), document.querySelector(".topbar"), document.querySelector(".statusbar")]) viewportResize.observe(node);
@@ -2195,6 +2218,286 @@
     return secret ? base + "#k=" + encodeURIComponent(secret) + "&s=" + encodeURIComponent(s.id)
       : base + "#s=" + encodeURIComponent(s.id);
   }
+  function messageDestination(fragment) {
+    if (!fragment.s || !/^\d+$/.test(fragment.m || "")) return null;
+    const seq = Number(fragment.m);
+    return Number.isSafeInteger(seq) ? { session: fragment.s, seq, id: fragment.i } : null;
+  }
+
+  function clearMessageHighlight() {
+    $("transcript").querySelector(".message-target")?.classList.remove("message-target");
+    for (const mark of document.querySelectorAll("mark.message-find-match")) {
+      const parent = mark.parentNode;
+      mark.replaceWith(mark.textContent);
+      parent.normalize();
+    }
+  }
+
+  // Count and mark exactly the same fields. Include rendered inline text,
+  // not Markdown delimiters, generated Tool labels, summaries or controls.
+  // The DOM-only renderer never loads Mermaid or mounts offscreen rows.
+  let findMarkdown;
+  function messageFindText(m, node, chunks) {
+    let text = "";
+    function field(raw, root) {
+      if (!root && (!raw || node)) return;
+      if (text) text += "\n";
+      if (!root) { text += raw; return; }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      while (walker.nextNode()) {
+        const chunk = walker.currentNode;
+        if (chunk.nodeType !== Node.TEXT_NODE) {
+          if (chunk.tagName === "BR") text += "\n";
+          continue;
+        }
+        if (chunk.parentElement.closest("[aria-hidden=true]")) continue;
+        chunks?.push({ chunk, start: text.length });
+        text += chunk.data;
+      }
+    }
+    const body = m.content || "";
+    if (m.role === "tool") field(body, node?.querySelector("details.result > pre"));
+    else if (m.role === "user" || m.role === "system-note")
+      field(body, node?.querySelector(".bubble, .generated-details > pre"));
+    else {
+      let meta;
+      try { meta = JSON.parse(m.meta || "{}"); } catch (_) {}
+      if (meta?.placeholder === true) field(body, node?.querySelector(".stop-note"));
+      else if (body) {
+        // The common plain line and over-limit text need no detached DOM.
+        if (!node && (body.length > MD_FORMAT_CHARS ||
+            (!/[\r\n*_~\x60\[$\\<]/.test(body) && !startsBlock([body], 0)))) field(body);
+        else {
+          const bubble = node ? node.querySelector(".bubble")
+            : (findMarkdown ||= createClient({ document, Node }).markdown)(body);
+          for (const block of bubble.querySelectorAll("p, pre, .md-heading, .callout-title, th, td"))
+            field(null, block);
+        }
+      }
+      if (Array.isArray(meta?.tool_calls)) {
+        const chips = node?.querySelectorAll("details.tool-call");
+        for (const [i, call] of meta.tool_calls.entries()) {
+          field(call?.function?.name || "tool", chips?.[i]?.querySelector(".tname"));
+          field(call?.function?.arguments, chips?.[i]?.querySelector("pre"));
+        }
+      }
+    }
+    return text;
+  }
+
+  function markMessageMatch(node, query, occurrence, terms) {
+    const chunks = [];
+    const text = messageFindText(node.currentMessage, node, chunks);
+    const haystack = foldMap(text, foldSearchCharacter),
+      needle = foldMap(query, foldSearchCharacter).folded;
+    if (!needle) return;
+    let range;
+    for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length) {
+      range = [haystack.from[at], haystack.from[at + needle.length]];
+      if (!occurrence) break;
+      occurrence--;
+    }
+    const matches = range ? [range] : searchHighlightRanges(text, query, terms);
+    let first;
+    for (const [start, end] of matches.reverse())
+      for (const { chunk, start: base } of chunks) {
+        const lo = Math.max(0, start - base),
+          hi = Math.min(chunk.length, end - base);
+        if (hi <= lo) continue;
+        const selected = chunk.splitText(lo);
+        selected.splitText(hi - lo);
+        const mark = h("mark", { class: "message-find-match" }, selected.data);
+        selected.replaceWith(mark);
+        first ||= mark;
+      }
+    return first;
+  }
+
+  async function focusMessage(target, query = "", occurrence = 0, terms = null) {
+    const ticket = Symbol();
+    S.messageFocusTicket = ticket;
+    if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session, false, ticket);
+    if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
+    // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
+    if ($("sidebar").classList.contains("open")) closeSidebar();
+    if (S.view !== "chat") setView("chat");
+    const index = target.index != null && S.messages[target.index]?.seq === target.seq
+      ? target.index : S.messages.findIndex(m => m.seq === target.seq);
+    // Edit & re-run can reuse an old sequence. Never silently retarget a
+    // copied link to another answer. Legacy links have only the sequence.
+    if (index < 0 || (target.id != null && S.messages[index].id !== target.id)) {
+      clearMessageHighlight();
+      note("This message is unavailable in the Session.", true);
+      return;
+    }
+    S.follow = false;
+    reading.anchor = null;
+    const view = historyRender.window;
+    if (view?.session === target.session) {
+      view.jump = ticket;
+      view.start = Math.max(0, index - 8);
+    }
+    renderHistory();
+    const message = S.messages[index],
+      node = rendered.get(message.id);
+    if (!node) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    node.showBody?.();
+    const box = $("transcript");
+    writeReadingTop(
+      box.scrollTop + node.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    const pending = [];
+    for (const chip of node.querySelectorAll("details.chip")) {
+      if (!chip.open) {
+        pending.push(new Promise(resolve => chip.addEventListener("toggle", resolve, { once: true })));
+        chip.open = true;
+      }
+    }
+    await Promise.all(pending);
+    if (ticket !== S.messageFocusTicket || !node.isConnected) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    clearMessageHighlight();
+    const match = query && markMessageMatch(node, query, occurrence, terms);
+    if (match) {
+      // Generated instructions live in their own disclosure, and long Tool
+      // payloads scroll inside the message. Reveal the specific hit there
+      // before anchoring the outer transcript, not merely its parent row.
+      const details = match.closest("details");
+      if (details && !details.open) details.open = true;
+      match.closest(".diagram:not(.show-src)")?.querySelector(".lang > button")?.click();
+      match.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    }
+    node.classList.add("message-target");
+    const destination = match || node;
+    writeReadingTop(
+      box.scrollTop +
+        destination.getBoundingClientRect().top -
+        box.getBoundingClientRect().top -
+        box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (view?.jump === ticket) view.jump = null;
+      })
+    );
+    setTimeout(() => node.classList.remove("message-target"), 1800);
+  }
+
+  function messageMatches(query) {
+    // Keep only one query and its row offsets, not message text or parsed arguments.
+    // A replay replaces the array and appends change its length. The event
+    // reducer and metadata refresh also invalidate in-place replacements.
+    const cached = S.messageMatches?.get(S.messages);
+    if (cached && cached.session === S.current && cached.query === query && cached.count === S.messages.length)
+      return cached;
+    const hits = [], needle = foldMap(query, foldSearchCharacter).folded;
+    let total = 0;
+    if (needle)
+      for (const [index, m] of S.messages.entries()) {
+        // Only the selected row needs an offset map. Count repeated matches
+        // without making an object for every character in a large payload.
+        const text = messageFindText(m).replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
+        const start = total;
+        for (let offset = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length) total++;
+        if (total > start) hits.push({ index, seq: m.seq, start, end: total });
+      }
+    const result = { session: S.current, query, count: S.messages.length, hits, total };
+    S.messageMatches = new WeakMap([[S.messages, result]]);
+    return result;
+  }
+
+  function findInSession(step = 0) {
+    const box = $("message-find"),
+      query = $("message-query").value.trim(),
+      { hits, total } = messageMatches(query);
+    const current = box.findQuery === query && box.findSession === S.current ? box.findIndex : 0;
+    box.findIndex = total ? (current + step + total) % total : 0;
+    box.findQuery = query;
+    box.findSession = S.current;
+    $("message-find-count").textContent = !query
+      ? ""
+      : total
+        ? box.findIndex + 1 + " of " + total
+        : "No matches";
+    $("message-prev").disabled = $("message-next").disabled = !total;
+    if (total) {
+      // Locate the selected occurrence even when every row matched.
+      let lo = 0, hi = hits.length - 1;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (hits[mid].end > box.findIndex) hi = mid;
+        else lo = mid + 1;
+      }
+      const hit = hits[lo];
+      void focusMessage({ session: S.current, seq: hit.seq, index: hit.index }, query, box.findIndex - hit.start);
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+    }
+  }
+  function toggleMessageFind(open, { reset = false } = {}) {
+    const box = $("message-find");
+    box.hidden = !open;
+    $("find-session").setAttribute("aria-expanded", String(open));
+    if (reset) {
+      // A different Session has its own results. Do not cancel an incoming
+      // link/search jump or steal focus from the new route.
+      S.messageMatches = null;
+      box.findSession = null;
+      box.findIndex = 0;
+      box.findQuery = $("message-query").value = "";
+      $("message-find-count").textContent = "";
+      $("message-prev").disabled = $("message-next").disabled = true;
+      clearMessageHighlight();
+      return;
+    }
+    if (open) {
+      $("message-query").focus();
+      $("message-query").select();
+      findInSession();
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+      $("find-session").focus();
+    }
+  }
+  $("find-session").onclick = () => toggleMessageFind($("message-find").hidden);
+  $("message-query").oninput = () => findInSession();
+  $("message-prev").onclick = () => findInSession(-1);
+  $("message-next").onclick = () => findInSession(1);
+  $("message-find-close").onclick = () => toggleMessageFind(false);
+  $("message-query").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      findInSession(e.shiftKey ? -1 : 1);
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMessageFind(false);
+    }
+  });
+  window.addEventListener("keydown", e => {
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      e.key.toLowerCase() === "f" &&
+      S.view === "chat" &&
+      S.current &&
+      !activeDialog()
+    ) {
+      e.preventDefault();
+      toggleMessageFind(true);
+    }
+  });
+
   function copySessionLink(s) {
     const withKey = !S.local && !!rememberedSecret();
     navigator.clipboard.writeText(sessionLink(s)).then(
@@ -3281,8 +3584,11 @@
       if (cursor < text.length) snippet.append(text.slice(cursor));
       box.append(h("div", {
         class: "hit", tabindex: 0,
-        onclick: () => openSession(hit.session_id),
-        onkeydown: (e) => { if (e.key === "Enter") openSession(hit.session_id); },
+        role: "button",
+        onclick: () => focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms),
+        onkeydown: e => { if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault(); void focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms);
+        } },
       }, h("div", { class: "meta" }, hit.session_name + " · #" + hit.seq + " " + hit.role), snippet));
     }
   }
@@ -4189,10 +4495,17 @@
     const view = h("div", { class: "diagram-view" }, h("span", { class: "muted" }, closed ? "Rendering diagram…" : "Waiting for the diagram to finish…"));
     const box = h("div", { class: "codeblock diagram" });
     const errorMessage = h("div", { class: "diagram-error error", role: "status", hidden: true });
-    let wantedSource = !closed;
+    const connection = globalThis.navigator?.connection;
+    let deferred = closed && (connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType));
+    let wantedSource = !closed || deferred;
     let generation = 0, theme = null, pending = false;
-    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? "Diagram" : "Source"; };
-    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src"); setSource(wantedSource); } }, "Source");
+    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? (deferred ? "Render diagram" : "Diagram") : "Source"; };
+    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src");
+      if (deferred) {
+        deferred = false;
+        render();
+      }
+      setSource(wantedSource); } }, "Source");
     const save = h("button", { class: "btn ghost small", type: "button", hidden: true }, "SVG");
     const retry = h("button", { class: "btn ghost small", type: "button", hidden: true, onclick: () => { if (!pending) render(true); } }, "Retry");
     const update = (change) => {
@@ -4207,7 +4520,7 @@
     };
     const render = (force = false) => {
       const nextTheme = mermaidTheme();
-      if (!closed || (!force && theme === nextTheme)) return;
+      if (!closed || deferred || (!force && theme === nextTheme)) return;
       theme = nextTheme;
       const attempt = ++generation;
       const current = () => attempt === generation && theme === nextTheme && mermaidTheme() === nextTheme;
@@ -4252,7 +4565,7 @@
     };
     box.append(h("div", { class: "lang" }, h("span", null, "mermaid"), h("span", { class: "spacer" }), toggle, save, retry, copyButton(src)), errorMessage, view, code);
     diagramStates.set(box, { refresh: () => render() });
-    if (!closed) setSource(true);
+    if (!closed || deferred) setSource(true);
     else render();
     return box;
   }
@@ -4434,9 +4747,11 @@
   function toolCallChip(call) {
     const f = call.function || {};
     const name = f.name || "tool";
-    return h("details", { class: "chip tool-call" },
-      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))),
-      payload(f.arguments || ""));
+    return h("details", { class: "chip tool-call", ontoggle: event => {
+      const chip = event.currentTarget;
+      if (chip.open && chip.childElementCount === 1) chip.append(payload(f.arguments || ""));
+    } },
+      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))));
   }
   function toolResultChip(content, meta) {
     // The daemon stores the error outcome separately from arbitrary output.
@@ -4456,15 +4771,17 @@
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
     const canvas = canvasRef(content);
-    const chip = h("details", { class: "chip result" + (failed ? " failed" : "") },
+    const chip = h("details", { class: "chip result" + (failed ? " failed" : ""), ontoggle: event => {
+      const details = event.currentTarget;
+      if (details.open && details.childElementCount === 1) details.append(payload(content));
+    } },
       h("summary", null,
         h("span", { class: "tname" },
           h("span", { "aria-hidden": "true" }, "↳ "), label),
         content ? h("span", { class: "sr-only" }, ", output: ") : null,
         h("span", { class: "targs" }, truncate(content, 160)),
         lines > 1 ? h("span", { class: "sr-only" }, ", ") : null,
-        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null),
-      payload(content));
+        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null));
     if (!refs.length && !canvas) return chip;
     return h("div", null, chip,
       ...refs.map((id) => h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")),
@@ -5446,6 +5763,39 @@
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
     if (node.data !== text) node.data = text;
   }
+  let messageObserver = null;
+  const pendingBodies = new Set();
+  let bodyFrame = 0;
+  function drawNearMessages() {
+    bodyFrame = 0;
+    const until = performance.now() + 8;
+    for (const node of pendingBodies) {
+      pendingBodies.delete(node);
+      if (node.isConnected && node.nearViewport) node.showBody();
+      if (performance.now() >= until) break;
+    }
+    if (pendingBodies.size) bodyFrame = requestAnimationFrame(drawNearMessages);
+  }
+  function clearRenderedMessages() {
+    historyRender.window?.dispose();
+    messageObserver?.disconnect();
+    pendingBodies.clear();
+    if (bodyFrame) cancelAnimationFrame(bodyFrame);
+    bodyFrame = 0;
+    rendered.clear();
+  }
+  function observeMessage(node) {
+    if (!messageObserver) messageObserver = new IntersectionObserver((entries) => {
+      for (const {target, isIntersecting} of entries) {
+        if (!target.isConnected || rendered.get(target.currentMessage.id) !== target) continue;
+        target.nearViewport = isIntersecting;
+        if (isIntersecting) pendingBodies.add(target);
+        else pendingBodies.delete(target);
+      }
+      if (pendingBodies.size && !bodyFrame) bodyFrame = requestAnimationFrame(drawNearMessages);
+    }, { root: $("transcript"), rootMargin: "400px 0px" });
+    messageObserver.observe(node);
+  }
   function messageBody(m, build) {
     let node = rendered.get(m.id);
     if (!node) {
@@ -5453,23 +5803,45 @@
       rendered.set(m.id, node);
     }
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
-    const changed = !node.messageSignature || signature.some((part, i) => part !== node.messageSignature[i]);
     node.currentMessage = m;
-    if (changed) {
-      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+    if (Number.isSafeInteger(m.seq)) node.setAttribute("data-seq", String(m.seq));
+    node.showBody = () => {
+      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
+        // A detached cached body missed the document-wide theme change.
+        if (!node.isConnected) refreshDiagrams(node);
+        return;
+      }
+      const revealFocus = node.observedMessage && !node.messageSignature && node.firstElementChild === document.activeElement;
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
+      if (node.observedMessage) node.style.minHeight = "";
       build(node);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
-      if (m.role !== "system-note") {
+      if (m.role !== "system-note" || Number.isSafeInteger(m.seq)) {
         node.append(h("button", { class: "msg-menu", type: "button", title: "Message actions", "aria-label": "Message actions", "aria-haspopup": "menu",
           onkeydown: (e) => menuTriggerKey(e, (last) => messageMenu(e.currentTarget, node.currentMessage, node, last)),
           onclick: (e) => { e.stopPropagation(); messageMenu(e.currentTarget, node.currentMessage, node); } }, "⋯"));
       }
       node.messageSignature = signature;
+      refreshDiagrams(node);
+      // Both Enter and the observer can replace the focused Show message button.
+      if (revealFocus && node.isConnected) {
+        node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+      }
+    };
+    const lazy = S.messages.length >= 64 && !viewportPrinting && typeof IntersectionObserver === "function";
+    if (lazy && !node.observedMessage) {
+      node.observedMessage = true;
+      if (!node.messageSignature) {
+        node.style.minHeight = "48px";
+        node.append(h("button", { type: "button", class: "btn ghost small", onclick: () => node.showBody() }, "Show message"));
+      }
+      observeMessage(node);
     }
-    refreshDiagrams(node);
+    if (!lazy || node.nearViewport || node.messageSignature) node.showBody();
     return node;
   }
   function copy(text, what) {
@@ -5506,6 +5878,9 @@
       items.push(item("Copy", () => copy(text, "the message")));
       items.push(item("Copy as Markdown", () => copy(m.content, "as Markdown")));
     }
+    if (Number.isSafeInteger(m.seq) && m.id) items.push(item("Copy link", () =>
+      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) +
+        "&m=" + m.seq + "&i=" + encodeURIComponent(m.id), "message link")));
     for (const c of calls) {
       const f = c.function || {};
       items.push(item("Copy " + (f.name || "tool") + " input", () => copy(f.arguments || "", "the input")));
@@ -5517,7 +5892,7 @@
       const last = S.messages[S.messages.length - 1]?.id === m.id;
       items.push(item(last ? "Edit & re-run" : "Edit & re-run (drops the later turns)", () => beginEdit(m)));
     }
-    if (!currentTopicAttempt()) items.push(item("Fork from here", async () => {
+    if (m.role !== "system-note" && !currentTopicAttempt()) items.push(item("Fork from here", async () => {
       const s = await act({ type: "fork_session", id: S.current, name: null, up_to_seq: m.seq }, "Forked from this message");
       if (s && s.id) { S.sessions = [s, ...S.sessions.filter((x) => x.id !== s.id)]; await openSession(s.id); }
     }));
@@ -5563,6 +5938,131 @@
     }
     return historyRender.loadNotice.node;
   }
+  // Spacer heights let a scrollbar drag land inside either omitted range.
+  // Retain an overlapping portion so the reading anchor survives a shift.
+  function historyWindow(box) {
+    const count = S.messages.length, size = 16;
+    if (count < 64) {
+      // Edit and re-run can shorten a Session without changing its ID.
+      historyRender.window?.dispose();
+      return { rows: S.messages };
+    }
+    if (viewportPrinting) return { rows: S.messages };
+    let view = historyRender.window;
+    if (!view || view.session !== S.current) {
+      // A streamed step can finish while we are away, without a completion
+      // event. Resolve its saved signature before choosing which rows to mount.
+      let anchor = -1;
+      for (const candidate of reading.anchor?.candidates || []) {
+        if (candidate.live && candidate.stream) anchor = S.messages.findIndex(message => remapReadingStream(candidate, message));
+        else if (candidate.id) anchor = S.messages.findIndex(message => message.id === candidate.id);
+        if (anchor < 0) continue;
+        // The saved stream itself is not new output, but subsequent steps
+        // may have arrived without events. Respect earlier unread bookmarks.
+        if (candidate.stream && !reading.pendingLive) {
+          reading.afterSeq = Math.max(reading.afterSeq, S.messages[anchor].seq);
+          reading.pendingLive = S.messages[count - 1].seq > reading.afterSeq;
+        }
+        break;
+      }
+      view = { session: S.current, start: anchor < 0 ? count - size : Math.max(0, anchor - size / 2) };
+      historyRender.window = view;
+      const changeWindow = (start) => {
+        start = Math.max(0, Math.min(S.messages.length - size, start));
+        if (view !== historyRender.window || start === view.start) return;
+        view.start = start;
+        renderHistory();
+      };
+      const spacer = (earlier) => {
+        const button = h("button", { type: "button", class: "btn ghost small", onclick: (event) => {
+          // Replacing rows without moving the viewport can strand the reader
+          // inside a spacer. Anchor the nearest newly revealed message instead.
+          const moveFocus = document.activeElement === event.currentTarget;
+          const next = S.messages[view.start + (earlier ? -1 : size)];
+          if (view !== historyRender.window || !next) return;
+          S.follow = false;
+          reading.anchor = null;
+          changeWindow(view.start + (earlier ? -1 : 1) * size / 2);
+          const row = rendered.get(next.id);
+          if (!row?.isConnected) return;
+          row.showBody();
+          writeReadingTop(box.scrollTop + row.getBoundingClientRect().top -
+            box.getBoundingClientRect().top - box.clientHeight / 3);
+          reading.anchor = captureReadingAnchor();
+          if (moveFocus) {
+            row.tabIndex = -1;
+            row.focus({ preventScroll: true });
+          }
+        } }, earlier ? "Show earlier messages" : "Show later messages");
+        const el = h("div", { class: earlier ? "history-spacer earlier" : "history-spacer later" }, button);
+        if (earlier) el.style.alignContent = "end";
+        return el;
+      };
+      view.before = spacer(true);
+      view.after = spacer(false);
+      view.onScroll = () => {
+        if (view !== historyRender.window || view.frame) return;
+        view.frame = requestAnimationFrame(() => {
+          view.frame = 0;
+          if (view !== historyRender.window || S.follow || viewportPrinting || view.jump) return;
+          // Tab can scroll a spacer's button into view. Do not skip another
+          // window before Enter or Space has activated that control.
+          if (performance.now() >= reading.intentUntil &&
+              (view.before.contains(document.activeElement) || view.after.contains(document.activeElement))) return;
+          if (reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && performance.now() < reading.writeUntil) return;
+          const viewport = box.getBoundingClientRect();
+          const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();
+          if (view.before.isConnected && before.bottom > viewport.top - 40) {
+            changeWindow(view.start - Math.max(size / 2, Math.ceil((before.bottom - viewport.top) / 96)));
+          } else if (view.after.isConnected && after.top < viewport.bottom + 40) {
+            changeWindow(view.start + Math.max(size / 2, Math.ceil((viewport.bottom - after.top) / 96)));
+          }
+        });
+      };
+      view.dispose = () => {
+        box.removeEventListener("scroll", view.onScroll);
+        if (view.frame) cancelAnimationFrame(view.frame);
+        view.below.clear();
+        view.source = view.cache = null;
+        historyRender.window = null;
+      };
+      box.addEventListener("scroll", view.onScroll, { passive: true });
+    }
+    if (S.follow) view.start = count - size;
+    view.start = Math.min(view.start, count - size);
+    // Off-window completions and corrections produce no DOM mutation. Keep
+    // only references to the omitted records below the reader, never nodes.
+    const end = view.start + size, oldEnd = view.end ?? count;
+    const previous = view.below;
+    const changedData = view.source !== S.messages || view.count !== count || reading.changed;
+    const rebuild = changedData || (reading.pendingLive && !view.pendingLive);
+    view.pendingLive = reading.pendingLive;
+    if (changedData) view.cache = {};
+    view.source = S.messages;
+    view.count = count;
+    view.end = end;
+    // A geometry-only repaint does not need to walk the history. Moving
+    // the window changes just the records that cross its lower boundary.
+    if (rebuild) view.below = new Map();
+    else if (end === count) view.below.clear();
+    else for (let i = oldEnd; i < end; i++) view.below.delete(S.messages[i].id);
+    if (!S.follow && end < count) {
+      const pending = [...reading.unseen.keys(), ...reading.deferred.keys()];
+      const until = rebuild ? count : oldEnd;
+      for (let i = end; i < until; i++) {
+        const message = S.messages[i], row = rendered.get(message.id);
+        const old = previous?.get(message.id) || row?.currentMessage;
+        const changed = reading.changed && (!old || old.content !== message.content || old.meta !== message.meta);
+        const evicted = row && pending.some(node => row.contains(node));
+        if (changed || evicted || (reading.pendingLive && message.seq > reading.afterSeq)) reading.unseenIds.add(message.id);
+        view.below.set(message.id, message);
+      }
+    }
+    view.before.style.height = (view.start * 96) + "px";
+    view.after.style.height = ((count - view.start - size) * 96) + "px";
+    return { rows: S.messages.slice(view.start, end), start: view.start, cache: view.cache, before: view.start ? view.before : null,
+      after: view.start + size < count ? view.after : null };
+  }
   function renderHistory({ newContent = false } = {}) {
     if (S.canvas && S.canvas.sessionId !== S.current) closeCanvas();
     const box = $("transcript");
@@ -5573,14 +6073,14 @@
         historyRender.live = null;
         historyRender.welcome = null;
         historyRender.banner = null;
-        rendered.clear();
+        clearRenderedMessages();
       }
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
-        rendered.clear();
+        clearRenderedMessages();
         if (!historyRender.welcome) historyRender.welcome = welcome();
         if (S.current && !S.daemonOnline) {
           if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
@@ -5598,33 +6098,63 @@
         if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
         wanted.push(historyRender.banner);
       }
-      const lastUser = [...S.messages].reverse().find((m) => m.role === "user" && m.generated_by == null);
-      const lastAnswer = [...S.messages].reverse().find((m) => m.role === "assistant" && m.content);
+      const window = historyWindow(box), cache = window.cache || {};
+      if (!("lastUser" in cache)) {
+        const newest = [...S.messages].reverse();
+        cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
+        cache.lastAnswer = newest.find((m) => m.role === "assistant" && m.content);
+      }
+      const { lastUser, lastAnswer } = cache;
       const active = new Set(), messageIds = new Set();
       // Recompute the display context on normal renders, including local
       // midnight and timezone changes, without touching stable turn nodes.
       const today = new Date().toDateString();
       const timeContext = [uiLocale(), today, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");
+      // Intl.DateTimeFormat setup dominates a mobile frame when repeated per row.
+      if (historyRender.formatContext !== timeContext) {
+        const formatters = new Map();
+        historyRender.formatContext = timeContext;
+        historyRender.formatStamp = (value, options) => {
+          const key = JSON.stringify(options);
+          if (!formatters.has(key)) formatters.set(key, new Intl.DateTimeFormat(uiLocale(), options));
+          return formatters.get(key).format(value);
+        };
+      }
       let turn = null, group = null;
       const open = (role, when, msg) => {
         const g = speaker(role);
         if (g === group && turn) return turn.items;
         group = g;
-        // A turn's first message is its stable key. Users always start a turn.
-        const key = g + ":" + currentMessage.id;
+        // A window can start inside one long assistant/Tool turn. Preserve
+        // its real key so moving the window never detaches the focused row.
+        let first = currentMessage;
+        if (window.before && currentMessage === window.rows[0] && g !== "user") {
+          let start = window.start;
+          const known = cache.leadingTurn;
+          while (start > 0) {
+            if (known && start >= known.start && start <= known.end) { start = known.start; break; }
+            const prior = S.messages[start - 1];
+            if (speaker(prior.role === "user" && prior.generated_by != null ? "assistant" : prior.role) !== g) break;
+            start--;
+          }
+          cache.leadingTurn = { start, end: window.start };
+          first = S.messages[start];
+          when = first.created_at;
+        }
+        const key = g + ":" + first.id;
         turn = historyRender.turns.get(key);
         if (!turn) {
           const who = h("div", { class: "who " + g }, WHO[g]);
           const time = h("span");
           who.append(time);
           const body = h("div");
-          turn = { el: h("div", { class: "turn " + g, "data-turn-id": currentMessage.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
+          turn = { el: h("div", { class: "turn " + g, "data-turn-id": first.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
           historyRender.turns.set(key, turn);
         }
         turn.items = [];
         turn.message = currentMessage;
         if (turn.when !== when || turn.timeContext !== timeContext) {
-          const stamp = turnTimestamp(when, today);
+          const stamp = turnTimestamp(when, today, historyRender.formatStamp);
           turn.time.replaceChildren(...(stamp ? [stamp] : []));
           turn.time.hidden = !stamp;
           turn.when = when;
@@ -5641,7 +6171,8 @@
         return turn.items;
       };
       let currentMessage;
-      for (const m of S.messages) {
+      if (window.before) wanted.push(window.before);
+      for (const m of window.rows) {
         currentMessage = m;
         messageIds.add(m.id);
         if (m.role === "user" && m.generated_by == null) {
@@ -5687,6 +6218,7 @@
           }));
         }
       }
+      if (window.after) wanted.push(window.after);
       for (const [key, entry] of historyRender.turns) {
         if (!active.has(key)) {
           releaseAttachmentObjectUrls(entry.el);
@@ -5707,7 +6239,11 @@
         }
         reconcileChildren(entry.body, entry.items);
       }
-      for (const id of rendered.keys()) if (!messageIds.has(id)) rendered.delete(id);
+      for (const [id, node] of rendered) if (!messageIds.has(id)) {
+        messageObserver?.unobserve(node);
+        pendingBodies.delete(node);
+        rendered.delete(id);
+      }
       if (!historyRender.live) historyRender.live = h("div", { id: "live", class: "turn", "data-live-root": S.current });
       wanted.push(historyRender.live);
       reconcileChildren(box, wanted);
@@ -6425,11 +6961,43 @@
     // A Session may have finished while it was not selected. Resolve a saved
     // live bookmark against the matching persisted step, not an empty #live.
     if (candidate.live && candidate.stream) {
-      const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
-      if (committed) remapReadingStream(candidate, committed);
+      // Replayed arrays can replace old content; ordinary live fragments
+      // should not rescan the same history while waiting for the saved block.
+      // In-place completions already remap through commitReadingStream().
+      const checked = candidate.checked ||= new WeakMap();
+      if (checked.get(S.messages) !== S.messages.length) {
+        const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
+        if (committed) remapReadingStream(candidate, committed);
+        else checked.set(S.messages, S.messages.length);
+      }
+      if (candidate.live) {
+        // Tool rows before the live text may have disappeared while away.
+        const live = box.querySelector("[data-live-root] .streaming");
+        const block = live?.querySelectorAll(anchorBlocks)[candidate.stream.block];
+        if (block) candidate.node = block;
+        return block;
+      }
     }
     const message = candidate.live ? box.querySelector("[data-live-root]")
       : [...box.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === candidate.id);
+    // A saved block can be deep inside a tall message. Its short placeholder
+    // may never intersect if we restore the old scrollTop before building it.
+    if (candidate.block >= 0 && message?.observedMessage && !message.messageSignature) message.showBody();
+    if (message && candidate.disclosure) {
+      const { index, payload, top, left } = candidate.disclosure;
+      const detail = message.querySelectorAll("details.chip, details.generated-details")[index];
+      if (detail) {
+        if (!detail.open) detail.open = true;
+        const pre = detail.querySelector("pre");
+        // Tool payloads are created on toggle. The transcript observer will
+        // restore this anchor again when the payload has been mounted.
+        if (!pre) return null;
+        pre.scrollTop = top;
+        pre.scrollLeft = left;
+        candidate.node = payload ? pre : detail.querySelector("summary");
+        return candidate.node;
+      }
+    }
     const node = message && (candidate.block < 0 ? message : message.querySelectorAll(anchorBlocks)[candidate.block]);
     if (node) candidate.node = node;
     return node;
@@ -6483,7 +7051,21 @@
         (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest("[data-live-root]"));
       reading.saved.delete(reading.session);
       reading.saved.set(reading.session, { follow: S.follow,
-        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => ({ ...candidate, node: null })) }, unseenIds,
+        anchor: anchor && { top: anchor.top, candidates: anchor.candidates.map(candidate => {
+          const saved = { ...candidate, node: null };
+          // Only a disclosure containing the saved passage, never other
+          // messages, its text, or a detached DOM node, follows Back.
+          const detail = candidate.id && candidate.node?.closest?.("details.chip[open], details.generated-details[open]");
+          if (detail) {
+            const row = detail.closest("[data-message-id]");
+            const pre = detail.querySelector("pre");
+            saved.disclosure = {
+              index: [...row.querySelectorAll("details.chip, details.generated-details")].indexOf(detail),
+              payload: pre === candidate.node, top: pre?.scrollTop || 0, left: pre?.scrollLeft || 0
+            };
+          } else if (candidate.node) delete saved.disclosure;
+          return saved;
+        }) }, unseenIds,
         pendingContent: reading.pendingContent, unseenLive,
         afterSeq: reading.pendingLive ? reading.afterSeq : S.messages.reduce((seq, message) => Math.max(seq, message.seq || 0), -1) });
       // Reading bookmarks retain IDs/offsets rather than detached transcript DOM.
@@ -6567,7 +7149,9 @@
     for (const [node, start] of reading.unseen) {
       if (!node.isConnected || !box.contains(node) || outputBottom(node, start) <= bottom + 1) reading.unseen.delete(node);
     }
-    $("jump").classList.toggle("hidden", S.follow || !reading.unseen.size);
+    const omitted = historyRender.window?.after.isConnected &&
+      [...reading.unseenIds].some(id => historyRender.window.below.has(id));
+    $("jump").classList.toggle("hidden", S.follow || !(reading.unseen.size || omitted));
   }
   function observeReadingNodes(records) {
     const changed = readingGeometryChanged(records);
@@ -6636,6 +7220,7 @@
   watchReadingDetails($("transcript"));
   function resumeReadingFollow() {
     S.follow = true;
+    if ($("transcript").querySelector(".history-spacer.later")) renderHistory();
     reading.unseen.clear(); reading.unseenIds.clear(); reading.deferred.clear();
     reading.pendingContent = false; reading.pendingLive = false;
     setReadingAdjustment(0);
@@ -7104,11 +7689,18 @@
     if (activityToggle.getAttribute("aria-label") !== activityLabel) activityToggle.setAttribute("aria-label", activityLabel);
   }
 
-  function setActivityDrawer(open) {
-    $("notes-panel").classList.toggle("hidden", !open);
-    $("notes-btn").setAttribute("aria-expanded", String(open));
+  function setActivityDrawer(open, { layout = false } = {}) {
+    const panel = $("notes-panel"), button = $("notes-btn");
+    const returnFocus = !open && panel.contains(document.activeElement);
+    panel.classList.toggle("hidden", !open);
+    button.setAttribute("aria-expanded", String(open));
+    if (layout) {
+      if (returnFocus) button.focus({ preventScroll: true });
+      return;
+    }
+    S.navigation?.activityChanged();
     if (open) { S.unread = 0; renderStatus(); }
-    (open ? $("notes-close") : $("notes-btn")).focus({ preventScroll: true });
+    (open ? $("notes-close") : button).focus({ preventScroll: true });
   }
 
   function renderNotes() {
@@ -7552,6 +8144,7 @@
     // nested prompt/viewer instead becomes the active layer.
     if (options.background && dialogStack.length) dialogStack.unshift(entry);
     else dialogStack.push(entry);
+    S.navigation?.changed();
     let pointerStartedOutside = false, pointerEndedOutside = false;
     entry.pointerdown = (e) => {
       pointerStartedOutside = e.target === node;
@@ -7596,6 +8189,7 @@
     if (entry) {
       if (popover && node.contains(popover)) closePopover({ restore: false });
       dialogStack.splice(index, 1);
+      S.navigation?.changed();
       releaseDialog(entry);
     }
     if (remove) node.remove();
@@ -9642,6 +10236,7 @@
       h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
+    if (tool.off_no_longer_offered === true) return "off, no longer offered (turn on to forget)";
     if (typeof tool.enabled !== "boolean") return "unknown";
     if (typeof tool.listed_in_new_session_prefix !== "boolean"
       || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
@@ -9722,6 +10317,7 @@
             }
             enabled = desired;
             if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            if (enabled && updated.sync_pending) note("Tool preference saved; server sync is pending.");
             refreshSettings();
             if (!body.isConnected) return;
             const fresh = await list();
@@ -10332,11 +10928,13 @@
     for (const updated of result.messages || []) {
       const message = current.get(updated.id);
       if (!message || message.content !== updated.content || message.seq !== updated.seq) continue;
+      if (message.meta !== updated.meta) S.messageMatches = null;
       message.meta = updated.meta;
     }
     if (S.view === "chat") renderHistory();
   }
-  async function openSession(id, stay) {
+  async function openSession(id, stay, messageTicket = null) {
+    S.messageFocusTicket = messageTicket;
     const sameSession = S.current === id;
     const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
     const editingMessageId = sameSession ? S.editMessageId : null;
@@ -10345,9 +10943,11 @@
     if (S.current !== id) invalidateBranchSummary();
     cancelEventRender();
     resetReadingSession(id);
+    if (!sameSession && $("message-find")?.findSession != null) toggleMessageFind(false, { reset: true });
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
+    S.navigation?.changed();
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
@@ -10370,7 +10970,6 @@
       if (r.last_run && r.last_run.steps) (S.usage = S.usage || {})[id] = r.last_run;
       renderStatus();
     }).catch(() => {});
-    if (!sameSession) rendered.clear(); // a reload may carry edited messages
     renderChips();
     const draftKey = sessionCacheKey(S.storageScope, id);
     const draft = Object.prototype.hasOwnProperty.call(attachmentDrafts, draftKey) ? attachmentDrafts[draftKey] : loadDraft(S.storageScope, id);
@@ -11414,6 +12013,7 @@
   }
   function setSidebar(open, { focus = false } = {}) {
     $("sidebar").classList.toggle("open", open);
+    S.navigation?.changed();
     syncSidebar();
     if (open && focus && getComputedStyle($("sidebar")).position === "absolute" && focusVisible($("new-session"))) {
       $("new-session").focus({ preventScroll: true });
@@ -11768,7 +12368,10 @@
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
-        if (here && reduceMessage(S.messages, ev)) scheduleEventRender({ history: true, newContent: true });
+        if (here && reduceMessage(S.messages, ev)) {
+          S.messageMatches = null;
+          scheduleEventRender({ history: true, newContent: true });
+        }
         break;
       case "message_delta":
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
@@ -12465,7 +13068,14 @@
     if (S.linkedSession && !linked) note("That Session link points to a Session that no longer exists.", true);
     S.linkedSession = null;
     const target = linked || S.sessions.find((s) => s.id === S.current) || S.sessions.find((s) => s.id === saved) || S.mainChat || S.sessions[0];
-    if (target) await openSession(target.id, true);
+    if (target) {
+      await openSession(target.id, true);
+      if (linked && S.linkedMessage?.session === linked.id && S.current === linked.id) {
+        const destination = S.linkedMessage;
+        S.linkedMessage = null;
+        await focusMessage(destination);
+      }
+    }
     else renderAll();
     if (S.view !== "chat") setView(S.view);
     refreshTools();
@@ -14062,7 +14672,10 @@
           roomFor(bytes).then((room) => {
             bytes.fill(0);
             if (room !== S.room) return note("That link is for another daemon: open it in a new tab.", true);
-            if (S.sessions.some((x) => x.id === frag.s)) openSession(frag.s);
+            if (S.sessions.some((x) => x.id === frag.s)) {
+              const destination = frag.m ? messageDestination(frag) : null;
+              if (destination) void focusMessage(destination); else openSession(frag.s);
+            }
             else note("That Session link points to a Session that no longer exists.", true);
           });
         }
@@ -14071,14 +14684,17 @@
     }
     const local = document.querySelector('meta[name="formless-local"]');
     if (frag.s && !frag.local && (S.channel || local)) {
-      history.replaceState(null, "", location.pathname);
-      if (!S.channel) S.linkedSession = frag.s;
-      else if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
+      history.replaceState(S.navigation?.fragment() || null, "", location.pathname);
+      const destination = frag.m ? messageDestination(frag) : null;
+      if (!S.channel) { S.linkedSession = frag.s; S.linkedMessage = destination; }
+      else if (S.sessions.some(s => s.id === frag.s)) {
+        if (destination) void focusMessage(destination); else openSession(frag.s);
+      }
       else note("That Session link points to a Session that no longer exists.", true);
       return;
     }
     if (!local || !frag.local) return;
-    if (frag.s) S.linkedSession = frag.s;
+    if (frag.s) { S.linkedSession = frag.s; S.linkedMessage = frag.m ? messageDestination(frag) : null; }
     const token = frag.local;
     const old = S.ws;
     S.ws = null;
@@ -14086,6 +14702,188 @@
     if (old) old.close();
     connectLocal(token);
   });
+
+  function installAppHistory() {
+    let trail = [],
+      position = -1,
+      scope = null,
+      tag,
+      scheduled = false,
+      restoring = false;
+    let returningTo = null, fragmentEntry = false, dockedOnly = false;
+    const mobileActivity = () => getComputedStyle($("notes-panel")).position === "absolute";
+    const activityOpen = () => !$("notes-panel").classList.contains("hidden");
+    const snapshot = () => ({
+      session: S.current,
+      view: S.view,
+      drawer: $("sidebar").classList.contains("open") && getComputedStyle($("sidebar")).position === "absolute",
+      activity: activityOpen() && mobileActivity(),
+      dialogs: dialogStack.filter(entry => entry.node.isConnected).length
+    });
+    const equal = (a, b) =>
+      a && a.session === b.session && a.view === b.view && a.drawer === b.drawer && a.activity === b.activity && a.dialogs === b.dialogs;
+    const state = i => ({ formlessNavigation: tag, position: i });
+    const record = () => {
+      scheduled = false;
+      let replace = fragmentEntry;
+      fragmentEntry = false;
+      if (!S.storageScope || !S.current || restoring || returningTo !== null) return;
+      const next = snapshot();
+      if (scope !== S.storageScope || position < 0) {
+        scope = S.storageScope;
+        dockedOnly = false;
+        tag = crypto.getRandomValues(new Uint32Array(2)).join("-");
+        position = 0;
+        trail = [next];
+        history.replaceState(state(0), "", location.pathname + location.search);
+        return;
+      }
+      const previous = trail[position];
+      if (equal(previous, next)) return;
+      // Closing an overlay with its Close button consumes the same entry
+      // as Back, so a second Back immediately reaches the previous route.
+      if (
+        previous.session === next.session &&
+        previous.view === next.view &&
+        (previous.dialogs > next.dialogs || (previous.drawer && !next.drawer) || (previous.activity && !next.activity))
+      ) {
+        let index = position - 1;
+        while (
+          index >= 0 &&
+          !equal(trail[index], next) &&
+          trail[index].session === next.session &&
+          trail[index].view === next.view &&
+          (trail[index].dialogs || trail[index].drawer || trail[index].activity)
+        )
+          index--;
+        if (index >= 0 && equal(trail[index], next)) {
+          for (let i = index + 1; i <= position; i++) trail[i].dismissed = true;
+          returningTo = index;
+          history.go(index - position);
+          return;
+        }
+      }
+      // A pasted fragment already pushed an entry. Reuse it instead of
+      // making Back stop twice on the same Session.
+      const push = route => {
+        trail.splice(++position, Infinity, route);
+        if (replace) history.replaceState(state(position), "", location.pathname + location.search);
+        else history.pushState(state(position), "", location.pathname + location.search);
+        replace = false;
+      };
+      if (next.activity && (previous.view !== next.view || previous.session !== next.session)) {
+        // Activity can float above more than one route layer (Sessions,
+        // dialog). Retire that stack down to the actual bare route.
+        const bare = route => ({ ...route, drawer: false, activity: false, dialogs: 0 });
+        const layered = route => route.drawer || route.activity || route.dialogs;
+        let index = position;
+        while (index > 0 && layered(trail[index]) &&
+               trail[index].session === previous.session && trail[index].view === previous.view) index--;
+        if (index < position && !trail[index].dismissed && equal(trail[index], bare(previous))) {
+          for (let i = index + 1; i < position; i++) trail[i].dismissed = true;
+          trail[position] = bare(next);
+        } else {
+          // A docked panel may have become a drawer just before navigation.
+          if (layered(previous)) trail[position] = bare(previous);
+          push(bare(next));
+        }
+      }
+      // Two dialogs can open within the same microtask. Keep one step per layer.
+      for (let count = previous.dialogs + 1; count < next.dialogs; count++) push({ ...next, dialogs: count });
+      push(next);
+    };
+    const changed = () => {
+      if (!scheduled && !restoring) {
+        scheduled = true;
+        queueMicrotask(record);
+      }
+    };
+    window.addEventListener("popstate", event => {
+      if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
+      const next = trail[event.state.position];
+      if (!next) return;
+      const from = position;
+      position = event.state.position;
+      const direction = Math.sign(position - from);
+      // A deleted Session or an already dismissed dialog cannot be restored.
+      // Traverse in the user's direction, without recording a replacement
+      // route that would send Back (or Forward) into the same entry again.
+      const stale = route => route.dismissed || route.dialogs > dialogStack.length ||
+        !S.sessions.some(s => s.id === route.session);
+      if (direction && stale(next)) {
+        returningTo = null;
+        let cursor = position + direction;
+        while (trail[cursor] && stale(trail[cursor])) cursor += direction;
+        if (trail[cursor]) history.go(cursor - position);
+        else if (direction > 0) {
+          // No live Forward destination. Leave the last real route selected.
+          returningTo = from;
+          history.go(from - position);
+        } else {
+          // Even the original Session is gone. This becomes the app root.
+          trail[0] = snapshot();
+          if (position) history.go(-position);
+        }
+        return;
+      }
+      if (returningTo === position) {
+        returningTo = null;
+        changed();
+        return;
+      }
+      returningTo = null;
+      restoring = true;
+      try {
+        while (dialogStack.length > next.dialogs) {
+          const before = activeDialog();
+          dismissDialog(before);
+          if (activeDialog() === before) return; // A required decision still owns focus.
+        }
+        // openSession selects synchronously and guards its delayed response
+        // with sessionSeq. Apply this entry's view and drawer now too: an
+        // older response must never replay its route over a later Back.
+        if (next.session === S.current && next.view === S.view && direction < 0) {
+          for (let i = position + 1; i <= from; i++) {
+            const layer = trail[i];
+            if (layer.session === next.session && layer.view === next.view &&
+                (layer.dialogs > next.dialogs || (layer.drawer && !next.drawer) || (layer.activity && !next.activity)))
+              layer.dismissed = true;
+          }
+        }
+        if (S.current !== next.session) void openSession(next.session, true);
+        if (next.view !== S.view) setView(next.view);
+        setSidebar(next.drawer);
+        if (mobileActivity() && next.activity !== activityOpen()) setActivityDrawer(next.activity);
+      } finally {
+        restoring = false;
+        changed();
+      }
+    });
+    return { changed, activityChanged() { dockedOnly = false; changed(); }, layoutChanged() {
+      // pushState would discard Forward. If the user has gone Back, keep
+      // a docked panel desktop-only rather than opening an unsolicited
+      // mobile drawer. An explicit toggle supersedes that preference.
+      const route = trail[position];
+      if (!route || (!dockedOnly && !activityOpen())) return;
+      const mobile = mobileActivity();
+      if (dockedOnly && !mobile) {
+        dockedOnly = false;
+        setActivityDrawer(true, { layout: true });
+      } else if (mobile && activityOpen() && !route.activity &&
+                 trail.slice(position + 1).some(entry => !entry.dismissed)) {
+        dockedOnly = true;
+        setActivityDrawer(false, { layout: true });
+      } else if (!dialogStack.length && activityOpen() && route.activity !== mobile) {
+        // Required dialogs keep their own entries until explicitly closed.
+        changed();
+      }
+    }, fragment() {
+      fragmentEntry = true;
+      changed();
+      return position >= 0 ? state(position) : null;
+    } };
+  }
+  S.navigation = installAppHistory();
 
   (function init() {
     if (history.state?.forgetWarning) {
@@ -14101,6 +14899,7 @@
     }
     // A Session link (#s=…) opens that Session once connected.
     S.linkedSession = frag.s || null;
+    if (frag.s && frag.m) S.linkedMessage = messageDestination(frag);
     if (document.querySelector('meta[name="formless-local"]')) {
       if (!frag.local && location.hash) history.replaceState(null, "", location.pathname);
       connectLocal(frag.local || null);

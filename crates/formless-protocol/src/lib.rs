@@ -8,8 +8,8 @@
 //!   optional field (with `#[serde(default)]`), a new `Request` or `Event`
 //!   variant. Peers ignore fields they don't know; a daemon answers a
 //!   request type it doesn't know with an `unsupported` error (see
-//!   [`unsupported`]); clients skip events they can't parse. Name the new
-//!   capability in [`FEATURES`] so peers can check for it.
+//!   [`unsupported`]); clients can skip well-formed events with an unknown
+//!   type. Name the new capability in [`FEATURES`] so peers can check for it.
 //! - Removing or renaming a field or variant, or changing a field's type
 //!   or meaning, is major: bump [`PROTOCOL_VERSION`], and raise
 //!   [`MIN_PROTOCOL_VERSION`] only when the old shape is no longer served.
@@ -43,6 +43,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
 pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,6 +630,7 @@ pub const FEATURES: &[&str] = &[
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
+    JOB_OPTIONS_PATCH_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
 ];
@@ -2302,9 +2304,10 @@ pub struct RunSummary {
     pub paused: f64,
     pub edited: f64,
     pub corrected: f64,
-    /// Shares of finished Runs the user rated 👍 / 👎.
+    /// Non-additive share of finished Runs the user rated 👍.
     #[serde(default)]
     pub rated_good: f64,
+    /// Share of finished Runs whose outcome is `rated_bad` (👎).
     #[serde(default)]
     pub rated_bad: f64,
     pub avg_steps: f64,
@@ -2699,7 +2702,7 @@ pub struct SkillInfo {
     pub enabled: bool,
     /// Where it was installed from (folder, git URL, zip).
     pub source: String,
-    /// "user", "import" or "auto".
+    /// "user", "agent", "import" or "auto".
     pub author: String,
     /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
@@ -2757,6 +2760,9 @@ pub struct McpServerInfo {
     /// The server's own tool names left out (`disabled_tools`).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// Disabled names absent from the last complete listing on the current connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_disabled_tools: Vec<String>,
 }
 
 /// A sub-agent started by `agents.run` (its transcript is stored apart
@@ -3434,7 +3440,8 @@ pub enum Request {
     },
     /// The user's verdict on a Run's answer (👍/👎, SPEC §8.7): `rating`
     /// "good", "bad" or "" to clear; `run_id` defaults to the Session's
-    /// latest finished Run.
+    /// latest finished Run, except a newer unfinished Run with an existing
+    /// legacy rating is selected rather than targeting an older finished Run.
     RateRun {
         session_id: String,
         #[serde(default)]
@@ -4046,13 +4053,20 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// Change a job's overlap policy or delivery (`deliver: null` clears).
+    /// Change overlap or replace delivery targets; omitted fields are unchanged, and `{}` clears all.
     SetJobOptions {
         id: String,
         #[serde(default)]
         overlap: Option<String>,
         #[serde(default)]
         deliver: Option<serde_json::Value>,
+    },
+    /// Atomically patch named delivery targets; `{}` clears all and null target values remove them.
+    PatchJobOptions {
+        id: String,
+        #[serde(default)]
+        overlap: Option<String>,
+        deliver: serde_json::Value,
     },
     /// Enabling also approves an agent-created recurring job.
     SetJobEnabled {
@@ -4407,6 +4421,57 @@ pub enum ServerMessage {
         error: Option<String>,
     },
     Event(#[serde(serialize_with = "serialize_server_event")] Event),
+}
+
+/// Classify a failed decode without treating malformed known events or replies as optional.
+pub fn is_unknown_event_frame(frame: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Envelope {
+        Event {
+            #[serde(rename = "type")]
+            tag: String,
+        },
+    }
+
+    #[derive(Debug)]
+    enum TagError {
+        Unknown,
+        Invalid,
+    }
+
+    impl std::fmt::Display for TagError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+
+    impl std::error::Error for TagError {}
+
+    impl serde::de::Error for TagError {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Self::Invalid
+        }
+
+        fn unknown_variant(_: &str, _: &'static [&'static str]) -> Self {
+            Self::Unknown
+        }
+    }
+
+    if frame.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return false;
+    }
+    let Ok(Envelope::Event { tag }) = serde_json::from_slice(frame) else {
+        return false;
+    };
+    if tag.is_empty() {
+        return false;
+    }
+
+    // Probe only the discriminator using Event's own tags, never its payload.
+    let fields = std::iter::once(("type", tag.as_str()));
+    let probe = serde::de::value::MapDeserializer::<_, TagError>::new(fields);
+    matches!(Event::deserialize(probe), Err(TagError::Unknown))
 }
 
 fn serialize_server_event<S>(event: &Event, serializer: S) -> Result<S::Ok, S::Error>
@@ -5969,6 +6034,25 @@ mod tests {
             }
         ));
         assert!(FEATURES.contains(&USAGE_BY_DAY_UTC_OFFSET_FEATURE));
+    }
+
+    #[test]
+    fn job_options_patch_is_a_distinct_advertised_request() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum PreviousRequest {
+            SetJobOptions,
+        }
+
+        let request = serde_json::to_value(Request::PatchJobOptions {
+            id: "job".into(),
+            overlap: None,
+            deliver: serde_json::json!({"notify": null}),
+        })
+        .unwrap();
+        assert_eq!(request["type"], "patch_job_options");
+        assert!(serde_json::from_value::<PreviousRequest>(request).is_err());
+        assert!(FEATURES.contains(&JOB_OPTIONS_PATCH_FEATURE));
     }
 
     #[test]
