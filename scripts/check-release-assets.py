@@ -29,17 +29,25 @@ def tag_package_assets(release_id):
     )
 
 
-def expected_release_assets(release_id, channel):
+def expected_release_assets(release_id, channel, *, include_macos=True):
+    if not include_macos and channel != "main":
+        raise ValueError("macOS assets are required for tagged releases")
     required = [f"formless-{release_id}-sbom.cdx.json"]
     required.extend(
         f"formless-{release_id}-{target}.{archive}"
         for target, archive in CLI_ARCHIVES
+        if include_macos or not target.endswith("-apple-darwin")
     )
     if channel == "main":
+        if include_macos:
+            required.extend(
+                (
+                    f"formless-desktop-{release_id}-aarch64-apple-darwin.dmg",
+                    f"formless-desktop-{release_id}-x86_64-apple-darwin.dmg",
+                )
+            )
         required.extend(
             (
-                f"formless-desktop-{release_id}-aarch64-apple-darwin.dmg",
-                f"formless-desktop-{release_id}-x86_64-apple-darwin.dmg",
                 f"formless-desktop-{release_id}-x86_64-pc-windows-msvc.exe",
                 f"formless-desktop-{release_id}-x86_64-unknown-linux-gnu.deb",
                 f"formless_{release_id}_amd64.deb",
@@ -59,11 +67,11 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def check_release_assets(release_id, channel, assets):
+def check_release_assets(release_id, channel, assets, *, include_macos=True):
     assets = Path(assets)
     if not assets.is_dir():
         raise ValueError(f"release asset directory is missing: {assets}")
-    required = expected_release_assets(release_id, channel)
+    required = expected_release_assets(release_id, channel, include_macos=include_macos)
     missing = []
     invalid_sboms = []
     invalid_checksums = []
@@ -109,9 +117,12 @@ def main():
     parser.add_argument("release_id")
     parser.add_argument("channel", choices=("main", "tag"))
     parser.add_argument("assets", type=Path)
+    parser.add_argument("--without-macos", action="store_true", help="Verify an automatic Windows/Linux preview")
     args = parser.parse_args()
     try:
-        check_release_assets(args.release_id, args.channel, args.assets)
+        check_release_assets(
+            args.release_id, args.channel, args.assets, include_macos=not args.without_macos
+        )
     except ValueError as error:
         parser.error(str(error))
 

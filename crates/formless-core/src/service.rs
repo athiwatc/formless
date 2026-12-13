@@ -152,12 +152,12 @@ fn plan_for(paths: &Paths, exe: &Path, home: &Path, os: ServiceOs) -> Result<Pla
         // expansion too, so literal exclamation marks survive inherited /V:ON.
         let data = data.replace('%', "%%");
         let config = config.replace('%', "%%");
-        let log = log.replace('%', "%%");
         let exe_s = exe_s.replace('%', "%%");
         let file = paths.data_dir.join(format!("{name}-service.cmd"));
+        // The foreground daemon owns its append handles and opens them with
+        // delete sharing. cmd.exe must not open or hold the live log.
         let contents = format!(
-            "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"FORMLESS_DATA_DIR={data}\"\r\nset \"FORMLESS_CONFIG_DIR={config}\"\r\nset \"{}=1\"\r\n\"{exe_s}\" daemon serve --stay >> \"{log}\" 2>&1\r\n",
-            crate::logs::DAEMON_LOG_ENV
+            "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"FORMLESS_DATA_DIR={data}\"\r\nset \"FORMLESS_CONFIG_DIR={config}\"\r\n\"{exe_s}\" daemon serve --stay --own-log\r\n"
         );
         let task = format!("Formless ({name})");
         Ok(Plan {
@@ -273,7 +273,9 @@ fn login_name() -> Option<std::ffi::OsString> {
     let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buffer = [0u8; 16 * 1024];
     let mut found = std::ptr::null_mut();
-    // The reentrant call stores the username in this call's scratch buffer.
+    // SAFETY: record, buffer, and found are writable for the call. On success
+    // with a non-null result, pw_name points into buffer and is copied before
+    // the scratch storage goes out of scope.
     unsafe {
         let status = libc::getpwuid_r(
             libc::getuid(),
@@ -900,8 +902,10 @@ mod tests {
         assert!(p
             .contents
             .contains(r#"set "FORMLESS_DATA_DIR=C:\Users\A space & %%TEMP%%!\data""#));
-        assert!(p.contents.contains(r#""C:\Program Files\A & %%NAME%%!\formless.exe" daemon serve --stay >> "C:\Users\A space & %%TEMP%%!\data/daemon.log" 2>&1"#)
-            || p.contents.contains(r#""C:\Program Files\A & %%NAME%%!\formless.exe" daemon serve --stay >> "C:\Users\A space & %%TEMP%%!\data\daemon.log" 2>&1"#));
+        assert!(p.contents.contains(
+            r#""C:\Program Files\A & %%NAME%%!\formless.exe" daemon serve --stay --own-log"#
+        ));
+        assert!(!p.contents.contains(">>"));
         let preview = dry_run(&p);
         assert!(preview.contains(&p.contents));
         assert!(preview.contains("$ schtasks /Create"));

@@ -323,7 +323,7 @@ impl Journal {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
+            if metadata.mode() & 0o077 != 0 || metadata.uid() != effective_uid() {
                 bail!("Review journal directory is not owner-only");
             }
         }
@@ -426,7 +426,7 @@ impl Journal {
             let owned = self._guard.metadata()?;
             if (named.dev(), named.ino()) != (owned.dev(), owned.ino())
                 || named.mode() & 0o077 != 0
-                || named.uid() != unsafe { libc::geteuid() }
+                || named.uid() != effective_uid()
             {
                 bail!("Private review journal directory identity or permissions changed");
             }
@@ -463,6 +463,8 @@ impl Journal {
             } else {
                 libc::O_RDONLY
             };
+            // SAFETY: the directory file remains open, name is NUL-terminated, and the creation
+            // mode is supplied.
             let fd = unsafe {
                 libc::openat(
                     self._guard.as_raw_fd(),
@@ -474,6 +476,8 @@ impl Journal {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: openat returned a fresh nonnegative descriptor. File takes sole
+            // ownership.
             Ok(unsafe { File::from_raw_fd(fd) })
         }
         #[cfg(windows)]
@@ -493,7 +497,7 @@ impl Journal {
             use std::os::unix::fs::MetadataExt;
             if metadata.nlink() != 1
                 || metadata.mode() & 0o077 != 0
-                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.uid() != effective_uid()
             {
                 bail!("Private review receipt permissions or ownership are unsafe");
             }
@@ -571,6 +575,8 @@ impl Journal {
             use std::os::fd::AsRawFd;
             let source = std::ffi::CString::new(temporary_name.as_str())?;
             let target = std::ffi::CString::new(final_name.as_str())?;
+            // SAFETY: both names are live C strings relative to the same open directory
+            // descriptor.
             if unsafe {
                 libc::renameat(
                     self._guard.as_raw_fd(),
@@ -600,6 +606,12 @@ impl Journal {
     }
 }
 #[cfg(unix)]
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments and returns the calling process's effective UID.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
 fn create_directory(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(path)?;
@@ -614,6 +626,8 @@ fn create_directory(path: &Path) -> Result<()> {
         .chain(std::iter::once(0))
         .collect();
     let security = crate::win_pipe::OwnerOnly::new()?;
+    // SAFETY: the UTF-16 path ends in NUL and the security attributes and descriptor outlive
+    // the call.
     if unsafe {
         windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(
             wide.as_ptr(),
@@ -671,6 +685,8 @@ fn open_private(path: &Path, create: bool) -> Result<File> {
                 .chain(std::iter::once(0))
                 .collect();
             let security = crate::win_pipe::OwnerOnly::new()?;
+            // SAFETY: the UTF-16 path ends in NUL and the security attributes and descriptor
+            // outlive the call.
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -685,6 +701,8 @@ fn open_private(path: &Path, create: bool) -> Result<File> {
             if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: CreateFileW returned a new handle distinct from INVALID_HANDLE_VALUE.
+            // File owns it now.
             unsafe { File::from_raw_handle(handle) }
         } else {
             OpenOptions::new()
@@ -713,8 +731,8 @@ fn open_private(path: &Path, create: bool) -> Result<File> {
 /// closed.
 ///
 /// # Safety
-/// For a non-null pointer with a valid capacity, the caller must provide an
-/// readable allocation of at least `capacity` UTF-16 units, initialized through
+/// For a non-null pointer with a valid capacity, the caller must provide a
+/// readable, u16-aligned allocation of at least `capacity` UTF-16 units, initialized through
 /// the first terminator (or the entire capacity if no terminator exists).
 #[cfg(any(windows, test))]
 unsafe fn private_review_dacl_text(text: *const u16, capacity: u32) -> Result<String> {
@@ -756,21 +774,28 @@ fn private_review_dacl_aces(text: &str) -> Result<std::collections::BTreeSet<Str
 }
 
 #[cfg(windows)]
+struct LocalAllocation(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        // SAFETY: each constructor takes sole ownership of a pointer returned by
+        // a successful Win32 security API that specifies LocalFree as its deallocator.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn windows_private(file: &File) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{Authorization::*, *},
-    };
-    struct Allocation(*mut std::ffi::c_void);
-    impl Drop for Allocation {
-        fn drop(&mut self) {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-    fn dacl(sd: PSECURITY_DESCRIPTOR) -> Result<std::collections::BTreeSet<String>> {
+    use windows_sys::Win32::Security::{Authorization::*, *};
+    /// # Safety
+    /// The caller must keep a valid security descriptor alive throughout conversion.
+    unsafe fn dacl(sd: PSECURITY_DESCRIPTOR) -> Result<std::collections::BTreeSet<String>> {
         let mut control = 0;
         let mut revision = 0;
+        // SAFETY: sd is valid by the caller contract, and both outputs point to initialized,
+        // writable locals.
         if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -779,6 +804,8 @@ pub(crate) fn windows_private(file: &File) -> Result<()> {
         }
         let mut text = std::ptr::null_mut();
         let mut length: u32 = 0;
+        // SAFETY: the source descriptor remains live; Win32 writes the allocated string and its
+        // capacity to separate outputs.
         if unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 sd,
@@ -791,7 +818,7 @@ pub(crate) fn windows_private(file: &File) -> Result<()> {
         {
             return Err(std::io::Error::last_os_error().into());
         }
-        let allocation = Allocation(text.cast());
+        let allocation = LocalAllocation(text.cast());
         // `allocation` drops on both failures below, so LocalFree runs before
         // either error returns. The decoded string is owned and outlives it.
         // SAFETY: successful Win32 conversion owns the reported allocation
@@ -804,9 +831,14 @@ pub(crate) fn windows_private(file: &File) -> Result<()> {
     windows_identity(file)?;
     // Pipes keep OwnerOnly::new (GA). A file or directory stores that mask as FA.
     let expected = crate::win_pipe::OwnerOnly::persisted_file_dacl()?;
+    // SAFETY: OwnerOnly exposes its live SECURITY_ATTRIBUTES and owns the descriptor it
+    // references.
     let attrs = unsafe { &*expected.as_raw().cast::<SECURITY_ATTRIBUTES>() };
-    let expected = dacl(attrs.lpSecurityDescriptor)?;
+    // SAFETY: expected owns the descriptor referenced by these attributes for this call.
+    let expected = unsafe { dacl(attrs.lpSecurityDescriptor) }?;
     let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the File lends an open handle and the descriptor output is writable. Optional
+    // outputs are null.
     let status = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
@@ -822,8 +854,10 @@ pub(crate) fn windows_private(file: &File) -> Result<()> {
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32).into());
     }
-    let allocation = Allocation(descriptor);
-    let actual = dacl(descriptor)?;
+    let allocation = LocalAllocation(descriptor);
+    // SAFETY: GetSecurityInfo returned this descriptor and allocation owns it until after
+    // inspection.
+    let actual = unsafe { dacl(descriptor) }?;
     drop(allocation);
     if actual != expected {
         bail!("Private review storage grants access beyond the current owner and SYSTEM");
@@ -838,9 +872,12 @@ fn windows_identity(file: &File) -> Result<(u32, u32, u32)> {
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file owns the queried handle and info is properly aligned storage for the entire
+    // result.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: GetFileInformationByHandle succeeded and initialized the complete structure.
     let info = unsafe { info.assume_init() };
     if file.metadata()?.is_file() && info.nNumberOfLinks != 1 {
         bail!("Private review receipt uses multiple hard links");
@@ -1104,8 +1141,10 @@ mod tests {
     fn dacl_units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
     }
-    fn dacl_capacity(units: &[u16]) -> u32 {
-        u32::try_from(units.len()).unwrap()
+    fn decode_units(units: &[u16]) -> Result<String> {
+        let capacity = u32::try_from(units.len()).unwrap();
+        // SAFETY: the slice is aligned and initialized for exactly capacity UTF-16 units.
+        unsafe { private_review_dacl_text(units.as_ptr(), capacity) }
     }
     fn dacl_error<T: std::fmt::Debug>(result: Result<T>) -> String {
         format!("{:#}", result.unwrap_err())
@@ -1114,17 +1153,13 @@ mod tests {
     fn private_dacl_padded_capacity_decodes_through_the_first_nul_only() {
         let mut units = dacl_units("D:P(A;;GA;;;SY)");
         units.push(0);
-        assert_eq!(
-            unsafe { private_review_dacl_text(units.as_ptr(), dacl_capacity(&units)) }.unwrap(),
-            "D:P(A;;GA;;;SY)"
-        );
+        assert_eq!(decode_units(&units).unwrap(), "D:P(A;;GA;;;SY)");
         units.push(0);
         units.push(0);
         units.extend(dacl_units("(A;;GA;;;WD)"));
         units.push(0);
         units.push(0xD800);
-        let text =
-            unsafe { private_review_dacl_text(units.as_ptr(), dacl_capacity(&units)) }.unwrap();
+        let text = decode_units(&units).unwrap();
         assert_eq!(text, "D:P(A;;GA;;;SY)");
         let aces = private_review_dacl_aces(&text).unwrap();
         assert_eq!(aces.len(), 1);
@@ -1134,8 +1169,7 @@ mod tests {
     #[test]
     fn private_dacl_missing_terminator_fails_closed() {
         let units = dacl_units("D:P(A;;GA;;;SY)");
-        let error =
-            dacl_error(unsafe { private_review_dacl_text(units.as_ptr(), dacl_capacity(&units)) });
+        let error = dacl_error(decode_units(&units));
         assert!(error.contains("missing its terminator"), "{error}");
     }
     #[test]
@@ -1145,27 +1179,29 @@ mod tests {
         units.extend(dacl_units("A;;GA;;;SY)"));
         units.push(0);
         units.extend(dacl_units("(A;;GA;;;WD)"));
-        let error =
-            dacl_error(unsafe { private_review_dacl_text(units.as_ptr(), dacl_capacity(&units)) });
+        let error = dacl_error(decode_units(&units));
         assert!(error.contains("not valid UTF-16"), "{error}");
     }
     #[test]
     fn private_dacl_zero_capacity_fails_closed_before_slice() {
         let units = [0u16];
+        // SAFETY: the function rejects an out-of-range capacity before it reads the pointer.
         let error = dacl_error(unsafe { private_review_dacl_text(units.as_ptr(), 0) });
         assert!(error.contains("exceeds its inspection limit"), "{error}");
     }
     #[test]
     fn private_dacl_oversize_capacity_fails_closed_before_slice() {
         let units = [0u16];
+        // SAFETY: the function rejects an out-of-range capacity before it reads the pointer.
         let error = dacl_error(unsafe { private_review_dacl_text(units.as_ptr(), 32_769) });
         assert!(error.contains("exceeds its inspection limit"), "{error}");
         let bounded = vec![0u16; 32_768];
-        let decoded = unsafe { private_review_dacl_text(bounded.as_ptr(), 32_768) }.unwrap();
+        let decoded = decode_units(&bounded).unwrap();
         assert!(decoded.is_empty());
     }
     #[test]
     fn private_dacl_null_pointer_fails_closed_before_slice() {
+        // SAFETY: a null input is expressly supported and rejected before any memory is read.
         let error = dacl_error(unsafe { private_review_dacl_text(std::ptr::null(), 8) });
         assert!(error.contains("string is missing"), "{error}");
     }
@@ -1213,15 +1249,18 @@ mod tests {
 
     #[cfg(windows)]
     fn dacl_text_of(owner: &crate::win_pipe::OwnerOnly) -> String {
-        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
         };
         use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES};
+        // SAFETY: OwnerOnly exposes its live SECURITY_ATTRIBUTES and owns the descriptor it
+        // references.
         let attrs = unsafe { &*owner.as_raw().cast::<SECURITY_ATTRIBUTES>() };
         let mut text = std::ptr::null_mut();
         let mut length = 0u32;
         assert_ne!(
+            // SAFETY: the source descriptor remains live; Win32 writes the allocated string and
+            // its capacity to separate outputs.
             unsafe {
                 ConvertSecurityDescriptorToStringSecurityDescriptorW(
                     attrs.lpSecurityDescriptor,
@@ -1234,13 +1273,9 @@ mod tests {
             0
         );
         // Free the Win32 string if decoding panics. The owned String outlives it.
-        struct FreeWide(*mut std::ffi::c_void);
-        impl Drop for FreeWide {
-            fn drop(&mut self) {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let allocation = FreeWide(text.cast());
+        let allocation = LocalAllocation(text.cast());
+        // SAFETY: the successful Win32 conversion returned this UTF-16 buffer and capacity; its
+        // allocation is still live.
         let decoded = unsafe { private_review_dacl_text(text, length) }.unwrap();
         drop(allocation);
         decoded
@@ -1265,11 +1300,15 @@ mod tests {
         use windows_sys::Win32::Security::{
             GetAce, GetSecurityDescriptorDacl, ACE_HEADER, SECURITY_ATTRIBUTES,
         };
+        // SAFETY: OwnerOnly exposes its live SECURITY_ATTRIBUTES and owns the descriptor it
+        // references.
         let attrs = unsafe { &*owner.as_raw().cast::<SECURITY_ATTRIBUTES>() };
         let mut present = 0;
         let mut defaulted = 0;
         let mut dacl = std::ptr::null_mut();
         assert_ne!(
+            // SAFETY: owner retains the valid security descriptor; writable outputs receive its
+            // borrowed ACL and flags.
             unsafe {
                 GetSecurityDescriptorDacl(
                     attrs.lpSecurityDescriptor,
@@ -1283,10 +1322,18 @@ mod tests {
         assert_ne!(present, 0);
         assert!(!dacl.is_null());
         let mut masks = Vec::new();
+        // SAFETY: the descriptor owns this non-null ACL returned by GetSecurityDescriptorDacl.
         for index in 0..unsafe { (*dacl).AceCount } {
             let mut raw = std::ptr::null_mut();
+            // SAFETY: index is below AceCount, the ACL is live, and raw is a writable output
+            // pointer.
             assert_ne!(unsafe { GetAce(dacl, u32::from(index), &mut raw) }, 0);
+            // SAFETY: successful GetAce points to an ACE header within the live native
+            // descriptor.
             let header = unsafe { raw.cast::<ACE_HEADER>().read_unaligned() };
+            assert!(usize::from(header.AceSize) >= 8);
+            // SAFETY: the checked ACE size contains the four-byte access mask following its
+            // header.
             let mask = unsafe { raw.cast::<u8>().add(4).cast::<u32>().read_unaligned() };
             masks.push((header.AceType, header.AceFlags, mask));
         }
@@ -1298,7 +1345,8 @@ mod tests {
     #[cfg(windows)]
     fn aligned_sid(bytes: &[u8]) -> Vec<u32> {
         assert!((8..=68).contains(&bytes.len()));
-        assert_eq!(bytes.len() % 4, 0);
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes.len(), 8 + 4 * usize::from(bytes[1]));
         bytes
             .chunks_exact(4)
             .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
@@ -1311,28 +1359,45 @@ mod tests {
         // Win32 models input-only PSID as mutable; use owned aligned buffers.
         let mut left = aligned_sid(left);
         let mut right = aligned_sid(right);
+        // SAFETY: both vectors contain complete validated SID encodings in DWORD-aligned
+        // storage.
         unsafe { EqualSid(left.as_mut_ptr().cast(), right.as_mut_ptr().cast()) != 0 }
     }
 
     #[cfg(windows)]
     fn token_user_sid() -> Vec<u8> {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::Security::{
             GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: OpenProcessToken writes an owned handle, then GetTokenInformation fills
+        // aligned storage.
+        // The token buffer stays live while copying the returned SID, and OwnedHandle closes on unwind.
         unsafe {
             let mut token = std::ptr::null_mut();
             assert_ne!(
                 OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
                 0
             );
+            let token = OwnedHandle::from_raw_handle(token);
             let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+            );
             assert!(len as usize >= std::mem::size_of::<TOKEN_USER>());
             let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
-            CloseHandle(token);
+            let ok = GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            );
             assert_ne!(ok, 0);
             let user = buf.as_ptr().cast::<TOKEN_USER>().read_unaligned();
             let sid_len = GetLengthSid(user.User.Sid) as usize;
@@ -1347,6 +1412,8 @@ mod tests {
         let mut system = [0u64; 9];
         let mut len = std::mem::size_of_val(&system) as u32;
         assert_ne!(
+            // SAFETY: the aligned output array has the supplied byte capacity. This well-known
+            // SID requires no domain.
             unsafe {
                 CreateWellKnownSid(
                     WinLocalSystemSid,
@@ -1357,6 +1424,7 @@ mod tests {
             },
             0
         );
+        // SAFETY: CreateWellKnownSid succeeded and wrote len bytes into this live array.
         unsafe { std::slice::from_raw_parts(system.as_ptr().cast::<u8>(), len as usize) }.to_vec()
     }
 
@@ -1365,11 +1433,15 @@ mod tests {
         use windows_sys::Win32::Security::{
             GetAce, GetSecurityDescriptorDacl, ACE_HEADER, SECURITY_ATTRIBUTES,
         };
+        // SAFETY: OwnerOnly exposes its live SECURITY_ATTRIBUTES and owns the descriptor it
+        // references.
         let attrs = unsafe { &*owner.as_raw().cast::<SECURITY_ATTRIBUTES>() };
         let mut present = 0;
         let mut defaulted = 0;
         let mut dacl = std::ptr::null_mut();
         assert_ne!(
+            // SAFETY: owner retains the valid security descriptor; writable outputs receive its
+            // borrowed ACL and flags.
             unsafe {
                 GetSecurityDescriptorDacl(
                     attrs.lpSecurityDescriptor,
@@ -1383,14 +1455,21 @@ mod tests {
         assert_ne!(present, 0);
         assert!(!dacl.is_null());
         let mut sids = Vec::new();
+        // SAFETY: the descriptor owns this non-null ACL returned by GetSecurityDescriptorDacl.
         for index in 0..unsafe { (*dacl).AceCount } {
             let mut raw = std::ptr::null_mut();
+            // SAFETY: index is below AceCount, the ACL is live, and raw is a writable output
+            // pointer.
             assert_ne!(unsafe { GetAce(dacl, u32::from(index), &mut raw) }, 0);
+            // SAFETY: successful GetAce points to an ACE header within the live native
+            // descriptor.
             let header = unsafe { raw.cast::<ACE_HEADER>().read_unaligned() };
             assert_eq!(header.AceType, 0);
             let ace_size = usize::from(header.AceSize);
             assert!(ace_size >= 16 && ace_size % 4 == 0);
             let bytes =
+                // SAFETY: GetAce returned a complete allow ACE; its checked size covers the SID
+                // bytes after the header and mask.
                 unsafe { std::slice::from_raw_parts(raw.cast::<u8>().add(8), ace_size - 8) };
             assert_eq!(bytes[0], 1);
             assert!(bytes[1] <= 15);
@@ -1405,23 +1484,20 @@ mod tests {
     /// forms are not guessed; callers that need identity use `same_sid`.
     #[cfg(windows)]
     fn current_user_account() -> String {
-        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
         // Win32 models input-only PSID as mutable; this buffer is owned and aligned.
         let mut sid = aligned_sid(&token_user_sid());
         let mut wide = std::ptr::null_mut();
         assert_ne!(
+            // SAFETY: sid is a complete aligned token SID and wide is writable for the returned
+            // string pointer.
             unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut wide) },
             0
         );
-        struct FreeWide(*mut std::ffi::c_void);
-        impl Drop for FreeWide {
-            fn drop(&mut self) {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let allocation = FreeWide(wide.cast());
+        let allocation = LocalAllocation(wide.cast());
         let mut len = 0usize;
+        // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string owned by allocation
+        // throughout the copy.
         unsafe {
             while *wide.add(len) != 0 {
                 len += 1;
@@ -1455,6 +1531,8 @@ mod tests {
             .collect();
         if directory {
             assert_ne!(
+                // SAFETY: the UTF-16 path ends in NUL and the security attributes and
+                // descriptor outlive the call.
                 unsafe { CreateDirectoryW(wide.as_ptr(), security.as_raw().cast()) },
                 0,
                 "{}",
@@ -1462,6 +1540,8 @@ mod tests {
             );
             open_directory(path).unwrap()
         } else {
+            // SAFETY: the UTF-16 path ends in NUL and the security attributes and descriptor
+            // outlive the call.
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -1479,6 +1559,8 @@ mod tests {
                 "{}",
                 std::io::Error::last_os_error()
             );
+            // SAFETY: CreateFileW returned a new handle distinct from INVALID_HANDLE_VALUE.
+            // File owns it now.
             unsafe { File::from_raw_handle(handle) }
         }
     }
@@ -1488,7 +1570,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Foundation::{LocalFree, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
@@ -1501,6 +1583,8 @@ mod tests {
         let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut raw_sd = std::ptr::null_mut();
         assert_ne!(
+            // SAFETY: the SDDL is NUL-terminated UTF-16 and the writable output receives an
+            // owned descriptor on success.
             unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     wide_sddl.as_ptr(),
@@ -1511,13 +1595,7 @@ mod tests {
             },
             0
         );
-        struct Free(*mut std::ffi::c_void);
-        impl Drop for Free {
-            fn drop(&mut self) {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let sd = Free(raw_sd.cast());
+        let sd = LocalAllocation(raw_sd.cast());
         let attrs = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd.0,
@@ -1530,6 +1608,8 @@ mod tests {
             .collect();
         if directory {
             assert_ne!(
+                // SAFETY: the UTF-16 path ends in NUL and the security attributes and
+                // descriptor outlive the call.
                 unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) },
                 0,
                 "{}",
@@ -1544,6 +1624,8 @@ mod tests {
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
             options.open(path).unwrap()
         } else {
+            // SAFETY: the UTF-16 path ends in NUL and the security attributes and descriptor
+            // outlive the call.
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -1563,6 +1645,8 @@ mod tests {
             );
             drop(attrs);
             drop(sd);
+            // SAFETY: CreateFileW returned a new handle distinct from INVALID_HANDLE_VALUE.
+            // File owns it now.
             unsafe { File::from_raw_handle(handle) }
         }
     }
@@ -1586,6 +1670,8 @@ mod tests {
             .collect();
         if directory {
             assert_ne!(
+                // SAFETY: the UTF-16 path ends in NUL and the security attributes and
+                // descriptor outlive the call.
                 unsafe { CreateDirectoryW(wide.as_ptr(), security.as_raw().cast()) },
                 0,
                 "{}",
@@ -1598,6 +1684,8 @@ mod tests {
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
             options.open(path).unwrap()
         } else {
+            // SAFETY: the UTF-16 path ends in NUL and the security attributes and descriptor
+            // outlive the call.
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -1615,6 +1703,8 @@ mod tests {
                 "{}",
                 std::io::Error::last_os_error()
             );
+            // SAFETY: CreateFileW returned a new handle distinct from INVALID_HANDLE_VALUE.
+            // File owns it now.
             unsafe { File::from_raw_handle(handle) }
         }
     }
@@ -1622,7 +1712,6 @@ mod tests {
     #[cfg(windows)]
     fn replace_protected_dacl(file: &File, sddl: &str) {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
@@ -1632,6 +1721,8 @@ mod tests {
         let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd = std::ptr::null_mut();
         assert_ne!(
+            // SAFETY: the SDDL is NUL-terminated UTF-16 and the writable output receives an
+            // owned descriptor on success.
             unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     wide.as_ptr(),
@@ -1642,13 +1733,9 @@ mod tests {
             },
             0
         );
-        struct FreeSd(*mut std::ffi::c_void);
-        impl Drop for FreeSd {
-            fn drop(&mut self) {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let sd = FreeSd(sd.cast());
+        let sd = LocalAllocation(sd.cast());
+        // SAFETY: the borrowed file handle and owned security descriptor are live throughout
+        // the call.
         let status = unsafe {
             SetKernelObjectSecurity(
                 file.as_raw_handle(),
@@ -1664,7 +1751,7 @@ mod tests {
     #[cfg(windows)]
     struct OwnerDaclRestore<'a> {
         file: &'a File,
-        sd: *mut std::ffi::c_void,
+        sd: Option<LocalAllocation>,
     }
 
     #[cfg(windows)]
@@ -1674,6 +1761,8 @@ mod tests {
             use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
             use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
             let mut sd = std::ptr::null_mut();
+            // SAFETY: the File lends an open handle and the descriptor output is writable.
+            // Optional outputs are null.
             let status = unsafe {
                 GetSecurityInfo(
                     file.as_raw_handle(),
@@ -1693,7 +1782,10 @@ mod tests {
                 std::io::Error::from_raw_os_error(status as i32)
             );
             assert!(!sd.is_null());
-            Self { file, sd }
+            Self {
+                file,
+                sd: Some(LocalAllocation(sd)),
+            }
         }
     }
 
@@ -1701,28 +1793,26 @@ mod tests {
     impl OwnerDaclRestore<'_> {
         fn restore(&mut self) -> std::io::Result<()> {
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::LocalFree;
             use windows_sys::Win32::Security::{
                 SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
                 PROTECTED_DACL_SECURITY_INFORMATION,
             };
-            if self.sd.is_null() {
+            let Some(sd) = &self.sd else {
                 return Ok(());
-            }
+            };
+            // SAFETY: the borrowed file handle and owned security descriptor are live
+            // throughout the call.
             let restored = unsafe {
                 SetKernelObjectSecurity(
                     self.file.as_raw_handle(),
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    self.sd.cast(),
+                    sd.0.cast(),
                 )
             };
             if restored == 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            unsafe {
-                LocalFree(self.sd);
-            }
-            self.sd = std::ptr::null_mut();
+            self.sd = None;
             Ok(())
         }
     }
@@ -1731,24 +1821,20 @@ mod tests {
     impl Drop for OwnerDaclRestore<'_> {
         fn drop(&mut self) {
             let _ = self.restore();
-            if !self.sd.is_null() {
-                unsafe {
-                    windows_sys::Win32::Foundation::LocalFree(self.sd);
-                }
-            }
         }
     }
 
     #[cfg(windows)]
     fn persisted_dacl_text(file: &File) -> String {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_FILE_OBJECT,
         };
         use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
         let mut sd = std::ptr::null_mut();
+        // SAFETY: the File lends an open handle and the descriptor output is writable. Optional
+        // outputs are null.
         let status = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle(),
@@ -1767,16 +1853,12 @@ mod tests {
             "{}",
             std::io::Error::from_raw_os_error(status as i32)
         );
-        struct Free(*mut std::ffi::c_void);
-        impl Drop for Free {
-            fn drop(&mut self) {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let sd_allocation = Free(sd.cast());
+        let sd_allocation = LocalAllocation(sd.cast());
         let mut text = std::ptr::null_mut();
         let mut length = 0u32;
         assert_ne!(
+            // SAFETY: the source descriptor remains live; Win32 writes the allocated string and
+            // its capacity to separate outputs.
             unsafe {
                 ConvertSecurityDescriptorToStringSecurityDescriptorW(
                     sd,
@@ -1788,13 +1870,9 @@ mod tests {
             },
             0
         );
-        struct FreeWide(*mut std::ffi::c_void);
-        impl Drop for FreeWide {
-            fn drop(&mut self) {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let text_allocation = FreeWide(text.cast());
+        let text_allocation = LocalAllocation(text.cast());
+        // SAFETY: the successful Win32 conversion returned this UTF-16 buffer and capacity; its
+        // allocation is still live.
         let decoded = unsafe { private_review_dacl_text(text, length) }.unwrap();
         drop(text_allocation);
         drop(sd_allocation);

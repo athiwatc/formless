@@ -1,4 +1,5 @@
 //! Daemon connection failures explain themselves (SPEC §9.1).
+//! Uses UnixListener and Unix socket permissions for connection diagnostics.
 #![cfg(unix)]
 
 use formless_core::daemon::explain_connect_error;

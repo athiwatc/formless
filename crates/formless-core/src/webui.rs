@@ -7,16 +7,17 @@
 
 use formless_runtime::LockExt as _;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +35,39 @@ const ICON_192: &[u8] = include_bytes!("../../../relay/web/icon-192.png");
 const ICON_512: &[u8] = include_bytes!("../../../relay/web/icon-512.png");
 const ICON_MASKABLE_192: &[u8] = include_bytes!("../../../relay/web/icon-maskable-192.png");
 const ICON_MASKABLE_512: &[u8] = include_bytes!("../../../relay/web/icon-maskable-512.png");
+
+fn web_build_id() -> &'static str {
+    static BUILD_ID: OnceLock<String> = OnceLock::new();
+    BUILD_ID
+        .get_or_init(|| {
+            let assets: [(&str, &[u8]); 11] = [
+                ("/", INDEX.as_bytes()),
+                ("/app.js", APP_JS.as_bytes()),
+                ("/transport.mjs", TRANSPORT_JS.as_bytes()),
+                ("/app.css", APP_CSS.as_bytes()),
+                ("/vendor/mermaid.min.js", MERMAID.as_bytes()),
+                ("/sw.js", SW_JS.as_bytes()),
+                ("/manifest.webmanifest", MANIFEST.as_bytes()),
+                ("/icon-192.png", ICON_192),
+                ("/icon-512.png", ICON_512),
+                ("/icon-maskable-192.png", ICON_MASKABLE_192),
+                ("/icon-maskable-512.png", ICON_MASKABLE_512),
+            ];
+            let mut hasher = Sha256::new();
+            for (path, bytes) in assets {
+                hasher.update(path.as_bytes());
+                hasher.update([0]);
+                hasher.update(bytes);
+                hasher.update([255]);
+            }
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        })
+        .as_str()
+}
 
 /// Same policy as the hosted relay frontend (relay/worker.js).
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
@@ -181,31 +215,31 @@ pub async fn start(daemon: Arc<Daemon>, port: u16) -> Result<Arc<WebUi>> {
         .route("/index.html", get(index))
         .route(
             "/app.js",
-            get(|s, h| asset(s, h, "text/javascript", APP_JS)),
+            get(|s, h, u| asset(s, h, u, "text/javascript", APP_JS)),
         )
         .route(
             "/transport.mjs",
-            get(|s, h| asset(s, h, "text/javascript", TRANSPORT_JS)),
+            get(|s, h, u| asset(s, h, u, "text/javascript", TRANSPORT_JS)),
         )
-        .route("/app.css", get(|s, h| asset(s, h, "text/css", APP_CSS)))
         .route(
-            "/vendor/mermaid.min.js",
-            get(|s, h| asset(s, h, "text/javascript", MERMAID)),
+            "/app.css",
+            get(|s, h, u| asset(s, h, u, "text/css", APP_CSS)),
         )
-        .route("/sw.js", get(|s, h| asset(s, h, "text/javascript", SW_JS)))
+        .route("/vendor/mermaid.min.js", get(mermaid))
+        .route("/sw.js", get(service_worker))
         .route(
             "/manifest.webmanifest",
-            get(|s, h| asset(s, h, "application/manifest+json", MANIFEST)),
+            get(|s, h, u| asset(s, h, u, "application/manifest+json", MANIFEST)),
         )
-        .route("/icon-192.png", get(|s, h| icon(s, h, ICON_192)))
-        .route("/icon-512.png", get(|s, h| icon(s, h, ICON_512)))
+        .route("/icon-192.png", get(|s, h, u| icon(s, h, u, ICON_192)))
+        .route("/icon-512.png", get(|s, h, u| icon(s, h, u, ICON_512)))
         .route(
             "/icon-maskable-192.png",
-            get(|s, h| icon(s, h, ICON_MASKABLE_192)),
+            get(|s, h, u| icon(s, h, u, ICON_MASKABLE_192)),
         )
         .route(
             "/icon-maskable-512.png",
-            get(|s, h| icon(s, h, ICON_MASKABLE_512)),
+            get(|s, h, u| icon(s, h, u, ICON_MASKABLE_512)),
         )
         .route("/auth", post(auth).layer(DefaultBodyLimit::max(128)))
         .route("/ws", get(ws))
@@ -228,6 +262,10 @@ fn secured(status: StatusCode, content_type: &str, body: String) -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::REFERRER_POLICY, "no-referrer".to_string()),
             (header::CACHE_CONTROL, "no-cache".to_string()),
+            (
+                header::HeaderName::from_static("x-formless-build-id"),
+                web_build_id().to_string(),
+            ),
         ],
         body,
     )
@@ -243,40 +281,117 @@ async fn index(State(st): State<AppState>, headers: HeaderMap) -> Response {
         return forbidden();
     }
     // Tells the app to talk to this daemon directly (no relay crypto).
-    let page = INDEX.replacen(
-        "<head>",
-        "<head>\n<meta name=\"formless-local\" content=\"1\">",
-        1,
-    );
+    let page = INDEX
+        .replacen(
+            "<head>",
+            "<head>\n<meta name=\"formless-local\" content=\"1\">",
+            1,
+        )
+        .replace("__FORMLESS_BUILD_ID__", web_build_id());
     secured(StatusCode::OK, "text/html; charset=utf-8", page)
 }
 
 async fn asset(
     State(st): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     content_type: &'static str,
     body: &'static str,
 ) -> Response {
     if st.ui.allowed_host(&headers).is_none() {
         return forbidden();
     }
-    secured(StatusCode::OK, content_type, body.to_string())
+    if asset_version(&uri).is_some_and(|version| version != web_build_id()) {
+        return secured(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            "web asset version mismatch".into(),
+        );
+    }
+    let body = body.replace("__FORMLESS_BUILD_ID__", web_build_id());
+    let mut response = secured(StatusCode::OK, content_type, body);
+    if asset_version(&uri).is_some() {
+        set_immutable(&mut response);
+    }
+    response
 }
 
-async fn icon(State(st): State<AppState>, headers: HeaderMap, body: &'static [u8]) -> Response {
+async fn service_worker(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if st.ui.allowed_host(&headers).is_none() {
         return forbidden();
     }
-    (
+    let body = SW_JS.replace("__FORMLESS_BUILD_ID__", web_build_id());
+    secured(StatusCode::OK, "text/javascript", body)
+}
+
+async fn mermaid(State(st): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
+    if st.ui.allowed_host(&headers).is_none() {
+        return forbidden();
+    }
+    let version = asset_version(&uri);
+    if version.is_some_and(|version| version != web_build_id()) {
+        return secured(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            "web asset version mismatch".into(),
+        );
+    }
+    let mut response = secured(StatusCode::OK, "text/javascript", MERMAID.to_string());
+    if version.is_some() {
+        set_immutable(&mut response);
+    }
+    response
+}
+
+fn asset_version(uri: &Uri) -> Option<&str> {
+    uri.query().and_then(|query| {
+        query
+            .split('&')
+            .find_map(|parameter| parameter.strip_prefix("v="))
+    })
+}
+
+fn set_immutable(response: &mut Response) {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        "public, max-age=31536000, immutable".parse().unwrap(),
+    );
+}
+
+async fn icon(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: &'static [u8],
+) -> Response {
+    if st.ui.allowed_host(&headers).is_none() {
+        return forbidden();
+    }
+    if asset_version(&uri).is_some_and(|version| version != web_build_id()) {
+        return secured(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            "web asset version mismatch".into(),
+        );
+    }
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/png"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-cache"),
+            (
+                header::HeaderName::from_static("x-formless-build-id"),
+                web_build_id(),
+            ),
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    if asset_version(&uri).is_some() {
+        set_immutable(&mut response);
+    }
+    response
 }
 
 /// Exchange a one-time fragment token for an origin-bound credential.
