@@ -5092,8 +5092,9 @@ daemon security report.
     environment names at run time. Clients explain that those names are not
     known before execution and that steering keys need their matching grant
     only when passed to a child process.
-  The call preview redacts values under `env`; its bounded key-name evidence
-  may be incomplete as indicated by `invocation_keys_incomplete`.
+  The call preview shows only names under `env` and `headers`, including in
+  secondary URL, body and path evidence. Non-object values are hidden in
+  full; an `env` value that is not an object makes the key preview incomplete.
 - **Grants and revoking:** a Tool's detail (`GetTool`) includes its
   accumulated grant (`approval`: Capabilities and memory).
   `RevokeApproval {tool_id, capability?}` removes one Capability spec or

@@ -166,6 +166,10 @@ impl Screen<'_> {
             self.truncated = true;
             return json!("[preview limit]");
         }
+        // Only a map can expose names without exposing its values.
+        if redact_values && !value.is_object() {
+            return json!("[REDACTED]");
+        }
         match value {
             Value::Object(object) => {
                 let method = object
@@ -188,19 +192,21 @@ impl Screen<'_> {
                     }
                     let display_key = clean(key, self.known, 80);
                     let next = format!("{field}.{display_key}");
-                    let preview = if sensitive(key) || redact_values {
+                    let hidden = redact_values || sensitive(key);
+                    let names_only = key.eq_ignore_ascii_case("headers") || key == "env";
+                    let preview = if hidden {
                         json!("[REDACTED]")
                     } else {
-                        self.walk(
-                            child,
-                            &next,
-                            depth + 1,
-                            key.eq_ignore_ascii_case("headers") || key == "env",
-                        )
+                        self.walk(child, &next, depth + 1, names_only)
                     };
+                    self.truncated |= out.insert(display_key, preview).is_some();
+                    // Apply the same display policy to secondary URL, body and path evidence.
+                    if hidden || names_only {
+                        continue;
+                    }
                     if let Some(url) = child
                         .as_str()
-                        .filter(|_| self.describe_urls && !sensitive(key) && !redact_values)
+                        .filter(|_| self.describe_urls)
                         .and_then(|text| safe_url(text, self.known))
                     {
                         if self.urls.len() < 16 {
@@ -228,15 +234,10 @@ impl Screen<'_> {
                         ]
                         .contains(&key.to_ascii_lowercase().as_str())
                     }) {
-                        if !redact_values
-                            && !sensitive(key)
-                            && safe_url(path, self.known).is_none()
-                            && self.paths.len() < 16
-                        {
+                        if safe_url(path, self.known).is_none() && self.paths.len() < 16 {
                             self.paths.push(clean(path, self.known, MAX_TEXT));
                         }
                     }
-                    self.truncated |= out.insert(display_key, preview).is_some();
                 }
                 Value::Object(out)
             }
@@ -355,6 +356,8 @@ pub fn environment(
                                 }
                                 names.insert(name.clone());
                             }
+                        } else {
+                            *incomplete = true;
                         }
                     } else {
                         collect(child, names, nodes, depth + 1, incomplete);
@@ -557,6 +560,42 @@ mod tests {
         assert!(!wire.contains("private-value"));
         assert!(!wire.contains("/custom/bin"));
         assert!(!wire.contains("private-command"));
+    }
+
+    #[test]
+    fn environment_preview_masks_non_maps_and_limits_secondary_evidence_to_public_fields() {
+        let caps = formless_runtime::Capabilities::parse(&["process:git".into()]).unwrap();
+        for sample in [
+            json!({"TZ": "fixture-teal", "path": "/fixture-teal", "url": "https://example.test/fixture-teal"}),
+            json!("https://example.test/fixture-teal"),
+            json!(["fixture-teal", "https://example.test/fixture-teal"]),
+            json!(42),
+            json!(false),
+            Value::Null,
+        ] {
+            let input = json!({
+                "url": "https://example.test/report",
+                "body": {"env": sample, "Headers": sample}
+            });
+            let preview = call(Some(&input), &Config::default());
+            let evidence = environment(Some(&input), &caps).unwrap();
+            assert_eq!(evidence.invocation_keys_incomplete, !sample.is_object());
+            assert_eq!(preview.urls.len(), 1);
+            assert_eq!(preview.urls[0].url, "https://example.test/report");
+            assert!(preview.paths.is_empty());
+            let body = &preview.arguments["body"];
+            if sample.is_object() {
+                assert_eq!(evidence.invocation_keys, ["TZ", "path", "url"]);
+                assert_eq!(body["env"]["TZ"], "[REDACTED]");
+                assert_eq!(body["Headers"]["TZ"], "[REDACTED]");
+            } else {
+                assert!(evidence.invocation_keys.is_empty());
+                assert_eq!(body["env"], "[REDACTED]");
+                assert_eq!(body["Headers"], "[REDACTED]");
+            }
+            let serialized = serde_json::to_string(&(preview, evidence)).unwrap();
+            assert!(!serialized.contains("fixture-teal"));
+        }
     }
 
     #[test]
