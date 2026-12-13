@@ -327,6 +327,16 @@ test("a killed SQLite transaction is isolated online and recoverable from an off
   assert.ok(readFileSync(other).equals(dirty));
   assert.ok(readFileSync(other + "-journal").equals(journal));
 
+  // A possible multi-database trailer is refused before SQLite gets to
+  // consult a super-journal. Even a coincidental final magic must fail closed.
+  const ambiguous = Buffer.concat([journal, journal.subarray(0, 8)]);
+  writeFileSync(journalPath, ambiguous);
+  assert.equal(restore(path).status, 1);
+  assert.equal(existsSync(recovered), false);
+  assert.ok(readFileSync(path).equals(dirty));
+  assert.ok(readFileSync(journalPath).equals(ambiguous));
+  writeFileSync(journalPath, journal);
+
   const restored = restore(path);
   assert.equal(restored.status, 0, restored.stderr);
   assert.notEqual(restore(path).status, 0, "an existing output directory must never be overwritten");

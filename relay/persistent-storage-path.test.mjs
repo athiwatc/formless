@@ -229,6 +229,11 @@ test("malformed room data returns 503 and releases SQLite and alarm handles", { 
       await assert.rejects(relay.openRoom(id, "client"), /upgrade status 503/);
     }
   }
+  // The socket can deliver its 503 before the child's pending close()
+  // microtask runs. A subsequent HTTP round trip is a deterministic barrier.
+  const health = await fetch(new URL("/health", relay.base.replace("ws:", "http:")));
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).service, "formless-relay");
   const handles = readFileSync(trace, "utf8");
   assert.ok(handles.includes("+"));
   assert.equal(handles.replaceAll("-", "").length, handles.replaceAll("+", "").length, "every failed open closed its database");

@@ -2,8 +2,8 @@
 // Never let SQLite open, modify or unlink the original database or journal.
 import { DatabaseSync } from "node:sqlite";
 import {
-  chmodSync, closeSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readSync, rmSync,
+  chmodSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readSync, renameSync, rmSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { checkRoomHeader, PersistentStorage } from "./persistent-storage.mjs";
@@ -30,9 +30,18 @@ async function recover(source, output) {
     }
     const fd = openSync(work + "-journal", "r");
     try {
-      const magic = Buffer.alloc(8);
-      if (readSync(fd, magic) !== 8 || magic.toString("hex") !== "d9d505f920a163d7") {
+      const size = fstatSync(fd).size;
+      const magic = Buffer.from("d9d505f920a163d7", "hex");
+      const tag = Buffer.alloc(magic.length);
+      if (!Number.isSafeInteger(size) || size <= 512 ||
+          readSync(fd, tag, 0, tag.length, 0) !== tag.length || !tag.equals(magic)) {
         throw new Error("no recognizable hot rollback journal");
+      }
+      // SQLite src/pager.c readSuperJournal() requires the journal magic
+      // at EOF before it follows a super-journal filename. Refuse *any*
+      // such trailer before opening SQLite, even if it could be coincidental.
+      if (readSync(fd, tag, 0, tag.length, size - tag.length) !== tag.length || tag.equals(magic)) {
+        throw new Error("only standalone single-database transactions can be recovered");
       }
     } finally { closeSync(fd); }
 
@@ -43,6 +52,7 @@ async function recover(source, output) {
     const candidate = join(clean, name);
     const db = new DatabaseSync(work);
     try {
+      db.exec("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF");
       if (db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok") {
         throw new Error("SQLite integrity check failed");
       }
@@ -52,9 +62,11 @@ async function recover(source, output) {
     const storage = new PersistentStorage(() => {}, candidate);
     try { new RoomBudget(storage.sql); }
     finally { await storage.close(); }
-    mkdirSync(output, { mode: 0o700 });
-    copyFileSync(candidate, join(output, name), constants.COPYFILE_EXCL);
-    chmodSync(join(output, name), 0o600);
+    // Scratch is next to output on the same volume. Publish the complete
+    // validated directory in one rename, never a partially copied file.
+    chmodSync(candidate, 0o600);
+    if (exists(output)) throw new Error("output already exists");
+    renameSync(clean, output);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 

@@ -375,15 +375,19 @@ write on your own stopped relay**, make a complete backup of the stopped
 volume. Keep the original untouched. With Node 24 and this repository on
 the host, run the following on that backup. Set `BACKUP_ROOM` to the full
 path of the `relay-<64 hex digits>.sqlite` file beside its `-journal` file.
-The output directory must not already exist.
+Only a standalone, single-database transaction is supported. Do not use this
+on a multi-database transaction (`ATTACH`) or an untrusted backup. The tool
+rejects possible [super-journal](https://www.sqlite.org/lockingv3.html)
+trailers before opening SQLite. Use a private, exclusive output parent with
+no other writers. The output directory must not already exist.
 
 ```sh
 node relay/recover-room.mjs "$BACKUP_ROOM" "$HOME/formless-recovered-room"
 ```
 
 This tool uses SQLite to recover a **private copy**, checks integrity and
-the relay format, then writes a standalone database under its original room
-filename. It never installs the result. For a replacement volume, copy the
+the relay format, then publishes the verified directory by same-volume
+rename. The standalone database retains its original room filename. It never installs the result. For a replacement volume, copy the
 other unaffected rooms from the backup and use only the recovered file for
 this room, not its old journal. Check that the relay user owns the files,
 then verify rejoining and subscriptions on the replacement before retiring
