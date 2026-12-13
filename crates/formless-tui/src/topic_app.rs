@@ -1500,6 +1500,65 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_requires_a_fresh_submit_and_preserves_a_trailing_backslash() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("/mcp:fixture:prompt");
+        press(&mut app, KeyCode::Enter);
+        let request = wire
+            .requests()
+            .into_iter()
+            .find(|r| matches!(r.request, Request::PrepareMcpPrompt { .. }))
+            .unwrap();
+        let preview = r"MCP prompt from fixture:prompt
+
+[user] C:\work\";
+        wire.respond(&mut app, request.id, serde_json::json!({"text": preview}));
+        for (code, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::CONTROL),
+            (KeyCode::Enter, KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            let mut repeat = KeyEvent::new(code, modifiers);
+            repeat.kind = KeyEventKind::Repeat;
+            app.key(repeat);
+            assert_eq!(app.input.expanded(), preview);
+            assert!(!wire
+                .requests()
+                .iter()
+                .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        }
+        press(&mut app, KeyCode::Enter);
+        let requests = wire.requests();
+        let sent: Vec<_> = requests
+            .iter()
+            .filter_map(|r| match &r.request {
+                Request::SendMessage { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [preview]);
+    }
+
+    #[test]
+    fn mcp_prompt_allows_explicit_newlines_without_changing_typed_text_shortcuts() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set(r"C:\work\");
+        app.input.set_literal(true);
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input.expanded(), "C:\\work\\\n");
+        app.input.set("typed\\");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.expanded(), "typed\n");
+        assert!(!wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
     fn mcp_prompt_preview_respects_the_session_and_new_drafts() {
         for (session, draft) in [("other", ""), ("main", ""), ("main", "local draft")] {
             let (mut app, wire) = connected(vec![]);

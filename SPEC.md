@@ -3105,6 +3105,14 @@ None ship by default (principle 1).
   for `/prompt SERVER:NAME` and `/mcp:SERVER:PROMPT`. Both clients send the
   original argument string. Quoted values retain internal spaces, empty
   quoted strings are valid, and quoting a whole `a=b` makes it positional.
+  Outside quotes, a backslash escapes whitespace, a quote, an equals sign,
+  or a backslash. In double quotes it escapes only a double quote or a
+  backslash; single-quoted text is literal. Other backslashes, including
+  a final unquoted backslash and a leading UNC pair before a server name,
+  are preserved. For a directory ending in a backslash, use `path='C:\work\'`
+  or `path="C:\work\\"`; a single backslash before a double quote escapes
+  the quote. The terminal only applies its backslash-newline shortcut to
+  typed text, not literal previews; Shift+Enter still inserts a newline.
   Named arguments fill their declarations before positional arguments. The
   daemon reports missing required names before requesting the prompt.
   These untrusted drafts identify the server and prompt, preserve role

@@ -18,12 +18,22 @@ pub(crate) fn arguments(raw: &str, prompt: &Value) -> Result<Map<String, Value>>
             if quote == Some(ch) {
                 quote = None;
             } else if ch == '\\' && quote != Some('\'') {
+                // Escape syntax only. Keep Windows separators, including
+                // the two leading backslashes of a UNC path.
+                let escaped = chars.next_if(|&next| {
+                    matches!(next, '\\' | '"')
+                        || (quote.is_none() && (next.is_whitespace() || matches!(next, '\'' | '=')))
+                });
+                if escaped == Some('\\')
+                    && text.is_empty()
+                    && chars
+                        .peek()
+                        .is_some_and(|&c| !c.is_whitespace() && !matches!(c, '\\' | '"' | '\''))
+                {
+                    text.push('\\');
+                }
+                text.push(escaped.unwrap_or('\\'));
                 plain_key = false;
-                text.push(
-                    chars
-                        .next()
-                        .ok_or_else(|| anyhow!("incomplete escape in MCP prompt argument"))?,
-                );
             } else if quote.is_some() {
                 text.push(ch);
             } else if matches!(ch, '"' | '\'') {
@@ -126,11 +136,47 @@ mod tests {
             Value::Object(arguments(r#"second="" 'two  words' third=one=two"#, &prompt).unwrap()),
             json!({"first":"two  words","second":"","third":"one=two"})
         );
-        for invalid in ["'unfinished", "unfinished\\", "first=a first=b", "a b c d"] {
+        for invalid in [
+            "'unfinished",
+            "\"unfinished\\\"",
+            "first=a first=b",
+            "a b c d",
+        ] {
             assert!(arguments(invalid, &prompt).is_err(), "{invalid}");
         }
         let error = arguments("", &prompt).unwrap_err().to_string();
         assert!(error.contains("first, second"));
+    }
+
+    #[test]
+    fn mcp_prompt_preserves_windows_paths_and_escapes_only_syntax() {
+        let prompt = json!({"arguments":[{"name":"path","required":true}]});
+        for (raw, want) in [
+            (r"path=C:\work\notes.txt", r"C:\work\notes.txt"),
+            (
+                r#"path="C:\work files\notes.txt""#,
+                r"C:\work files\notes.txt",
+            ),
+            (r"\\server\share\notes.txt", r"\\server\share\notes.txt"),
+            (
+                r#"path="\\server\team share\notes.txt""#,
+                r"\\server\team share\notes.txt",
+            ),
+            (r"path=C:\work\", r"C:\work\"),
+            (r#"path="C:\work\\""#, r"C:\work\"),
+            (r"path='C:\work files\'", r"C:\work files\"),
+            (r"two\ words", "two words"),
+            (r"a\=b", "a=b"),
+            (r#"path="a\"b\=c\ d""#, r#"a"b\=c\ d"#),
+            (r"it\'s", "it's"),
+            (r"one\\two", r"one\two"),
+        ] {
+            assert_eq!(arguments(raw, &prompt).unwrap()["path"], want, "{raw}");
+        }
+        // A lone backslash before a closing double quote escapes the
+        // quote, so the quoted argument remains open.
+        let err = arguments(r#"path="C:\work\""#, &prompt).unwrap_err();
+        assert!(err.to_string().contains("unterminated quote"), "{err}");
     }
 
     #[test]

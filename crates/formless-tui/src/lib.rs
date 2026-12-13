@@ -13649,9 +13649,16 @@ impl App {
             }
             KeyCode::End if self.input.is_empty() => self.follow_chat_bottom(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.input.newline(),
+            // A held submit key must not send a literal draft that arrived
+            // after the original press. Editing and navigation still repeat.
+            _ if self.input.is_literal()
+                && key.kind == KeyEventKind::Repeat
+                && (key.code == KeyCode::Enter || is_queue_key(&key)) => {}
             _ if is_queue_key(&key) => self.submit_chat(true),
-            // A trailing `\` + Enter is a newline in any terminal.
-            KeyCode::Enter if self.input.before_cursor().ends_with('\\') => {
+            // The trailing `\` newline shortcut is for typed text, not literal drafts.
+            KeyCode::Enter
+                if !self.input.is_literal() && self.input.before_cursor().ends_with('\\') =>
+            {
                 self.input.backspace();
                 self.input.newline();
             }
