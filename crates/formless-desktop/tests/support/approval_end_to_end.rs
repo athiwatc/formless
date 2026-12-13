@@ -558,11 +558,30 @@ fn native_security_approval_once_then_deny_reaches_real_daemon_without_persistin
     f.finish();
 }
 
-fn activate(window: &mut Window, cx: &mut App, id: &'static str) {
+fn activate(window: &mut Window, cx: &mut App, shell: &Entity<Shell>, id: &'static str) {
+    let reviewed = (id != "approval-reload").then(|| {
+        let view = shell.read(cx);
+        (
+            view.client_identity().expect("connected approval client"),
+            view.approval_target().expect("reviewed approval"),
+        )
+    });
     for _ in 0..40 {
+        // TestPlatform has no live client timer. Poll between keyboard
+        // actions so rendering a long tab walk does not starve IPC updates.
+        shell.update(cx, |s, cx| s.poll_client(window, cx));
         settle_frames(window, cx);
         if window.find(id).focused() == Some(true) {
             assert!(window.find(id).visible());
+            assert_ne!(window.find(id).disabled(), Some(true));
+            if let Some((owner, target)) = &reviewed {
+                let view = shell.read(cx);
+                assert!(
+                    view.client_identity().as_ref() == Some(owner)
+                        && view.approval_target().as_ref() == Some(target),
+                    "approval changed during keyboard navigation"
+                );
+            }
             window.press("space", cx);
             return;
         }
@@ -590,7 +609,7 @@ fn load_current(cx: &mut TestAppContext, h: WindowHandle<Root>, s: &Entity<Shell
             if w.find("approval-reload").disabled() != Some(true) {
                 reloads += 1;
                 assert!(reloads <= 8);
-                activate(w, cx, "approval-reload");
+                activate(w, cx, s, "approval-reload");
             }
         });
         std::thread::sleep(Duration::from_millis(5));
@@ -666,7 +685,7 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
             .value()
             .unwrap()
             .contains("Request 1 of 2"));
-        activate(w, cx, "approval-next");
+        activate(w, cx, &s, "approval-next");
         let (_, prompt) = s.read(cx).approval_target().unwrap();
         assert!(w
             .find("approval-selection")
@@ -679,7 +698,7 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
             "Unsent multi approval draft ไทย😀"
         );
         let chosen = (prompt.id().to_string(), prompt.session().to_string());
-        activate(w, cx, "approval-allow-once");
+        activate(w, cx, &s, "approval-allow-once");
         chosen
     });
     until_with_approval_diagnostic(
@@ -705,14 +724,14 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
     let remaining = f.pending()[0]["session_id"].as_str().unwrap().to_string();
     assert_ne!(remaining, chosen.1);
     assert_eq!(snapshot(&remaining)["running"], true);
-    step(cx, h, |w, cx| activate(w, cx, "approval-reload"));
+    step(cx, h, |w, cx| activate(w, cx, &s, "approval-reload"));
     load_current(cx, h, &s);
     step(cx, h, |w, cx| {
         let (_, prompt) = s.read(cx).approval_target().unwrap();
         assert_eq!(prompt.session(), remaining);
         assert_ne!(prompt.id(), chosen.0);
         assert!(!f.marker.exists());
-        activate(w, cx, "approval-deny");
+        activate(w, cx, &s, "approval-deny");
     });
     until(
         cx,
