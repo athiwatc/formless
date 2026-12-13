@@ -3,6 +3,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
+import { localePolicy } from './test-web-render.mjs';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 function fn(name, prefix = '') {
@@ -12,6 +13,7 @@ function fn(name, prefix = '') {
 }
 
 const context = vm.createContext({ uiLocaleTag: () => 'en' });
+vm.runInContext(localePolicy, context);
 vm.runInContext(
   ['uiLocale', 'uiFormat', 'mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n'),
   context,
@@ -88,6 +90,7 @@ test('MCP modal serializes toggles and refreshes in place without reopening afte
     note(message) { notes.push(message); },
     refreshSettings() {},
   });
+  vm.runInContext(localePolicy, client);
   vm.runInContext(
     ['uiLocale', 'uiFormat', 'mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n')
       + '\n' + fn('showMcpTools', 'async '),

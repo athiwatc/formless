@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { localePolicy } from './test-web-render.mjs';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
-const moneyPolicy = readFileSync(new URL('./web/locale-policy.js', import.meta.url), 'utf8');
 const shared = JSON.parse(readFileSync(new URL('./locale-fixture.json', import.meta.url), 'utf8'));
 function fn(name) {
   const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
@@ -17,7 +17,7 @@ function fixture(language = 'en', browser = 'en-US') {
     document: { documentElement: { lang: 'en' } },
   });
   const catalog = source.slice(source.indexOf('  const I18N ='), source.indexOf('  function uiLang()'));
-  vm.runInContext(moneyPolicy + catalog, c);
+  vm.runInContext(localePolicy + catalog, c);
   vm.runInContext(['uiLang', 'tr', 'trFormat', 'uiLocaleTag', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney', 'compareListNames', 'compareSessions', 'visibleTools', 'applyLanguage', 'clock', 'relTime', 'humanBytes', 'usageText'].map(fn).join('\n'), c);
   return c;
 }
@@ -100,6 +100,16 @@ test('numbers, fixed decimals, USD and small published prices share the UI forma
     assert.equal(c.humanBytes(1), '1 B');
     assert.ok(c.usageText({ steps: 2, prompt_tokens: 1200, completion_tokens: 3, cached_tokens: 0, cost: 0.25 }).includes(c.uiMoney(0.25)));
   }
+});
+
+test('the shared locale policy controls grouping without overriding explicit options', () => {
+  const c = fixture('auto', 'de-DE');
+  const tokens = shared.tokens;
+  assert.equal(c.uiFormat(tokens), '1.234.567');
+  assert.equal(c.uiFormat(tokens, { useGrouping: false }), '1234567');
+  c.formlessLocale.groupDigits = false;
+  assert.equal(c.uiFormat(tokens), '1234567');
+  assert.equal(c.uiFormat(tokens, { useGrouping: 'auto' }), '1.234.567');
 });
 
 test('full context and branch token counts group without localizing raw values', async () => {

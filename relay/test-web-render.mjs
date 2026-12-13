@@ -3,10 +3,11 @@
 // Real layout/ResizeObserver/scroll anchoring use the browser regression suite.
 import vm from 'node:vm';
 import createClient from './web/app.js';
+import './web/locale-policy.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const moneyPolicy = readFileSync(new URL('./web/locale-policy.js', import.meta.url), 'utf8');
+export const localePolicy = readFileSync(new URL('./web/locale-policy.js', import.meta.url), 'utf8');
 
 export function installEventRenderFixture(context, fn) {
   Object.assign(context, { reduceMessage, reduceToolStart });
@@ -21,7 +22,7 @@ export function installEventRenderFixture(context, fn) {
     + ['currentLiveText', 'appendLiveText', 'clearLiveText', 'focusedLiveTools'].map(fn).join('\n'), context);
   // Keep presentation dependencies real when reducers render localized values.
   context.navigator ??= { language: 'en-US' };
-  vm.runInContext(moneyPolicy + ['uiLang', 'uiLocaleTag', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney'].map(fn).join('\n'), context);
+  vm.runInContext(localePolicy + ['uiLang', 'uiLocaleTag', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney'].map(fn).join('\n'), context);
   const frames = new Map();
   let nextFrame = 0;
   context.requestAnimationFrame = callback => {

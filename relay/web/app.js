@@ -1112,13 +1112,17 @@
   /** The sole localized date/number formatter; machine values stay ASCII. */
   function uiFormat(value, options = {}) {
     const valid = value instanceof Date ? Number.isFinite(value.getTime()) : typeof value === "number" && Number.isFinite(value);
-    return valid ? value.toLocaleString(uiLocale(), options) : "—";
+    if (!valid) return "—";
+    if (typeof value === "number" && options.useGrouping === undefined) {
+      options = { ...options, useGrouping: globalThis.formlessLocale.groupDigits ? "auto" : false };
+    }
+    return value.toLocaleString(uiLocale(), options);
   }
   function uiFixed(value, digits) {
     return uiFormat(value, { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false });
   }
   function uiMoney(value, context = "usage") {
-    const [min, max] = globalThis.formlessMoney[context];
+    const [min, max] = globalThis.formlessLocale.money[context];
     return uiFormat(value, { style: "currency", currency: "USD", minimumFractionDigits: min, maximumFractionDigits: max });
   }
   function compareListNames(a, b) {
