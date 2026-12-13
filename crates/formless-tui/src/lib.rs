@@ -13,6 +13,7 @@
 //! - `theme::query_background` checks terminal descriptors, polls stdin and
 //!   reads the terminal's background-color response into a fixed-size buffer.
 
+mod branch_refs;
 mod branch_summary;
 pub mod client;
 mod clipboard_write;
@@ -369,6 +370,7 @@ enum Pending {
     RateLimits,
     /// `/compare-models A B [prompt]`: the forks were started.
     Compare,
+    SessionReference(Box<branch_refs::Lookup>),
     CompareSessions {
         revision: u64,
         left: String,
@@ -3911,6 +3913,9 @@ impl App {
     }
 
     fn stale_search(&self, pending: &Pending) -> bool {
+        if let Pending::SessionReference(lookup) = pending {
+            return !lookup.current(self);
+        }
         matches!(pending, Pending::SearchSessions { serial, view, session, .. }
             if *serial != self.search_serial || *view != self.view || *session != self.current)
     }
@@ -4293,6 +4298,9 @@ impl App {
                             self.notes
                                 .push(format!("daemon: {}", error.clone().unwrap_or_default()));
                         }
+                        continue;
+                    }
+                    if lost && matches!(&kind, Pending::SessionReference(_)) {
                         continue;
                     }
                     if self.stale_search(&kind) {
@@ -6621,6 +6629,7 @@ impl App {
                                 _ => self.notes.push("Branch summary insertion reply did not match the reviewed candidate; inspect the target Session before retrying.".into()),
                             }
                         }
+                        Pending::SessionReference(lookup) => lookup.received(self, result),
                         Pending::CompareSessions {
                             revision,
                             left,
@@ -7633,6 +7642,14 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if matches!(
+            &ev,
+            Event::SessionDeleted { .. } | Event::SessionUpdated { .. } | Event::SettingsChanged
+        ) && self.retire_session_reference()
+        {
+            self.notes
+                .push("Session catalog changed; retry the command.".into());
+        }
         if ev.session_id().is_some_and(|id| self.is_current(id)) {
             self.voice.observe(&ev);
         }
@@ -9274,6 +9291,9 @@ impl App {
             !self.input.is_literal() && self.editing_id.is_none() && text.trim().starts_with('/');
         let is_forget_confirmation =
             matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)));
+        if has_input && !is_slash_command {
+            self.retire_session_reference();
+        }
         if has_input && !is_slash_command && !is_forget_confirmation {
             self.invalidate_forget();
         }
@@ -10118,6 +10138,7 @@ impl App {
     }
 
     fn slash(&mut self, raw_cmd: &str) {
+        self.retire_session_reference();
         // Only MCP's daemon parser needs the original trailing whitespace.
         let cmd = raw_cmd.trim_end();
         let forget_query = cmd.strip_prefix("forget ").map(str::trim);
@@ -11017,23 +11038,13 @@ impl App {
                 let source = cmd["summarise-branch".len()..].trim();
                 if source == "cancel" { return; }
                 let Some(target_id) = self.current.clone() else { self.notes.push("Open the target Session first.".into()); return; };
-                let source_id = match session_ui::resolve(&self.sessions,source) { Ok(id) => id, Err(error) => { self.notes.push(error); return; } };
-                if source_id == target_id { self.notes.push("Choose another source branch for this target Session.".into()); return; }
-                if self.offline.is_some() || self.client.is_none() { self.notes.push("Reconnect before generating a branch summary.".into()); return; }
-                self.hunk_review.clear();
-                self.branch_summary.intent = Some((source_id.clone(),target_id.clone()));
-                self.notes.push("Generating branch summary for review… Esc closes review. Started generation may finish and record usage.".into());
-                self.request(Pending::InspectBranchSummary { generation: self.branch_summary.generation, source_id: source_id.clone(), target_id: target_id.clone() }, Request::InspectBranchSummary { source_id,target_id });
+                self.resolve_session_operand(source, branch_refs::Operand::Source { target: target_id });
             }
             cmd if cmd == "compare" || cmd.starts_with("compare ") => {
                 self.session_comparison_revision = self.session_comparison_revision.wrapping_add(1);
                 let words: Vec<_> = cmd["compare".len()..].split_whitespace().collect();
                 if words.len() != 2 { self.notes.push("usage: /compare SESSION_A SESSION_B (stored history only); /compare-models starts paid model comparisons".into()); return; }
-                let pair = session_ui::resolve(&self.sessions, words[0]).and_then(|left| session_ui::resolve(&self.sessions, words[1]).map(|right| (left,right)));
-                match pair {
-                    Ok((left,right)) => self.request(Pending::CompareSessions { revision: self.session_comparison_revision, left: left.clone(), right: right.clone() }, Request::CompareSessions {left,right}),
-                    Err(error) => self.notes.push(error),
-                }
+                self.resolve_session_operand(words[0], branch_refs::Operand::Left { right: words[1].into() });
             }
             cmd if cmd == "compare-models" || cmd.starts_with("compare-models ") => {
                 self.session_comparison_revision = self.session_comparison_revision.wrapping_add(1);
@@ -12250,6 +12261,15 @@ impl App {
             return;
         }
         if self.external_clear_key(&key) {
+            return;
+        }
+        if (key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)))
+            && self.retire_session_reference()
+        {
+            self.notes.push("Session lookup cancelled.".into());
             return;
         }
         if key.code == KeyCode::Char('c')
@@ -38823,6 +38843,248 @@ mod tests {
             error: None,
         })
         .unwrap();
+    }
+
+    fn session_operand_query(
+        sent: &mpsc::Receiver<String>,
+        query: &str,
+        cursor: Option<&str>,
+    ) -> u64 {
+        let env: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(env.request,
+            Request::ListSessionsPage { limit: Some(50), query: Some(q), archived: None, cursor: c }
+            if q == query && c.as_deref() == cursor));
+        env.id
+    }
+
+    fn operand_row(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"id":id, "name":name, "created_at":"", "updated_at":""})
+    }
+
+    #[test]
+    fn paged_compare_prefers_later_full_id_and_keeps_order_and_sidebar() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_cursor = Some("sidebar".into());
+        app.session_page_total = 10_000;
+        let sidebar = app.sessions.clone();
+        app.slash("compare harbor École");
+        let first = session_operand_query(&sent, "harbor", None);
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({
+                "sessions":[operand_row("a","harbor"),operand_row("b","Harbor")],
+                "total":4,"next_cursor":"more"
+            }),
+        );
+        app.drain_daemon();
+        let next = session_operand_query(&sent, "harbor", Some("more"));
+        branch_summary_reply(
+            &tx,
+            next,
+            serde_json::json!({
+                "sessions":[operand_row("harbor","Different name")], "total":4,"next_cursor":"unused"
+            }),
+        );
+        app.drain_daemon();
+        let last = session_operand_query(&sent, "École", None);
+        branch_summary_reply(
+            &tx,
+            last,
+            serde_json::json!({
+                "sessions":[operand_row("other","École notes"),operand_row("school","éCOLE")], "total":2
+            }),
+        );
+        app.drain_daemon();
+        let compare: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(compare.request, Request::CompareSessions{left,right} if left=="harbor" && right=="school")
+        );
+        assert!(sent.try_recv().is_err());
+        assert_eq!(app.sessions, sidebar);
+        assert_eq!(app.session_page_cursor.as_deref(), Some("sidebar"));
+        assert_eq!(app.session_page_total, 10_000);
+        assert!(!app.session_page_loading);
+    }
+
+    #[test]
+    fn branch_source_requires_unique_normalized_name_even_when_one_spelling_is_loaded() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_archived = Some(true);
+        app.slash("summarise-branch Source branch");
+        let first = session_operand_query(&sent, "Source branch", None);
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({
+                "sessions":[operand_row("source","Source branch")],"total":2,"next_cursor":"older"
+            }),
+        );
+        app.drain_daemon();
+        let second = session_operand_query(&sent, "Source branch", Some("older"));
+        branch_summary_reply(
+            &tx,
+            second,
+            serde_json::json!({
+                "sessions":[operand_row("off-page","SOURCE BRANCH")],"total":2
+            }),
+        );
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err());
+        assert!(app.branch_summary.intent.is_none());
+        assert!(app.notes.last().unwrap().contains("Ambiguous"));
+        app.slash("summarise-branch off-page");
+        let exact = session_operand_query(&sent, "off-page", None);
+        branch_summary_reply(
+            &tx,
+            exact,
+            serde_json::json!({
+                "sessions":[operand_row("off-page","SOURCE BRANCH")],"total":1
+            }),
+        );
+        app.drain_daemon();
+        let inspect: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(inspect.request, Request::InspectBranchSummary{source_id,target_id} if source_id=="off-page" && target_id=="target")
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "never prepare or confirm without inspection"
+        );
+        assert_eq!(app.input.expanded(), "Unsent original draft");
+    }
+
+    #[test]
+    fn truncated_or_unavailable_operand_never_guesses_or_requests_a_full_list() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_loading = true;
+        app.slash("compare target match");
+        let mut cursor = None;
+        for i in 0..4 {
+            let req = session_operand_query(&sent, "match", cursor.as_deref());
+            cursor = Some(format!("cursor-{i}"));
+            branch_summary_reply(
+                &tx,
+                req,
+                serde_json::json!({
+                    "sessions":[operand_row(&format!("row-{i}"),if i==0 {"match"} else {"near match"})],
+                    "total":5, "next_cursor":cursor
+                }),
+            );
+            app.drain_daemon();
+        }
+        assert!(sent.try_recv().is_err());
+        assert!(app.notes.last().unwrap().contains("Too many"));
+        app.slash("compare match target");
+        let req = session_operand_query(&sent, "match", None);
+        branch_summary_reply(
+            &tx,
+            req,
+            serde_json::json!({
+                "sessions":[operand_row("match","match")],"total":2
+            }),
+        );
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err(), "inconsistent page");
+        app.slash("compare match target");
+        let req = session_operand_query(&sent, "match", None);
+        tx.send(formless_protocol::unsupported(req, "list_sessions_page"))
+            .unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err(), "no legacy ListSessions fallback");
+        assert!(app.session_page_loading);
+    }
+
+    #[test]
+    fn paged_lookup_cannot_retarget_an_absent_uuid_or_a_missing_loaded_candidate() {
+        let _env = credential_env::EnvGuard::isolated();
+        let (mut app, tx, sent, _, _) = branch_summary_test_app();
+        app.session_page_cursor = Some("next".into());
+        let full = "ce45a9c8-2387-482f-b991-7cdf1b38226f";
+        for query in [full, "sour", "Source branch"] {
+            app.slash(&format!("summarise-branch {query}"));
+            let req = session_operand_query(&sent, query, None);
+            branch_summary_reply(
+                &tx,
+                req,
+                serde_json::json!({
+                    "sessions":[operand_row("different", query)], "total":1
+                }),
+            );
+            app.drain_daemon();
+            assert!(sent.try_recv().is_err(), "{query}");
+            assert!(app.branch_summary.intent.is_none());
+        }
+        app.slash(&format!("summarise-branch {full}"));
+        let req = session_operand_query(&sent, full, None);
+        branch_summary_reply(
+            &tx,
+            req,
+            serde_json::json!({
+                "sessions":[operand_row("different", full),operand_row(full,"real")],"total":2
+            }),
+        );
+        app.drain_daemon();
+        let inspect: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(inspect.request, Request::InspectBranchSummary{source_id,target_id} if source_id==full && target_id=="target")
+        );
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_or_cancelled_operand_cannot_start_a_branch_inspection() {
+        let _env = credential_env::EnvGuard::isolated();
+        for reason in [
+            "cancel",
+            "esc",
+            "ctrl-c",
+            "new command",
+            "draft",
+            "catalog",
+            "switch back",
+            "update",
+            "offline",
+            "timeout",
+        ] {
+            let (mut app, tx, sent, _, _) = branch_summary_test_app();
+            app.session_page_cursor = Some("sidebar".into());
+            app.slash("summarise-branch other");
+            let id = session_operand_query(&sent, "other", None);
+            match reason {
+                "cancel" => app.slash("summarise-branch cancel"),
+                "esc" => app.key(key(KeyCode::Esc)),
+                "ctrl-c" => app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                "new command" => app.slash("compare invalid"),
+                "draft" => app.input.set("new input"),
+                "catalog" => app.session_page_generation += 1,
+                "switch back" => app.search_serial += 2,
+                "update" => app.on_event(Event::SessionUpdated {
+                    session: app.sessions[0].clone(),
+                }),
+                "offline" => app.offline = Some((Instant::now(), Instant::now())),
+                "timeout" => {
+                    app.pending_since.insert(
+                        id,
+                        Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
+                    );
+                    app.expire_pending();
+                }
+                _ => unreachable!(),
+            }
+            branch_summary_reply(
+                &tx,
+                id,
+                serde_json::json!({"sessions":[operand_row("other","old")],"total":1}),
+            );
+            app.drain_daemon();
+            assert!(sent.try_recv().is_err(), "{reason}");
+            assert!(!app.pending_since.contains_key(&id));
+            assert!(app.branch_summary.intent.is_none(), "{reason}");
+        }
     }
 
     fn branch_summary_begin_prepare(
