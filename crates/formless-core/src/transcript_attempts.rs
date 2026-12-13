@@ -313,6 +313,7 @@ mod tests {
             sessions: None,
             deltas: !opted,
             transcript_attempts: opted,
+            comparison_notices: false,
             main_chat_backend: false,
             label: None,
         };

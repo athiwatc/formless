@@ -89,6 +89,54 @@ test("older message pages merge in transcript order", () => {
   ]);
 });
 
+test("an older message link pages back without a full snapshot or retargeting a replaced row", async () => {
+  const calls = [], notes = [];
+  const tail = Array.from({ length: 100 }, (_, i) => ({ id: `m${i + 201}`, seq: i + 201 }));
+  const context = vm.createContext({
+    S: { current: "session", messages: tail, historyRevision: 7, historyHasOlder: true, view: "chat" },
+    TRANSCRIPT_PAGE_SIZE: 100,
+    request: async req => {
+      calls.push(req);
+      const end = req.before_seq - 1;
+      const messages = Array.from({ length: req.limit }, (_, i) => {
+        const seq = end - req.limit + 1 + i;
+        return { id: `m${seq}`, seq };
+      });
+      return { messages, history_revision: 7, history_has_older: end > req.limit };
+    },
+    $: () => ({ classList: { contains: () => false } }),
+    historyRender: {},
+    reading: {},
+    renderHistory() {},
+    rendered: new Map(),
+    clearMessageHighlight() {},
+    note: message => notes.push(message),
+  });
+  vm.runInContext([
+    extract("focusMessage", "async function"),
+    extract("sessionPageContainsAnchor"),
+    extract("loadBookmarkedSessionPage", "async function"),
+    extract("mergeMessagePage"),
+    extract("olderSessionPageOptions"),
+    extract("loadSessionPage", "async function"),
+  ].join("\n"), context);
+
+  await context.focusMessage({ session: "session", seq: 50, id: "m50" });
+  assert.deepEqual(calls.map(({ type, before_seq, limit, known_revision }) =>
+    [type, before_seq, limit, known_revision]), [
+    ["get_session_page", 201, 100, 7],
+    ["get_session_page", 101, 100, 7],
+  ]);
+  assert.equal(context.S.messages.find(message => message.seq === 50).id, "m50");
+  assert.equal(context.S.messages.at(-1).seq, 300);
+  assert.equal(context.S.historyHasOlder, false);
+  assert.deepEqual(notes, []);
+
+  await context.focusMessage({ session: "session", seq: 50, id: "obsolete" });
+  assert.deepEqual(notes, ["This message is unavailable in the Session."]);
+  assert.equal(calls.length, 2);
+});
+
 test("a mutation reset replaces stale cached history with only the new tail", () => {
   const h = historyHarness(async () => null);
   const cached = Array.from({ length: 5000 }, (_, index) => ({ id: `m${index + 1}`, seq: index + 1 }));

@@ -278,6 +278,7 @@ impl Daemon {
     ) -> Result<Value> {
         let _admission = self.forecast_admission.locked();
         let _settings = self.config_guard();
+        self.ensure_storage_available()?;
         if self.runs.locked().contains_key(&session_id) {
             return Err(RequestFailure::busy(
                 "Session has an active Run; pipeline options cannot steer or queue onto it",

@@ -34,6 +34,19 @@ async fn human_recurring_inputs_reach_user_agent_and_preview_without_running_job
             cron: Some(phrase.into()), at: None, overlap: None, deliver: None,
         }).await.unwrap();
         assert_eq!(saved["cron"], cron);
+        assert_eq!(saved["schedule_text"], phrase);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5),
+            daemon.call_tool_direct(&sid, "schedule_run", serde_json::json!({
+                "prompt":"future fixture", "cron":phrase
+            }))).await.expect("natural schedule_run exceeded fixture deadline");
+        let agent: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(agent["schedule_text"], phrase);
+        assert_eq!(agent["cron"], cron);
+        assert_eq!(agent["assumptions"], preview["assumptions"]);
+        let agent_saved = store.get_job(agent["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(agent_saved.schedule_text.as_deref(), Some(phrase));
+        assert_eq!(agent_saved.cron.as_deref(), Some(cron));
     }
     assert_eq!(store.list_sessions().unwrap().len(), 1);
     assert!(store.list_messages(&sid).unwrap().is_empty());

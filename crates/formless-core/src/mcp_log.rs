@@ -9,8 +9,33 @@ use crate::Paths;
 pub(crate) const KEEP_BYTES: u64 = 1_000_000;
 pub(crate) const MAX_BYTES: u64 = 2 * KEEP_BYTES;
 
-pub(crate) fn path(paths: &Paths, name: &str) -> PathBuf {
-    paths.data_dir.join("mcp").join(format!("{name}.log"))
+pub(crate) fn path(paths: &Paths, name: &str) -> io::Result<PathBuf> {
+    if !crate::mcp_auth::server_name_is_safe(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid MCP log name",
+        ));
+    }
+    Ok(paths.data_dir.join("mcp").join(format!("{name}.log")))
+}
+
+pub(crate) fn remove(paths: &Paths, name: &str) -> io::Result<()> {
+    let file = path(paths, name)?;
+    // Windows can keep a deleted filename reserved while capture holds an open
+    // handle. Rename it first so a new server can immediately use its own log.
+    #[cfg(windows)]
+    let file = {
+        let retired = file.with_extension(format!("{}.removed", uuid::Uuid::new_v4()));
+        match fs::rename(&file, &retired) {
+            Ok(()) => retired,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    };
+    match fs::remove_file(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub(crate) fn open(path: &Path) -> io::Result<File> {
@@ -90,14 +115,25 @@ fn trim(file: &mut File) -> io::Result<()> {
     file.set_len(bytes.len() as u64)
 }
 
-pub(crate) fn read_lines(path: &Path, lines: usize) -> io::Result<Vec<String>> {
-    let mut file = File::open(path)?;
+pub(crate) fn read_lines(
+    path: &Path,
+    lines: usize,
+    server: &crate::config::McpServerCfg,
+) -> io::Result<(u64, Vec<String>)> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+        Err(error) => return Err(error),
+    };
     file.lock_shared()?;
+    let size = file.metadata()?.len();
     let bytes = tail(&mut file)?;
-    let text = String::from_utf8_lossy(&bytes);
+    drop(file);
+    // Redact the bounded text before selecting lines, including multiline credentials.
+    let text = crate::mcp_catalog::redact_server_text(server, &String::from_utf8_lossy(&bytes));
     let mut lines: Vec<_> = text.lines().rev().take(lines).map(str::to_owned).collect();
     lines.reverse();
-    Ok(lines)
+    Ok((size, lines))
 }
 
 fn logs(paths: &Paths) -> impl Iterator<Item = (PathBuf, u64)> {
@@ -152,8 +188,34 @@ mod tests {
         let base = std::env::temp_dir().join(format!("fl-mcp-log-{}", uuid::Uuid::new_v4()));
         let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
         fs::create_dir_all(paths.data_dir.join("mcp")).unwrap();
-        let log = path(&paths, "fixture");
+        let log = path(&paths, "fixture").unwrap();
         (base, paths, log)
+    }
+
+    #[test]
+    fn reused_name_cannot_receive_late_stderr_from_the_removed_server() {
+        let (base, paths, log) = fixture();
+        let mut old = open(&log).unwrap();
+        append(&mut old, b"old identity\n").unwrap();
+        remove(&paths, "fixture").unwrap();
+        let mut new = open(&log).unwrap();
+        append(&mut old, b"late old output\n").unwrap();
+        append(&mut new, b"new output\n").unwrap();
+        let (size, lines) = read_lines(&log, 50, &Default::default()).unwrap();
+        assert_eq!(size, b"new output\n".len() as u64);
+        assert_eq!(lines, ["new output"]);
+        drop((old, new));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn removal_cannot_follow_a_server_name_outside_the_log_directory() {
+        let (base, paths, _) = fixture();
+        let outside = paths.data_dir.join("other.log");
+        fs::write(&outside, "preserve").unwrap();
+        assert!(remove(&paths, "../other").is_err());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "preserve");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]
@@ -176,7 +238,7 @@ mod tests {
             result.unwrap();
             assert!(fs::metadata(&log).unwrap().len() <= MAX_BYTES);
             assert_eq!(
-                read_lines(&log, 2).unwrap(),
+                read_lines(&log, 2, &Default::default()).unwrap().1,
                 [format!("previous {pass}"), format!("latest {pass}")]
             );
         }
@@ -207,7 +269,10 @@ mod tests {
         file.write_all(b"oversized leading line\r\nprevious\r\nlatest\n")
             .unwrap();
         assert_eq!(over_limit(&paths), 1);
-        assert_eq!(read_lines(&log, 10).unwrap(), ["previous", "latest"]);
+        assert_eq!(
+            read_lines(&log, 10, &Default::default()).unwrap().1,
+            ["previous", "latest"]
+        );
         let initial_size = file.metadata().unwrap().len();
         assert_eq!(
             compact_logs(&paths, MAX_BYTES, true).unwrap(),

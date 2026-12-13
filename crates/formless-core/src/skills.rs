@@ -586,6 +586,54 @@ fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<(PathBuf,
     }
 }
 
+/// Accept only sources that can be shown verbatim before fetching.
+pub(crate) fn validate_agent_source(source: &str) -> Result<()> {
+    if source.is_empty()
+        || source.len() > 1024
+        || source.chars().any(char::is_control)
+        || crate::secrets::scan(source).is_some()
+    {
+        bail!("agent Skill source must be a displayable path or URL without secrets");
+    }
+    if source.contains("://") {
+        let url =
+            reqwest::Url::parse(source).map_err(|_| anyhow!("invalid agent Skill source URL"))?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("agent Skill source URLs cannot contain user information, query parameters or fragments");
+        }
+    }
+    Ok(())
+}
+
+/// The optional directory in an agent install must be safe to display and
+/// journal as-is. Missing, null and the root spellings select the source root.
+pub(crate) fn agent_subdir(value: &serde_json::Value) -> Result<Option<&str>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let subdir = value
+        .as_str()
+        .context("Skill subdir must be a string or null")?;
+    if matches!(subdir, "" | ".") {
+        return Ok(None);
+    }
+    if subdir.len() > 1024
+        || subdir.trim().is_empty()
+        || subdir.chars().any(char::is_control)
+        || subdir.starts_with(['/', '\\'])
+        || subdir.contains(':')
+        || subdir.split(['/', '\\']).any(|part| part == "..")
+        || crate::secrets::scan(subdir).is_some()
+    {
+        bail!("Skill subdir must be a displayable relative directory without secrets");
+    }
+    Ok(Some(subdir))
+}
+
 // Normalize only recognized URI schemes for Git's transport lookup. Legacy
 // git@ and .git spellings still delegate validation/policy to Git itself.
 fn git_source(source: &str) -> Option<std::borrow::Cow<'_, str>> {

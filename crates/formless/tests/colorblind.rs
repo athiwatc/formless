@@ -317,6 +317,7 @@ fn terminal(f: &Fixture, no_color: Option<&str>, colorfgbg: &str) -> String {
         ws_ypixel: 0,
     };
     assert_eq!(
+        // SAFETY: Both descriptor outputs are writable and size is initialized for the synchronous openpty call.
         unsafe {
             libc::openpty(
                 &mut master,
@@ -328,7 +329,9 @@ fn terminal(f: &Fixture, no_color: Option<&str>, colorfgbg: &str) -> String {
         },
         0
     );
+    // SAFETY: Successful openpty returned a new owned master descriptor; this File takes it exactly once.
     let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    // SAFETY: Successful openpty returned a separate owned slave descriptor; this File takes it exactly once.
     let slave = unsafe { std::fs::File::from_raw_fd(slave) };
     let mut command = f.command(&["tools", "list"]);
     if let Some(value) = no_color {

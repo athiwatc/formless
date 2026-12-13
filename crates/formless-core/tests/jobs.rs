@@ -98,7 +98,7 @@ fn job_store_due_and_lifecycle() {
         .collect();
     assert_eq!(ids, vec![due.id.clone()], "only enabled, approved and due");
     assert!(store.has_active_jobs().unwrap());
-    store.job_ran(&due.id, "started", None).unwrap();
+    store.job_ran(&due, "started", None).unwrap();
     let after = store.get_job(&due.id).unwrap().unwrap();
     assert!(!after.enabled && after.next_run.is_none(), "one-shot ends");
     store.set_job_enabled(&unapproved.id, true).unwrap();
@@ -280,6 +280,47 @@ async fn plain_english_schedules_run_now_history_and_the_keep_alive_warning() {
     assert!(fired.detail.contains("appended"), "{fired:?}");
     assert!(std::fs::read_to_string(&out).unwrap().contains("say hi"));
     std::fs::remove_file(out).unwrap();
+    drain_daemon(daemon).await;
+    stop_provider(server).await;
+    drop(store);
+    std::fs::remove_dir_all(paths.data_dir.parent().unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_manual_job_is_accepted_before_its_run_starts() {
+    use formless_protocol::{Request, SendMode};
+    let env = credential_env::EnvGuard::isolated();
+    let (endpoint, requested, release, server) = held_provider(false).await;
+    let (paths, store, daemon) = job_daemon(&env, "jobs_queue", &endpoint);
+    let sid = store.create_session(None).unwrap().id;
+    daemon
+        .handle(Request::SendMessage {
+            session_id: sid.clone(),
+            content: "hold current Run".into(),
+            mode: SendMode::Send,
+            client_msg_id: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), requested)
+        .await
+        .expect("current Run never reached the held provider")
+        .unwrap();
+
+    let next = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let job = store
+        .create_job("queued prompt", Some(&sid), None, &next, true, "user")
+        .unwrap();
+    store.set_job_options(&job.id, Some("queue"), None).unwrap();
+    let result = daemon
+        .handle(Request::RunJobNow { id: job.id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(result["status"], format!("accepted in session {sid}"));
+    assert_eq!(store.queued_count(&sid).unwrap(), 1);
+
+    store.clear_queued_messages(&sid).unwrap();
+    release.notify_one();
     drain_daemon(daemon).await;
     stop_provider(server).await;
     drop(store);

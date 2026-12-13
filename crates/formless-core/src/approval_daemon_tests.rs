@@ -5,9 +5,19 @@ use axum::response::IntoResponse;
 
 struct Fixture(std::path::PathBuf);
 impl Fixture {
-    fn daemon(_env: &crate::credential_env::EnvGuard, base: &str) -> (Self, Arc<Daemon>) {
+    fn daemon(env: &crate::credential_env::EnvGuard, base: &str) -> (Self, Arc<Daemon>) {
+        Self::in_profile(env, base, "default")
+    }
+    fn in_profile(
+        _env: &crate::credential_env::EnvGuard,
+        base: &str,
+        profile: &str,
+    ) -> (Self, Arc<Daemon>) {
         let dir = std::env::temp_dir().join(format!("fl-call-evidence-{}", uuid::Uuid::new_v4()));
         let paths = Paths::from_dirs(dir.join("data"), dir.join("config")).unwrap();
+        let paths = paths.named(profile).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
         let mut cfg = Config::default();
         cfg.provider.base_url = base.into();
         cfg.provider.model = "private-model".into();
@@ -51,6 +61,112 @@ async fn approval(rx: &mut mpsc::Receiver<ServerMessage>) -> Event {
     .await
     .expect("actual registry approval")
 }
+#[tokio::test]
+async fn environment_preview_is_name_only_and_grants_only_the_approved_capabilities() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (_fixture, daemon) = Fixture::daemon(&env, "http://127.0.0.1");
+    let cfg = daemon.config().unwrap();
+    let caps = Capabilities::parse(&["process:git".into(), "env:HOME".into()]).unwrap();
+    let (session, tool, version) = daemon
+        .with_store(|store| {
+            let (tool, _) = store.create_tool_version(
+                "env_preview_fixture",
+                "Show child environment names",
+                "{}",
+                "{}",
+                "function run() { return true; }",
+                &caps,
+                64,
+                "user",
+            )?;
+            let (_, version) = store.get_tool_current(&tool.id)?.unwrap();
+            Ok((store.create_session(None)?.id, tool, version))
+        })
+        .unwrap();
+    // Exercise the ordinary approval and inventory path, without running a child.
+    let input = json!({"env": {
+        "HOME": "visible-nowhere-home",
+        "PATH": "visible-nowhere-path",
+        "TZ": "visible-nowhere-tz"
+    }});
+    let cancel = CancellationToken::new();
+    let mut events = subscribe(&daemon);
+    let prompt = daemon.ensure_approval(
+        &cfg,
+        &session,
+        "direct",
+        &tool,
+        &version,
+        &caps,
+        Some(&input),
+        &cancel,
+        None,
+    );
+    let (approved, ()) = tokio::join!(prompt, async {
+        let event = approval(&mut events).await;
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("visible-nowhere-"));
+        let Event::ApprovalRequested {
+            approval_id,
+            context: Some(context),
+            capabilities,
+            ..
+        } = event
+        else {
+            panic!("missing approval context")
+        };
+        let evidence = context.environment.as_ref().unwrap();
+        assert_eq!(evidence.declared_keys, ["HOME"]);
+        assert_eq!(evidence.invocation_keys, ["HOME", "PATH", "TZ"]);
+        assert_eq!(evidence.missing_grants, ["PATH"]);
+        assert_eq!(capabilities, caps.to_specs());
+        let lines = formless_protocol::approval_context_lines(&context).join("\n");
+        assert!(lines.contains("PATH requires env:PATH"));
+        assert!(!lines.contains("visible-nowhere-"));
+        assert_eq!(
+            daemon.handle(Request::ListApprovals).await.unwrap(),
+            json!([])
+        );
+        daemon
+            .handle(Request::ApprovalDecision {
+                approval_id,
+                approved: true,
+                scope: ApprovalScope::Always,
+                paths: Default::default(),
+                remember_denial: false,
+            })
+            .await
+            .unwrap();
+    });
+    assert!(approved);
+    let list = || async {
+        let grants: Vec<GrantInfo> =
+            serde_json::from_value(daemon.handle(Request::ListApprovals).await.unwrap()).unwrap();
+        let mut specs: Vec<_> = grants
+            .into_iter()
+            .filter(|grant| grant.tool_id == tool.id)
+            .map(|grant| {
+                assert_eq!(grant.scope, ApprovalScope::Always);
+                grant.capability
+            })
+            .collect();
+        specs.sort();
+        specs
+    };
+    assert_eq!(list().await, ["env:HOME", "process:git"]);
+    let result = daemon
+        .handle(Request::RevokeGrant {
+            tool_id: tool.id.clone(),
+            capability: Some("env:HOME".into()),
+            scope: ApprovalScope::Always,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result["revoked"], true);
+    assert_eq!(list().await, ["process:git"]);
+}
+
 fn stream(call: Option<(&str, Value)>) -> axum::response::Response {
     let value = if let Some((name, args)) = call {
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call-{name}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})
@@ -508,7 +624,7 @@ async fn late_pending_model_input_retains_failed_audit_evidence_until_handle_con
     let mut cfg = daemon.config().unwrap();
     cfg.tools.pending_threshold_secs = 0;
     let cancel = CancellationToken::new();
-    let answer = daemon
+    let (answer, _) = daemon
         .dispatch_pending(
             &session,
             &producer,
@@ -631,6 +747,7 @@ async fn late_pending_model_input_retains_failed_audit_evidence_until_handle_con
                 "later-call",
                 "await_invocation",
                 false,
+                None,
                 None,
             )
         })
@@ -836,5 +953,439 @@ async fn concurrent_pending_completion_and_abandonment_cannot_strand_the_last_ow
         drop(entry);
         assert!(owner.upgrade().is_none(), "ordering {order}");
         assert!(daemon.input_taint.locked().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (fixture, daemon) = Fixture::in_profile(&env, "http://127.0.0.1:1", "work");
+    let source = fixture.0.join("review-fixture");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("SKILL.md"),
+        "---\nname: review-fixture\ndescription: Private review fixture\n---\nRead the example note.\n").unwrap();
+    std::fs::write(source.join("note.txt"), "inert text").unwrap();
+    let (session, run) = daemon
+        .with_store(|st| {
+            let session = st.create_session(None)?.id;
+            let run = st.create_run(&session)?;
+            Ok((session, run))
+        })
+        .unwrap();
+    let mut events = subscribe(&daemon);
+    let cancel = CancellationToken::new();
+    let name = "review-fixture";
+    let hidden = json!({"source": "https://repo.invalid/fixture.git?private=fixture"});
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        daemon.harness_call(
+            &session,
+            &run,
+            "fixture-tool",
+            "skills.add",
+            &hidden,
+            "fixture",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("an unreviewable source must be rejected before asking for approval")
+    .unwrap_err();
+    assert!(!refused.to_string().contains("private=fixture"));
+    assert!(refused.to_string().contains("query parameters"));
+    let invalid = json!({"source":source, "subdir": {"unexpected": true}});
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        daemon.harness_call(
+            &session,
+            &run,
+            "fixture-tool",
+            "skills.add",
+            &invalid,
+            "fixture",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("a malformed subdirectory must be rejected before approval")
+    .unwrap_err();
+    assert!(refused.to_string().contains("subdir"));
+    assert!(daemon
+        .with_store(|st| st.harness_changes(1))
+        .unwrap()
+        .is_empty());
+    let install = json!({"source":source});
+    let added = approve_skill_change(
+        &daemon,
+        &session,
+        &run,
+        &cancel,
+        "skills.add",
+        install.clone(),
+        &mut events,
+    )
+    .await;
+    assert_eq!(added["result"]["enabled"], false);
+    let hint = added["result"]["next"].as_str().unwrap();
+    assert!(hint.contains("formless --profile work skills show review-fixture"));
+    assert!(hint.contains("formless --profile work skills enable review-fixture"));
+    let action = daemon
+        .harness_call(
+            &session,
+            &run,
+            "fixture-tool",
+            "skills.enable",
+            &json!({"name":name, "enabled":true}),
+            "enable",
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(action.to_string().contains("user review"));
+    assert!(action
+        .to_string()
+        .contains("formless --profile work skills show NAME"));
+    assert!(action
+        .to_string()
+        .contains("formless --profile work skills enable NAME"));
+    let review = daemon
+        .handle(Request::GetSkill { name: name.into() })
+        .await
+        .unwrap();
+    assert_eq!(review["skill"]["enabled"], false);
+    assert_eq!(review["skill"]["author"], "agent");
+    assert!(review["body"]
+        .as_str()
+        .unwrap()
+        .contains("Read the example note."));
+    assert!(review["files"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("note.txt")));
+    let audit = daemon
+        .with_store(|st| st.list_audit(Some("harness.skills.add"), None, 10))
+        .unwrap();
+    assert!(audit
+        .iter()
+        .any(|entry| entry.actor == "agent" && entry.detail.contains(source.to_str().unwrap())));
+    daemon
+        .handle(Request::SetSkillEnabled {
+            name: name.into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let disabled = approve_skill_change(
+        &daemon,
+        &session,
+        &run,
+        &cancel,
+        "skills.enable",
+        json!({"name":name,"enabled":false}),
+        &mut events,
+    )
+    .await;
+    daemon
+        .handle(Request::UndoHarnessChange {
+            id: Some(disabled["change_id"].as_str().unwrap().into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        daemon
+            .with_store(|st| st.get_skill(name))
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    let old_disable = approve_skill_change(
+        &daemon,
+        &session,
+        &run,
+        &cancel,
+        "skills.enable",
+        json!({"name":name,"enabled":false}),
+        &mut events,
+    )
+    .await;
+    let updated = approve_skill_change(
+        &daemon,
+        &session,
+        &run,
+        &cancel,
+        "skills.add",
+        install,
+        &mut events,
+    )
+    .await;
+    assert_eq!(updated["result"]["version"], 2);
+    assert_eq!(updated["result"]["enabled"], false);
+    let old_id = old_disable["change_id"].as_str().unwrap();
+    let legacy_id = daemon
+        .with_store(|st| {
+            st.record_harness_change(
+                "skills.enable",
+                name,
+                &json!(true),
+                &json!({"name":name,"enabled":false}),
+                "fixture-tool",
+                "legacy disable",
+            )
+        })
+        .unwrap();
+    for (id, reason) in [
+        (old_id, "installation changed"),
+        (legacy_id.as_str(), "lacks Skill identity"),
+    ] {
+        let err = daemon
+            .handle(Request::UndoHarnessChange {
+                id: Some(id.into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason));
+        let current = daemon
+            .handle(Request::GetSkill { name: name.into() })
+            .await
+            .unwrap();
+        assert_eq!(current["skill"]["version"], 2);
+        assert_eq!(current["skill"]["enabled"], false);
+    }
+}
+
+#[tokio::test]
+async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_starts_disabled() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (fixture, daemon) = Fixture::daemon(&env, "http://127.0.0.1:1");
+    let name = "locally-reviewed";
+    let library = fixture.0.join("library");
+    let subdir = "guides/locally-reviewed";
+    let folder = library.join(subdir);
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = library.to_str().unwrap();
+    let write = |body: &str| {
+        std::fs::write(
+            folder.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Local notes\n---\n{body}\n"),
+        )
+        .unwrap();
+    };
+    write("Original note.");
+    let installed = daemon
+        .handle(Request::AddSkill {
+            source: folder.to_str().unwrap().into(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(installed["enabled"], false);
+    assert_eq!(installed["author"], "user");
+    let review = || daemon.handle(Request::GetSkill { name: name.into() });
+    let enable = || {
+        daemon.handle(Request::SetSkillEnabled {
+            name: name.into(),
+            enabled: true,
+        })
+    };
+    let original = review().await.unwrap();
+    assert!(original["body"]
+        .as_str()
+        .unwrap()
+        .contains("Original note."));
+    enable().await.unwrap();
+
+    write("Replacement note.");
+    let (session, run) = daemon
+        .with_store(|st| {
+            let session = st.create_session(None)?.id;
+            let run = st.create_run(&session)?;
+            Ok((session, run))
+        })
+        .unwrap();
+    let mut events = subscribe(&daemon);
+    let cancel = CancellationToken::new();
+    let args = json!({"source": source, "subdir": subdir});
+    let deny = async {
+        let Event::ApprovalRequested {
+            approval_id,
+            detail: Some(detail),
+            ..
+        } = approval(&mut events).await
+        else {
+            panic!("missing Skill install approval")
+        };
+        assert!(detail.contains(source));
+        assert!(detail.contains(subdir));
+        daemon
+            .handle(Request::ApprovalDecision {
+                approval_id,
+                approved: false,
+                scope: ApprovalScope::Once,
+                paths: Default::default(),
+                remember_denial: false,
+            })
+            .await
+            .unwrap();
+    };
+    let (denied, ()) = tokio::join!(
+        daemon.harness_call(
+            &session,
+            &run,
+            "fixture-tool",
+            "skills.add",
+            &args,
+            "local replacement",
+            &cancel
+        ),
+        deny
+    );
+    assert!(denied.unwrap_err().to_string().contains("did not approve"));
+    let retained = review().await.unwrap();
+    assert_eq!(retained["skill"]["version"], 1);
+    assert_eq!(retained["skill"]["author"], "user");
+    assert_eq!(retained["skill"]["enabled"], true);
+    assert_eq!(retained["body"], original["body"]);
+    assert!(daemon
+        .with_store(|st| st.harness_changes(1))
+        .unwrap()
+        .is_empty());
+
+    let added = approve_skill_change(
+        &daemon,
+        &session,
+        &run,
+        &cancel,
+        "skills.add",
+        args,
+        &mut events,
+    )
+    .await;
+    assert_eq!(added["result"]["enabled"], false);
+    assert!(added["result"]["next"]
+        .as_str()
+        .unwrap()
+        .contains("formless skills show locally-reviewed"));
+    let updated = review().await.unwrap();
+    assert_eq!(updated["skill"]["version"], 2);
+    assert_eq!(updated["skill"]["author"], "agent");
+    assert_eq!(updated["skill"]["source"], source);
+    assert_eq!(updated["skill"]["enabled"], false);
+    assert!(updated["body"]
+        .as_str()
+        .unwrap()
+        .contains("Replacement note."));
+    let changes = daemon.with_store(|st| st.harness_changes(10)).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0]["after"],
+        json!({"source":source, "subdir":subdir})
+    );
+    assert_eq!(review().await.unwrap()["skill"]["enabled"], false);
+    enable().await.unwrap();
+    assert_eq!(review().await.unwrap()["skill"]["enabled"], true);
+}
+
+async fn approve_skill_change(
+    daemon: &Arc<Daemon>,
+    session: &str,
+    run: &str,
+    cancel: &CancellationToken,
+    op: &str,
+    args: Value,
+    events: &mut mpsc::Receiver<ServerMessage>,
+) -> Value {
+    let decide = async {
+        let Event::ApprovalRequested { approval_id, .. } = approval(events).await else {
+            unreachable!()
+        };
+        daemon
+            .handle(Request::ApprovalDecision {
+                approval_id,
+                approved: true,
+                scope: ApprovalScope::Once,
+                paths: Default::default(),
+                remember_denial: false,
+            })
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        daemon.harness_call(
+            session,
+            run,
+            "fixture-tool",
+            op,
+            &args,
+            "fixture request",
+            cancel
+        ),
+        decide
+    );
+    result.unwrap()
+}
+
+#[test]
+fn reviewed_skill_toggle_does_not_follow_a_reinstalled_name_and_version() {
+    let st = Store::open_in_memory().unwrap();
+    let install = || {
+        st.add_skill_version("fixture", "reference", 1, "unused", "local", "user", false)
+            .unwrap()
+    };
+    install();
+    let (old_id, version, _) = st.skill_toggle_state("fixture").unwrap().unwrap();
+    st.remove_skill("fixture").unwrap();
+    install();
+    let (current_id, current_version, _) = st.skill_toggle_state("fixture").unwrap().unwrap();
+    assert_eq!(current_version, version);
+    assert_ne!(current_id, old_id);
+    assert!(!st
+        .set_reviewed_skill_enabled("fixture", &old_id, version, true)
+        .unwrap());
+    assert!(!st.get_skill("fixture").unwrap().unwrap().enabled);
+    assert!(st.set_skill_enabled("fixture", true).unwrap());
+    assert!(st.get_skill("fixture").unwrap().unwrap().enabled);
+}
+
+#[test]
+fn agent_skill_subdir_is_bounded_displayable_and_relative() {
+    use crate::skills::agent_subdir;
+    for root in [Value::Null, json!(""), json!(".")] {
+        assert_eq!(agent_subdir(&root).unwrap(), None);
+    }
+    assert_eq!(
+        agent_subdir(&json!("notes/示例")).unwrap(),
+        Some("notes/示例")
+    );
+    for value in [
+        json!({"extra":true}),
+        json!(false),
+        json!(["example"]),
+        json!("not\na folder"),
+        json!("/example"),
+        json!(r"C:\example"),
+        json!(r"\example"),
+        json!("../example"),
+        json!("x".repeat(1025)),
+        json!("sk-proj-synthetic-fixture"),
+    ] {
+        assert!(agent_subdir(&value).is_err());
+    }
+}
+
+#[test]
+fn skill_install_source_requires_a_verbatim_reviewable_url() {
+    let url = "https://repo.example/team/skill.git";
+    assert!(crate::skills::validate_agent_source(url).is_ok());
+    for source in [
+        "https://example@repo.example/team/skill.git",
+        "https://:private@repo.example/team/skill.git",
+        "https://repo.example/team/skill.git?private=fixture",
+        "https://repo.example/team/skill.git#private",
+        "not\na path",
+    ] {
+        assert!(crate::skills::validate_agent_source(source).is_err());
     }
 }

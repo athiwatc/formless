@@ -300,6 +300,21 @@ fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
     Ok(prompt)
 }
 
+/// These capabilities are denied, stubbed, or served from recordings in replay.
+fn replay_limited(caps: &Capabilities) -> bool {
+    caps.net.is_some()
+        || caps.process.is_some()
+        || caps.llm.is_some()
+        || caps.agent.is_some()
+        || !caps.mcp.is_empty()
+        || !caps.env.is_empty()
+        || !caps.harness.is_empty()
+        || !caps.sensitive_read.is_empty()
+        || caps.clipboard_read
+        || caps.clipboard_write
+        || caps.notify
+}
+
 fn replay_input_accepts(
     schema: &formless_runtime::structured_output::JsonOutputSchema,
     input: &str,
@@ -1071,7 +1086,7 @@ impl Daemon {
         let Ok(Some(attempt)) = self.with_store(|st| st.get_attempt(&attempt_id)) else {
             return;
         };
-        if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+        if attempt.status != "awaiting_approval" {
             return;
         }
         let Ok(Some((info, _ver))) = self.with_store(|st| st.get_tool_current(&attempt.tool_id))
@@ -1104,7 +1119,13 @@ impl Daemon {
             }
             PromotionGate::ReplayLimited => {
                 approvals.replay_limited = true;
-                self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                self.promote_attempt_with_approvals(
+                    &info,
+                    &attempt_id,
+                    &attempt.candidate,
+                    &cfg,
+                    approvals,
+                );
             }
             PromotionGate::Holdout(context) => {
                 approvals.holdout_context = Some(context);
@@ -1241,7 +1262,7 @@ impl Daemon {
                             &cand.code,
                             &cand_caps,
                             cand.memory_mb,
-                            &cand.output_schema,
+                            &ver.output_schema,
                             input.clone(),
                             Some(cand),
                             0,
@@ -1268,7 +1289,7 @@ impl Daemon {
                     (false, true) => counts.baseline_only += 1,
                     (false, false) => counts.both_fail += 1,
                 }
-                if !cand_ok && item.recorded_success {
+                if item.recorded_success && base_ok && !cand_ok {
                     regressions += 1;
                 }
             }
@@ -1349,9 +1370,9 @@ impl Daemon {
                 );
                 return;
             }
-            if (cand_caps.net.is_some() || !cand_caps.mcp.is_empty()) && !approvals.replay_limited {
-                // Replay-limited (§8.4): net and MCP tools can only promote
-                // by hand (what a Candidate sends a server isn't checked).
+            if (replay_limited(&cur_caps) || replay_limited(&cand_caps))
+                && !approvals.replay_limited
+            {
                 let _ = self.with_store(|st| {
                     st.update_attempt(
                         &attempt_id,
@@ -1401,36 +1422,6 @@ impl Daemon {
         }
     }
 
-    fn promote_attempt(
-        self: &Arc<Self>,
-        info: &ToolInfo,
-        attempt_id: &str,
-        cfg: &Config,
-        approvals: PromotionApprovals,
-    ) {
-        let Ok(Some(attempt)) = self.with_store(|st| st.get_attempt(attempt_id)) else {
-            return;
-        };
-        // Replay already passed; keep its scores, just flip the status.
-        let cand = attempt.candidate.clone();
-        if let Ok((detail, candidate_score, baseline_score, replay_total, regressions)) =
-            self.with_store(|st| st.attempt_scores(attempt_id))
-        {
-            let _ = self.with_store(|st| {
-                st.update_attempt(
-                    attempt_id,
-                    "replay_passed",
-                    &detail,
-                    candidate_score,
-                    baseline_score,
-                    replay_total,
-                    regressions,
-                )
-            });
-        }
-        self.promote_attempt_with_approvals(info, attempt_id, &cand, cfg, approvals);
-    }
-
     #[cfg(test)]
     fn promote_attempt_with(
         self: &Arc<Self>,
@@ -1461,6 +1452,14 @@ impl Daemon {
                 // Checked under the same store lock as the write: a Tool
                 // retired (or deleted) while the Candidate was measured stays
                 // retired, and the Candidate is discarded and logged (SPEC §16).
+                let attempt = st
+                    .get_attempt(attempt_id)?
+                    .ok_or_else(|| anyhow!("Attempt no longer exists"))?;
+                if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+                    return Ok(PromotionCommit::Discarded(
+                        format!("Candidate is already {}", attempt.status),
+                    ));
+                }
                 let live = st.get_tool_current(&info.id)?;
                 if live.as_ref().is_none_or(|(tool, _)| tool.retired) {
                     st.audit(
@@ -1471,7 +1470,7 @@ impl Daemon {
                             info.name
                         ),
                     )?;
-                    let _ = st.update_attempt(
+                    st.update_attempt(
                         attempt_id,
                         "discarded",
                         "the Tool was retired",
@@ -1479,17 +1478,9 @@ impl Daemon {
                         None,
                         0,
                         0,
-                    );
+                    )?;
                     return Ok(PromotionCommit::Discarded(
                         "the Tool was retired; Candidate discarded".into(),
-                    ));
-                }
-                let attempt = st
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| anyhow!("Attempt no longer exists"))?;
-                if attempt.status == "promoted" {
-                    return Ok(PromotionCommit::Discarded(
-                        "Candidate was already promoted".into(),
                     ));
                 }
                 let (live, _) = live.expect("checked live Tool");
@@ -1597,7 +1588,22 @@ impl Daemon {
                 self.activity(&info.name, format!("candidate discarded: {reason}"))
             }
             Ok(PromotionCommit::HoldoutApproval(context)) => self.request_promotion_ticket(info,PromotionTicket {attempt_id:attempt_id.into(),gate:PromotionGate::Holdout(context),approvals},cand),
-            Err(e) => self.activity(&info.name, format!("promotion failed: {e}")),
+            Err(error) => {
+                let message = format!("promotion failed: {error}");
+                let saved = self.with_store(|st| st.transaction(|st| {
+                    let Some(attempt) = st.get_attempt(attempt_id)? else { return Ok(()); };
+                    if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+                        return Ok(());
+                    }
+                    let (_, candidate_score, baseline_score, total, regressions) = st.attempt_scores(attempt_id)?;
+                    st.update_attempt(attempt_id, "failed", &message, candidate_score, baseline_score, total, regressions)?;
+                    st.audit("optimiser", "tool.promotion_failed", &format!("{} ({attempt_id}): {error}", info.name))
+                }));
+                self.activity(&info.name, match saved {
+                    Ok(()) => message,
+                    Err(save_error) => format!("{message}; could not persist failure: {save_error}"),
+                });
+            }
         }
     }
 
@@ -1726,7 +1732,8 @@ impl Daemon {
         })
     }
 
-    /// One replayed invocation as a pass/fail gate (output must validate).
+    /// One replayed invocation. Both arms must meet the baseline output contract;
+    /// the candidate also runs and validates under its own declared schema.
     #[allow(clippy::too_many_arguments)]
     pub fn replay_one(
         self: &Arc<Self>,
@@ -1734,35 +1741,46 @@ impl Daemon {
         code: &str,
         caps: &Capabilities,
         memory_mb: u32,
-        output_schema: &str,
+        baseline_output_schema: &str,
         input: Value,
         override_cand: Option<&CandidateData>,
         depth: usize,
         overlay: Overlay,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         let this = self.clone();
-        let (tool_name, code, output_schema) = (
-            tool_name.to_string(),
-            code.to_string(),
-            output_schema.to_string(),
-        );
+        let tool_name = tool_name.to_owned();
+        let code = code.to_owned();
+        let baseline_output_schema = baseline_output_schema.to_owned();
         let caps = caps.clone();
         let override_cand = override_cand.cloned();
         Box::pin(async move {
-            let validator =
-                match serde_json::from_str::<Value>(&output_schema)
-                    .ok()
-                    .and_then(|schema| {
-                        formless_runtime::structured_output::JsonOutputSchema::compile(schema).ok()
-                    }) {
-                    Some(validator) => validator,
-                    None => return false,
+            let compile = |schema: &str| {
+                formless_runtime::structured_output::JsonOutputSchema::compile(
+                    serde_json::from_str(schema).ok()?,
+                )
+                .ok()
+            };
+            let Some(baseline) = compile(&baseline_output_schema) else {
+                return false;
+            };
+            let execution_schema = override_cand
+                .as_ref()
+                .map_or(baseline_output_schema.as_str(), |cand| {
+                    cand.output_schema.as_str()
+                });
+            let candidate = if execution_schema != baseline_output_schema {
+                let Some(schema) = compile(execution_schema) else {
+                    return false;
                 };
+                Some(schema)
+            } else {
+                None
+            };
             match this
                 .replay_exec(
                     &tool_name,
                     &code,
-                    &output_schema,
+                    execution_schema,
                     &caps,
                     memory_mb,
                     input,
@@ -1773,8 +1791,12 @@ impl Daemon {
                 )
                 .await
             {
-                Ok(output) => serde_json::to_string(&output)
-                    .is_ok_and(|output| validator.parse_and_validate(&output).is_ok()),
+                Ok(output) => serde_json::to_string(&output).is_ok_and(|output| {
+                    baseline.parse_and_validate(&output).is_ok()
+                        && candidate
+                            .as_ref()
+                            .is_none_or(|schema| schema.parse_and_validate(&output).is_ok())
+                }),
                 Err(_) => false,
             }
         })
@@ -2469,9 +2491,6 @@ mod race_tests {
                 )
             })
             .unwrap();
-        daemon
-            .with_store(|st| st.set_tool_retired(&info.id, true))
-            .unwrap();
         let cand = CandidateData {
             code: "function run(){ return 2; }".into(),
             description: "d".into(),
@@ -2480,7 +2499,18 @@ mod race_tests {
             capabilities: Vec::new(),
             memory_mb: 64,
         };
-        daemon.promote_attempt_with(&info, "a1", &cand, &Config::default());
+        let attempt_id = daemon
+            .with_store(|st| st.create_attempt(&info.id, info.current_version, &cand, 0))
+            .unwrap();
+        daemon
+            .with_store(|st| st.set_tool_retired(&info.id, true))
+            .unwrap();
+        daemon.promote_attempt_with(&info, &attempt_id, &cand, &Config::default());
+        let attempt = daemon
+            .with_store(|st| st.get_attempt(&attempt_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.status, "discarded");
         let (now, ver) = daemon
             .with_store(|st| st.get_tool_current(&info.id))
             .unwrap()

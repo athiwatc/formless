@@ -1,3 +1,18 @@
+//! # Unsafe code inventory
+//!
+//! - `console_encoding` borrows Windows console handles to enable and restore
+//!   UTF-8 and terminal modes. Its smoke test also attaches or allocates a console
+//!   and queries the code pages and mode before and after the guard drops.
+//! - `external_editor` checks Unix file ownership and saves, installs and
+//!   restores signal handlers. Its Unix subprocess tests limit core dumps,
+//!   raise signals, and inspect signal masks and handlers.
+//! - On Windows, `external_editor` registers a console callback, creates private
+//!   files and directories, and reads or sets owner and DACL information on
+//!   open handles. Its tests alter a fixture DACL, query and convert descriptors,
+//!   and read bounded UTF-16 strings before releasing their native allocations.
+//! - `theme::query_background` checks terminal descriptors, polls stdin and
+//!   reads the terminal's background-color response into a fixed-size buffer.
+
 mod branch_summary;
 pub mod client;
 mod clipboard_write;
@@ -34,6 +49,7 @@ pub mod plain;
 mod profile_context_tests;
 pub mod qr;
 mod query;
+mod registry_history;
 mod review_wrap;
 mod search_display;
 mod search_jump;
@@ -52,6 +68,7 @@ mod tour;
 mod ui;
 mod user_commands_ui;
 mod vim;
+mod voice;
 
 use anyhow::Result;
 use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -274,7 +291,7 @@ fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, Stri
     Ok(pick)
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Pending {
     MainBackendSubscription,
     CanvasList {
@@ -314,6 +331,14 @@ enum Pending {
     },
     /// Refresh the approvals mode of this connection without opening a pager.
     DaemonMode,
+    OllamaPullFeatureCheck {
+        model: String,
+        provider: Option<String>,
+        ticket: PullTicket,
+    },
+    OllamaPullStarted {
+        ticket: PullTicket,
+    },
     SendMessage,
     TourSession,
     TourRun {
@@ -367,8 +392,8 @@ enum Pending {
     Storage,
     Gc,
     Backup,
-    /// `/mcp:SERVER:PROMPT`: the rendered prompt is sent as a message.
-    SendMcpPrompt,
+    /// A draft preview belongs only to the Session that requested it.
+    ReviewMcpPrompt(Option<String>),
     McpLog,
     McpTools,
     McpToolToggle,
@@ -388,6 +413,10 @@ enum Pending {
     StepLimit,
     /// `/approvals [family]`: the central list (SPEC §10.3).
     Approvals,
+    ApprovalDenials {
+        family: Option<String>,
+    },
+    ForgotDenial,
     /// `/revoke all [family]`: revoke what the list returns.
     RevokeAll,
     DryRunTool,
@@ -399,7 +428,17 @@ enum Pending {
     UndoRegistry,
     GetModule,
     UpdateModule,
+    RegistryImpact {
+        mutation: Request,
+        confirmed: bool,
+        always_confirm: bool,
+        instruction: String,
+    },
     ListSessions,
+    SessionListPage {
+        generation: u64,
+        append: bool,
+    },
     GetSession,
     GetSessionMetadataOnly,
     TopicCapability {
@@ -475,7 +514,6 @@ enum Pending {
     GetSubagent,
     ListMcpServers,
     ListMcpPrompts,
-    GetMcpPrompt,
     ListSkills,
     LoadSkill,
     ListMemories,
@@ -550,7 +588,7 @@ enum Pending {
     MentionAttach {
         attachment_index: Option<usize>,
     },
-    ApprovalCode,
+    Source(registry_history::Source),
     /// Providers and Roles for the Settings view.
     SettingsProviders,
     SaveSetting,
@@ -616,6 +654,136 @@ struct RollbackPick {
     tool_id: String,
     idx: usize,
     armed_version: Option<i64>,
+}
+
+struct LifecycleImpactReview {
+    preview: RegistryImpactPreview,
+    instruction: String,
+    scroll: usize,
+    max_scroll: std::cell::Cell<usize>,
+    visible: std::cell::Cell<bool>,
+}
+
+fn registry_impact_summary(preview: &RegistryImpactPreview) -> String {
+    let mut lines = vec![format!(
+        "Impact preview: {} {}",
+        preview.name,
+        format!("{:?}", preview.action).to_lowercase()
+    )];
+    lines.push(format!("Dependent Tools: {}", preview.dependents.len()));
+    for dependent in &preview.dependents {
+        let paths = dependent
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                registry_impact_path(
+                    path,
+                    dependent
+                        .path_provenance
+                        .get(index)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                    &dependent.derived_from,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let versions = dependent
+            .versions
+            .iter()
+            .map(|version| format!("v{version}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "{}{}{}{}",
+            dependent.name,
+            if versions.is_empty() {
+                String::new()
+            } else {
+                format!(" ({versions})")
+            },
+            if paths.is_empty() {
+                String::new()
+            } else {
+                format!(" · {paths}")
+            },
+            if paths.is_empty() && !dependent.derived_from.is_empty() {
+                format!(" · {}", dependent.derived_from.join(", "))
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines.push(format!("Affected Sessions: {}", preview.sessions.len()));
+    for session in &preview.sessions {
+        lines.push(format!(
+            "{} · listed: {} · pinned: {}",
+            session.name,
+            session.listed_tools.join(", "),
+            session.pinned_tools.join(", ")
+        ));
+    }
+    if !preview.recent_invocations.is_empty() {
+        lines.push(format!(
+            "Retained Invocations (last 30 days): {}",
+            preview
+                .recent_invocations
+                .iter()
+                .map(|entry| format!("{} {}", entry.count, entry.tool))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for namespace in &preview.store_namespaces {
+        lines.push(format!(
+            "Store {}: {} keys, {} bytes{}{}",
+            namespace.name,
+            namespace.key_count,
+            namespace.bytes,
+            if namespace.deleted {
+                " · deleted by purge"
+            } else {
+                " · retained"
+            },
+            if namespace.used_by.is_empty() {
+                String::new()
+            } else {
+                format!(" · used by {}", namespace.used_by.join(", "))
+            }
+        ));
+    }
+    lines.join("\n")
+}
+
+fn registry_impact_path(
+    path: &[String],
+    provenance: &[Vec<String>],
+    fallback: &[String],
+) -> String {
+    let path_text = path.join(" → ");
+    let edge_sources = provenance
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sources)| {
+            Some(format!(
+                "{}→{}: {}",
+                path.get(index)?,
+                path.get(index + 1)?,
+                sources.join("+")
+            ))
+        })
+        .collect::<Vec<_>>();
+    let source_text = if edge_sources.is_empty() {
+        fallback.join(", ")
+    } else {
+        edge_sources.join("; ")
+    };
+    if source_text.is_empty() {
+        path_text
+    } else {
+        format!("{path_text} [{source_text}]")
+    }
 }
 
 /// `/model`: pick a model and reasoning effort for the current Session,
@@ -1520,6 +1688,8 @@ enum EditMode {
     Schemas,
     /// A shared module's code (`tool_id` holds the module id).
     Module,
+    /// User-provided replacement, pinned to the missing version the editor showed.
+    RecoverModule(i64),
 }
 
 impl EditorState {
@@ -2054,7 +2224,13 @@ struct App {
     client: Option<DaemonClient>,
     inbox: Option<mpsc::Receiver<ServerMessage>>,
     clipboard_write: clipboard_write::ClipboardWrite,
+    voice: voice::Voice,
     sessions: Vec<SessionInfo>,
+    session_page_cursor: Option<String>,
+    session_page_total: i64,
+    session_page_generation: u64,
+    session_page_archived: Option<bool>,
+    session_page_loading: bool,
     topic: topic::State,
     topic_main_generation: u64,
     topic_list_generation: u64,
@@ -2063,10 +2239,13 @@ struct App {
     session_idx: usize,
     session_filter: lists::ListFilter,
     session_comparison_revision: u64,
+    /// Only IDs, never answers. Kept across daemon reconnects, not App restarts.
+    presented_comparisons: std::collections::VecDeque<String>,
     branch_summary: branch_summary::State,
     hunk_review: hunk_ui::State,
     editor_generation: u64,
     current: Option<String>,
+    current_session_info: Option<SessionInfo>,
     messages: Vec<MessageInfo>,
     canvas_version: Option<formless_protocol::CanvasVersionInfo>,
     streaming: String,
@@ -2145,6 +2324,7 @@ struct App {
     jump_to: Option<String>,
     /// Open rollback version picker (Tools view, `b`).
     rollback_pick: Option<RollbackPick>,
+    lifecycle_review: Option<LifecycleImpactReview>,
     /// The `/model` picker (SPEC §17).
     model_overlay: Option<ModelOverlay>,
     /// The `@` file-completion popup (SPEC §5.6).
@@ -2265,8 +2445,8 @@ struct App {
     quit_confirm: bool,
     /// `?` in an approval: explain each capability under it.
     approval_explain: bool,
-    /// The version whose full code `v` asked for.
-    approval_code: Option<i64>,
+    /// Late source replies cannot overwrite a newer version selection.
+    source_serial: u64,
     image_placed: Vec<images::Placed>,
     painted_images: Vec<images::Placed>,
     /// Chat rows when the user scrolled away from the bottom, to count
@@ -2280,6 +2460,8 @@ struct App {
     purge_arm: Option<String>,
     /// A Tool others call, waiting for a second `x` to retire it.
     retire_arm: Option<String>,
+    /// A Tool with dependent calls, waiting for a second `/tooloff`.
+    tooloff_arm: Option<String>,
     /// The last deleted Session, restorable with /undo while its window lasts.
     last_deleted: Option<(String, String)>,
     /// Open artifact viewer (/open).
@@ -2302,6 +2484,7 @@ struct App {
     module_detail: Option<ModuleDetail>,
     /// A module others load, waiting for a second delete.
     module_delete_arm: Option<String>,
+    module_rollback_arm: Option<(String, i64)>,
     /// AI-written summaries of what approvals' Tools do, by approval id.
     approval_summaries: HashMap<String, String>,
     /// Batch positions of held calls, by approval id (SPEC §5.2) …
@@ -2363,6 +2546,8 @@ struct App {
     mcp_import_pick: Option<McpImportPick>,
     /// An Ollama download in progress (`/pull`), for the status bar.
     pull_status: Option<String>,
+    pull_status_id: Option<String>,
+    pulls: PullTracker,
     /// One-time onboarding moments, persisted.
     seen: Seen,
     tour: Option<tour::Tour>,
@@ -2391,6 +2576,114 @@ struct App {
     last_click: Option<(Click, Instant)>,
     /// The streaming answer's settled prefix: (key, rendered lines).
     stream_cache: std::cell::RefCell<Option<(StreamKey, markdown::Rendered)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PullTicket {
+    generation: u64,
+    order: u64,
+}
+
+#[derive(Default)]
+struct PullTracker {
+    generation: u64,
+    next_order: u64,
+    active: Vec<(u64, String)>,
+    terminal: Vec<String>,
+}
+
+impl PullTracker {
+    fn begin(&mut self) -> PullTicket {
+        self.next_order = self.next_order.saturating_add(1);
+        PullTicket {
+            generation: self.generation,
+            order: self.next_order,
+        }
+    }
+
+    fn acknowledge(&mut self, ticket: PullTicket, pull_id: String) {
+        if ticket.generation != self.generation || self.terminal.iter().any(|id| id == &pull_id) {
+            return;
+        }
+        if let Some((order, _)) = self.active.iter_mut().find(|(_, id)| id == &pull_id) {
+            *order = (*order).max(ticket.order);
+        } else {
+            self.active.push((ticket.order, pull_id));
+        }
+        self.active.sort_by_key(|(order, _)| *order);
+    }
+
+    fn complete(&mut self, pull_id: &str) {
+        self.active.retain(|(_, id)| id != pull_id);
+        if !self.terminal.iter().any(|id| id == pull_id) {
+            self.terminal.push(pull_id.to_string());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active.clear();
+        self.terminal.clear();
+    }
+
+    fn current_id(&self) -> Option<&str> {
+        self.active.last().map(|(_, id)| id.as_str())
+    }
+}
+
+#[cfg(test)]
+mod pull_tracker_tests {
+    use super::PullTracker;
+
+    #[test]
+    fn active_pull_order_uses_initiation_and_falls_back_after_completion() {
+        let mut pulls = PullTracker::default();
+        let first = pulls.begin();
+        let second = pulls.begin();
+        pulls.acknowledge(second, "pull-2".into());
+        pulls.acknowledge(first, "pull-1".into());
+        assert_eq!(pulls.current_id(), Some("pull-2"));
+
+        pulls.complete("pull-2");
+        assert_eq!(pulls.current_id(), Some("pull-1"));
+    }
+
+    #[test]
+    fn terminal_event_before_acknowledgement_does_not_restore_pull() {
+        let mut pulls = PullTracker::default();
+        let ticket = pulls.begin();
+        pulls.complete("pull-1");
+        pulls.acknowledge(ticket, "pull-1".into());
+        assert_eq!(pulls.current_id(), None);
+    }
+
+    #[test]
+    fn acknowledgement_before_terminal_event_removes_pull() {
+        let mut pulls = PullTracker::default();
+        let ticket = pulls.begin();
+        pulls.acknowledge(ticket, "pull-1".into());
+        assert_eq!(pulls.current_id(), Some("pull-1"));
+        pulls.complete("pull-1");
+        assert_eq!(pulls.current_id(), None);
+    }
+
+    #[test]
+    fn reset_invalidates_acknowledgements_from_old_connection() {
+        let mut pulls = PullTracker::default();
+        let ticket = pulls.begin();
+        pulls.acknowledge(ticket, "pull-1".into());
+        pulls.reset();
+        pulls.acknowledge(ticket, "pull-2".into());
+        assert_eq!(pulls.current_id(), None);
+    }
+}
+
+fn daemon_supports_ollama_pull_jobs(result: &serde_json::Value) -> bool {
+    result["features"].as_array().is_some_and(|features| {
+        features
+            .iter()
+            .any(|feature| feature.as_str() == Some(formless_protocol::OLLAMA_PULL_JOBS_FEATURE))
+    })
 }
 
 impl Drop for App {
@@ -2515,7 +2808,13 @@ impl App {
             client: None,
             inbox: None,
             clipboard_write: Default::default(),
+            voice: voice::Voice::new(cfg.voice.clone(), &cfg.security.secret_patterns),
             sessions: Vec::new(),
+            session_page_cursor: None,
+            session_page_total: 0,
+            session_page_generation: 0,
+            session_page_archived: None,
+            session_page_loading: false,
             topic: topic::State::default(),
             topic_main_generation: 0,
             topic_list_generation: 0,
@@ -2524,10 +2823,12 @@ impl App {
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
+            presented_comparisons: Default::default(),
             branch_summary: branch_summary::State::default(),
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
             current: None,
+            current_session_info: None,
             messages: Vec::new(),
             canvas_version: None,
             streaming: String::new(),
@@ -2580,6 +2881,7 @@ impl App {
             call_idx: None,
             jump_to: None,
             rollback_pick: None,
+            lifecycle_review: None,
             model_overlay: None,
             mention: None,
             pending_send: None,
@@ -2649,7 +2951,7 @@ impl App {
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
             on_start: cfg.tui.on_start.clone(),
-            approval_code: None,
+            source_serial: 0,
             image_placed: Vec::new(),
             painted_images: Vec::new(),
             unseen_from: None,
@@ -2658,6 +2960,7 @@ impl App {
             promotions: std::collections::VecDeque::new(),
             purge_arm: None,
             retire_arm: None,
+            tooloff_arm: None,
             last_deleted: None,
             pager: None,
             delete_arm: None,
@@ -2670,6 +2973,7 @@ impl App {
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
+            module_rollback_arm: None,
             approval_summaries: HashMap::new(),
             approval_batches: HashMap::new(),
             approval_scopes: HashMap::new(),
@@ -2713,6 +3017,8 @@ impl App {
             seen: Seen::default(),
             tour: None,
             pull_status: None,
+            pull_status_id: None,
+            pulls: PullTracker::default(),
             step_mode: false,
             step: None,
             editing_step: false,
@@ -2776,7 +3082,7 @@ impl App {
         self.client = Some(client);
         self.inbox = Some(inbox);
         self.send_request(Pending::DaemonMode, Request::Status);
-        self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.refresh_session_list();
         self.topic_connected();
         self.refresh_description_reviews(false);
         if self.offline.is_some() {
@@ -2852,6 +3158,9 @@ impl App {
         self.pending.clear();
         self.pending_since.clear();
         self.activity = None;
+        self.pull_status = None;
+        self.pull_status_id = None;
+        self.pulls.reset();
         self.running_sessions.clear();
         self.streaming.clear();
         self.thinking.clear();
@@ -2888,7 +3197,7 @@ impl App {
                 if self.current.is_some() {
                     self.begin_reconnect_snapshot();
                 } else {
-                    self.send_request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                 }
             }
             return;
@@ -2932,7 +3241,7 @@ impl App {
         self.scope_focus.clear();
         self.batch_answers.clear();
         self.broad_arm = None;
-        self.approval_code = None;
+        self.source_serial = self.source_serial.wrapping_add(1);
         self.approval_explain = false;
         self.input_focus = false;
     }
@@ -2993,7 +3302,9 @@ impl App {
             self.invalidate_forget();
             // Do not move an old Session's retained input into another Session.
             self.stash_current_draft(&session_id);
+            self.voice.reset();
             self.current = None;
+            self.current_session_info = None;
             self.input.invalidate_history();
             self.messages.clear();
             self.invalidate_chat_index();
@@ -3001,12 +3312,16 @@ impl App {
         }
         // A list requested before the missing-Session reply can still contain
         // that Session. Only a fresh list may choose the replacement target.
-        self.pending
-            .retain(|_, kind| *kind != Pending::ListSessions);
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                Pending::ListSessions | Pending::SessionListPage { .. }
+            )
+        });
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
-        self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.refresh_session_list();
     }
 
     fn finish_reconnect(&mut self) {
@@ -3054,6 +3369,15 @@ impl App {
             self.reconnect_read_failed(id);
             self.begin_reconnect_snapshot();
             return;
+        }
+        if let Some(session) = result
+            .get("session")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<SessionInfo>(value).ok())
+        {
+            if session.id == session_id {
+                self.current_session_info = Some(session);
+            }
         }
         // A socket alone is not recovery: all authoritative state must arrive.
         let state = (|| -> Option<_> {
@@ -3291,7 +3615,10 @@ impl App {
             Pending::GetTool {
                 description_revision: self.description_editor_revision,
             },
-            Request::GetTool { id },
+            Request::GetTool {
+                id,
+                versions: RegistryVersions::History,
+            },
         );
     }
 
@@ -3317,6 +3644,7 @@ impl App {
             && !matches!(
                 &req,
                 Request::ListSessions
+                    | Request::ListSessionsPage { .. }
                     | Request::Status
                     | Request::ListTools
                     | Request::ListModules
@@ -3336,6 +3664,134 @@ impl App {
             return;
         }
         self.send_request(kind, req);
+    }
+
+    fn preview_registry_impact(
+        &mut self,
+        id: String,
+        target: RegistryImpactTarget,
+        action: RegistryImpactAction,
+        mutation: Request,
+        confirmed: bool,
+        always_confirm: bool,
+        instruction: String,
+    ) {
+        let matching_review = self.lifecycle_review.as_ref().filter(|review| {
+            review.preview.id == id
+                && review.preview.target == target
+                && review.preview.action == action
+        });
+        if confirmed && matching_review.is_some_and(|review| !review.visible.get()) {
+            self.arm_registry_impact(&mutation);
+            return;
+        }
+        let confirmed = confirmed && matching_review.is_some();
+        self.cancel_pending_registry_impact();
+        if !confirmed {
+            self.lifecycle_review = None;
+        }
+        self.request(
+            Pending::RegistryImpact {
+                mutation,
+                confirmed,
+                always_confirm,
+                instruction,
+            },
+            Request::PreviewRegistryImpact { id, target, action },
+        );
+    }
+
+    fn cancel_pending_registry_impact(&mut self) {
+        let ids = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| {
+                matches!(pending, Pending::RegistryImpact { .. }).then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.pending.remove(&id);
+            self.pending_since.remove(&id);
+        }
+    }
+
+    fn cancel_registry_impact(&mut self) {
+        self.cancel_pending_registry_impact();
+        self.lifecycle_review = None;
+        self.retire_arm = None;
+        self.purge_arm = None;
+        self.tooloff_arm = None;
+        self.module_delete_arm = None;
+        self.module_rollback_arm = None;
+        self.rollback_pick = None;
+    }
+
+    fn arm_registry_impact(&mut self, mutation: &Request) {
+        match mutation {
+            Request::RetireTool { id } => self.retire_arm = Some(id.clone()),
+            Request::PurgeTool { id } => self.purge_arm = Some(id.clone()),
+            Request::SetToolDisabled { id, disabled: true } => self.tooloff_arm = Some(id.clone()),
+            Request::RollbackTool { id, version } => {
+                if let Some(pick) = self
+                    .rollback_pick
+                    .as_mut()
+                    .filter(|pick| &pick.tool_id == id)
+                {
+                    pick.armed_version = Some(*version);
+                }
+            }
+            Request::DeleteModule { id } => self.module_delete_arm = Some(id.clone()),
+            Request::RollbackModule { id, version } => {
+                self.module_rollback_arm = Some((id.clone(), *version))
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_registry_impact_arms(&mut self, mutation: &Request) {
+        match mutation {
+            Request::RetireTool { id } => {
+                if self.retire_arm.as_deref() == Some(id) {
+                    self.retire_arm = None;
+                }
+            }
+            Request::PurgeTool { id } => {
+                if self.purge_arm.as_deref() == Some(id) {
+                    self.purge_arm = None;
+                }
+            }
+            Request::SetToolDisabled { id, disabled: true } => {
+                if self.tooloff_arm.as_deref() == Some(id) {
+                    self.tooloff_arm = None;
+                }
+            }
+            Request::RollbackTool { id, .. } => {
+                if self
+                    .rollback_pick
+                    .as_ref()
+                    .is_some_and(|pick| &pick.tool_id == id)
+                {
+                    self.rollback_pick = None;
+                }
+            }
+            Request::DeleteModule { id } => {
+                if self.module_delete_arm.as_deref() == Some(id) {
+                    self.module_delete_arm = None;
+                }
+            }
+            Request::RollbackModule { id, version } => {
+                if self
+                    .module_rollback_arm
+                    .as_ref()
+                    .is_some_and(|(armed_id, armed_version)| {
+                        armed_id == id && armed_version == version
+                    })
+                {
+                    self.module_rollback_arm = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn send_request(&mut self, kind: Pending, req: Request) {
@@ -3374,6 +3830,49 @@ impl App {
         }
     }
 
+    fn refresh_session_list(&mut self) {
+        self.session_page_generation = self.session_page_generation.wrapping_add(1);
+        self.session_page_cursor = None;
+        self.session_page_total = 0;
+        self.session_page_archived =
+            (self.session_filter.quick % lists::SESSION_QUICK.len() == 2).then_some(true);
+        self.session_page_loading = true;
+        self.request(
+            Pending::SessionListPage {
+                generation: self.session_page_generation,
+                append: false,
+            },
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: self.session_page_archived,
+            },
+        );
+    }
+
+    fn request_more_session_pages(&mut self) {
+        if self.session_page_loading {
+            return;
+        }
+        let Some(cursor) = self.session_page_cursor.clone() else {
+            return;
+        };
+        self.session_page_loading = true;
+        self.request(
+            Pending::SessionListPage {
+                generation: self.session_page_generation,
+                append: true,
+            },
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: Some(cursor),
+                query: None,
+                archived: self.session_page_archived,
+            },
+        );
+    }
+
     fn stale_search(&self, pending: &Pending) -> bool {
         matches!(pending, Pending::SearchSessions { serial, view, session, .. }
             if *serial != self.search_serial || *view != self.view || *session != self.current)
@@ -3395,6 +3894,12 @@ impl App {
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
+            if let Pending::SessionListPage { generation, .. } = &kind {
+                if *generation != self.session_page_generation {
+                    continue;
+                }
+                self.session_page_loading = false;
+            }
             if let Pending::QueuedSave {
                 session_id,
                 edit,
@@ -3784,6 +4289,17 @@ impl App {
                         continue;
                     }
                     if !ok {
+                        if let Pending::SessionListPage { generation, .. } = &kind {
+                            if *generation == self.session_page_generation {
+                                self.session_page_loading = false;
+                                if result.as_ref().and_then(|result| result["code"].as_str())
+                                    == Some(codes::UNSUPPORTED)
+                                {
+                                    self.request(Pending::ListSessions, Request::ListSessions);
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -3831,6 +4347,11 @@ impl App {
                         continue;
                     }
                     let Some(result) = result else {
+                        if let Pending::SessionListPage { generation, .. } = &kind {
+                            if *generation == self.session_page_generation {
+                                self.session_page_loading = false;
+                            }
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -4008,39 +4529,66 @@ impl App {
                                 self.seen.approval_help |= seen;
                             }
                         }
+                        Pending::OllamaPullFeatureCheck {
+                            model,
+                            provider,
+                            ticket,
+                        } => {
+                            if daemon_supports_ollama_pull_jobs(&result) {
+                                self.request(
+                                    Pending::OllamaPullStarted { ticket },
+                                    Request::OllamaPull {
+                                        model: model.clone(),
+                                        provider: provider.clone(),
+                                    },
+                                );
+                                self.notes.push(match provider {
+                                    Some(provider) => {
+                                        format!("checking Ollama provider {provider} for {model}…")
+                                    }
+                                    None => format!(
+                                        "checking the default provider for Ollama model {model}…"
+                                    ),
+                                });
+                            } else {
+                                self.notes.push("the running daemon does not support tracked Ollama pulls; restart it with this version".into());
+                            }
+                        }
+                        Pending::OllamaPullStarted { ticket } => {
+                            if let Some(pull_id) = result["pull_id"].as_str() {
+                                self.pulls.acknowledge(ticket, pull_id.to_string());
+                            }
+                        }
                         Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
-                        Pending::ListSessions => {
-                            if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
-                                let selected = self.selected_session().map(|s| s.id.clone());
-                                self.sessions = v;
-                                self.restore_session_selection(selected.as_deref());
-                                if self.current.is_none() {
-                                    if self.offline.is_some() {
-                                        if let Some(first) = self.start_session() {
-                                            self.switch_session(first.id);
-                                            self.begin_reconnect_snapshot();
-                                        } else {
-                                            self.finish_reconnect();
-                                        }
-                                        continue;
-                                    }
-                                    if self.on_start == "picker" {
-                                        self.cancel_rename();
-                                        self.view = View::Sessions;
-                                    }
-                                    if let Some(first) = self.start_session() {
-                                        self.switch_session(first.id.clone());
-                                        self.request(
-                                            Pending::GetSession,
-                                            Request::GetSession { id: first.id },
+                        Pending::SessionListPage { generation, append } => {
+                            if generation == self.session_page_generation {
+                                match serde_json::from_value::<SessionListPage>(result) {
+                                    Ok(page) => {
+                                        self.session_page_loading = false;
+                                        self.session_page_total = page.total;
+                                        self.session_page_cursor = page.next_cursor;
+                                        self.apply_session_list(
+                                            page.sessions,
+                                            append,
+                                            page.resume_id,
                                         );
-                                    } else {
-                                        self.request(
-                                            Pending::CreateSession,
-                                            Request::CreateSession { name: None },
-                                        );
+                                    }
+                                    Err(error) => {
+                                        self.session_page_loading = false;
+                                        self.notes.push(format!(
+                                            "daemon returned an invalid Session list page: {error}"
+                                        ));
                                     }
                                 }
+                            }
+                        }
+                        Pending::ListSessions => {
+                            if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
+                                self.session_page_loading = false;
+                                self.session_page_cursor = None;
+                                self.session_page_total = v.len() as i64;
+                                self.session_page_archived = None;
+                                self.apply_session_list(v, false, None);
                             }
                         }
                         Pending::CreateSession => {
@@ -4234,9 +4782,72 @@ impl App {
                             if let Some(id) =
                                 self.module_detail.as_ref().map(|d| d.module.id.clone())
                             {
-                                self.request(Pending::GetModule, Request::GetModule { id });
+                                self.request(
+                                    Pending::GetModule,
+                                    Request::GetModule {
+                                        id,
+                                        versions: RegistryVersions::History,
+                                    },
+                                );
                             }
                         }
+                        Pending::RegistryImpact {
+                            mutation,
+                            confirmed,
+                            always_confirm,
+                            instruction,
+                        } => match serde_json::from_value::<RegistryImpactPreview>(result) {
+                            Ok(preview) if preview.module_sources_incomplete => {
+                                self.cancel_registry_impact();
+                                self.pager = Some(Pager {
+                                    title: "Registry change cancelled".into(),
+                                    lines: RegistryImpactPreview::INCOMPLETE_WARNING
+                                        .split(": ")
+                                        .map(String::from)
+                                        .collect(),
+                                    top: 0,
+                                    left: 0,
+                                    viewport: Default::default(),
+                                    styled: Vec::new(),
+                                });
+                            }
+                            Ok(preview) => {
+                                self.notes.push(registry_impact_summary(&preview));
+                                let confirmed = confirmed
+                                    && (!matches!(mutation, Request::PurgeTool { .. })
+                                        || self.lifecycle_review.as_ref().is_some_and(|review| {
+                                            review.preview.id == preview.id
+                                                && review.preview.store_namespaces
+                                                    == preview.store_namespaces
+                                                && review.preview.dependents == preview.dependents
+                                        }));
+                                if confirmed || (!always_confirm && preview.dependents.is_empty()) {
+                                    self.lifecycle_review = None;
+                                    self.clear_registry_impact_arms(&mutation);
+                                    if matches!(mutation, Request::RollbackModule { .. }) {
+                                        self.request(Pending::UpdateModule, mutation);
+                                    } else {
+                                        self.fire(mutation);
+                                    }
+                                } else {
+                                    self.lifecycle_review = Some(LifecycleImpactReview {
+                                        preview: preview.clone(),
+                                        instruction: instruction.clone(),
+                                        scroll: 0,
+                                        max_scroll: std::cell::Cell::new(0),
+                                        visible: std::cell::Cell::new(false),
+                                    });
+                                    self.arm_registry_impact(&mutation);
+                                    self.notes.push(instruction);
+                                }
+                            }
+                            Err(error) => {
+                                self.lifecycle_review = None;
+                                self.notes.push(format!(
+                                    "could not read lifecycle impact preview: {error}"
+                                ));
+                            }
+                        },
                         Pending::UpdateTool => {
                             let name = result["tool"]["name"]
                                 .as_str()
@@ -4273,6 +4884,26 @@ impl App {
                                 viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                            // Only the latest grants page owns the follow-up denials list.
+                            self.pending.retain(|_, pending| {
+                                !matches!(pending, Pending::ApprovalDenials { .. })
+                            });
+                            self.request(Pending::ApprovalDenials { family }, Request::ListDenials);
+                        }
+                        Pending::ApprovalDenials { family } => {
+                            if let Some(pager) = self
+                                .pager
+                                .as_mut()
+                                .filter(|p| p.title == "Approvals" && self.grants_family == family)
+                            {
+                                if let Ok(rows) = serde_json::from_value::<Vec<DenialInfo>>(result)
+                                {
+                                    pager.append_lines(denial_lines(&rows, family.as_deref()));
+                                }
+                            }
+                        }
+                        Pending::ForgotDenial => {
+                            self.request(Pending::Approvals, Request::ListApprovals);
                         }
                         Pending::HarnessPermissions { closed } => {
                             let events: Vec<Event> =
@@ -4518,12 +5149,11 @@ impl App {
                             }
                         }
                         Pending::ListModels => {
+                            let current_model = self
+                                .current_session()
+                                .and_then(|session| session.model.clone());
                             if let Some(o) = &mut self.model_overlay {
-                                let current = self
-                                    .current
-                                    .as_ref()
-                                    .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-                                    .and_then(|s| s.model.clone())
+                                let current = current_model
                                     .or_else(|| {
                                         result["current"]["model"].as_str().map(str::to_string)
                                     })
@@ -4558,6 +5188,9 @@ impl App {
                                     result["bytes"].as_u64().unwrap_or(0) / 1024
                                 )
                             });
+                            if result["metadata_notice"] == "photo metadata stripped" {
+                                self.notes.push(format!("{name}: photo metadata stripped"));
+                            }
                             if let Some(warning) = result["inline_warning"].as_str() {
                                 self.notes.push(format!("{name}: {warning}"));
                             }
@@ -4622,32 +5255,19 @@ impl App {
                                 self.replace_session_runs(runs);
                             }
                         }
-                        Pending::ApprovalCode => {
-                            if let Ok(d) = serde_json::from_value::<ToolDetail>(result) {
-                                let want = self.approval_code.take();
-                                let v = d
-                                    .versions
-                                    .iter()
-                                    .find(|v| Some(v.version) == want)
-                                    .or(d.versions.last());
-                                if let Some(v) = v {
-                                    self.pager = Some(code_pager(
-                                        &format!(
-                                            "{} v{} code",
-                                            text::escape_approval_controls(&d.tool.name),
-                                            v.version
-                                        ),
-                                        &text::escape_approval_controls(&v.code),
-                                        self.color,
-                                    ));
-                                }
-                            }
-                        }
+                        Pending::Source(source) => self.show_source(source, result),
                         Pending::Subscribed => {
                             // The client list can arrive before this reply.
                             self.conn = result["conn"].as_u64();
                             let me = self.conn;
                             self.others.retain(|c| Some(c.conn) != me);
+                            if result["comparison_ack_v1"] == true {
+                                if let (Some(client), Some(session_id)) =
+                                    (&self.client, self.current.clone())
+                                {
+                                    client.send(Request::WatchComparisonNotices { session_id });
+                                }
+                            }
                         }
                         Pending::Usage => {
                             self.usage_rows = result
@@ -4707,6 +5327,13 @@ impl App {
                             if matches!(kind, Pending::ContextReport) {
                                 let b = &result["breakdown"];
                                 let pct = (used * 100).checked_div(size).unwrap_or(0);
+                                let (used, size) = (i18n::number(used), i18n::number(size));
+                                let tokens = |key: &str| {
+                                    b[key]
+                                        .as_i64()
+                                        .map(i18n::number)
+                                        .unwrap_or_else(|| "—".into())
+                                };
                                 self.notes.push(format!(
                                     "context: {used} of {size} tokens ({pct}%{}) on {}",
                                     if result["measured"] == true {
@@ -4718,7 +5345,7 @@ impl App {
                                 ));
                                 self.notes.push(format!(
                                     "  ≈ system prompt {} · Tool schemas {} · history {} tokens · {} attachment(s)",
-                                    b["system_prompt"], b["tool_schemas"], b["history"], b["attachments"]
+                                    tokens("system_prompt"), tokens("tool_schemas"), tokens("history"), b["attachments"]
                                 ));
                                 // Where the window size came from (#770).
                                 if let Some(source) = result["context_source"].as_str() {
@@ -5276,7 +5903,12 @@ impl App {
                                     truncate_chars(&r.started_at.replace('T', " "), 16),
                                     r.trigger,
                                     r.status,
-                                    r.cost.map(|c| format!(" · ${c:.3}")).unwrap_or_default(),
+                                    r.cost
+                                        .map(|c| format!(
+                                            " · {}",
+                                            i18n::money(c, i18n::Money::Usage)
+                                        ))
+                                        .unwrap_or_default(),
                                     r.session_id
                                         .map(|s| format!(" · session {s}"))
                                         .unwrap_or_default(),
@@ -5369,19 +6001,6 @@ impl App {
                                 ));
                             }
                         }
-                        Pending::SendMcpPrompt => {
-                            if self.cancel_pending_bulk_for_mcp_prompt() {
-                                continue;
-                            }
-                            let text = result["text"].as_str().unwrap_or_default().to_string();
-                            if text.trim().is_empty() {
-                                self.notes.push("the prompt came back empty".into());
-                            } else {
-                                self.input.set(&text);
-                                self.input.set_literal(true);
-                                self.submit_chat(false);
-                            }
-                        }
                         Pending::DaemonStatus => {
                             self.pager = Some(Pager {
                                 title: "Daemon".into(),
@@ -5423,13 +6042,24 @@ impl App {
                                 .filter_map(|l| l.as_str().map(str::to_string))
                                 .collect();
                             self.pager = Some(Pager {
-                                title: format!(
-                                    "MCP {} · {}",
-                                    result["name"].as_str().unwrap_or_default(),
-                                    result["file"].as_str().unwrap_or_default()
-                                ),
+                                title: {
+                                    let mut title = format!(
+                                        "MCP {}",
+                                        result["name"].as_str().unwrap_or_default()
+                                    );
+                                    if let Some(file) = result["file"].as_str() {
+                                        title.push_str(&format!(" · {file}"));
+                                        if let Some(bytes) = result["bytes"].as_u64() {
+                                            title.push_str(&format!(" ({bytes} bytes)"));
+                                        }
+                                    }
+                                    title
+                                },
                                 lines: if lines.is_empty() {
-                                    vec!["(no output yet)".into()]
+                                    vec![result["message"]
+                                        .as_str()
+                                        .unwrap_or("(no output yet)")
+                                        .into()]
                                 } else {
                                     lines
                                 },
@@ -5451,7 +6081,10 @@ impl App {
                                         if t["enabled"] == true { "●" } else { "○" },
                                         t["name"].as_str().unwrap_or_default(),
                                         mcp_tool_access_label(t),
-                                        t["tokens"],
+                                        t["tokens"]
+                                            .as_u64()
+                                            .map(i18n::number)
+                                            .unwrap_or_else(|| "—".into()),
                                         t["description"]
                                             .as_str()
                                             .unwrap_or_default()
@@ -5484,7 +6117,13 @@ impl App {
                             let enabled = result["enabled"] == true;
                             self.notes.push(format!(
                                 "{name}: {tool} is {}",
-                                if enabled { "on" } else { "off" }
+                                if enabled && result["sync_pending"] == true {
+                                    "pending server sync"
+                                } else if enabled {
+                                    "allowed"
+                                } else {
+                                    "off"
+                                }
                             ));
                             if !enabled {
                                 self.notes.extend(mcp_tool_disable_messages(&result));
@@ -5703,13 +6342,42 @@ impl App {
                                 }
                             }
                         }
-                        Pending::GetMcpPrompt => {
+                        Pending::ReviewMcpPrompt(session) => {
+                            if self.current != session {
+                                self.notes.push(
+                                    "MCP prompt discarded because the active chat changed.".into(),
+                                );
+                                continue;
+                            }
                             if self.cancel_pending_bulk_for_mcp_prompt() {
                                 continue;
                             }
-                            self.input.set(result["text"].as_str().unwrap_or_default());
-                            self.notes
-                                .push("prompt loaded into the input; edit it, then Enter".into());
+                            if !self.input.is_empty()
+                                || self.editing_id.is_some()
+                                || self.editing_queued.is_some()
+                                || self.instructing.is_some()
+                                || self.renaming.is_some()
+                                || self.import_mode.is_some()
+                                || self.search_mode
+                                || self.editing_step
+                                || self.current_question().is_some()
+                            {
+                                self.notes.push(
+                                    "MCP prompt was not inserted because the composer changed."
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            if let Some(text) =
+                                result["text"].as_str().filter(|s| !s.trim().is_empty())
+                            {
+                                self.input.set(text);
+                                self.input.mark_mcp_preview();
+                                self.forecast.revision = self.forecast.revision.wrapping_add(1);
+                                self.notes.push(
+                                    "Review the server-authored MCP draft. Press Enter or queue, then F4 to confirm.".into(),
+                                );
+                            }
                         }
                         Pending::GetSubagent => {
                             let lines: Vec<String> = result["messages"]
@@ -5891,7 +6559,12 @@ impl App {
                                 "comparing {} in forked Sessions; the answers show here when both finish",
                                 models.join(" vs ")
                             ));
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            if let Some(id) = result["comparison_id"].as_str() {
+                                self.notes.push(format!(
+                                    "Read these results with `formless sessions comparison {id}`"
+                                ));
+                            }
+                            self.refresh_session_list();
                         }
                         Pending::RunFiles => {
                             let files: Vec<formless_protocol::RunFileInfo> =
@@ -5949,7 +6622,7 @@ impl App {
                                 ),
                                 None => format!("retrying{on}"),
                             });
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         }
                         Pending::StepLimit => {
                             let which = if result["active_run"].as_bool() == Some(true) {
@@ -6001,6 +6674,15 @@ impl App {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
                                 continue;
+                            }
+                            if let Some(session) = result
+                                .get("session")
+                                .cloned()
+                                .and_then(|value| serde_json::from_value::<SessionInfo>(value).ok())
+                            {
+                                if self.is_current(&session.id) {
+                                    self.current_session_info = Some(session);
+                                }
                             }
                             let restore_state = state_read
                                 .as_ref()
@@ -6238,6 +6920,9 @@ impl App {
 
     fn resized(&self) {
         self.invalidate_rollback_viewport();
+        if let Some(review) = &self.lifecycle_review {
+            review.visible.set(false);
+        }
         self.list_wheel_region.set(None);
     }
 
@@ -6252,24 +6937,22 @@ impl App {
         else {
             return;
         };
+        let history = d.history();
         let (last, name, current) = (
-            d.versions.len().saturating_sub(1),
+            history.len().saturating_sub(1),
             d.tool.name.clone(),
             d.tool.current_version,
         );
-        if d.versions.is_empty() {
+        if history.is_empty() {
             return;
         }
         let pick = RollbackPick {
             idx: pick.idx.min(last),
             ..pick
         };
-        if let Some(index) = query::navigate(
-            &key,
-            pick.idx,
-            d.versions.len(),
-            self.rollback_page_rows.get(),
-        ) {
+        if let Some(index) =
+            query::navigate(&key, pick.idx, history.len(), self.rollback_page_rows.get())
+        {
             self.rollback_pick = Some(RollbackPick {
                 idx: index,
                 armed_version: None,
@@ -6277,8 +6960,19 @@ impl App {
             });
             return;
         }
-        let version = d.versions[pick.idx].version;
+        let version = history[pick.idx].version;
+        drop(history);
         let next = match key.code {
+            KeyCode::Char('v' | 'd') => {
+                let review = if key.code == KeyCode::Char('d') {
+                    registry_history::Review::Changes(current)
+                } else {
+                    registry_history::Review::Tool
+                };
+                self.invalidate_rollback_viewport();
+                self.inspect_source(review, pick.tool_id, version);
+                None
+            }
             // A queued Enter after a resize or a change of selection can
             // reach the handler before the chosen version has been drawn.
             KeyCode::Enter if self.rollback_visible_version.get() != Some(version) => Some(pick),
@@ -6290,20 +6984,41 @@ impl App {
                 })
             }
             KeyCode::Enter if pick.armed_version == Some(version) => {
-                self.fire(Request::RollbackTool {
-                    id: pick.tool_id,
-                    version,
-                });
-                self.notes.push(format!("rolled {name} back to v{version}"));
+                self.preview_registry_impact(
+                    pick.tool_id.clone(),
+                    RegistryImpactTarget::Tool,
+                    RegistryImpactAction::Rollback,
+                    Request::RollbackTool {
+                        id: pick.tool_id,
+                        version,
+                    },
+                    true,
+                    true,
+                    format!("Rolling {name} back to v{version} after the updated preview."),
+                );
+                self.notes
+                    .push(format!("rollback preview confirmed for {name} v{version}"));
                 None
             }
             KeyCode::Enter => {
                 self.invalidate_rollback_viewport();
+                self.preview_registry_impact(
+                    pick.tool_id.clone(),
+                    RegistryImpactTarget::Tool,
+                    RegistryImpactAction::Rollback,
+                    Request::RollbackTool {
+                        id: pick.tool_id.clone(),
+                        version,
+                    },
+                    false,
+                    true,
+                    format!("press Enter again to roll {name} back to v{version}"),
+                );
                 self.notes.push(format!(
-                    "press Enter again to roll {name} back to v{version}"
+                    "previewing impact before rollback of {name} v{version}"
                 ));
                 Some(RollbackPick {
-                    armed_version: Some(version),
+                    armed_version: None,
                     ..pick
                 })
             }
@@ -6636,6 +7351,14 @@ impl App {
         self.current.as_deref() == Some(session_id)
     }
 
+    fn current_session(&self) -> Option<&SessionInfo> {
+        let id = self.current.as_deref()?;
+        self.current_session_info
+            .as_ref()
+            .filter(|session| session.id == id)
+            .or_else(|| self.sessions.iter().find(|session| session.id == id))
+    }
+
     /// Whether the session on screen has a Run in flight.
     fn running(&self) -> bool {
         self.current
@@ -6646,11 +7369,20 @@ impl App {
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
+        self.voice.reset();
+        let next_session = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .cloned();
+        let already_current = self.current.as_deref() == Some(id.as_str());
         self.search_serial = self.search_serial.wrapping_add(1);
         self.cancel_rename();
         self.vim_input.reset();
         if self.current.as_deref() != Some(&id) {
             self.invalidate_forget();
+            // A late preview must not reappear after switching away and back.
+            self.discard_mcp_previews();
             if self
                 .tour
                 .as_ref()
@@ -6707,6 +7439,9 @@ impl App {
             self.target_flash = Some(Instant::now() + Duration::from_millis(700));
         }
         self.current = Some(id);
+        if !already_current || next_session.is_some() {
+            self.current_session_info = next_session;
+        }
         self.streaming.clear();
         self.thinking.clear();
         self.live_tools.clear();
@@ -6729,7 +7464,24 @@ impl App {
         self.refresh_tour();
     }
 
+    fn acknowledge_comparison(&mut self, comparison_id: String) {
+        if !self.presented_comparisons.contains(&comparison_id) {
+            if self.presented_comparisons.len() == 128 {
+                self.presented_comparisons.pop_front();
+            }
+            self.presented_comparisons.push_back(comparison_id.clone());
+        }
+        // A Subscribe reply and its events may precede the reconnect snapshot.
+        // This is a receipt on the live connection, not a new offline action.
+        if let Some(client) = &self.client {
+            client.send(Request::AckComparisonNotice { comparison_id });
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
+        if ev.session_id().is_some_and(|id| self.is_current(id)) {
+            self.voice.observe(&ev);
+        }
         if let Event::CompactionNotice {
             session_id,
             run_id: Some(run_id),
@@ -6952,35 +7704,105 @@ impl App {
             }
             Event::ModelPullProgress {
                 model,
+                requested_model,
                 status,
                 completed,
                 total,
                 done,
                 error,
+                pull_id,
+                provider,
+                expected_size,
+                warning,
+                ..
             } => {
                 if done {
-                    self.pull_status = None;
+                    if let Some(pull_id) = pull_id.as_deref() {
+                        self.pulls.complete(pull_id);
+                    }
+                    if self.pull_status_id.as_deref() == pull_id.as_deref() {
+                        self.pull_status = None;
+                        self.pull_status_id = None;
+                    }
                     self.notes.push(match error {
+                        Some(e) if status == "incomplete" => {
+                            let provider = provider
+                                .as_deref()
+                                .filter(|name| *name != formless_core::config::DEFAULT_PROVIDER)
+                                .map(|name| format!(" --provider {name}"))
+                                .unwrap_or_default();
+                            let resume_model = requested_model.as_deref().unwrap_or(&model);
+                            let resume = format!("/pull {resume_model}{provider}");
+                            let guidance = if e.contains("partial download can resume with") {
+                                String::new()
+                            } else {
+                                format!("; rerun `{resume}` to resume")
+                            };
+                            format!("pull for {model} is incomplete: {e}{guidance}")
+                        }
                         Some(e) => format!("could not pull {model}: {e}"),
-                        None => format!("pulled {model}; pick it with /model"),
+                        None if status == "success" => {
+                            format!("pulled {model}; pick it with /model")
+                        }
+                        None => {
+                            format!("pull for {model} ended without confirmed success ({status})")
+                        }
                     });
                 } else {
                     let pct = match (completed, total) {
                         (Some(c), Some(t)) if t > 0 => format!(" {}%", c * 100 / t),
                         _ => String::new(),
                     };
-                    self.pull_status = Some(format!("pulling {model}: {status}{pct}"));
+                    let expected = expected_size
+                        .map(|size| format!("; expected size {size} bytes"))
+                        .unwrap_or_default();
+                    let warning = warning
+                        .map(|warning| format!("; {warning}"))
+                        .unwrap_or_default();
+                    self.pull_status =
+                        Some(format!("pulling {model}: {status}{pct}{expected}{warning}"));
+                    self.pull_status_id = pull_id;
                 }
             }
             Event::ComparisonReady {
                 session_id,
+                comparison_id,
                 results,
-                ..
+                ack_required,
+                error,
             } => {
                 if !self.is_current(&session_id) {
                     return;
                 }
+                if ack_required && self.presented_comparisons.contains(&comparison_id) {
+                    self.acknowledge_comparison(comparison_id);
+                    return;
+                }
+                if let Some(error) = error {
+                    self.notes.push(error);
+                    if ack_required {
+                        self.acknowledge_comparison(comparison_id);
+                    }
+                    return;
+                }
+                if ack_required && self.pager.is_some() {
+                    // A reconnect can deliver several reports in one drain.
+                    // Never replace an unread pager with the next one.
+                    self.notes.push(format!(
+                        "Comparison ready. Read with: formless sessions comparison {comparison_id}"
+                    ));
+                    self.acknowledge_comparison(comparison_id);
+                    return;
+                }
                 let width = self.chat_area.map_or(100, |a| a.width as usize);
+                let viewport = pager_view::View::comparison(&results, &session_id);
+                let mut lines = compare_lines(&results, width);
+                if !viewport.comparison_forks.is_empty() {
+                    lines.push(format!(
+                        "Press 1–{} to choose a fork to keep and confirm deletion of the others.",
+                        results.len()
+                    ));
+                }
                 self.pager = Some(Pager {
                     title: format!(
                         "Compare: {}",
@@ -6990,12 +7812,15 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(" vs ")
                     ),
-                    lines: compare_lines(&results, width),
+                    lines,
                     top: 0,
                     left: 0,
-                    viewport: Default::default(),
+                    viewport,
                     styled: Vec::new(),
                 });
+                if ack_required {
+                    self.acknowledge_comparison(comparison_id);
+                }
             }
             Event::StepPending {
                 session_id,
@@ -7021,11 +7846,16 @@ impl App {
             Event::StepResolved {
                 session_id,
                 step_id,
+                outcome,
             } => {
                 if self.is_current(&session_id)
                     && self.step.as_ref().is_some_and(|s| s.step_id == step_id)
                 {
                     self.step = None;
+                    if outcome == "interrupted" {
+                        self.notes
+                            .push("Run interrupted before the pending call was decided.".into());
+                    }
                     if self.editing_step {
                         self.editing_step = false;
                         self.input.clear();
@@ -7237,7 +8067,7 @@ impl App {
                     self.request_session_runs(&session_id);
                 }
                 // Refresh names/order even when the Run was elsewhere.
-                self.request(Pending::ListSessions, Request::ListSessions);
+                self.refresh_session_list();
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -7323,7 +8153,11 @@ impl App {
                     self.vim_mode = cfg.tui.vim_mode;
                     self.show_timestamps = cfg.tui.timestamps;
                     self.animations = animations_enabled(cfg.tui.animations);
+                    let tool_id = self.selected_tool().map(|tool| tool.id.clone());
+                    let session_id = self.selected_session().map(|session| session.id.clone());
                     i18n::set(&cfg.tui.language);
+                    self.restore_tool_selection(tool_id.as_deref());
+                    self.restore_session_selection(session_id.as_deref());
                     self.hyperlinks = links::enabled(&cfg.tui.hyperlinks);
                     self.pane_widths = pane_widths(&cfg.tui.pane_widths);
                     // Rendered answers carry the old colours and options.
@@ -7437,6 +8271,7 @@ impl App {
                 open.user_only = user_only;
                 self.notes.push(open.prompt());
                 if self.is_current(&open.session_id) {
+                    self.input.mcp_submit = None;
                     self.set_activity("awaiting your answer");
                 }
                 self.questions.push(open);
@@ -7906,6 +8741,9 @@ impl App {
             }
             Event::SessionUpdated { session } => {
                 let selected = self.selected_session().map(|s| s.id.clone());
+                if self.is_current(&session.id) {
+                    self.current_session_info = Some(session.clone());
+                }
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                     *s = session;
                 } else {
@@ -7942,7 +8780,9 @@ impl App {
                 if self.is_current(&id) {
                     self.stash_current_draft(&id);
                     self.invalidate_forget();
+                    self.voice.reset();
                     self.current = None;
+                    self.current_session_info = None;
                     self.input.invalidate_history();
                     self.messages.clear();
                     self.invalidate_chat_index();
@@ -7964,6 +8804,10 @@ impl App {
     }
 
     fn forecast_input(&self) -> ForecastInput {
+        // A late response can ask for a generation even while a review is pending.
+        if self.input.project_review_pending {
+            return ForecastInput::default();
+        }
         let text = self.input.expanded();
         let buffers: Vec<_> = self
             .attachments
@@ -8055,10 +8899,7 @@ impl App {
         input
     }
     fn forecast_generation(&self) -> String {
-        let session = self
-            .current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id));
+        let session = self.current_session();
         formless_core::forecast::hash(&(
             self.forecast_input(),
             session,
@@ -8067,7 +8908,8 @@ impl App {
         ))
     }
     fn forecast_tick(&mut self) {
-        if self.offline.is_some()
+        if self.input.project_review_pending
+            || self.offline.is_some()
             || self.client.is_none()
             || self.current.is_none()
             || self.running()
@@ -8106,7 +8948,8 @@ impl App {
         match action {
             ForecastAction::Send { queued } => {
                 self.forecast.approved = Some(generation);
-                self.submit_chat(queued);
+                // The original submit already passed any MCP confirmation.
+                self.submit_reviewed_chat(queued);
             }
             ForecastAction::Resume { session_id } => {
                 self.request(Pending::RunControl, Request::ResumeRun { session_id });
@@ -8167,7 +9010,50 @@ impl App {
         );
     }
 
+    fn chat_send_mode(&self, queued: bool) -> SendMode {
+        if queued {
+            SendMode::Queue
+        } else if self.running() {
+            SendMode::Steer
+        } else {
+            SendMode::Send
+        }
+    }
+
+    fn mcp_submit_mode(&self, queued: bool) -> Option<(SendMode, bool)> {
+        (self.input.is_mcp_preview()
+            && self.view == View::Chat
+            && self.lifecycle_review.is_none()
+            && self.current.is_some()
+            && self.current_question().is_none()
+            && self.approvals.is_empty()
+            && self.promotions.is_empty()
+            && self.find.is_none()
+            && self.input.searching().is_none()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && !self.search_mode
+            && !self.editing_step)
+            // Queue starts a Run if the daemon is idle. Recheck both the
+            // wire mode and the state that determined the visible action.
+            .then(|| (self.chat_send_mode(queued), self.running()))
+    }
+
     fn submit_chat(&mut self, queued: bool) {
+        // Legacy terminals report a held Enter as ordinary presses. No
+        // number of send/queue keys can confirm a server-authored draft.
+        if self.input.is_mcp_preview() && !self.input.trim().is_empty() {
+            self.input.mcp_submit = self.mcp_submit_mode(queued);
+            return;
+        }
+        self.submit_reviewed_chat(queued);
+    }
+
+    fn submit_reviewed_chat(&mut self, queued: bool) {
         if self.offline.is_some() {
             // Nothing can be sent: keep the draft until the daemon is back.
             self.notes
@@ -8184,6 +9070,7 @@ impl App {
         if !self.expand_user_command() || self.topic_blocks_submit() {
             return;
         }
+        self.input.project_review_pending = false;
         let text = self.input.expanded();
         let has_input = !text.trim().is_empty();
         let is_slash_command =
@@ -8219,9 +9106,9 @@ impl App {
         }
         self.restored_send = None;
         let literal_input = self.input.is_literal();
-        let text = self.input.take();
+        let raw_text = self.input.take();
         self.vim_input.reset();
-        let text = text.trim().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
             // Enter on an empty input retries a failed or paused Run
             // from the banner, without retyping (SPEC §5.4).
@@ -8262,7 +9149,7 @@ impl App {
                     });
                     self.notes.push("import sent".into());
                     self.request(Pending::ListTools, Request::ListTools);
-                    self.request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                 }
                 Err(e) => self.notes.push(format!("import failed: {e}")),
             }
@@ -8316,8 +9203,8 @@ impl App {
             return;
         }
         if !literal_input {
-            if let Some(cmd) = text.strip_prefix('/') {
-                self.slash(cmd.trim());
+            if let Some(cmd) = raw_text.trim_start().strip_prefix('/') {
+                self.slash(cmd.trim_start());
                 return;
             }
         }
@@ -8334,13 +9221,7 @@ impl App {
             self.answer_question(i, answer);
             return;
         }
-        let mode = if queued {
-            SendMode::Queue
-        } else if self.running() {
-            SendMode::Steer
-        } else {
-            SendMode::Send
-        };
+        let mode = self.chat_send_mode(queued);
         self.follow_chat_bottom();
         // `@path` mentions are attached first: the daemon handles requests
         // concurrently, so the message waits for them.
@@ -8441,9 +9322,10 @@ impl App {
                     .ok_or_else(|| "daemon did not return pending attachments".to_string())?;
                 current_count = current_count.saturating_add(attachments.len());
                 for attachment in attachments {
-                    let bytes = attachment["bytes"].as_u64().ok_or_else(|| {
-                        "could not determine a pending attachment size".to_string()
-                    })?;
+                    let bytes = formless_core::daemon::attachment_source_bytes(attachment)
+                        .ok_or_else(|| {
+                            "could not determine a pending attachment size".to_string()
+                        })?;
                     current_bytes = current_bytes.checked_add(bytes).ok_or_else(|| {
                         "pending attachment sizes exceed the supported range".to_string()
                     })?;
@@ -8596,9 +9478,7 @@ impl App {
             return true;
         };
         let model = self
-            .current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+            .current_session()
             .and_then(|s| s.model.clone())
             .unwrap_or_else(|| cfg.provider.model.clone());
         formless_core::provider::model_sends_images(&cfg.provider, &model)
@@ -8673,9 +9553,9 @@ impl App {
     }
 
     fn session_name(&self, id: &str) -> String {
-        self.sessions
-            .iter()
-            .find(|s| s.id == id)
+        self.current_session()
+            .filter(|session| session.id == id)
+            .or_else(|| self.sessions.iter().find(|session| session.id == id))
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Session".into())
     }
@@ -8979,6 +9859,7 @@ impl App {
 
     /// Switch view and fetch what it shows.
     fn open_view(&mut self, view: View) {
+        self.source_serial = self.source_serial.wrapping_add(1);
         self.settings_download_armed = false;
         self.search_serial = self.search_serial.wrapping_add(1);
         if view != View::Chat {
@@ -8987,7 +9868,7 @@ impl App {
         }
         self.view = view;
         match view {
-            View::Sessions => self.request(Pending::ListSessions, Request::ListSessions),
+            View::Sessions => self.refresh_session_list(),
             View::Tools => {
                 self.request(Pending::ListTools, Request::ListTools);
                 self.request(Pending::ListModules, Request::ListModules);
@@ -9020,6 +9901,11 @@ impl App {
         }
     }
 
+    fn discard_mcp_previews(&mut self) {
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::ReviewMcpPrompt(_)));
+    }
+
     fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
         if self.bulk.take().is_some() {
             self.notes
@@ -9030,7 +9916,9 @@ impl App {
         }
     }
 
-    fn slash(&mut self, cmd: &str) {
+    fn slash(&mut self, raw_cmd: &str) {
+        // Only MCP's daemon parser needs the original trailing whitespace.
+        let cmd = raw_cmd.trim_end();
         let forget_query = cmd.strip_prefix("forget ").map(str::trim);
         if cmd == "forget" || forget_query.is_some() {
             self.forget_generation = self.forget_generation.wrapping_add(1);
@@ -9193,12 +10081,26 @@ impl App {
                 match self.tools.iter().find(|t| t.name == name) {
                     Some(t) => {
                         let (id, disabled) = (t.id.clone(), !t.disabled);
-                        self.notes.push(if disabled {
-                            format!("Switched off {name}: the agent can't find or call it (/tooloff {name} again switches it on).")
+                        if disabled {
+                            let confirmed = self.tooloff_arm.as_deref() == Some(&id);
+                            if confirmed {
+                                self.tooloff_arm = None;
+                            }
+                            self.preview_registry_impact(
+                                id.clone(),
+                                RegistryImpactTarget::Tool,
+                                RegistryImpactAction::Disable,
+                                Request::SetToolDisabled { id, disabled: true },
+                                confirmed,
+                                false,
+                                format!("Repeat /tooloff {name} to confirm switching it off."),
+                            );
                         } else {
+                            self.notes.push(
                             format!("Switched on {name}.")
-                        });
-                        self.fire(Request::SetToolDisabled { id, disabled });
+                            );
+                            self.fire(Request::SetToolDisabled { id, disabled });
+                        }
                     }
                     None => self
                         .notes
@@ -9214,7 +10116,7 @@ impl App {
                             .tool_detail
                             .as_ref()
                             .filter(|d| d.tool.id == id)
-                            .map(|d| format!(", ~{} tokens per request", d.listing_tokens))
+                            .map(|d| format!(", ~{} tokens per request", i18n::number(d.listing_tokens)))
                             .unwrap_or_default();
                         self.notes.push(if pinned {
                             format!("Pinned {name}: listed to the agent from each Session's next listing{cost}.")
@@ -9459,7 +10361,7 @@ impl App {
             "undo" => match self.last_deleted.take() {
                 Some((id, name)) => {
                     self.fire(Request::RestoreSession { id });
-                    self.request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                     self.notes.push(format!("restoring session {name}"));
                 }
                 None => self.notes.push("nothing to undo".into()),
@@ -9517,6 +10419,14 @@ impl App {
                     before: None,
                 },
             ),
+            cmd if cmd == "approvals forget" || cmd.starts_with("approvals forget ") => {
+                let capability = cmd["approvals forget".len()..].trim();
+                if capability.is_empty() {
+                    self.notes.push("Usage: /approvals forget CAPABILITY".into());
+                } else {
+                    self.request(Pending::ForgotDenial, Request::ForgetDenial { capability: Some(capability.into()) });
+                }
+            }
             cmd if cmd == "approvals" || cmd.starts_with("approvals ") => {
                 let family = cmd["approvals".len()..].trim();
                 self.grants_family = (!family.is_empty()).then(|| family.to_string());
@@ -9531,6 +10441,11 @@ impl App {
                 let mut words = cmd.split_whitespace().skip(1);
                 let name = words.next().unwrap_or_default();
                 let capability = words.next().map(str::to_string);
+                if name.starts_with("hook:") {
+                    self.revoking = format!("hook grant {name}");
+                    self.request(Pending::Revoked, Request::RevokeApproval { tool_id: name.to_owned(), capability });
+                    return;
+                }
                 match self.tools.iter().find(|t| t.name == name).map(|t| t.id.clone()) {
                     Some(tool_id) => {
                         self.revoking = format!(
@@ -9574,13 +10489,16 @@ impl App {
                 }
             }
             "paste" => self.paste_image(),
+            "speak" => {
+                if let Err(note) = self.voice.speak() {
+                    self.voice_failed(note);
+                }
+            }
             "tag" | "tags" => self.tag_cmd("", true),
             cmd if cmd.starts_with("tag ") => self.tag_cmd(cmd[4..].trim(), true),
             cmd if cmd.starts_with("untag ") => self.tag_cmd(cmd[6..].trim(), false),
             "pin" => match self
-                .current
-                .as_ref()
-                .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                .current_session()
                 .cloned()
             {
                 Some(s) => self.toggle_pin(&s),
@@ -9733,57 +10651,25 @@ impl App {
                         .push("usage: /memory [rm|on|off ID | edit ID TEXT]".into()),
                 }
             }
-            cmd if cmd.starts_with("prompt ") => {
-                let mut words = cmd["prompt ".len()..].split_whitespace();
-                let target = words.next().unwrap_or_default();
-                match target.split_once(':') {
-                    Some((server, name)) => {
-                        let arguments = words
-                            .filter_map(|w| w.split_once('='))
-                            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
-                            .collect();
-                        self.request(
-                            Pending::GetMcpPrompt,
-                            Request::GetMcpPrompt {
-                                server: server.into(),
-                                name: name.into(),
-                                arguments,
-                                positional: Vec::new(),
-                            },
-                        );
-                    }
-                    None => self
-                        .notes
-                        .push("usage: /prompt SERVER:NAME [key=value …] (see /prompts)".into()),
-                }
-            }
-            cmd if cmd.starts_with("mcp:") => {
-                // `/mcp:SERVER:PROMPT [ARG …] [key=value …]`: the rendered
-                // prompt is sent as your message (SPEC §7.9).
-                let rest = &cmd["mcp:".len()..];
-                let (target, args) = rest.split_once(' ').unwrap_or((rest, ""));
-                let Some((server, name)) = target.split_once(':').filter(|(s, n)| !s.is_empty() && !n.is_empty())
-                else {
+            cmd if is_mcp_prompt_command(cmd) => {
+                let raw = raw_cmd.strip_prefix("mcp:")
+                    .or_else(|| raw_cmd.strip_prefix("prompt"))
+                    .unwrap_or_default()
+                    .trim_start();
+                let (target, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+                let Some((server, name)) = target.split_once(':').filter(|(s, n)| !s.is_empty() && !n.is_empty()) else {
                     self.request(Pending::ListMcpPrompts, Request::ListMcpPrompts);
                     self.notes.push("usage: /mcp:SERVER:PROMPT [ARGS] — prompts:".into());
                     return;
                 };
-                let (mut arguments, mut positional) = (serde_json::Map::new(), Vec::new());
-                for w in shell_words(args) {
-                    match w.split_once('=') {
-                        Some((k, v)) if !k.is_empty() && !k.contains(' ') => {
-                            arguments.insert(k.to_string(), serde_json::Value::String(v.to_string()));
-                        }
-                        _ => positional.push(w),
-                    }
-                }
+                // Only the most recently requested preview may populate the composer.
+                self.discard_mcp_previews();
                 self.request(
-                    Pending::SendMcpPrompt,
-                    Request::GetMcpPrompt {
+                    Pending::ReviewMcpPrompt(self.current.clone()),
+                    Request::PrepareMcpPrompt {
                         server: server.into(),
                         name: name.into(),
-                        arguments,
-                        positional,
+                        raw_arguments: args.trim_start().into(),
                     },
                 );
             }
@@ -9870,9 +10756,7 @@ impl App {
             cmd if cmd == "test" || cmd.starts_with("test ") => {
                 let model = cmd["test".len()..].trim().to_string();
                 let model = if model.is_empty() {
-                    self.current
-                        .as_ref()
-                        .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                    self.current_session()
                         .and_then(|s| s.model.clone())
                         .unwrap_or_else(|| self.model_label.clone())
                 } else {
@@ -9882,12 +10766,49 @@ impl App {
                 self.request(Pending::TestModel, Request::TestModel { model, provider: None });
             }
             cmd if cmd == "pull" || cmd.starts_with("pull ") => {
-                let model = cmd["pull".len()..].trim().to_string();
-                if model.is_empty() {
-                    self.notes.push("usage: /pull MODEL (Ollama: download a model)".into());
+                let args = cmd["pull".len()..].split_whitespace().collect::<Vec<_>>();
+                if args.first() == Some(&"cancel") {
+                    let pull_id = args
+                        .get(1)
+                        .map(|id| (*id).to_string())
+                        .or_else(|| self.pulls.current_id().map(str::to_string));
+                    if let Some(pull_id) = pull_id {
+                        self.fire(Request::CancelOllamaPull { pull_id });
+                        self.notes.push("cancelling Ollama pull…".into());
+                    } else {
+                        self.notes.push("usage: /pull cancel [PULL_ID]".into());
+                    }
                 } else {
-                    self.fire(Request::OllamaPull { model: model.clone() });
-                    self.notes.push(format!("pulling {model} with Ollama…"));
+                    let Some(model) = args.first().copied() else {
+                        self.notes.push(
+                            "usage: /pull MODEL [--provider NAME] or /pull cancel [PULL_ID]".into(),
+                        );
+                        return;
+                    };
+                    let ticket = self.pulls.begin();
+                    let mut provider = None;
+                    let mut index = 1;
+                    while index < args.len() {
+                        if args[index] == "--provider" && index + 1 < args.len() {
+                            provider = Some(args[index + 1].to_string());
+                            index += 2;
+                        } else {
+                            self.notes.push(
+                                "usage: /pull MODEL [--provider NAME] or /pull cancel [PULL_ID]"
+                                    .into(),
+                            );
+                            return;
+                        }
+                    }
+                    self.request(
+                        Pending::OllamaPullFeatureCheck {
+                            model: model.to_string(),
+                            provider,
+                            ticket,
+                        },
+                        Request::Ping,
+                    );
+                    self.notes.push("checking daemon support for tracked Ollama pulls…".into());
                 }
             }
             cmd if cmd == "summarise-branch" || cmd.starts_with("summarise-branch ") => {
@@ -9930,6 +10851,7 @@ impl App {
                 self.request(
                     Pending::Compare,
                     Request::CompareModels {
+                        ack_notice: true,
                         session_id,
                         models: vec![a.to_string(), b.to_string()],
                         prompt: Some(prompt).filter(|p| !p.is_empty()),
@@ -9944,7 +10866,7 @@ impl App {
                         on: self.step_mode,
                     });
                     self.notes.push(if self.step_mode {
-                        "step mode on: the agent stops before each Tool call (Enter runs it, e edits, s skips, a runs the rest)".into()
+                        "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused (Enter runs it, e edits, s skips, a runs the rest)".into()
                     } else {
                         "step mode off".into()
                     });
@@ -10136,9 +11058,7 @@ impl App {
                 .ok()
                 .and_then(|c| c.provider.reasoning_effort)
         } else {
-            self.current
-                .as_ref()
-                .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+            self.current_session()
                 .and_then(|s| s.reasoning_effort.clone())
         };
         self.model_overlay = Some(ModelOverlay {
@@ -10821,6 +11741,9 @@ impl App {
         } else {
             current.saturating_sub(3)
         };
+        if view == View::Sessions && down {
+            self.maybe_load_more_session_pages();
+        }
     }
 
     fn editor_key(&mut self, key: KeyEvent) {
@@ -10969,14 +11892,27 @@ impl App {
                 self.run_from_editor(false);
                 return;
             }
-            if let Some(ed) = self.editor.as_ref().filter(|e| e.mode == EditMode::Module) {
-                self.request(
-                    Pending::UpdateModule,
-                    Request::UpdateModuleCode {
-                        id: ed.tool_id.clone(),
-                        code: ed.text(),
-                    },
-                );
+            if let Some(ed) = self
+                .editor
+                .as_ref()
+                .filter(|e| matches!(e.mode, EditMode::Module | EditMode::RecoverModule(_)))
+            {
+                let code = ed.text();
+                let id = ed.tool_id.clone();
+                let request = if let EditMode::RecoverModule(expected_current_version) = ed.mode {
+                    if code.trim().is_empty() {
+                        self.notes.push("Replacement source is required.".into());
+                        return;
+                    }
+                    Request::RecoverMissingModuleSource {
+                        id,
+                        expected_current_version,
+                        code,
+                    }
+                } else {
+                    Request::UpdateModuleCode { id, code }
+                };
+                self.request(Pending::UpdateModule, request);
                 self.notes.push("saving module code...".into());
             } else if let Some(ed) = &self.editor {
                 self.request(
@@ -11036,10 +11972,43 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        if self.voice_control(&key) {
+            return;
+        }
         // Terminals that report key releases (the Windows console, kitty's
         // event types) would otherwise act on every key twice (#792).
         if key.kind == KeyEventKind::Release {
             return;
+        }
+        // Higher-priority dialogs keep their keys and cancel any intent.
+        let mcp_submit = self.input.mcp_submit.take();
+        if key.code == KeyCode::Esc {
+            let review_open = self.lifecycle_review.is_some();
+            self.cancel_registry_impact();
+            if review_open {
+                return;
+            }
+        }
+        if let Some(review) = self.lifecycle_review.as_mut() {
+            review.scroll = review.scroll.min(review.max_scroll.get());
+            let scroll_by: Option<isize> = match key.code {
+                KeyCode::Up if key.modifiers.is_empty() => Some(-1),
+                KeyCode::Down if key.modifiers.is_empty() => Some(1),
+                KeyCode::PageUp if key.modifiers.is_empty() => Some(-8),
+                KeyCode::PageDown if key.modifiers.is_empty() => Some(8),
+                _ => None,
+            };
+            if let Some(amount) = scroll_by {
+                if amount < 0 {
+                    review.scroll = review.scroll.saturating_sub(amount.unsigned_abs());
+                } else {
+                    review.scroll = review
+                        .scroll
+                        .saturating_add(amount as usize)
+                        .min(review.max_scroll.get());
+                }
+                return;
+            }
         }
         if key
             .modifiers
@@ -11154,6 +12123,24 @@ impl App {
                 }
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                     self.reviewing = None;
+                }
+            }
+        }
+        if let KeyCode::Char(choice @ '1'..='4') = key.code {
+            if let Some(pager) = &self.pager {
+                let forks = &pager.viewport.comparison_forks;
+                if let Some((keep, model)) = forks.get(choice as usize - '1' as usize) {
+                    let ids = forks
+                        .iter()
+                        .filter(|(id, _)| id != keep)
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    self.notes.push(format!(
+                        "Keep {model} and delete the other comparison forks."
+                    ));
+                    self.pager = None;
+                    self.bulk_key(KeyCode::Char('d'), ids);
+                    return;
                 }
             }
         }
@@ -11302,9 +12289,11 @@ impl App {
                 let req = self.approvals.front().or(self.promotions.front()).cloned();
                 match req {
                     Some(r) if r.tool_id.is_some() => {
-                        self.approval_code = Some(r.version);
-                        let id = r.tool_id.unwrap_or_default();
-                        self.request(Pending::ApprovalCode, Request::GetTool { id });
+                        self.inspect_source(
+                            registry_history::Review::Approval(r.approval_id),
+                            r.tool_id.unwrap_or_default(),
+                            r.version,
+                        );
                     }
                     // A non-Tool approval (an MCP call): its whole detail.
                     Some(ApprovalReq {
@@ -11335,7 +12324,7 @@ impl App {
                 let remember = req.tool_id.is_some();
                 let _ = self.take_paths(&req.approval_id);
                 let note = if remember {
-                    format!("denied {} and will always deny its new access (formless approvals denials to undo)", req.tool_name)
+                    format!("denied {} and will always deny its new access (see /approvals; undo with /approvals forget CAPABILITY)", req.tool_name)
                 } else {
                     format!(
                         "denied {} (always-deny is for Tool approvals; this asks again next time)",
@@ -11484,6 +12473,40 @@ impl App {
             }
             return;
         }
+        if let Some(intent @ (mode, _)) = mcp_submit {
+            let queued = mode == SendMode::Queue;
+            let current = self.mcp_submit_mode(queued);
+            match key.code {
+                // A Run may have started while the user was reviewing. Esc
+                // still cancels this intent, never interrupts that new Run.
+                KeyCode::Esc if current.is_some() => return,
+                KeyCode::F(4)
+                    if current == Some(intent)
+                        && key.kind == KeyEventKind::Press
+                        && key.modifiers.is_empty() =>
+                {
+                    self.submit_reviewed_chat(queued);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key.code == KeyCode::Esc
+            && self.editing_step
+            && self.view == View::Chat
+            && self.find.is_none()
+            && self.input.searching().is_none()
+            && self.current_question().is_none()
+            && self.instructing.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && self.editing_queued.is_none()
+            && self.editing_id.is_none()
+            && (!modal_open || self.input_focus)
+        {
+            self.interrupt_step_edit();
+            return;
+        }
         // The first composer Insert Escape only changes mode. Thereafter
         // completion dialogs keep their normal Escape/navigation ownership
         // before a Normal Escape can stop the Run.
@@ -11502,6 +12525,9 @@ impl App {
         if self.view == View::Chat
             && (self.question_key(&key) || self.palette_key(&key) || self.mention_key(&key))
         {
+            return;
+        }
+        if self.voice_arm(&key) {
             return;
         }
         // Before Vim touches the input: a failed handoff must preserve even
@@ -11712,7 +12738,8 @@ impl App {
                 KeyCode::Up => self.session_idx = self.session_idx.saturating_sub(1),
                 KeyCode::Down => {
                     self.session_idx =
-                        (self.session_idx + 1).min(self.visible_sessions().len().saturating_sub(1))
+                        (self.session_idx + 1).min(self.visible_sessions().len().saturating_sub(1));
+                    self.maybe_load_more_session_pages();
                 }
                 KeyCode::Enter => {
                     if let Some(s) = self.selected_session().cloned() {
@@ -11785,7 +12812,7 @@ impl App {
                             ));
                             self.last_deleted = Some((s.id.clone(), s.name.clone()));
                             self.fire(Request::DeleteSession { id: s.id });
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         } else {
                             self.notes.push(format!(
                                 "press d again to DELETE session {} and its transcript",
@@ -11820,220 +12847,235 @@ impl App {
                 KeyCode::Esc => self.view = View::Chat,
                 _ => {}
             },
-            View::Tools => match key.code {
-                KeyCode::Up => self.tool_idx = self.tool_idx.saturating_sub(1),
-                KeyCode::Down => {
-                    self.tool_idx =
-                        (self.tool_idx + 1).min(self.visible_tools().len().saturating_sub(1))
-                }
-                KeyCode::Enter => {
-                    if let Some(call) = self.selected_call() {
-                        self.open_call(&call);
-                    } else if let Some(tool) = self.selected_tool().cloned() {
-                        self.request_tool(tool.id);
+            View::Tools => {
+                match key.code {
+                    KeyCode::Up => self.tool_idx = self.tool_idx.saturating_sub(1),
+                    KeyCode::Down => {
+                        self.tool_idx =
+                            (self.tool_idx + 1).min(self.visible_tools().len().saturating_sub(1))
                     }
-                }
-                KeyCode::Char('c') => {
-                    let f = &mut self.tool_filter;
-                    f.group = (f.group + 1) % lists::TOOL_GROUPS.len();
-                    f.collapsed.clear();
-                    self.tool_idx = 0;
-                }
-                KeyCode::Char('z') => {
-                    let group = self
-                        .selected_tool()
-                        .and_then(|t| lists::tool_group(t, self.tool_filter.group));
-                    if let Some(g) = group {
-                        self.tool_filter.collapsed.insert(g);
-                        self.tool_idx = self
-                            .tool_idx
-                            .min(self.visible_tools().len().saturating_sub(1));
-                    }
-                }
-                KeyCode::Char('Z') => self.tool_filter.collapsed.clear(),
-                KeyCode::Char('t') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
-                            Some(d) => self.start_run_editor(&d),
-                            None => self
-                                .request(Pending::RunToolInput, Request::GetTool { id: tool.id }),
+                    KeyCode::Enter => {
+                        if let Some(call) = self.selected_call() {
+                            self.open_call(&call);
+                        } else if let Some(tool) = self.selected_tool().cloned() {
+                            self.request_tool(tool.id);
                         }
                     }
-                }
-                KeyCode::Char('[') | KeyCode::Char(']') => {
-                    let n = self
-                        .tool_detail
-                        .as_ref()
-                        .filter(|d| Some(&d.tool.id) == self.selected_tool().map(|t| &t.id))
-                        .map_or(0, |d| d.recent_calls.len());
-                    self.call_idx = match (self.call_idx, key.code == KeyCode::Char(']')) {
-                        _ if n == 0 => None,
-                        (None, true) => Some(0),
-                        (Some(i), true) => Some((i + 1).min(n - 1)),
-                        (Some(0), false) | (None, false) => None,
-                        (Some(i), false) => Some(i - 1),
-                    };
-                }
-                KeyCode::Char('D') | KeyCode::Char('S') => {
-                    let mode = if key.code == KeyCode::Char('D') {
-                        EditMode::Description
-                    } else {
-                        EditMode::Schemas
-                    };
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
-                            Some(d) => self.start_spec_editor(&d, mode),
-                            None => self
-                                .notes
-                                .push("open the Tool's detail first (Enter)".into()),
+                    KeyCode::Char('c') => {
+                        let f = &mut self.tool_filter;
+                        f.group = (f.group + 1) % lists::TOOL_GROUPS.len();
+                        f.collapsed.clear();
+                        self.tool_idx = 0;
+                    }
+                    KeyCode::Char('z') => {
+                        let group = self
+                            .selected_tool()
+                            .and_then(|t| lists::tool_group(t, self.tool_filter.group));
+                        if let Some(g) = group {
+                            self.tool_filter.collapsed.insert(g);
+                            self.tool_idx = self
+                                .tool_idx
+                                .min(self.visible_tools().len().saturating_sub(1));
                         }
                     }
-                }
-                KeyCode::Char('J') => {
-                    if let Some(call) = self.selected_call() {
-                        match call.session_id {
-                            Some(id) if self.sessions.iter().any(|s| s.id == id) => {
-                                self.jump_to = Some(call.created_at);
-                                self.switch_session(id.clone());
-                                self.request(Pending::GetSession, Request::GetSession { id });
-                                self.view = View::Chat;
-                            }
-                            _ => self.notes.push("that call's Session is gone".into()),
-                        }
-                    }
-                }
-                KeyCode::Char('e') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        self.request(Pending::ExportTool, Request::ExportTool { id: tool.id });
-                    }
-                }
-                KeyCode::Char('E') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match &self.tool_detail {
-                            Some(d) if d.tool.id == tool.id => {
-                                let version = d
-                                    .versions
-                                    .iter()
-                                    .find(|v| v.version == tool.current_version)
-                                    .or_else(|| d.versions.last());
-                                let review_base_version = version.map(|v| v.version);
-                                let code = version.map(|v| v.code.clone()).unwrap_or_default();
-                                let chars: Vec<char> = code.chars().collect();
-                                let cursor = chars.len();
-                                self.editor_generation = self.editor_generation.wrapping_add(1);
-                                self.editor = Some(EditorState {
-                                    viewport: Default::default(),
-                                    draft: None,
-                                    original: None,
-                                    confirm_exit: false,
-                                    review_base_version,
-                                    vim: vim::Vim::default(),
-                                    tool_id: tool.id.clone(),
-                                    name: tool.name.clone(),
-                                    chars,
-                                    cursor,
-                                    mode: EditMode::Code,
-                                });
-                            }
-                            _ => {
-                                self.request_tool(tool.id);
-                                self.notes
-                                    .push("loading Tool detail; press E again to edit".into());
+                    KeyCode::Char('Z') => self.tool_filter.collapsed.clear(),
+                    KeyCode::Char('t') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
+                                Some(d) => self.start_run_editor(&d),
+                                None => self.request(
+                                    Pending::RunToolInput,
+                                    Request::GetTool {
+                                        id: tool.id,
+                                        versions: RegistryVersions::History,
+                                    },
+                                ),
                             }
                         }
                     }
-                }
-                KeyCode::Char('i') => {
-                    self.import_mode = Some(ImportKind::Tool);
-                    self.view = View::Chat;
-                    self.notes
-                        .push("Type a tool bundle file path, then Enter.".into());
-                }
-                KeyCode::Char('o') => {
-                    let tool_id = self.selected_tool().map(|t| t.id.clone());
-                    self.fire(Request::RunOptimiser { tool_id });
-                    self.notes.push("optimiser started".into());
-                }
-                KeyCode::Char('x') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        let dependents = self.dependents_of(&tool.id);
-                        if tool.retired {
-                            self.fire(Request::RestoreTool { id: tool.id });
-                        } else if !dependents.is_empty()
-                            && self.retire_arm.as_deref() != Some(&tool.id)
-                        {
-                            // Others call it: their calls would fail (SPEC §10.4).
-                            self.notes.push(format!(
-                                "{} is used by {}; their calls to it will fail. Press x again to retire it.",
-                                tool.name,
-                                dependents.join(", ")
-                            ));
-                            self.retire_arm = Some(tool.id);
+                    KeyCode::Char('[') | KeyCode::Char(']') => {
+                        let n = self
+                            .tool_detail
+                            .as_ref()
+                            .filter(|d| Some(&d.tool.id) == self.selected_tool().map(|t| &t.id))
+                            .map_or(0, |d| d.recent_calls.len());
+                        self.call_idx = match (self.call_idx, key.code == KeyCode::Char(']')) {
+                            _ if n == 0 => None,
+                            (None, true) => Some(0),
+                            (Some(i), true) => Some((i + 1).min(n - 1)),
+                            (Some(0), false) | (None, false) => None,
+                            (Some(i), false) => Some(i - 1),
+                        };
+                    }
+                    KeyCode::Char('D') | KeyCode::Char('S') => {
+                        let mode = if key.code == KeyCode::Char('D') {
+                            EditMode::Description
                         } else {
-                            self.retire_arm = None;
-                            self.fire(Request::RetireTool { id: tool.id });
-                        }
-                    }
-                }
-                KeyCode::Char('b') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match &self.tool_detail {
-                            Some(d) if d.tool.id == tool.id && d.versions.len() > 1 => {
-                                // Start on the version before the current one.
-                                let idx = d
-                                    .versions
-                                    .iter()
-                                    .position(|v| v.version == tool.current_version)
-                                    .unwrap_or(d.versions.len() - 1)
-                                    .saturating_sub(1);
-                                self.invalidate_rollback_viewport();
-                                self.rollback_pick = Some(RollbackPick {
-                                    tool_id: tool.id,
-                                    idx,
-                                    armed_version: None,
-                                });
-                            }
-                            Some(d) if d.tool.id == tool.id => self
-                                .notes
-                                .push(format!("{} has only one version", tool.name)),
-                            _ => {
-                                self.request_tool(tool.id);
-                                self.notes
-                                    .push("loading versions… press b again to pick one".into());
+                            EditMode::Schemas
+                        };
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
+                                Some(d) => self.start_spec_editor(&d, mode),
+                                None => self
+                                    .notes
+                                    .push("open the Tool's detail first (Enter)".into()),
                             }
                         }
                     }
-                }
-                KeyCode::Char('p') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        if self.purge_arm.as_deref() == Some(&tool.id) {
-                            self.purge_arm = None;
-                            self.fire(Request::PurgeTool { id: tool.id });
-                        } else {
-                            self.notes
-                                .push(match self.dependents_of(&tool.id) {
-                                    d if d.is_empty() => {
-                                        format!("press p again to PURGE {} permanently", tool.name)
-                                    }
-                                    d => format!(
-                                        "{} is used by {}; press p again to PURGE it permanently anyway",
-                                        tool.name,
-                                        d.join(", ")
+                    KeyCode::Char('J') => {
+                        if let Some(call) = self.selected_call() {
+                            match call.session_id {
+                                Some(id) if self.sessions.iter().any(|s| s.id == id) => {
+                                    self.jump_to = Some(call.created_at);
+                                    self.switch_session(id.clone());
+                                    self.request(Pending::GetSession, Request::GetSession { id });
+                                    self.view = View::Chat;
+                                }
+                                _ => self.notes.push("that call's Session is gone".into()),
+                            }
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            self.request(Pending::ExportTool, Request::ExportTool { id: tool.id });
+                        }
+                    }
+                    KeyCode::Char('E') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match &self.tool_detail {
+                                Some(d) if d.tool.id == tool.id => {
+                                    let version = d
+                                        .versions
+                                        .iter()
+                                        .find(|v| v.version == tool.current_version)
+                                        .or_else(|| d.versions.last());
+                                    let review_base_version = version.map(|v| v.version);
+                                    let code = version.map(|v| v.code.clone()).unwrap_or_default();
+                                    let chars: Vec<char> = code.chars().collect();
+                                    let cursor = chars.len();
+                                    self.editor_generation = self.editor_generation.wrapping_add(1);
+                                    self.editor = Some(EditorState {
+                                        viewport: Default::default(),
+                                        draft: None,
+                                        original: None,
+                                        confirm_exit: false,
+                                        review_base_version,
+                                        vim: vim::Vim::default(),
+                                        tool_id: tool.id.clone(),
+                                        name: tool.name.clone(),
+                                        chars,
+                                        cursor,
+                                        mode: EditMode::Code,
+                                    });
+                                }
+                                _ => {
+                                    self.request_tool(tool.id);
+                                    self.notes
+                                        .push("loading Tool detail; press E again to edit".into());
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        self.import_mode = Some(ImportKind::Tool);
+                        self.view = View::Chat;
+                        self.notes
+                            .push("Type a tool bundle file path, then Enter.".into());
+                    }
+                    KeyCode::Char('o') => {
+                        let tool_id = self.selected_tool().map(|t| t.id.clone());
+                        self.fire(Request::RunOptimiser { tool_id });
+                        self.notes.push("optimiser started".into());
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            if tool.retired {
+                                self.fire(Request::RestoreTool { id: tool.id });
+                            } else {
+                                let confirmed = self.retire_arm.as_deref() == Some(&tool.id);
+                                if confirmed {
+                                    self.retire_arm = None;
+                                }
+                                self.preview_registry_impact(
+                                    tool.id.clone(),
+                                    RegistryImpactTarget::Tool,
+                                    RegistryImpactAction::Retire,
+                                    Request::RetireTool {
+                                        id: tool.id.clone(),
+                                    },
+                                    confirmed,
+                                    false,
+                                    format!(
+                                        "Press x again to retire {} after reviewing the impact.",
+                                        tool.name
                                     ),
-                                });
-                            self.purge_arm = Some(tool.id);
+                                );
+                            }
                         }
                     }
+                    KeyCode::Char('b') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match &self.tool_detail {
+                                Some(d) if d.tool.id == tool.id && d.history().len() > 1 => {
+                                    // Start on the version before the current one.
+                                    let history = d.history();
+                                    let idx = history
+                                        .iter()
+                                        .position(|v| v.version == d.tool.current_version)
+                                        .unwrap_or(history.len() - 1)
+                                        .saturating_sub(1);
+                                    self.invalidate_rollback_viewport();
+                                    self.rollback_pick = Some(RollbackPick {
+                                        tool_id: tool.id,
+                                        idx,
+                                        armed_version: None,
+                                    });
+                                }
+                                Some(d) if d.tool.id == tool.id => self
+                                    .notes
+                                    .push(format!("{} has only one version", tool.name)),
+                                _ => {
+                                    self.request_tool(tool.id);
+                                    self.notes
+                                        .push("loading versions… press b again to pick one".into());
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('p') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            let confirmed = self.purge_arm.as_deref() == Some(&tool.id);
+                            if confirmed {
+                                self.purge_arm = None;
+                            }
+                            self.preview_registry_impact(
+                            tool.id.clone(),
+                            RegistryImpactTarget::Tool,
+                            RegistryImpactAction::Purge,
+                            Request::PurgeTool { id: tool.id.clone() },
+                            confirmed,
+                            true,
+                            format!("Press p again to PURGE {} permanently after reviewing the impact.", tool.name),
+                        );
+                        }
+                    }
+                    KeyCode::Esc => self.view = View::Chat,
+                    _ => {}
                 }
-                KeyCode::Esc => self.view = View::Chat,
-                _ => {}
-            },
+            }
             _ => self.input_key(key),
         }
     }
 
     fn visible_tools(&self) -> Vec<usize> {
         lists::tools(&self.tools, &self.tool_filter)
+    }
+
+    fn restore_tool_selection(&mut self, selected: Option<&str>) {
+        let visible = self.visible_tools();
+        self.tool_idx = selected
+            .and_then(|id| visible.iter().position(|&i| self.tools[i].id == id))
+            .unwrap_or_else(|| self.tool_idx.min(visible.len().saturating_sub(1)));
     }
 
     fn session_rows(&self) -> Vec<session_ui::SessionRow> {
@@ -12048,11 +13090,91 @@ impl App {
             .collect()
     }
 
+    fn maybe_load_more_session_pages(&mut self) {
+        if self.view != View::Sessions || self.session_page_cursor.is_none() {
+            return;
+        }
+        let visible = self.visible_sessions().len();
+        if visible == 0 || self.session_idx.saturating_add(5) >= visible {
+            self.request_more_session_pages();
+        }
+    }
+
     fn restore_session_selection(&mut self, selected: Option<&str>) {
         let visible = self.visible_sessions();
         self.session_idx = selected
             .and_then(|id| visible.iter().position(|&i| self.sessions[i].id == id))
             .unwrap_or_else(|| self.session_idx.min(visible.len().saturating_sub(1)));
+    }
+
+    fn apply_session_list(
+        &mut self,
+        sessions: Vec<SessionInfo>,
+        append: bool,
+        resume_id: Option<String>,
+    ) {
+        let selected = self.selected_session().map(|session| session.id.clone());
+        if let Some(session) = self
+            .current
+            .as_deref()
+            .and_then(|id| sessions.iter().find(|session| session.id == id))
+            .cloned()
+        {
+            self.current_session_info = Some(session);
+        }
+        if append {
+            let mut known: HashSet<String> = self
+                .sessions
+                .iter()
+                .map(|session| session.id.clone())
+                .collect();
+            self.sessions.extend(
+                sessions
+                    .into_iter()
+                    .filter(|session| known.insert(session.id.clone())),
+            );
+        } else {
+            self.sessions = sessions;
+        }
+        self.restore_session_selection(selected.as_deref());
+
+        if self.current.is_none() {
+            let first = resume_id
+                .filter(|_| {
+                    !append
+                        && self.on_start != "new"
+                        && self.session_page_archived.is_none()
+                        && self.session_page_cursor.is_some()
+                })
+                .or_else(|| self.start_session().map(|s| s.id));
+            if self.offline.is_some() {
+                if let Some(id) = first {
+                    self.switch_session(id);
+                    self.begin_reconnect_snapshot();
+                } else {
+                    self.finish_reconnect();
+                }
+                return;
+            }
+            if self.on_start == "picker" {
+                self.cancel_rename();
+                self.view = View::Sessions;
+            }
+            if let Some(id) = first {
+                self.switch_session(id.clone());
+                self.request(Pending::GetSession, Request::GetSession { id });
+            } else {
+                self.request(
+                    Pending::CreateSession,
+                    Request::CreateSession { name: None },
+                );
+            }
+        } else if self.view == View::Sessions
+            && self.visible_sessions().is_empty()
+            && self.session_page_cursor.is_some()
+        {
+            self.request_more_session_pages();
+        }
     }
 
     fn branch_summary_review_is_visible(&self) -> bool {
@@ -12174,7 +13296,7 @@ impl App {
         }
     }
 
-    /// `/module NAME [edit | rollback N | delete]` (SPEC §7.7).
+    /// `/module NAME [version N | edit | rollback N | delete]` (SPEC §7.7).
     fn module_cmd(&mut self, args: &str) {
         let mut words = args.split_whitespace();
         let name = words.next().unwrap_or_default().to_string();
@@ -12184,19 +13306,46 @@ impl App {
                 .push(format!("No module named {name}; /modules lists them."));
             return;
         };
+        if action == "version" {
+            match words
+                .next()
+                .and_then(|v| v.trim_start_matches('v').parse::<i64>().ok())
+                .filter(|v| *v > 0)
+            {
+                Some(version) => {
+                    self.inspect_source(registry_history::Review::Module, m.id, version)
+                }
+                None => self.notes.push(format!(
+                    "/module {name} version N, with a positive version number"
+                )),
+            }
+            return;
+        }
         let loaded = self.module_detail.clone().filter(|d| d.module.id == m.id);
         match (action, loaded) {
             ("", _) => {
                 self.open_view(View::Tools);
-                self.request(Pending::GetModule, Request::GetModule { id: m.id });
+                self.request(
+                    Pending::GetModule,
+                    Request::GetModule {
+                        id: m.id,
+                        versions: RegistryVersions::History,
+                    },
+                );
             }
             ("edit", Some(d)) => {
-                let code = d
-                    .versions
-                    .iter()
-                    .find(|v| v.version == d.module.current_version)
-                    .map(|v| v.code.clone())
-                    .unwrap_or_default();
+                let version = d.module.current_version;
+                let (mode, code) = match d.versions.iter().find(|v| v.version == version) {
+                    Some(current) => (EditMode::Module, current.code.as_str()),
+                    None if d.current_source_missing && !d.module.retired && version > 0 => {
+                        (EditMode::RecoverModule(version), "")
+                    }
+                    None => {
+                        self.notes
+                            .push("Current module source not loaded; reopen the module.".into());
+                        return;
+                    }
+                };
                 let chars: Vec<char> = code.chars().collect();
                 self.editor_generation = self.editor_generation.wrapping_add(1);
                 self.editor = Some(EditorState {
@@ -12210,7 +13359,7 @@ impl App {
                     name: m.name,
                     cursor: chars.len(),
                     chars,
-                    mode: EditMode::Module,
+                    mode,
                 });
             }
             ("rollback", Some(_)) => match words
@@ -12218,36 +13367,60 @@ impl App {
                 .and_then(|v| v.trim_start_matches('v').parse().ok())
             {
                 Some(version) => {
-                    self.request(
-                        Pending::UpdateModule,
-                        Request::RollbackModule { id: m.id, version },
+                    let confirmed = self.module_rollback_arm.as_ref().is_some_and(
+                        |(armed_id, armed_version)| armed_id == &m.id && *armed_version == version,
+                    );
+                    if confirmed {
+                        self.module_rollback_arm = None;
+                    }
+                    self.preview_registry_impact(
+                        m.id.clone(),
+                        RegistryImpactTarget::Module,
+                        RegistryImpactAction::Rollback,
+                        Request::RollbackModule {
+                            id: m.id.clone(),
+                            version,
+                        },
+                        confirmed,
+                        false,
+                        format!(
+                            "Repeat /module {name} rollback {version} after reviewing the impact."
+                        ),
                     );
                 }
                 None => self
                     .notes
                     .push(format!("/module {name} rollback N, with a version number")),
             },
-            ("delete", Some(d)) => {
-                if !d.used_by.is_empty() && self.module_delete_arm.as_deref() != Some(&m.id) {
-                    self.notes.push(format!(
-                        "{name} is loaded by {}; they will fail. Repeat /module {name} delete to delete it.",
-                        d.used_by.join(", ")
-                    ));
-                    self.module_delete_arm = Some(m.id);
-                } else {
+            ("delete", Some(_)) => {
+                let confirmed = self.module_delete_arm.as_deref() == Some(&m.id);
+                if confirmed {
                     self.module_delete_arm = None;
-                    self.fire(Request::DeleteModule { id: m.id });
-                    self.notes.push(format!("Deleted module {name}."));
                 }
+                self.preview_registry_impact(
+                    m.id.clone(),
+                    RegistryImpactTarget::Module,
+                    RegistryImpactAction::Delete,
+                    Request::DeleteModule { id: m.id },
+                    confirmed,
+                    false,
+                    format!("Repeat /module {name} delete after reviewing the impact."),
+                );
             }
             (_, None) => {
                 self.open_view(View::Tools);
-                self.request(Pending::GetModule, Request::GetModule { id: m.id });
+                self.request(
+                    Pending::GetModule,
+                    Request::GetModule {
+                        id: m.id,
+                        versions: RegistryVersions::History,
+                    },
+                );
                 self.notes
                     .push(format!("loading module {name}; repeat the command"));
             }
             (other, _) => self.notes.push(format!(
-                "/module NAME [edit | rollback N | delete], not {other}"
+                "/module NAME [version N | edit | rollback N | delete], not {other}"
             )),
         }
     }
@@ -12353,15 +13526,6 @@ impl App {
                 .notes
                 .push(format!("Could not save onboarding preferences ({error})")),
         }
-    }
-
-    /// Tools whose code calls this one, from its loaded detail.
-    fn dependents_of(&self, tool_id: &str) -> Vec<String> {
-        self.tool_detail
-            .as_ref()
-            .filter(|d| d.tool.id == tool_id)
-            .map(|d| d.used_by.clone())
-            .unwrap_or_default()
     }
 
     /// `/tool NAME`: the Tools view with that Tool selected and its detail.
@@ -12472,6 +13636,9 @@ impl App {
         if let Some(rows) = metrics {
             self.select_metrics_row(&rows, metrics_index);
         }
+        if self.view == View::Sessions {
+            self.maybe_load_more_session_pages();
+        }
         true
     }
 
@@ -12516,6 +13683,14 @@ impl App {
                 )
         {
             *idx = 0;
+        }
+        let quick_changed = used && before.2 != filter.quick;
+        if self.view == View::Sessions {
+            if quick_changed {
+                self.refresh_session_list();
+            } else if used {
+                self.maybe_load_more_session_pages();
+            }
         }
         used
     }
@@ -13230,6 +14405,11 @@ impl App {
             };
             let mut input = input::InputLine::from(text);
             input.set_literal(literal_input);
+            input.project_review_pending =
+                literal_input && value["project_review_pending"].as_bool() == Some(true);
+            if literal_input && value["mcp_preview"] == true {
+                input.mark_mcp_preview();
+            }
             self.drafts.insert(
                 sid,
                 Draft {
@@ -13243,7 +14423,13 @@ impl App {
     /// Persist every Session's text draft, the current one included.
     fn save_drafts(&self) {
         let encode = |input: &input::InputLine, literal: bool| {
-            if literal {
+            if input.project_review_pending && input.is_mcp_preview() {
+                serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true,"mcp_preview":true})
+            } else if input.project_review_pending {
+                serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true})
+            } else if input.is_mcp_preview() {
+                serde_json::json!({"text":input.expanded(),"literal":true,"mcp_preview":true})
+            } else if literal {
                 serde_json::json!({"text":input.expanded(),"literal":true})
             } else {
                 serde_json::json!(input.expanded())
@@ -13263,6 +14449,34 @@ impl App {
             let _ = std::fs::remove_file(file);
         } else if let Ok(json) = serde_json::to_string(&out) {
             let _ = std::fs::write(file, json);
+        }
+    }
+
+    fn at_typed_mcp_prompt_end(&self) -> bool {
+        !self.input.is_literal()
+            && self.input.cursor_byte() == self.input.len()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && !self.search_mode
+            && !self.editing_step
+            && self
+                .input
+                .trim_start()
+                .strip_prefix('/')
+                .is_some_and(|cmd| is_mcp_prompt_command(cmd.trim_start()))
+    }
+
+    fn interrupt_step_edit(&mut self) {
+        self.editing_step = false;
+        self.input.clear();
+        if self.running() {
+            if let Some(id) = self.current.clone() {
+                self.fire(Request::InterruptRun { session_id: id });
+            }
         }
     }
 
@@ -13383,11 +14597,15 @@ impl App {
                     self.input.set(&args);
                     self.editing_step = true;
                     self.notes
-                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc cancels.".into());
+                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc interrupts the Run.".into());
                     return;
                 }
                 _ => {}
             }
+        }
+        if key.code == KeyCode::Esc && self.editing_step {
+            self.interrupt_step_edit();
+            return;
         }
         if self.vim_mode && self.vim_input.mode == vim::Mode::Insert {
             self.call_focus = None;
@@ -13401,10 +14619,6 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Esc if self.editing_step => {
-                self.editing_step = false;
-                self.input.clear();
-            }
             KeyCode::Up if ctrl => self.jump_user_message(false),
             KeyCode::Down if ctrl => self.jump_user_message(true),
             KeyCode::Char('{') if empty => self.jump_user_message(false),
@@ -13442,8 +14656,13 @@ impl App {
             KeyCode::End if self.input.is_empty() => self.follow_chat_bottom(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.input.newline(),
             _ if is_queue_key(&key) => self.submit_chat(true),
-            // A trailing `\` + Enter is a newline in any terminal.
-            KeyCode::Enter if self.input.before_cursor().ends_with('\\') => {
+            // A final backslash can belong to a typed MCP argument or the
+            // staged preview. Unrelated drafts keep the newline shortcut.
+            KeyCode::Enter
+                if self.input.before_cursor().ends_with('\\')
+                    && !self.input.is_mcp_preview()
+                    && !self.at_typed_mcp_prompt_end() =>
+            {
                 self.input.backspace();
                 self.input.newline();
             }
@@ -13549,6 +14768,7 @@ impl App {
 
     /// A bracketed paste: one block, wherever text is being typed.
     fn paste(&mut self, text: &str) {
+        self.input.mcp_submit = None;
         // These full-screen views return before drawing the ordinary overlays.
         if let Some(wizard) = &self.wizard {
             if !wizard.confirm_key_change
@@ -13660,6 +14880,9 @@ impl App {
             if filter.editing {
                 filter.query.push_str(&single_line_query_paste(text));
                 *selected = 0;
+                if self.view == View::Sessions {
+                    self.maybe_load_more_session_pages();
+                }
             }
             return;
         }
@@ -13694,6 +14917,7 @@ impl App {
 fn draw(f: &mut Frame, app: &mut App) {
     app.image_placed.clear();
     draw_app_frame(f, app);
+    app.voice_draw(f);
     // Permission keys are handled before every view, so the prompt is drawn
     // over every view, including ones that return early.
     app.topic.draw_permission_overlay(f, app.color);
@@ -13729,6 +14953,28 @@ fn paint_inline_images(app: &mut App, out: &mut impl Write, links_ready: bool) {
 }
 
 fn draw_app_frame(f: &mut Frame, app: &mut App) {
+    let stale_rollback_review = app.rollback_pick.as_ref().is_some_and(|pick| {
+        pick.armed_version.is_some_and(|armed| {
+            !app.tool_detail.as_ref().is_some_and(|detail| {
+                let history = detail.history();
+                detail.tool.id == pick.tool_id
+                    && detail.tool.current_version != armed
+                    && history
+                        .get(pick.idx.min(history.len().saturating_sub(1)))
+                        .is_some_and(|version| version.version == armed)
+            })
+        })
+    });
+    if stale_rollback_review {
+        if let Some(pick) = app.rollback_pick.as_mut() {
+            pick.armed_version = None;
+        }
+        app.lifecycle_review = None;
+        app.cancel_pending_registry_impact();
+    }
+    if let Some(review) = &app.lifecycle_review {
+        review.visible.set(false);
+    }
     app.invalidate_rollback_viewport();
     app.click_targets.borrow_mut().clear();
     app.list_wheel_region.set(None);
@@ -13843,7 +15089,11 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         let cwd = req
             .session_id
             .as_deref()
-            .and_then(|id| app.sessions.iter().find(|s| s.id == id))
+            .and_then(|id| {
+                app.current_session()
+                    .filter(|session| session.id == id)
+                    .or_else(|| app.sessions.iter().find(|session| session.id == id))
+            })
             .and_then(|s| s.cwd.as_deref());
         let scopes = app
             .approval_scopes
@@ -13897,13 +15147,32 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         pager_view::draw(f, p, app.color);
     }
     external_editor_ui::draw_confirmation(f, app);
+    let lifecycle_review_visible = modal.is_none()
+        && app.forecast.modal.is_none()
+        && !app.quit_confirm
+        && app.switcher.is_none()
+        && app.pager.is_none()
+        && draw_lifecycle_impact_review(f, app);
+    if let Some(review) = &app.lifecycle_review {
+        review.visible.set(lifecycle_review_visible);
+    }
     // Dismissing a modal in an input burst must wait for an unobscured
     // frame before the list can receive wheel events.
     if app.list_wheel_blocked() {
         app.list_wheel_region.set(None);
     }
-    if let Some(target) = rollback.filter(|target| target.is_visible(f.buffer_mut())) {
+    if let Some(target) = rollback
+        .filter(|target| app.lifecycle_review.is_none() && target.is_visible(f.buffer_mut()))
+    {
         app.rollback_visible_version.set(Some(target.version));
+    } else if lifecycle_review_visible {
+        if let Some(version) = app
+            .rollback_pick
+            .as_ref()
+            .and_then(|pick| pick.armed_version)
+        {
+            app.rollback_visible_version.set(Some(version));
+        }
     }
 }
 
@@ -13939,13 +15208,14 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
     let area = f.area();
     let w = 64.min(area.width.saturating_sub(2)).max(1);
     let inner_width = usize::from(w.saturating_sub(2));
-    let count = d.versions.len();
+    let history = d.history();
+    let count = history.len();
     let selected = pick.idx.min(count.saturating_sub(1));
-    let selected_version = d.versions.get(selected);
+    let selected_version = history.get(selected);
     let selected_width = selected_version.map_or(0, |v| 4 + v.version.to_string().len());
     if area.height < 4 || inner_width < 12.max(selected_width) {
         app.rollback_page_rows.set(1);
-        let message = if d.versions.is_empty() {
+        let message = if history.is_empty() {
             "No versions · Esc cancel"
         } else {
             "Resize for rollback · Esc cancel"
@@ -13972,7 +15242,7 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
         };
         lines.push(Line::styled(header, ui::dim(app.color)));
     }
-    for (i, v) in d.versions.iter().enumerate().skip(start).take(rows) {
+    for (i, v) in history.iter().enumerate().skip(start).take(rows) {
         let m = d
             .version_metrics
             .iter()
@@ -13992,8 +15262,11 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
                 v.version,
                 truncate_chars(&v.author, 11),
                 ui::clock_time(&v.created_at).unwrap_or_else(|| truncate_chars(&v.created_at, 18)),
-                m.map_or(0, |m| m.total),
-                ui::rate_display(app.color, m.and_then(|m| m.success_rate)),
+                v.calls.unwrap_or_else(|| m.map_or(0, |m| m.total)),
+                ui::rate_display(
+                    app.color,
+                    v.success_rate.or_else(|| m.and_then(|m| m.success_rate))
+                ),
             )
         };
         let style = if i == selected {
@@ -14014,7 +15287,7 @@ fn draw_rollback_picker(f: &mut Frame, app: &App, pick: &RollbackPick) -> Option
             ("  Enter again to confirm · Esc cancel", "Enter again")
         } else {
             (
-                "  ↑/↓ PgUp/PgDn Home/End · Enter roll back · Esc cancel",
+                "  ↑↓ · v code · d changes · Enter roll back · Esc cancel",
                 "↑↓ Enter Esc",
             )
         };
@@ -14828,10 +16101,8 @@ fn draw_input(
     }
     // Which Session gets this message (SPEC §10.2).
     let target = app
-        .current
-        .as_ref()
-        .and_then(|id| app.sessions.iter().find(|s| &s.id == id))
-        .map(|s| truncate_chars(&s.name, 32));
+        .current_session()
+        .map(|session| truncate_chars(&session.name, 32));
     let mut title = match &target {
         Some(name) => format!(" Message › to: {name} "),
         None => String::from(" Message "),
@@ -14870,6 +16141,26 @@ fn draw_input(
     if let Some(notice) = app.input.edit_notice() {
         title = format!(" {notice} ");
     }
+    let replacing_for_answer = app.input.is_mcp_preview() && app.current_question().is_some();
+    let replacing_for_edit =
+        app.input.is_mcp_preview() && (app.editing_id.is_some() || app.editing_queued.is_some());
+    if replacing_for_answer {
+        title = " Replace the entire MCP draft to answer ".to_owned();
+    } else if replacing_for_edit {
+        title = " Replace the entire MCP draft to save · Esc: cancel edit ".to_owned();
+    } else if let Some((mode, busy)) = app.input.mcp_submit {
+        let action = match (mode, busy) {
+            (SendMode::Send, _) => "send",
+            (SendMode::Steer, _) => "steer",
+            (SendMode::Queue, true) => "queue (sends if idle)",
+            (SendMode::Queue, false) => "send if idle, else queue",
+        };
+        title = if app.running() == busy {
+            format!(" F4: {action} · Esc: edit · MCP ·{title}")
+        } else {
+            " Run changed · review again · Esc: edit ".to_owned()
+        };
+    }
     let flashing =
         app.input.edit_notice().is_some() || app.target_flash.is_some_and(|t| Instant::now() < t);
     let mut block = ui::panel(
@@ -14880,9 +16171,19 @@ fn draw_input(
     if flashing {
         block = block.border_style(bold_fg(app.color, Color::Yellow));
     }
-    if area.width > 64 && focus.is_none() {
+    if area.width > 64
+        && focus.is_none()
+        && app.input.mcp_submit.is_none()
+        && !replacing_for_answer
+        && !replacing_for_edit
+    {
         block = block.title(ui::hint(
-            &if app.running() {
+            &if app.input.is_mcp_preview() {
+                format!(
+                    "Enter review · {} review queue · Shift+Enter newline",
+                    app.queue_label()
+                )
+            } else if app.running() {
                 format!("Enter steer · {} queue · Esc stop", app.queue_label())
             } else {
                 format!(
@@ -15098,10 +16399,7 @@ fn status_left(app: &App, width: usize) -> Vec<Span<'static>> {
     }
     left.push(activity);
 
-    let session = app
-        .sessions
-        .iter()
-        .find(|s| Some(&s.id) == app.current.as_ref());
+    let session = app.current_session();
     let name = Span::styled(
         session.map_or_else(|| i18n::tr("no session").into(), |s| s.name.clone()),
         bold_fg(app.color, Color::Cyan),
@@ -15223,6 +16521,28 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, focus: Option<keys::ChatFoc
 }
 
 /// The central approvals list (SPEC §10.3), optionally one family.
+fn denial_lines(rows: &[DenialInfo], family: Option<&str>) -> Vec<String> {
+    let mut lines = vec![String::new(), "Remembered denials".into()];
+    let matching = rows
+        .iter()
+        .filter(|row| family.is_none_or(|f| cap_family(&row.capability) == f));
+    let mut any = false;
+    for row in matching {
+        any = true;
+        lines.push(format!(
+            "{} · {}",
+            text::escape_approval_controls(&row.capability),
+            text::escape_approval_controls(&row.tool_name)
+        ));
+    }
+    lines.push(if any {
+        "Forget one with /approvals forget CAPABILITY.".into()
+    } else {
+        "No matching denials.".into()
+    });
+    lines
+}
+
 fn approval_lines(grants: &[GrantInfo], family: Option<&str>) -> Vec<String> {
     let rows: Vec<&GrantInfo> = grants
         .iter()
@@ -15612,6 +16932,45 @@ fn draw_quit_confirm(f: &mut Frame, app: &App) {
 
 /// Recent notes as toasts in the top-right corner of `area`, newest at
 /// the bottom; errors in red until dismissed.
+fn draw_lifecycle_impact_review(f: &mut Frame, app: &App) -> bool {
+    let Some(review) = app.lifecycle_review.as_ref() else {
+        return false;
+    };
+    let area = f.area();
+    if area.width < 28 || area.height < 8 {
+        return false;
+    }
+    let width = area.width.saturating_sub(4).min(96).max(1);
+    let height = area.height.saturating_sub(4).max(1);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let content = format!(
+        "{}\n\n{}",
+        review.instruction,
+        registry_impact_summary(&review.preview)
+    );
+    let block =
+        ui::panel(" Lifecycle impact review ", app.color, Color::Yellow).title_bottom(ui::hint(
+            "↑/↓/PgUp/PgDn scroll · repeat action to confirm · Esc cancel",
+            app.color,
+        ));
+    let inner = block.inner(rect);
+    let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height))
+        .min(u16::MAX as usize);
+    review.max_scroll.set(max_scroll);
+    let scroll = review.scroll.min(max_scroll) as u16;
+    f.render_widget(Clear, rect);
+    f.render_widget(paragraph.block(block).scroll((scroll, 0)), rect);
+    true
+}
+
 fn draw_toasts(f: &mut Frame, area: Rect, app: &App) {
     if app.toasts.is_empty() || area.width < 20 || area.height < 4 {
         return;
@@ -15985,6 +17344,9 @@ fn files_pager_lines(files: &[formless_protocol::RunFileInfo], untracked: bool) 
 }
 
 fn mcp_tool_access_label(tool: &serde_json::Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
@@ -16023,7 +17385,8 @@ fn mcp_tool_cost_summary(listing: &serde_json::Value, server: &str) -> String {
     }
     format!(
         "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool {server} TOOL on|off",
-        listing["enabled_tokens"], listing["find_tools_tokens"]
+        i18n::number(listing["enabled_tokens"].as_u64().unwrap_or_default()),
+        i18n::number(listing["find_tools_tokens"].as_u64().unwrap_or_default())
     )
 }
 
@@ -16047,7 +17410,7 @@ fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
         .map(|session| {
             let name = session["name"].as_str().unwrap_or("unnamed");
             let id = session["id"].as_str().unwrap_or("unknown");
-            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            let tokens = i18n::number(session["tokens"].as_u64().unwrap_or(0));
             if sync_pending {
                 format!(
                     "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
@@ -16079,9 +17442,13 @@ fn status_lines(v: &serde_json::Value) -> Vec<String> {
         ));
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         out.push(format!(
-            "memory      {} · cpu {}% (total {})",
+            "memory      {} · CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -16255,10 +17622,16 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
             r.duration_ms as f64 / 1000.0,
             i18n::number(r.tokens),
             r.steps,
-            r.cost.map(|c| format!(" · ${c:.4}")).unwrap_or_default()
+            r.cost
+                .map(|c| format!(" · {}", i18n::money(c, i18n::Money::Estimate)))
+                .unwrap_or_default()
         )
     };
-    let mut out: Vec<String> = results.iter().map(|r| format!("▍{}", head(r))).collect();
+    let mut out: Vec<String> = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("▍{} · {}", i + 1, head(r)))
+        .collect();
     out.push(String::new());
     let n = results.len().max(1);
     let col = (width.saturating_sub(3 * (n - 1)) / n).max(1);
@@ -16303,28 +17676,6 @@ fn pretty_json(text: &str) -> String {
     serde_json::from_str::<serde_json::Value>(text)
         .and_then(|v| serde_json::to_string_pretty(&v))
         .unwrap_or_else(|_| text.to_string())
-}
-
-/// Words with simple quoting: `a "b c" d` → [a, b c, d].
-fn shell_words(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut quote) = (Vec::new(), String::new(), None);
-    for c in s.chars() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, '"' | '\'') => quote = Some(c),
-            (None, c) if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            (None, c) => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 /// The provider turn whose request context first included this steering message.
@@ -16483,6 +17834,13 @@ fn chat_header_at(
         spans.push(Span::styled(format!("  {t}"), ui::dim(app.color)));
     }
     Line::from(spans)
+}
+
+fn is_mcp_prompt_command(cmd: &str) -> bool {
+    cmd.starts_with("mcp:")
+        || cmd
+            .strip_prefix("prompt")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Keys that queue a message (SPEC §10.5): Ctrl+Enter where the terminal
@@ -16963,12 +18321,7 @@ impl App {
     /// `/tag NAME…` adds tags to the current Session, `/untag NAME…`
     /// removes them, and `/tag` alone lists them (SPEC §10.4).
     fn tag_cmd(&mut self, args: &str, add: bool) {
-        let Some(s) = self
-            .current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-            .cloned()
-        else {
+        let Some(s) = self.current_session().cloned() else {
             self.notes.push("no current session".into());
             return;
         };
@@ -17095,7 +18448,7 @@ impl App {
                     self.fire(Request::DeleteSession { id: id.clone() });
                 }
                 self.notes.push(format!("deleted {} Sessions", ids.len()));
-                self.request(Pending::ListSessions, Request::ListSessions);
+                self.refresh_session_list();
             }
             BulkAction::Delete => self
                 .notes
@@ -17207,7 +18560,8 @@ impl App {
             }
         }
         self.switch_session(s.id.clone());
-        self.sessions.insert(0, s);
+        self.sessions.insert(0, s.clone());
+        self.current_session_info = Some(s);
         self.input.invalidate_history();
         self.messages.clear();
         self.invalidate_chat_index();
@@ -17484,7 +18838,7 @@ impl App {
                 pct(p.candidate_score),
                 pct(p.baseline_score),
                 p.eval_total,
-                p.est_tokens
+                i18n::number(p.est_tokens)
             )),
             Line::raw(""),
             Line::styled(
@@ -17708,10 +19062,8 @@ impl App {
     /// The current Session's working directory, else the TUI's own
     /// (SPEC §5.1).
     fn work_dir(&self) -> std::path::PathBuf {
-        self.current
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-            .and_then(|s| s.cwd.clone())
+        self.current_session()
+            .and_then(|session| session.cwd.clone())
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default()
@@ -18223,27 +19575,74 @@ fn write_attachment_file(
     Ok(path)
 }
 
-fn tool_result_failed(result: &MessageInfo) -> bool {
-    if let Some(is_error) = result
+fn tool_result_status(result: &MessageInfo) -> &'static str {
+    let meta = result
         .meta
         .as_deref()
-        .and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok())
-        .and_then(|meta| {
-            meta.get("is_error")
-                .map(|flag| flag.as_bool() == Some(true))
-        })
-    {
-        return is_error;
+        .and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok());
+    if let Some(status) = meta.as_ref().and_then(|meta| {
+        meta.get("result_status")
+            .and_then(serde_json::Value::as_str)
+    }) {
+        match status {
+            "skipped" => return "skipped",
+            "not_run_interrupted" => return "not run (interrupted)",
+            "interrupted_before_decision" => return "not decided (interrupted)",
+            "not_run_truncated" => return "not run (truncated arguments)",
+            _ => {}
+        }
+    }
+    if let Some(is_error) = meta.as_ref().and_then(|meta| {
+        meta.get("is_error")
+            .map(|flag| flag.as_bool() == Some(true))
+    }) {
+        return if is_error {
+            legacy_non_execution_status(&result.content).unwrap_or("failed")
+        } else {
+            "done"
+        };
     }
     // Older rows without an outcome may hold a JSON reply or a plain error.
-    // Only a top-level boolean `ok` describes a legacy JSON reply's outcome.
+    // Only a top-level boolean ok field describes a legacy JSON reply's outcome.
     let content = result.content.trim_start();
     match serde_json::from_str::<serde_json::Value>(content) {
-        Ok(reply) => reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false),
-        Err(_) => content
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error")),
+        Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) => {
+            "failed"
+        }
+        Ok(_) => "done",
+        Err(_)
+            if content
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error")) =>
+        {
+            "failed"
+        }
+        Err(_) => "done",
     }
+}
+
+fn legacy_non_execution_status(content: &str) -> Option<&'static str> {
+    match content {
+        "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them." => {
+            Some("skipped")
+        }
+        "not run (interrupted): the Run was interrupted before this decided call started." => {
+            Some("not run (interrupted)")
+        }
+        "not run (interrupted before a decision): the Run stopped before this call was decided." => {
+            Some("not decided (interrupted)")
+        }
+        _ if content.starts_with("error: your ")
+            && content.contains("call was cut off at the output token limit, so its arguments") =>
+        {
+            Some("not run (truncated arguments)")
+        }
+        _ => None,
+    }
+}
+
+fn tool_result_failed(result: &MessageInfo) -> bool {
+    tool_result_status(result) == "failed"
 }
 
 fn tool_result_line(result: &MessageInfo, color: bool) -> Line<'static> {
@@ -18378,7 +19777,7 @@ fn run_footers(app: &App) -> HashMap<usize, String> {
             .and_then(|u| u.cost)
             .filter(|_| latest.as_deref() == Some(run.run_id.as_str()));
         if let Some(c) = cost {
-            text.push_str(&format!(" · ${c:.2}"));
+            text.push_str(&format!(" · {}", i18n::money(c, i18n::Money::Usage)));
         }
         out.insert(i, text);
     }
@@ -18468,18 +19867,20 @@ fn tool_call_block(
 ) -> Vec<Line<'static>> {
     let focused = app.call_focus.as_deref() == Some(id.as_str());
     let expanded = app.expanded_calls.contains(id);
-    let failed = result.is_some_and(tool_result_failed);
+    let result_status = result.map(tool_result_status);
+    let failed = result_status == Some("failed");
     let result = result.map(|message| message.content.as_str());
-    let (mark, mark_style) = match result {
+    let (mark, mark_style) = match result_status {
         None => ("…".to_owned(), ui::dim(app.color)),
-        Some(_) if failed => (
+        Some("failed") => (
             ui::status_text(app.color, SemanticTone::Bad, "✗"),
             bold_fg(app.color, Color::Red),
         ),
-        Some(_) => (
+        Some("done") => (
             ui::status_text(app.color, SemanticTone::Good, "✓"),
             fg(app.color, Color::Green),
         ),
+        Some(_) => ("–".to_owned(), ui::dim(app.color)),
     };
     let head_style = if focused {
         bold_fg(app.color, Color::Yellow).add_modifier(Modifier::REVERSED)
@@ -18494,6 +19895,9 @@ fn tool_call_block(
         Span::raw(" "),
         Span::styled(mark, mark_style),
     ];
+    if let Some(status) = result_status.filter(|status| *status != "done" && *status != "failed") {
+        head.push(Span::styled(format!("  {status}"), ui::dim(app.color)));
+    }
     if !expanded {
         head.push(Span::styled(
             format!("  {}", ui::summarize_args(args, 120)),
@@ -18535,8 +19939,13 @@ fn tool_call_block(
     out.extend(code_block_lines(args, "      ", app.color, 200));
     match result {
         Some(r) => {
+            let heading = match result_status {
+                Some("failed") => "error",
+                Some("done") | None => "result",
+                Some(status) => status,
+            };
             out.push(Line::styled(
-                if failed { "    error" } else { "    result" },
+                format!("    {heading}"),
                 if failed {
                     fg(app.color, Color::Red)
                 } else {
@@ -20922,8 +22331,19 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                 if let Some(d) = &s.cwd {
                     meta.push_str(&format!(" · {}", short_dir(d)));
                 }
-                if !s.tags.is_empty() {
-                    meta.push_str(&format!(" · #{}", s.tags.join(" #")));
+                if s.forked_from.is_some()
+                    && s.tags.iter().any(|tag| tag.starts_with("comparison:cmp1:"))
+                {
+                    meta.push_str(" · Comparison");
+                }
+                let visible_tags = s
+                    .tags
+                    .iter()
+                    .filter(|tag| !tag.starts_with("comparison:cmp1:"))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                if !visible_tags.is_empty() {
+                    meta.push_str(&format!(" · #{}", visible_tags.join(" #")));
                 }
                 if !row.note.is_empty() {
                     meta.push_str(&format!(" · {}", row.note));
@@ -20979,10 +22399,17 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                     let mut t = app.session_filter.title(
                         "Sessions",
                         visible.len(),
-                        app.sessions.len(),
+                        usize::try_from(app.session_page_total.max(0))
+                            .unwrap_or(app.sessions.len())
+                            .max(app.sessions.len()),
                         lists::SESSION_SORTS,
                         lists::SESSION_QUICK,
                     );
+                    if app.session_page_loading {
+                        t.push_str(" · loading");
+                    } else if app.session_page_cursor.is_some() {
+                        t.push_str(" · ↓ more");
+                    }
                     if let Some(hidden) =
                         session_ui::archived_hidden_segment(filter_active, archived)
                     {
@@ -21410,7 +22837,9 @@ fn usage_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 Span::raw(" ".repeat(bar_w.saturating_sub(cached + fresh + out) + 1)),
                 Span::raw(format!("{:>7} tok", short_count(total))),
                 Span::styled(
-                    r.cost.map(|c| format!("  ${c:.2}")).unwrap_or_default(),
+                    r.cost
+                        .map(|c| format!("  {}", i18n::money(c, i18n::Money::Usage)))
+                        .unwrap_or_default(),
                     fg(app.color, Color::Yellow),
                 ),
             ])];
@@ -21618,7 +23047,8 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         let title = format!(
             " Tokens by {by} (b) · {} tok{} · ░cached / ▒fresh / █completion ",
             short_count(total),
-            cost.map(|c| format!(" · ${c:.2}")).unwrap_or_default()
+            cost.map(|c| format!(" · {}", i18n::money(c, i18n::Money::Usage)))
+                .unwrap_or_default()
         );
         // Days: the latest ones that fit; keys: the biggest.
         let mut lines = usage_lines(app, parts[2].width.saturating_sub(2));
@@ -22017,7 +23447,7 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
         Some(d) => {
             let m = &d.metrics;
             let mut versions: Vec<Span> = vec![label("versions")];
-            for v in &d.versions {
+            for v in d.history().iter() {
                 let text = format!("v{} {}  ", v.version, v.author);
                 versions.push(if v.version == d.tool.current_version {
                     Span::styled(text, bold_fg(app.color, Color::Yellow))
@@ -22038,9 +23468,9 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                             ),
                             Span::styled(
                                 if d.tool.pinned {
-                                    format!("  ⚲ pinned (~{} tokens/request; /toolpin {} unpins)", d.listing_tokens, d.tool.name)
+                                    format!("  ⚲ pinned (~{} tokens/request; /toolpin {} unpins)", i18n::number(d.listing_tokens), d.tool.name)
                                 } else {
-                                    format!("  /toolpin {} always lists it (~{} tokens/request)", d.tool.name, d.listing_tokens)
+                                    format!("  /toolpin {} always lists it (~{} tokens/request)", d.tool.name, i18n::number(d.listing_tokens))
                                 },
                                 ui::dim(app.color),
                             ),
@@ -22267,7 +23697,13 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                 .versions
                 .iter()
                 .position(|v| v.version == d.tool.current_version);
-            if let Some(i) = current.filter(|i| *i > 0) {
+            if d.version_summaries.len() > 1 {
+                lines.push(Line::styled(
+                    "History: b then v for code or d for changes",
+                    ui::dim(app.color),
+                ));
+            } else if let Some(i) = current.filter(|i| *i > 0) {
+                // Older daemons already sent the previous body.
                 // What the current version changed (optimiser or agent edit).
                 let (prev, cur) = (&d.versions[i - 1], &d.versions[i]);
                 lines.push(Line::raw(""));
@@ -22360,7 +23796,7 @@ fn description_review_text(
 fn module_detail_lines(d: &ModuleDetail, color: bool) -> Vec<Line<'static>> {
     let m = &d.module;
     let mut versions = vec![Span::styled("versions  ", ui::dim(color))];
-    for v in &d.versions {
+    for v in d.history().iter() {
         let text = format!("v{} {}  ", v.version, v.author);
         versions.push(if v.version == m.current_version {
             Span::styled(text, bold_fg(color, Color::Yellow))
@@ -22383,7 +23819,7 @@ fn module_detail_lines(d: &ModuleDetail, color: bool) -> Vec<Line<'static>> {
             }),
         ]),
         Line::styled(
-            format!("/module {} edit · rollback N · delete", m.name),
+            format!("/module {} version N · edit · rollback N · delete", m.name),
             ui::dim(color),
         ),
         Line::raw(""),
@@ -22393,7 +23829,12 @@ fn module_detail_lines(d: &ModuleDetail, color: bool) -> Vec<Line<'static>> {
             .into_iter()
             .map(Line::raw),
     );
-    if let Some(cur) = d.versions.iter().find(|v| v.version == m.current_version) {
+    if d.current_source_missing {
+        lines.push(Line::styled(
+            format!("Current v{} source is missing.", m.current_version),
+            bold_fg(color, Color::Yellow),
+        ));
+    } else if let Some(cur) = d.versions.iter().find(|v| v.version == m.current_version) {
         for (i, l) in cur.code.lines().take(60).enumerate() {
             lines.push(Line::from(vec![
                 Span::styled(format!("{:>4} ", i + 1), ui::dim(color)),
@@ -22697,6 +24138,16 @@ fn draw_approval(
                 format!("⚠ {}", approval_text(warning)),
                 bold_fg(color, Color::Yellow),
             ));
+        }
+        if let Some(environment) = &context.environment {
+            for line in formless_protocol::approval_environment_lines(environment) {
+                let line = approval_text(&line).into_owned();
+                if line.starts_with('⚠') {
+                    lines.push(Line::styled(line, bold_fg(color, Color::Yellow)));
+                } else {
+                    lines.push(Line::raw(line));
+                }
+            }
         }
         if !context.sources.is_empty() {
             lines.push(Line::styled(
@@ -23123,6 +24574,9 @@ fn draw_editor(f: &mut Frame, ed: &EditorState, app: &App) {
         EditMode::Schemas => format!(" {} · schemas (JSON) ", ed.name),
         EditMode::Code => format!(" Edit {} ", ed.name),
         EditMode::Module => format!(" Edit module {} ", ed.name),
+        EditMode::RecoverModule(version) => {
+            format!(" Missing v{version} source · replace module {} ", ed.name)
+        }
     };
     let title = if app.vim_mode {
         format!("{title}[{}] · ? help · Ctrl+Q cancel ", ed.vim.label())
@@ -23218,6 +24672,7 @@ fn draw_editor(f: &mut Frame, ed: &EditorState, app: &App) {
     let hints = match ed.mode {
         EditMode::Run => " Ctrl+S run (asks for approval as usual) · Ctrl+D dry run · Esc cancel",
         EditMode::Code => " Ctrl+D review diff and checks · Ctrl+S save as new version (smoke-tested) · Esc cancel",
+        EditMode::RecoverModule(_) => " Ctrl+S save replacement as a new version · Esc cancel",
         _ => " Ctrl+S save as new version (smoke-tested) · Esc cancel",
     };
     let hints = if ed.confirm_exit {
@@ -23756,11 +25211,13 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
     let mut motion_cursor = MotionCursor::default();
     let _ = motion_cursor.sync(&mut out, app.animations);
     // Ctrl+Enter is only distinguishable with the kitty keyboard protocol.
+    let mut flags = event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+    if app.voice.enabled() {
+        flags |= event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+    }
     app.enhanced_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
         && out
-            .execute(crossterm::event::PushKeyboardEnhancementFlags(
-                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
-            ))
+            .execute(crossterm::event::PushKeyboardEnhancementFlags(flags))
             .is_ok();
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
     let mut painted_links = links::PaintCache::default();
@@ -23770,6 +25227,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
             app.tick = app.tick.wrapping_add(1);
             app.expire_retry_activity_at(Instant::now());
             app.drain_daemon();
+            app.voice_tick();
             app.user_commands_tick();
             app.forecast_tick();
             app.try_reconnect();
@@ -23797,6 +25255,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
             }
             app.chat_area = None;
             let frame = terminal.draw(|f| draw(f, &mut app))?;
+            app.voice_after_draw(frame.area);
             let found = if app.hyperlinks {
                 let base = app.work_dir();
                 let cache = &mut app.path_cache;
@@ -23839,7 +25298,10 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
                     CtEvent::Mouse(m) => app.mouse(m),
                     CtEvent::Paste(text) => app.paste(&text),
                     CtEvent::FocusGained => app.focused = true,
-                    CtEvent::FocusLost => app.focused = false,
+                    CtEvent::FocusLost => {
+                        app.focused = false;
+                        app.voice.stop();
+                    }
                     CtEvent::Resize(_, _) => app.resized(),
                 }
                 wait = Duration::ZERO;
@@ -23851,6 +25313,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
         Ok(())
     })();
     let _ = painted_links.recover_terminal(&mut stdout());
+    app.voice.stop();
     app.flush_wizard_draft(true);
     app.save_drafts();
     if app.enhanced_keys {
@@ -23887,7 +25350,7 @@ fn usage_text(u: &formless_protocol::UsageInfo) -> String {
         ));
     }
     match u.cost {
-        Some(c) => s.push_str(&format!(" · ${c:.3}")),
+        Some(c) => s.push_str(&format!(" · {}", i18n::money(c, i18n::Money::Usage))),
         // Said, so a dollar limit that can't count it isn't a surprise (#809).
         None if !u.unpriced.is_empty() => {
             s.push_str(&format!(" · no price for {}", u.unpriced.join(", ")))
@@ -23904,27 +25367,30 @@ fn usage_text(u: &formless_protocol::UsageInfo) -> String {
     s
 }
 
-/// Cost per Success (SPEC §8.1): "1.2s, 3400 tok", or "-".
-/// A Tool's own model use per call: "1.2k tok, $0.0031 per call", or
+/// A Tool's own model use per call: "1,200 tok, $0.0031 per call", or
 /// "" when it uses no model (SPEC §10.4).
 pub fn model_use_text(m: &formless_protocol::ToolMetricsInfo) -> String {
     let Some(tokens) = m.model_tokens_per_call else {
         return String::new();
     };
-    let tokens = if tokens >= 1000.0 {
-        format!("{:.1}k", tokens / 1000.0)
-    } else {
-        format!("{tokens:.0}")
-    };
+    let tokens = i18n::number(tokens.round() as i64);
     match m.model_cost_per_call {
-        Some(cost) => format!("{tokens} tok, ${cost:.4} per call"),
+        Some(cost) => format!(
+            "{tokens} tok, {} per call",
+            i18n::money(cost, i18n::Money::Estimate)
+        ),
         None => format!("{tokens} tok per call (unpriced)"),
     }
 }
 
+/// Cost per Success (SPEC §8.1): "1.2s, 3,400 tok", or "-".
 fn cost_per_success(m: &formless_protocol::ToolMetricsInfo) -> String {
     match (m.ms_per_success, m.tokens_per_success) {
-        (Some(ms), Some(tok)) => format!("{:.1}s, {tok:.0} tok", ms / 1000.0),
+        (Some(ms), Some(tok)) => format!(
+            "{:.1}s, {} tok",
+            ms / 1000.0,
+            i18n::number(tok.round() as i64)
+        ),
         _ => "-".into(),
     }
 }
@@ -23963,7 +25429,50 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_toggle_waits_for_reply_and_reports_pending_sync() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, rx) = mpsc::channel();
+        app.inbox = Some(rx);
+        app.slash("mcp tool docs count on");
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::SetMcpToolEnabled { name, tool, enabled: true }
+            if name == "docs" && tool == "count")
+        );
+        assert!(matches!(
+            app.pending.get(&request.id),
+            Some(Pending::McpToolToggle)
+        ));
+        assert!(sent.try_recv().is_err());
+        assert!(!app.notes.iter().any(|n| n.starts_with("docs: count is")));
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "name":"docs", "tool":"count", "enabled":true, "sync_pending":true
+            })),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .iter()
+            .any(|n| n == "docs: count is pending server sync"));
+        let refresh: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(refresh.request, Request::ListMcpTools { name } if name == "docs"));
+    }
+
+    #[test]
     fn mcp_tool_listing_reports_prefix_search_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(
+                &serde_json::json!({"enabled": false, "off_no_longer_offered": true})
+            ),
+            "off, no longer offered (turn on to forget)"
+        );
         assert_eq!(
             mcp_tool_access_label(&serde_json::json!({
                 "enabled": true,
@@ -24519,6 +26028,137 @@ mod tests {
     }
 
     #[test]
+    fn esc_interrupts_a_run_while_editing_step_arguments() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.input.set(r#"{"value":2}"#);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(!app.editing_step);
+        assert!(app.input.is_empty());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "s1"
+        ));
+        app.on_event(Event::StepResolved {
+            session_id: "s1".into(),
+            step_id: "step-1".into(),
+            outcome: "interrupted".into(),
+        });
+        assert!(app.step.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("Run interrupted")));
+    }
+
+    #[test]
+    fn vim_insert_escape_interrupts_step_edit_through_outer_key_handler() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        app.input.set(r#"{"value":2}"#);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(!app.editing_step);
+        assert!(app.input.is_empty());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "s1"
+        ));
+    }
+
+    #[test]
+    fn find_escape_preserves_step_edit_draft_without_interrupting_run() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        let draft = r#"{"value":2}"#;
+        app.input.set(draft);
+
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.find.is_some());
+        app.key(key(KeyCode::Esc));
+
+        assert!(app.find.is_none());
+        assert!(app.editing_step);
+        assert_eq!(app.input.expanded(), draft.to_string());
+        assert!(
+            sent.try_recv().is_err(),
+            "Find Escape must not interrupt the Run"
+        );
+    }
+
+    #[test]
+    fn sessions_escape_preserves_step_edit_draft_without_interrupting_run() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.view = View::Sessions;
+        let draft = r#"{"value":2}"#;
+        app.input.set(draft);
+
+        app.key(key(KeyCode::Esc));
+
+        assert_eq!(app.view, View::Chat);
+        assert!(app.editing_step);
+        assert_eq!(app.input.expanded(), draft.to_string());
+        assert!(
+            sent.try_recv().is_err(),
+            "Sessions Escape must not interrupt the Run"
+        );
+    }
+
+    #[test]
     fn canvas_pager_can_prefill_a_version_pinned_annotation() {
         let mut app = test_app();
         app.canvas_version = Some(formless_protocol::CanvasVersionInfo {
@@ -24606,7 +26246,13 @@ mod tests {
             client: None,
             inbox: None,
             clipboard_write: Default::default(),
+            voice: Default::default(),
             sessions: Vec::new(),
+            session_page_cursor: None,
+            session_page_total: 0,
+            session_page_generation: 0,
+            session_page_archived: None,
+            session_page_loading: false,
             topic: topic::State::default(),
             topic_main_generation: 0,
             topic_list_generation: 0,
@@ -24615,10 +26261,12 @@ mod tests {
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
+            presented_comparisons: Default::default(),
             branch_summary: branch_summary::State::default(),
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
             current: Some("s1".into()),
+            current_session_info: None,
             messages: Vec::new(),
             canvas_version: None,
             streaming: String::new(),
@@ -24670,6 +26318,7 @@ mod tests {
             call_idx: None,
             jump_to: None,
             rollback_pick: None,
+            lifecycle_review: None,
             model_overlay: None,
             mention: None,
             pending_send: None,
@@ -24738,7 +26387,7 @@ mod tests {
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
             on_start: "last".into(),
-            approval_code: None,
+            source_serial: 0,
             image_placed: Vec::new(),
             painted_images: Vec::new(),
             hyperlinks: false,
@@ -24748,6 +26397,7 @@ mod tests {
             promotions: std::collections::VecDeque::new(),
             purge_arm: None,
             retire_arm: None,
+            tooloff_arm: None,
             last_deleted: None,
             pager: None,
             delete_arm: None,
@@ -24760,6 +26410,7 @@ mod tests {
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
+            module_rollback_arm: None,
             approval_summaries: HashMap::new(),
             approval_batches: HashMap::new(),
             approval_scopes: HashMap::new(),
@@ -24803,6 +26454,8 @@ mod tests {
             seen: Seen::default(),
             tour: None,
             pull_status: None,
+            pull_status_id: None,
+            pulls: PullTracker::default(),
             step_mode: false,
             step: None,
             editing_step: false,
@@ -24815,6 +26468,171 @@ mod tests {
             last_click: None,
             stream_cache: Default::default(),
         }
+    }
+
+    #[test]
+    fn pull_checks_daemon_feature_before_sending_pull_request() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("pull llama3 --provider remote");
+        let ping: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(ping.request, Request::Ping));
+        tx.send(ServerMessage::Response {
+            id: ping.id,
+            ok: true,
+            result: Some(serde_json::json!({"features": []})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("does not support tracked Ollama pulls")));
+
+        app.slash("pull llama3 --provider remote");
+        let ping: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        tx.send(ServerMessage::Response {
+            id: ping.id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "features": [formless_protocol::OLLAMA_PULL_JOBS_FEATURE]
+            })),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        let pull: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let pull_request_id = pull.id;
+        assert!(matches!(
+            pull.request,
+            Request::OllamaPull { model, provider: Some(provider) }
+                if model == "llama3" && provider == "remote"
+        ));
+        tx.send(ServerMessage::Response {
+            id: pull_request_id,
+            ok: true,
+            result: Some(serde_json::json!({"pull_id":"pull-1"})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), Some("pull-1"));
+
+        let pull_event = |pull_id: &str, done: bool| Event::ModelPullProgress {
+            model: "B".into(),
+            requested_model: Some("A".into()),
+            status: if done { "incomplete" } else { "pulling" }.into(),
+            completed: None,
+            total: None,
+            done,
+            error: done.then(|| "stream ended".into()),
+            pull_id: Some(pull_id.into()),
+            provider: Some("remote".into()),
+            expected_size: None,
+            warning: None,
+        };
+        tx.send(ServerMessage::Event(pull_event("pull-other", false)))
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), Some("pull-1"));
+        tx.send(ServerMessage::Event(pull_event("pull-other", true)))
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), Some("pull-1"));
+        tx.send(ServerMessage::Event(pull_event("pull-1", true)))
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), None);
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("/pull A --provider remote")));
+    }
+
+    #[test]
+    fn terminal_pull_requires_explicit_success_without_an_error() {
+        let mut app = test_app();
+        for (status, error, expected) in [
+            ("ended", None, "pull for A ended without confirmed success"),
+            (
+                "incomplete",
+                Some("stream ended"),
+                "pull for A is incomplete",
+            ),
+            ("success", Some("stream error"), "could not pull A"),
+            ("success", None, "pulled A; pick it with /model"),
+        ] {
+            app.on_event(Event::ModelPullProgress {
+                model: "A".into(),
+                requested_model: None,
+                status: status.into(),
+                completed: None,
+                total: None,
+                done: true,
+                error: error.map(str::to_owned),
+                pull_id: None,
+                provider: None,
+                expected_size: None,
+                warning: None,
+            });
+            assert!(app.notes.last().unwrap().starts_with(expected));
+        }
+    }
+
+    #[test]
+    fn terminal_pull_event_before_start_ack_does_not_restore_cancel_target() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("pull A");
+        let ping: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        tx.send(ServerMessage::Response {
+            id: ping.id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "features": [formless_protocol::OLLAMA_PULL_JOBS_FEATURE]
+            })),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        let pull: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+
+        tx.send(ServerMessage::Event(Event::ModelPullProgress {
+            model: "A".into(),
+            requested_model: Some("A".into()),
+            status: "success".into(),
+            completed: None,
+            total: None,
+            done: true,
+            error: None,
+            pull_id: Some("pull-1".into()),
+            provider: None,
+            expected_size: None,
+            warning: None,
+        }))
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), None);
+
+        tx.send(ServerMessage::Response {
+            id: pull.id,
+            ok: true,
+            result: Some(serde_json::json!({"pull_id":"pull-1"})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.pulls.current_id(), None);
     }
 
     #[test]
@@ -26108,11 +27926,13 @@ mod tests {
         assert!(app.input.is_empty());
         assert_eq!(app.drafts["s1"].input.expanded(), "/backup");
         let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(list.request, Request::ListSessions));
+        assert!(matches!(list.request, Request::ListSessionsPage { .. }));
         tx.send(ServerMessage::Response {
             id: list.id,
             ok: true,
-            result: Some(serde_json::json!([])),
+            result: Some(serde_json::json!({
+                "sessions": [], "total": 0, "next_cursor": null
+            })),
             error: None,
         })
         .unwrap();
@@ -26225,7 +28045,7 @@ mod tests {
                 .collect();
             let old_list = initial
                 .iter()
-                .find(|request| matches!(request.request, Request::ListSessions))
+                .find(|request| matches!(request.request, Request::ListSessionsPage { .. }))
                 .unwrap()
                 .id;
             let (old_snapshot, _) = app.reconnect_request.clone().unwrap();
@@ -26245,9 +28065,13 @@ mod tests {
             tx.send(ServerMessage::Response {
                 id: old_list,
                 ok: true,
-                result: Some(serde_json::json!([{
-                    "id":"s1", "name":"stale", "created_at":"", "updated_at":""
-                }])),
+                result: Some(serde_json::json!({
+                    "sessions": [{
+                        "id":"s1", "name":"stale", "created_at":"", "updated_at":""
+                    }],
+                    "total": 1,
+                    "next_cursor": null
+                })),
                 error: None,
             })
             .unwrap();
@@ -26260,13 +28084,17 @@ mod tests {
             );
             assert_eq!(app.drafts["s1"].attachments, old_files);
             let fresh: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-            assert!(matches!(fresh.request, Request::ListSessions));
+            assert!(matches!(fresh.request, Request::ListSessionsPage { .. }));
             tx.send(ServerMessage::Response {
                 id: fresh.id,
                 ok: true,
-                result: Some(serde_json::json!([{
-                    "id":"s2", "name":"replacement", "created_at":"", "updated_at":""
-                }])),
+                result: Some(serde_json::json!({
+                    "sessions": [{
+                        "id":"s2", "name":"replacement", "created_at":"", "updated_at":""
+                    }],
+                    "total": 1,
+                    "next_cursor": null
+                })),
                 error: None,
             })
             .unwrap();
@@ -26445,6 +28273,37 @@ mod tests {
                 .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
                 .all(|request| !matches!(request.request, Request::SendMessage { .. })));
         }
+    }
+
+    #[test]
+    fn pasted_photo_metadata_notice_is_visible_after_daemon_acceptance() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(8, 4)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        app.attachments = vec![("pasted-image-1.png".into(), png)];
+        app.input.set("look at this");
+        app.submit_chat(false);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::AttachFile {name, mime: None, ..} if name=="pasted-image-1.png")
+        );
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::json!({"name":"pasted-image-1.png","bytes":70,"metadata_notice":"photo metadata stripped"})),
+            error: None,
+        }).unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .iter()
+            .any(|text| text == "pasted-image-1.png: photo metadata stripped"));
     }
 
     #[test]
@@ -26945,12 +28804,152 @@ mod tests {
                 .any(|l| l.contains("short") && l.contains("│ a longer answer here")),
             "{wide:?}"
         );
+        i18n::with_system_locale("de_DE.UTF-8", || {
+            let mut comparison = results[0].clone();
+            comparison.tokens = 1_234_567;
+            let rows = compare_lines(&[comparison], 100);
+            assert!(rows[0].contains("1.234.567 tokens"), "{rows:?}");
+            assert!(rows[0].contains("0,0012\u{a0}$"), "{rows:?}");
+        });
         let narrow = compare_lines(&results, 40);
         assert!(narrow.iter().any(|l| l == "── beta ──"));
         assert!(narrow
             .iter()
             .any(|l| l == "── alpha → alpha-fallback (via fallback) ──"));
         assert!(!narrow.iter().any(|l| l.contains('│')));
+        let mut app = test_app();
+        app.current = Some("s-alpha".into());
+        app.on_event(Event::ComparisonReady {
+            session_id: "s-alpha".into(),
+            comparison_id: "comparison-id".into(),
+            ack_required: false,
+            error: None,
+            results: results.clone(),
+        });
+        assert!(!app
+            .pager
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.contains("confirm deletion")));
+        app.key(key(KeyCode::Char('2')));
+        assert!(app.bulk.is_none());
+        app.current = Some("origin".into());
+        app.on_event(Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "comparison-id".into(),
+            ack_required: false,
+            error: None,
+            results,
+        });
+        app.key(key(KeyCode::Char('2')));
+        assert!(matches!(&app.bulk, Some((BulkAction::Delete, ids)) if ids == &["s-alpha"]));
+    }
+
+    #[test]
+    fn comparison_ack_reconnect_presents_once_and_reacknowledges_same_id() {
+        let mut app = test_app();
+        app.current = Some("origin".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        app.pending.insert(99, Pending::Subscribed);
+        tx.send(ServerMessage::ok(
+            99,
+            serde_json::json!({"conn": 1,"comparison_ack_v1":true}),
+        ))
+        .unwrap();
+        app.drain_daemon();
+        let request = || {
+            serde_json::from_str::<RequestEnvelope>(&sent.try_recv().unwrap())
+                .unwrap()
+                .request
+        };
+        assert!(
+            matches!(request(), Request::WatchComparisonNotices{session_id} if session_id=="origin")
+        );
+        app.slash("compare-models alpha beta fixture request");
+        let paid: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(paid.request, Request::CompareModels{ack_notice:true, session_id, ..} if session_id=="origin")
+        );
+        tx.send(ServerMessage::ok(
+            paid.id,
+            serde_json::json!({"comparison_id":"cmp1:g", "forks":[{"model":"alpha"},{"model":"beta"}]}),
+        )).unwrap();
+        app.drain_daemon();
+        assert!(matches!(request(), Request::ListSessionsPage { .. }));
+        assert!(app
+            .notes
+            .iter()
+            .any(|n| n.contains("formless sessions comparison cmp1:g")));
+        let event = Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "cmp1:g".into(),
+            ack_required: true,
+            error: None,
+            results: ["alpha", "beta"]
+                .map(|model| ComparisonResult {
+                    model: model.into(),
+                    served_model: None,
+                    session_id: format!("s-{model}"),
+                    status: "completed".into(),
+                    answer: "kept".into(),
+                    duration_ms: 1,
+                    tokens: 2,
+                    cost: None,
+                    steps: 1,
+                })
+                .to_vec(),
+        };
+        app.current = Some("elsewhere".into());
+        tx.send(ServerMessage::Event(event.clone())).unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err() && app.pager.is_none());
+        app.current = Some("origin".into());
+        tx.send(ServerMessage::Event(event.clone())).unwrap();
+        tx.send(ServerMessage::Event(Event::ComparisonReady {
+            session_id: "origin".into(),
+            comparison_id: "cmp1:other".into(),
+            ack_required: true,
+            error: None,
+            results: Vec::new(),
+        }))
+        .unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("formless sessions comparison cmp1:other"));
+        assert!(app
+            .pager
+            .take()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.contains("kept")));
+        assert!(
+            matches!(request(), Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:g")
+        );
+        assert!(
+            matches!(request(), Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:other")
+        );
+        let (client, reconnected) = DaemonClient::recording();
+        app.client = Some(client);
+        app.offline = Some((Instant::now(), Instant::now()));
+        tx.send(ServerMessage::Event(event)).unwrap();
+        app.drain_daemon();
+        assert!(
+            app.pager.is_none(),
+            "same comparison must not reopen on replay"
+        );
+        let ack: RequestEnvelope = serde_json::from_str(&reconnected.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(ack.request, Request::AckComparisonNotice {comparison_id} if comparison_id=="cmp1:g")
+        );
     }
 
     #[test]
@@ -29221,10 +31220,135 @@ mod tests {
         app
     }
 
+    fn lifecycle_test_transport(
+        app: &mut App,
+    ) -> (mpsc::Sender<ServerMessage>, mpsc::Receiver<String>) {
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        (reply, sent)
+    }
+
+    fn lifecycle_test_reply(
+        app: &mut App,
+        reply: &mpsc::Sender<ServerMessage>,
+        sent: &mpsc::Receiver<String>,
+        target: &str,
+        action: &str,
+    ) {
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::PreviewRegistryImpact { id, .. } = request.request else {
+            panic!(
+                "expected lifecycle preview before mutation, got {:?}",
+                request.request
+            );
+        };
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                error: None,
+                result: Some(serde_json::json!({
+                    "target":target, "action":action, "id":id, "name":"fixture",
+                    "dependents":[{"id":"caller", "name":"caller", "versions":[1], "paths":[],
+                        "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+            })
+            .unwrap();
+        app.drain_daemon();
+    }
+
+    #[test]
+    fn summary_picker_reads_exact_code_or_changes_without_arming_rollback() {
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        let mut app = rollback_test_app(3);
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let mut full = app.tool_detail.clone().unwrap();
+        full.versions[1].code = "before();".into();
+        full.versions[2].code = "after();".into();
+        let mut projected = full.clone();
+        projected.version_summaries = full.history().into_owned();
+        projected.version_summaries[1].calls = Some(123);
+        projected.version_summaries[1].success_rate = Some(0.5);
+        projected.versions = vec![full.versions[2].clone()];
+        app.tool_detail = Some(projected);
+        for mode in ['v', 'd'] {
+            app.key(key('b'));
+            let screen = render(&mut app, 100, 30);
+            assert!(
+                screen.contains("› v2") && screen.contains("123") && screen.contains("50%"),
+                "{screen}"
+            );
+            assert!(sent.try_recv().is_err(), "navigation must not fetch source");
+            app.key(key(mode));
+            assert!(app.rollback_pick.is_none());
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(request.request, Request::GetTool { id, versions: RegistryVersions::Version(2) } if id == "t1")
+            );
+            let mut response = full.clone();
+            response.versions = vec![full.versions[1].clone()];
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::to_value(response).unwrap()),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+            let pager = app.pager.take().expect("historical source");
+            let text = pager.lines.join("\n");
+            assert!(text.contains("before()"));
+            assert_eq!(text.contains("after()"), mode == 'd');
+            assert!(sent.try_recv().is_err(), "no rollback");
+            assert_eq!(app.tool_detail.as_ref().unwrap().versions[0].version, 3);
+        }
+
+        // A new list selection can precede replacement of its detail pane.
+        app.key(key('b'));
+        app.key(key('v'));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let mut other = app.tools[0].clone();
+        other.id = "t2".into();
+        other.name = "second".into();
+        app.tools.push(other);
+        app.tool_idx = 1;
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::to_value(full).unwrap()),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(
+            app.pager.is_none(),
+            "do not show the previous tool's source"
+        );
+    }
+
     #[test]
     fn rollback_picker_chooses_any_version_and_confirms() {
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        check_rollback_confirmation(rollback_test_app(3));
+    }
+
+    #[test]
+    fn rollback_picker_confirms_projected_history_with_only_current_body() {
         let mut app = rollback_test_app(3);
+        let detail = app.tool_detail.as_mut().unwrap();
+        detail.version_summaries = detail.history().into_owned();
+        detail.versions.retain(|v| v.version == 3);
+        check_rollback_confirmation(app);
+    }
+
+    fn check_rollback_confirmation(mut app: App) {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         assert_eq!(
             app.rollback_pick.as_ref().map(|p| p.idx),
@@ -29239,6 +31363,7 @@ mod tests {
         app.key(key(KeyCode::Up));
         let _ = render(&mut app, 100, 30);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         assert!(
             app.rollback_pick.as_ref().unwrap().armed_version == Some(1),
             "first Enter only arms"
@@ -29246,11 +31371,12 @@ mod tests {
         let _ = render(&mut app, 100, 30);
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(
-            app.notes.last().unwrap().contains("back to v1"),
-            "{:?}",
-            app.notes
-        );
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            mutation.request,
+            Request::RollbackTool { version: 1, .. }
+        ));
         // Any other key cancels.
         app.key(key(KeyCode::Char('b')));
         app.key(key(KeyCode::Char('x')));
@@ -29258,32 +31384,130 @@ mod tests {
     }
 
     #[test]
+    fn purge_confirmation_requires_a_visible_lifecycle_review() {
+        let mut app = rollback_test_app(3);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
+        let purge = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        app.key(purge);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "purge");
+
+        app.key(purge);
+        assert!(sent.try_recv().is_err(), "cannot confirm before rendering");
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+        app.resized();
+        app.key(purge);
+        assert!(sent.try_recv().is_err(), "cannot confirm before redraw");
+        assert!(!render(&mut app, 80, 7).contains("Lifecycle impact review"));
+        app.key(purge);
+        assert!(sent.try_recv().is_err(), "cannot confirm a hidden review");
+
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+        app.key(purge);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "purge");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::PurgeTool { id } if id == "t1"));
+    }
+
+    #[test]
+    fn incomplete_preview_clears_lifecycle_review_without_sending_a_change() {
+        let mut app = rollback_test_app(3);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
+        let retire = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        app.key(retire);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "retire");
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+        app.key(retire);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::PreviewRegistryImpact { .. }
+        ));
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                error: None,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t1", "name":"fixture",
+                    "dependents":[], "sessions":[], "recent_invocations":[], "store_namespaces":[],
+                    "module_sources_incomplete":true
+                })),
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert!(sent.try_recv().is_err());
+        assert!(app.lifecycle_review.is_none() && app.retire_arm.is_none());
+        let screen = render(&mut app, 80, 20);
+        assert!(screen.contains("Impact preview incomplete"), "{screen}");
+        assert!(screen.contains("No change made."), "{screen}");
+    }
+
+    #[test]
+    fn changed_store_data_requires_another_purge_confirmation() {
+        let mut app = rollback_test_app(3);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
+        let purge = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        app.key(purge);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "purge");
+        let mut updated =
+            serde_json::to_value(&app.lifecycle_review.as_ref().unwrap().preview).unwrap();
+        updated["store_namespaces"] = serde_json::json!([{
+            "name": "private:t1", "key_count": 1, "bytes": 8, "deleted": true, "used_by": []
+        }]);
+        for confirmation in 1..=2 {
+            assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+            app.key(purge);
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(matches!(
+                request.request,
+                Request::PreviewRegistryImpact { .. }
+            ));
+            reply
+                .send(ServerMessage::Response {
+                    id: request.id,
+                    ok: true,
+                    error: None,
+                    result: Some(updated.clone()),
+                })
+                .unwrap();
+            app.drain_daemon();
+            if confirmation == 1 {
+                assert!(sent.try_recv().is_err());
+                assert_eq!(
+                    app.lifecycle_review
+                        .as_ref()
+                        .unwrap()
+                        .preview
+                        .store_namespaces[0]
+                        .bytes,
+                    8
+                );
+            }
+        }
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::PurgeTool { id } if id == "t1"));
+    }
+
+    #[test]
     fn rollback_picker_keeps_the_confirmation_footer_after_resize() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         let normal = render(&mut app, 80, 20);
         assert!(normal.contains("› v39"), "{normal}");
         assert!(normal.contains("39/40"), "{normal}");
         assert!(normal.contains("Enter roll back · Esc cancel"), "{normal}");
         app.key(key(KeyCode::Enter));
-        for height in 4..=7 {
-            let compact = render(&mut app, 80, height);
-            assert!(compact.contains("› v39"), "{compact}");
-            assert!(
-                compact.contains("Enter again to confirm · Esc cancel"),
-                "{compact}"
-            );
-        }
-        let narrow = render(&mut app, 32, 5);
-        assert!(narrow.contains("Enter again"), "{narrow}");
-        let tiny = render(&mut app, 80, 3);
-        assert!(tiny.contains("Resize for rollback"), "{tiny}");
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let compact = render(&mut app, 80, 7);
+        assert!(!compact.contains("Lifecycle impact review"), "{compact}");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err(), "a hidden review cannot confirm");
+        let narrow = render(&mut app, 32, 10);
+        assert!(narrow.contains("Lifecycle impact review"), "{narrow}");
         let restored = render(&mut app, 80, 20);
-        assert!(
-            restored.contains("Enter again to confirm · Esc cancel"),
-            "{restored}"
-        );
+        assert!(restored.contains("press Enter again"), "{restored}");
     }
 
     #[test]
@@ -29307,39 +31531,42 @@ mod tests {
     fn rollback_picker_rearms_for_a_different_version_after_refresh() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         let _ = render(&mut app, 80, 20);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(39));
+
         app.tool_detail.as_mut().unwrap().versions.truncate(28);
         let changed = render(&mut app, 80, 20);
         assert!(changed.contains("› v28"), "{changed}");
-        assert!(
-            changed.contains("Enter roll back · Esc cancel"),
-            "{changed}"
-        );
+        assert!(!changed.contains("Lifecycle impact review"), "{changed}");
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(28));
-        assert!(app.notes.last().unwrap().contains("press Enter again"));
+        assert!(render(&mut app, 80, 20).contains("back to v28"));
 
         app.tool_detail.as_mut().unwrap().versions.clear();
         let empty = render(&mut app, 80, 20);
         assert!(empty.contains("No versions · Esc cancel"), "{empty}");
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(app.notes.last().unwrap().contains("press Enter again"));
+        assert!(sent.try_recv().is_err());
     }
 
     #[test]
     fn rollback_picker_only_accepts_enter_for_a_visible_version() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         app.key(key(KeyCode::Enter));
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, None);
 
         let _ = render(&mut app, 80, 20);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         let notes = app.notes.len();
         app.invalidate_rollback_viewport();
         app.key(key(KeyCode::Enter));
@@ -29349,34 +31576,37 @@ mod tests {
         assert_eq!(app.notes.len(), notes);
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(39));
 
-        let restored = render(&mut app, 80, 4);
+        let restored = render(&mut app, 80, 20);
         assert!(
-            restored.contains("› v39") && restored.contains("Enter again to confirm"),
+            restored.contains("Lifecycle impact review") && restored.contains("back to v39"),
             "{restored}"
         );
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(app
-            .notes
-            .last()
-            .unwrap()
-            .contains("rolled page_title back to v39"));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            mutation.request,
+            Request::RollbackTool { version: 39, .. }
+        ));
     }
 
     #[test]
     fn rollback_picker_waits_for_the_confirmation_frame_and_foreground() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         let _ = render(&mut app, 80, 20);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         let notes = app.notes.len();
         app.key(key(KeyCode::Enter));
         assert_eq!(app.notes.len(), notes);
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(39));
 
         let confirmed = render(&mut app, 80, 20);
-        assert!(confirmed.contains("Enter again to confirm"), "{confirmed}");
+        assert!(confirmed.contains("press Enter again"), "{confirmed}");
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "background-approval".into(),
             tool_name: "fixture".into(),
@@ -29385,7 +31615,7 @@ mod tests {
             memory_mb: 64,
         });
         let obscured = render(&mut app, 80, 20);
-        assert!(!obscured.contains("Enter again to confirm"), "{obscured}");
+        assert!(!obscured.contains("Lifecycle impact review"), "{obscured}");
         let notes = app.notes.len();
         app.key(key(KeyCode::Enter));
         assert_eq!(app.notes.len(), notes);
@@ -29395,14 +31625,15 @@ mod tests {
             promotion_id: "background-approval".into(),
         });
         let restored = render(&mut app, 80, 20);
-        assert!(restored.contains("Enter again to confirm"), "{restored}");
+        assert!(restored.contains("press Enter again"), "{restored}");
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(app
-            .notes
-            .last()
-            .unwrap()
-            .contains("rolled page_title back to v39"));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            mutation.request,
+            Request::RollbackTool { version: 39, .. }
+        ));
     }
 
     #[test]
@@ -31246,6 +33477,52 @@ mod tests {
     }
 
     #[test]
+    fn module_editor_only_recovers_a_marked_missing_version() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut detail: ModuleDetail = serde_json::from_value(serde_json::json!({
+            "module": { "id":"m1", "name":"helper", "description":"", "current_version":2,
+                        "retired":false, "created_at":"", "updated_at":"" },
+            "versions":[], "used_by":[],
+            "version_summaries":[{"version":2, "author":"user", "size_bytes":10, "created_at":""}]
+        }))
+        .unwrap();
+        app.modules = vec![detail.module.clone()];
+        app.module_detail = Some(detail.clone());
+        app.slash("module helper edit");
+        assert!(app.editor.is_none(), "a summary is not a lost body");
+        detail.version_summaries.clear();
+        detail.versions.push(ModuleVersionInfo {
+            version: 1,
+            author: "user".into(),
+            created_at: String::new(),
+            code: "old body".into(),
+        });
+        detail.current_source_missing = true;
+        app.module_detail = Some(detail);
+        app.view = View::Tools;
+        let screen = render(&mut app, 100, 30);
+        assert!(screen.contains("Current v2 source is missing."), "{screen}");
+        assert!(!screen.contains("old body"));
+        app.slash("module helper edit");
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.mode, EditMode::RecoverModule(2));
+        assert!(editor.text().is_empty());
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.key(save);
+        assert!(sent.try_recv().is_err());
+        app.paste("module.exports = 3;");
+        app.key(save);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::RecoverMissingModuleSource {
+            id, expected_current_version: 2, code
+        } if id == "m1" && code == "module.exports = 3;")
+        );
+    }
+
+    #[test]
     fn modules_open_with_detail_and_guarded_delete() {
         let mut app = test_app();
         let module = ModuleInfo {
@@ -31273,6 +33550,8 @@ mod tests {
             code: code.into(),
         };
         app.module_detail = Some(ModuleDetail {
+            current_source_missing: false,
+            version_summaries: vec![],
             description_review: Default::default(),
             description_reviews: Vec::new(),
             module,
@@ -31286,15 +33565,46 @@ mod tests {
         assert!(screen.contains("module text_utils"), "{screen}");
         assert!(screen.contains("used by   shout"), "{screen}");
         assert!(screen.contains("module.exports = 2;"), "{screen}");
-        // Deleting a module others load takes a second command.
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let mut detail = app.module_detail.clone().unwrap();
+        let history = detail.history().into_owned();
+        let displayed = app.module_detail.as_mut().unwrap();
+        displayed.version_summaries = history;
+        displayed.versions.remove(0);
+        assert!(render(&mut app, 100, 30).contains("v1 agent"));
+        app.slash("module text_utils version v1");
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::GetModule { id, versions: RegistryVersions::Version(1) } if id == "m1")
+        );
+        detail.versions.truncate(1);
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::to_value(detail).unwrap()),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app.pager.take().unwrap().lines[0].contains("module.exports = 1;"));
+        assert!(sent.try_recv().is_err());
+        // Deleting a module others load takes a second command after reviewing impact.
+        let reply = tx;
         app.slash("module text_utils delete");
+        lifecycle_test_reply(&mut app, &reply, &sent, "module", "delete");
         assert!(app
             .notes
             .last()
             .unwrap()
             .contains("Repeat /module text_utils delete"));
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
         app.slash("module text_utils delete");
-        assert_eq!(app.notes.last().unwrap(), "Deleted module text_utils.");
+        lifecycle_test_reply(&mut app, &reply, &sent, "module", "delete");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::DeleteModule { id } if id == "m1"));
         app.slash("module text_utils edit");
         let ed = app.editor.as_ref().expect("module editor");
         assert_eq!(ed.mode, EditMode::Module);
@@ -31700,6 +34010,107 @@ mod tests {
     }
 
     #[test]
+    fn always_deny_points_to_the_tui_after_acknowledgement() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut event = reconnect_approval("decision", "s1");
+        if let Event::ApprovalRequested { tool_id, .. } = &mut event {
+            *tool_id = Some("fixture".into());
+        }
+        app.on_event(event);
+        app.input_focus = false;
+        app.key(key(KeyCode::Char('N')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::ApprovalDecision {
+                approved: false,
+                remember_denial: true,
+                ..
+            }
+        ));
+        let hint = "/approvals forget CAPABILITY";
+        assert!(!app.notes.iter().any(|line| line.contains(hint)));
+        approval_ack_test_reply(&mut app, true);
+        assert!(app.notes.iter().any(|line| line.contains(hint)));
+    }
+
+    #[test]
+    fn approvals_forget_preserves_the_exact_capability_and_refreshes_the_list() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, inbox) = mpsc::channel();
+        app.inbox = Some(inbox);
+        let next =
+            || -> RequestEnvelope { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let reply = |app: &mut App, id, value| {
+            tx.send(ServerMessage::Response {
+                id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+        };
+        app.slash("approvals forget");
+        assert!(sent.try_recv().is_err(), "never clear all by omission");
+        let cap = "fs:read:/My Fixture/First";
+        app.slash("approvals fs");
+        for initial in [true, false] {
+            let grants = next();
+            assert!(matches!(grants.request, Request::ListApprovals));
+            reply(&mut app, grants.id, serde_json::json!([]));
+            let denials = next();
+            assert!(matches!(denials.request, Request::ListDenials));
+            let listed = if initial {
+                serde_json::json!([{
+                    "capability":cap, "tool_name":"Reader",
+                    "denied_by":"TUI", "created_at":"2026-01-01"
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            reply(&mut app, denials.id, listed);
+            let lines = &app.pager.as_ref().unwrap().lines;
+            assert_eq!(lines.iter().any(|line| line.contains(cap)), initial);
+            if initial {
+                app.pager = None;
+                app.slash(&format!("approvals forget {cap}"));
+                let forget = next();
+                assert!(matches!(
+                    forget.request,
+                    Request::ForgetDenial { capability: Some(ref value) } if value == cap
+                ));
+                reply(&mut app, forget.id, serde_json::json!({"forgotten":1}));
+            } else {
+                assert!(lines.iter().any(|line| line == "No matching denials."));
+            }
+        }
+    }
+
+    #[test]
+    fn denial_pager_lists_only_matching_capabilities_and_forget_instructions() {
+        let row = DenialInfo {
+            capability: "fs:read:/fixture".into(),
+            tool_name: "Reader".into(),
+            denied_by: "plain".into(),
+            created_at: "2026-01-01".into(),
+        };
+        assert!(denial_lines(std::slice::from_ref(&row), Some("net"))
+            .contains(&"No matching denials.".into()));
+        let lines = denial_lines(&[row], Some("fs"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("fs:read:/fixture") && line.contains("Reader")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("/approvals forget CAPABILITY")));
+    }
+
+    #[test]
     fn approvals_list_by_family() {
         let grant = |cap: &str, scope| GrantInfo {
             scope_warning: None,
@@ -31791,9 +34202,9 @@ mod tests {
         assert_eq!(model_use_text(&m), "");
         m.model_tokens_per_call = Some(1234.0);
         m.model_cost_per_call = Some(0.00315);
-        assert_eq!(model_use_text(&m), "1.2k tok, $0.0032 per call");
+        assert_eq!(model_use_text(&m), "1,234 tok, $0.0032 per call");
         m.model_cost_per_call = None;
-        assert_eq!(model_use_text(&m), "1.2k tok per call (unpriced)");
+        assert_eq!(model_use_text(&m), "1,234 tok per call (unpriced)");
         m.model_tokens_per_call = Some(400.0);
         assert_eq!(model_use_text(&m), "400 tok per call (unpriced)");
     }
@@ -31874,6 +34285,43 @@ mod tests {
         assert_eq!(app.view, View::Tools);
         app.slash("tool nope");
         assert!(app.notes.last().unwrap().starts_with("No Tool named nope"));
+    }
+
+    #[test]
+    fn context_report_groups_tokens_without_rewriting_context_fill() {
+        let mut app = test_app();
+        app.current = Some("s".into());
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        i18n::with_system_locale("de_DE.UTF-8", || {
+            app.slash("context");
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(matches!(request.request, Request::ContextUsage { .. }));
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "used_tokens": 1234567, "context_tokens": 2000000, "model": "test",
+                    "measured": true, "breakdown": {"system_prompt":1234, "tool_schemas":2222, "history":1231111, "attachments":1}
+                })),
+                error: None,
+            }).unwrap();
+            app.drain_daemon();
+            let notes = app.notes.join("\n");
+            assert!(
+                notes.contains("context: 1.234.567 of 2.000.000 tokens"),
+                "{notes}"
+            );
+            assert!(
+                notes.contains(
+                    "system prompt 1.234 · Tool schemas 2.222 · history 1.231.111 tokens"
+                ),
+                "{notes}"
+            );
+            assert_eq!(app.context_fill.get("s"), Some(&(1_234_567, 2_000_000)));
+        });
     }
 
     #[test]
@@ -33294,6 +35742,72 @@ mod tests {
         assert!(app.target_flash.is_some_and(|t| t > Instant::now()));
         app.switch_session("docs".into());
         assert!(render(&mut app, 100, 20).contains("to: docs"));
+    }
+
+    #[test]
+    fn archived_page_refresh_keeps_current_session_identity_off_page() {
+        let make_session = |i: usize| SessionInfo {
+            forked_from: None,
+            fork_point_seq: None,
+            id: format!("fixture-{i:05}"),
+            name: if i == 650 {
+                "Deepneedle 00650".into()
+            } else if i > 9_900 {
+                format!("Archived {i:05}")
+            } else {
+                format!("Fixture {i:05}")
+            },
+            model: None,
+            reasoning_effort: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            cwd: None,
+            message_count: 1,
+            preview: Some(format!("Persisted fixture marker {i:05}")),
+            last_run_status: None,
+            archived: i > 9_900,
+            tags: Vec::new(),
+            pinned: false,
+            instructions: None,
+        };
+        let catalog: Vec<SessionInfo> = (1..=10_000).map(make_session).collect();
+        let mut app = test_app();
+        app.sessions = catalog[..800].to_vec();
+        app.switch_session("fixture-00650".into());
+        app.messages = vec![MessageInfo {
+            generated_by: None,
+            id: "fixture-message-00650".into(),
+            session_id: "fixture-00650".into(),
+            seq: 1,
+            role: "user".into(),
+            content: "Persisted fixture marker 00650".into(),
+            created_at: String::new(),
+            meta: None,
+        }];
+
+        app.view = View::Sessions;
+        app.session_filter.quick = 2;
+        app.session_page_archived = Some(true);
+        app.apply_session_list(catalog[9_900..].to_vec(), false, None);
+        app.view = View::Chat;
+
+        assert_eq!(app.current.as_deref(), Some("fixture-00650"));
+        assert!(!app
+            .sessions
+            .iter()
+            .any(|session| session.id == "fixture-00650"));
+        assert_eq!(
+            app.current_session().map(|session| session.name.as_str()),
+            Some("Deepneedle 00650")
+        );
+        assert_eq!(app.messages[0].content, "Persisted fixture marker 00650");
+        let screen = render(&mut app, 100, 20);
+        assert!(
+            screen.contains("Message › to: Deepneedle 00650"),
+            "{screen}"
+        );
+        assert!(screen.contains("Deepneedle 00650"), "{screen}");
+        assert!(!screen.contains("no session"), "{screen}");
     }
 
     #[test]
@@ -34746,8 +37260,21 @@ mod tests {
     fn approval_shows_full_code_and_explains_capabilities() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
         app.approvals.push_back(ApprovalReq {
-            context: None,
+            context: Some(formless_protocol::ApprovalContext {
+                environment: Some(Box::new(formless_protocol::ApprovalEnvironment {
+                    declared_keys: vec!["HOME".into()],
+                    invocation_keys: vec!["FOO".into(), "PATH".into()],
+                    invocation_keys_incomplete: true,
+                    runtime_unknown: true,
+                    missing_grants: vec!["PATH".into()],
+                })),
+                ..Default::default()
+            }),
             approval_id: "a".into(),
             tool_name: "save_report".into(),
             version: 3,
@@ -34765,9 +37292,57 @@ mod tests {
             screen.contains("can create, overwrite or delete files under /Users/x/out"),
             "{screen}"
         );
+        assert!(screen.contains("Environment names declared for this Tool (values hidden): HOME"));
+        assert!(screen.contains("FOO") && screen.contains("env:PATH"));
+        assert!(
+            screen.contains("Invocation environment-name preview is incomplete"),
+            "{screen}"
+        );
+        assert!(screen.contains("If passed to a child process"), "{screen}");
+        assert!(screen.contains("not known before execution"), "{screen}");
         assert_eq!(app.approvals.len(), 1, "? doesn't decide");
         app.key(key(KeyCode::Char('v')));
-        assert_eq!(app.approval_code, Some(3), "asks for v3's code");
+        let reply = |app: &mut App, d: &ToolDetail| {
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(request.request, Request::GetTool { id, versions: RegistryVersions::Version(3) } if id == "t1")
+            );
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::to_value(d).unwrap()),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+        };
+        // An older daemon ignores the request selector. Even then we must
+        // never substitute the latest body, or one from a different Tool.
+        let mut detail = rollback_test_app(4).tool_detail.clone().unwrap();
+        detail.versions[2].code = "exact_body();".into();
+        detail.versions[3].code = "latest_body();".into();
+        let mut wrong = detail.clone();
+        wrong.versions.remove(2);
+        reply(&mut app, &wrong);
+        assert!(app.pager.is_none());
+        app.key(key(KeyCode::Char('v')));
+        wrong = detail.clone();
+        wrong.tool.id = "other".into();
+        reply(&mut app, &wrong);
+        assert!(app.pager.is_none());
+        app.key(key(KeyCode::Char('v')));
+        reply(&mut app, &detail);
+        let pager = app.pager.take().expect("exact version");
+        assert!(pager.title.contains("v3 code"));
+        assert!(pager.lines[0].contains("exact_body"));
+        app.key(key(KeyCode::Char('v')));
+        app.approvals.front_mut().unwrap().approval_id = "new".into();
+        reply(&mut app, &detail);
+        assert!(
+            app.pager.is_none(),
+            "old request must not open for a new approval"
+        );
+        assert_eq!(app.approvals.len(), 1);
         let p = code_pager(
             "save_report v3 code",
             "function run(i) {\n  return 1;\n}",
@@ -35227,7 +37802,7 @@ mod tests {
         assert_eq!(footers[&1], "✓ 2m14s · 7 steps · 3 tools");
         assert_eq!(
             footers[&3],
-            "■ interrupted after 12s · 1 step · 0 tools · $0.04"
+            "■ interrupted after 12s · 1 step · 0 tools · $0.040"
         );
         let screen = render(&mut app, 100, 30);
         assert!(screen.contains("✓ 2m14s · 7 steps · 3 tools"), "{screen}");
@@ -35702,8 +38277,12 @@ mod tests {
             .collect();
         app.open_view(View::Sessions);
         let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(list.request, Request::ListSessions));
-        branch_summary_reply(&tx, list.id, serde_json::json!([]));
+        assert!(matches!(list.request, Request::ListSessionsPage { .. }));
+        branch_summary_reply(
+            &tx,
+            list.id,
+            serde_json::json!({"sessions": [], "total": 0, "next_cursor": null}),
+        );
         app.open_view(View::Chat);
         app.pending_since.insert(
             requests[2],
@@ -35980,6 +38559,69 @@ mod tests {
             app.drain_daemon();
             assert!(app.pager.is_none() && app.branch_summary.review.is_none());
             assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn live_language_change_preserves_selected_tool_and_session_action_targets() {
+        for view in [View::Tools, View::Sessions] {
+            i18n::with_lang(i18n::Lang::En, || {
+                let mut app = test_app();
+                app.view = view;
+                app.session_filter.sort = lists::SESSION_SORTS
+                    .iter()
+                    .position(|&sort| sort == "name")
+                    .unwrap();
+                for (id, name) in [("apple", "apple"), ("thai", "กขค")] {
+                    let mut tool = description_fixture_detail().tool;
+                    tool.id = format!("tool-{id}");
+                    tool.name = name.into();
+                    app.tools.push(tool);
+                    app.sessions.push(
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("session-{id}"), "name": name,
+                            "created_at": "", "updated_at": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                let (client, sent) = DaemonClient::recording();
+                app.client = Some(client);
+                assert_eq!(app.visible_tools(), [0, 1]);
+                assert_eq!(app.visible_sessions(), [0, 1]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+
+                let mut cfg = Config::default();
+                cfg.set_key("tui.language", serde_json::json!("th"))
+                    .unwrap();
+                cfg.save(&app.paths).unwrap();
+                app.on_event(Event::SettingsChanged);
+
+                assert_eq!(app.visible_tools(), [1, 0]);
+                assert_eq!(app.visible_sessions(), [1, 0]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+                app.key(key(KeyCode::Enter));
+                let requests: Vec<_> = sent
+                    .try_iter()
+                    .map(|line| {
+                        serde_json::from_str::<RequestEnvelope>(&line)
+                            .unwrap()
+                            .request
+                    })
+                    .collect();
+                if view == View::Tools {
+                    assert!(
+                        matches!(requests.as_slice(), [Request::GetTool { id, .. }] if id == "tool-apple")
+                    );
+                } else {
+                    assert_eq!(app.current.as_deref(), Some("session-apple"));
+                    assert!(
+                        matches!(requests.last(), Some(Request::GetSession { id }) if id == "session-apple")
+                    );
+                }
+            });
         }
     }
 
@@ -36291,7 +38933,7 @@ mod tests {
         app.slash("compare-models cheap costly explicit prompt");
         let paid: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
-            matches!(paid.request,Request::CompareModels{models,prompt:Some(prompt),..} if models == ["cheap","costly"] && prompt == "explicit prompt")
+            matches!(paid.request,Request::CompareModels{models,prompt:Some(prompt),ack_notice:true,..} if models == ["cheap","costly"] && prompt == "explicit prompt")
         );
     }
 
@@ -36875,6 +39517,7 @@ mod tests {
             }],
             metrics: Default::default(),
             optimiser_attempts: vec![],
+            version_summaries: vec![],
             version_metrics: vec![],
             approval: None,
             recent_calls: vec![],
@@ -36900,14 +39543,117 @@ mod tests {
         app.tool_detail.as_mut().unwrap().used_by = vec!["summarise_page".into()];
         let screen = render(&mut app, 100, 30);
         assert!(screen.contains("used by summarise_page"), "{screen}");
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
         app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let first_preview: RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            first_preview.request,
+            Request::PreviewRegistryImpact {
+                target: RegistryImpactTarget::Tool,
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        assert_eq!(app.retire_arm, None);
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::PreviewRegistryImpact {
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        assert_eq!(app.retire_arm, None);
+        reply
+            .send(ServerMessage::Response {
+                id: first_preview.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+                    "dependents":[{"id":"caller", "name":"summarise_page", "versions":[1],
+                        "paths":[["summarise_page", "fetch_page"]],
+                        "path_provenance":[[["code_reference"]]], "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.retire_arm, None);
+        assert!(sent.try_recv().is_err());
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+                    "dependents":[{"id":"caller", "name":"summarise_page", "versions":[1],
+                        "paths":[["summarise_page", "fetch_page"]],
+                        "path_provenance":[[["code_reference"]]], "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
         assert!(
             app.notes.last().unwrap().contains("Press x again"),
             "{:?}",
             app.notes.last()
         );
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("Dependent Tools: 1")));
+        assert!(app.notes.iter().any(|note| note.contains("v1")));
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("summarise_page→fetch_page: code_reference")));
         assert_eq!(app.retire_arm.as_deref(), Some("t"));
+        let review = render(&mut app, 100, 30);
+        assert!(review.contains("Lifecycle impact review"), "{review}");
+        assert!(
+            review.contains("Press x again to retire fetch_page after reviewing the impact."),
+            "{review}"
+        );
+        assert!(review.contains("Dependent Tools: 1"), "{review}");
+        assert!(review.contains("v1"), "{review}");
+        assert!(
+            review.contains("summarise_page→fetch_page: code_reference"),
+            "{review}"
+        );
         app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let confirmation: RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            confirmation.request,
+            Request::PreviewRegistryImpact {
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        reply
+            .send(ServerMessage::Response {
+                id: confirmation.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+                    "dependents":[{"id":"caller", "name":"summarise_page", "versions":[1],
+                        "paths":[["summarise_page", "fetch_page"]], "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::RetireTool { ref id } if id == "t"));
         assert_eq!(app.retire_arm, None);
         app.tool_detail.as_mut().unwrap().used_by.clear();
         app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
@@ -36957,6 +39703,135 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("\"title\": \"Example\"")));
+    }
+
+    #[test]
+    fn lifecycle_confirmation_escape_cancels_in_flight_mutation() {
+        let mut app = test_app();
+        app.view = View::Tools;
+        app.tools = vec![ToolInfo {
+            id: "t".into(),
+            name: "fetch_page".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: String::new(),
+            retired: false,
+            current_version: 1,
+            capabilities: vec![],
+            memory_mb: 64,
+            invocations: 0,
+            success_rate: None,
+            needs_attention: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+            recent: String::new(),
+            author: "agent".into(),
+        }];
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let preview: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let dependents = (0..20)
+            .map(|index| {
+                let name = format!("caller_{index:02}");
+                serde_json::json!({
+                    "id":name, "name":name, "versions":[1,2],
+                    "paths":[[name, "fetch_page"]],
+                    "path_provenance":[[["code_reference"]]],
+                    "derived_from":["code_reference"]
+                })
+            })
+            .collect::<Vec<_>>();
+        let impact = serde_json::json!({
+            "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+            "dependents":dependents,
+            "sessions":[{"id":"session-fixture", "name":"fixture-session", "listed_tools":["caller_19"],
+                "pinned_tools":["caller_19"]}],
+            "recent_invocations":[{"tool":"caller_19", "count":7}],
+            "store_namespaces":[{"name":"shared:fixture", "key_count":12, "bytes":345,
+                "deleted":false, "used_by":["caller_19"]}]
+        });
+        reply
+            .send(ServerMessage::Response {
+                id: preview.id,
+                ok: true,
+                result: Some(impact.clone()),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.retire_arm.as_deref(), Some("t"));
+        assert_eq!(app.view, View::Tools);
+        assert!(!app.multi_pane);
+        let top = render(&mut app, 80, 24);
+        assert!(top.contains("Lifecycle impact review"), "{top}");
+        assert!(top.contains("Dependent Tools: 20"), "{top}");
+        assert!(top.contains("caller_00"), "{top}");
+        assert!(
+            !top.contains("caller_19"),
+            "the long preview should scroll: {top}"
+        );
+
+        for _ in 0..12 {
+            app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        let bottom = render(&mut app, 80, 24);
+        let review = app.lifecycle_review.as_ref().unwrap();
+        assert_eq!(review.scroll, review.max_scroll.get());
+        assert!(review.max_scroll.get() > 0);
+        for expected in [
+            "caller_19",
+            "fixture-session",
+            "7 caller_19",
+            "shared:fixture: 12 keys, 345 bytes",
+        ] {
+            assert!(bottom.contains(expected), "missing {expected:?}: {bottom}");
+        }
+        let bottom_offset = review.scroll;
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.lifecycle_review.as_ref().unwrap().scroll,
+            bottom_offset - 1
+        );
+        let one_row_up = render(&mut app, 80, 24);
+        assert_ne!(bottom, one_row_up, "Up should move the bottom viewport");
+        for _ in 0..12 {
+            app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        assert!(render(&mut app, 80, 24).contains("caller_00"));
+
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let confirmation: RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            confirmation.request,
+            Request::PreviewRegistryImpact {
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.retire_arm, None);
+        assert!(app.lifecycle_review.is_none());
+        reply
+            .send(ServerMessage::Response {
+                id: confirmation.id,
+                ok: true,
+                result: Some(impact),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert!(
+            sent.try_recv().is_err(),
+            "cancelled preview must not mutate"
+        );
     }
 
     #[test]
@@ -37285,7 +40160,7 @@ mod tests {
         ];
         let screen = render(&mut app, 120, 40);
         assert!(
-            screen.contains("Tokens by day (b) · 2.0M tok · $1.75"),
+            screen.contains("Tokens by day (b) · 2.0M tok · $1.750"),
             "{screen}"
         );
         let day = screen
@@ -37310,7 +40185,7 @@ mod tests {
             screen.contains("░cached / ▒fresh / █completion"),
             "{screen}"
         );
-        assert!(screen.contains("1.5M tok  $1.25"), "{screen}");
+        assert!(screen.contains("1.5M tok  $1.250"), "{screen}");
         app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         app.usage_rows = vec![row("deepseek-flash", 10, 5, None)];
         let screen = render(&mut app, 120, 40);
@@ -37436,6 +40311,7 @@ mod tests {
             versions: vec![],
             metrics: Default::default(),
             optimiser_attempts: vec![],
+            version_summaries: vec![],
             version_metrics: vec![],
             approval: None,
             listing_tokens: 0,
@@ -38961,6 +41837,7 @@ mod tests {
             versions: vec![],
             metrics: Default::default(),
             optimiser_attempts: vec![],
+            version_summaries: vec![],
             version_metrics: vec![],
             approval: None,
             recent_calls: vec![],
@@ -39434,6 +42311,7 @@ mod tests {
                 truncated: false,
                 note: "Actual attempted read, not a directory grant".into(),
             }),
+            environment: None,
             sources: vec![formless_protocol::ApprovalSource {
                 tool: "page_reader".into(),
                 kind: "url".into(),
@@ -39597,6 +42475,7 @@ mod tests {
                 truncated: false,
                 note: "Computed JavaScript destinations remain unresolved".into(),
             }),
+            environment: None,
             sources: vec![formless_protocol::ApprovalSource {
                 tool: "fetch_page".into(),
                 kind: "url".into(),
@@ -40528,6 +43407,8 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow args");
             app.key(key(KeyCode::Enter));
+            assert!(sent.try_recv().is_err());
+            app.key(key(KeyCode::Enter));
             let envelope: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
@@ -40588,7 +43469,7 @@ mod tests {
             .notes
             .last()
             .unwrap()
-            .contains("Project command overrides global command"));
+            .contains("Global command takes precedence"));
         let path = project.join(".formless/commands/broken.md");
         for _ in 0..2 {
             std::fs::write(&path, "---\ndescription: not closed").unwrap();
@@ -40620,6 +43501,12 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow alpha  beta");
             app.submit_chat(mode == SendMode::Queue);
+            app.forecast_tick();
+            assert!(app.forecast.generation.is_empty());
+            assert!(app.forecast_input().draft.is_empty());
+            assert!(app.forecast.input_cache.borrow().is_none());
+            assert!(sent.try_recv().is_err());
+            app.submit_chat(mode == SendMode::Queue);
             let attachment: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
@@ -40643,7 +43530,7 @@ mod tests {
         let (mut app, project) = custom_command_fixture("/quit");
         assert!(app.expand_user_command()); // Ordinary input is initially empty.
         app.input.set("/workflow");
-        assert!(app.expand_user_command());
+        assert!(!app.expand_user_command());
         assert!(app.input.is_literal());
         assert!(app.palette_items().is_empty());
         app.save_drafts();
@@ -40654,6 +43541,7 @@ mod tests {
         let draft = app.drafts.remove("s1").unwrap();
         assert_eq!(draft.input, "/quit");
         assert!(draft.input.is_literal());
+        assert!(draft.input.project_review_pending);
         app.input = draft.input;
 
         let (client, sent) = DaemonClient::recording();
@@ -40668,6 +43556,8 @@ mod tests {
         app.sessions[0].cwd = Some(other.to_string_lossy().into_owned());
         app.input.set("/workflow");
         app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
+        app.key(key(KeyCode::Enter));
         let send: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
             matches!(send.request,Request::SendMessage{ref content,..} if content == "Other root")
@@ -40679,6 +43569,8 @@ mod tests {
         let (client, sent) = DaemonClient::recording();
         app.client = Some(client);
         app.input.set("/workflow");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Enter));
         let first: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(first.request,Request::SendMessage{ref content,..} if content == "/quit"));
@@ -40706,7 +43598,7 @@ mod tests {
         );
         assert!(!app.should_quit);
         app.input.set("/workflow");
-        assert!(app.expand_user_command());
+        assert!(!app.expand_user_command());
         app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert!(app.input.is_empty());
         app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
@@ -40751,6 +43643,8 @@ mod tests {
         app.client = Some(client);
         app.inbox = Some(inbox);
         app.input.set("/workflow");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Enter));
         let preview: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
@@ -40858,7 +43752,7 @@ mod tests {
             app.client = Some(client);
             if literal {
                 app.input.set("/workflow");
-                assert!(app.expand_user_command());
+                assert!(!app.expand_user_command());
             } else {
                 app.input.set("/quit");
             }
@@ -40896,7 +43790,7 @@ mod tests {
             app.client = Some(client);
             if literal {
                 app.input.set("/workflow");
-                assert!(app.expand_user_command());
+                assert!(!app.expand_user_command());
             } else {
                 app.input.set("/quit");
             }
@@ -41147,6 +44041,73 @@ mod tests {
     }
 
     #[test]
+    fn persisted_non_execution_results_have_distinct_non_failure_labels() {
+        use serde_json::json;
+
+        let _theme = theme::test_theme("colorblind");
+        let mut app = test_app();
+        app.color = true;
+        let call = ("call".into(), "fixture_tool".into(), "{}".into());
+        for (result_status, label) in [
+            ("skipped", "skipped"),
+            ("not_run_interrupted", "not run (interrupted)"),
+            ("interrupted_before_decision", "not decided (interrupted)"),
+            ("not_run_truncated", "not run (truncated arguments)"),
+        ] {
+            let result = MessageInfo {
+                generated_by: None,
+                id: "result".into(),
+                session_id: "session".into(),
+                seq: 2,
+                role: "tool".into(),
+                content: "opaque result text".into(),
+                created_at: String::new(),
+                meta: Some(json!({"is_error": true, "result_status": result_status}).to_string()),
+            };
+            let collapsed = tool_call_block(&app, &call, Some(&result));
+            let header = collapsed[0].to_string();
+            assert!(header.contains(label), "{result_status}: {header}");
+            assert!(!header.contains("fail ✗"), "{result_status}: {header}");
+            assert!(!header.contains("ok ✓"), "{result_status}: {header}");
+            assert_eq!(
+                tool_result_line(&result, true).spans[0].style,
+                fg(true, Color::Yellow),
+                "{result_status}"
+            );
+
+            app.expanded_calls.insert("call".into());
+            let expanded = tool_call_block(&app, &call, Some(&result));
+            assert!(
+                expanded
+                    .iter()
+                    .any(|line| line.to_string() == format!("    {label}")),
+                "{result_status}: {expanded:?}"
+            );
+            assert!(
+                expanded.iter().all(|line| line.to_string() != "    error"),
+                "{result_status}: {expanded:?}"
+            );
+            app.expanded_calls.remove("call");
+        }
+
+        let legacy = MessageInfo {
+            generated_by: None,
+            id: "legacy-result".into(),
+            session_id: "session".into(),
+            seq: 3,
+            role: "tool".into(),
+            content:
+                "not run (interrupted): the Run was interrupted before this decided call started."
+                    .into(),
+            created_at: String::new(),
+            meta: Some(json!({"is_error": true}).to_string()),
+        };
+        let header = tool_call_block(&app, &call, Some(&legacy))[0].to_string();
+        assert!(header.contains("not run (interrupted)"), "{header}");
+        assert!(!header.contains("fail ✗"), "{header}");
+    }
+
+    #[test]
     fn colorblind_approval_broad_warning_keeps_identity_and_keys_without_color() {
         let _theme = theme::test_theme("colorblind");
         let req = ApprovalReq {
@@ -41326,5 +44287,30 @@ mod tests {
             screens.push(screen);
         }
         assert_eq!(screens[0], screens[1]);
+    }
+
+    #[test]
+    fn daemon_status_labels_cpu_using_daemon_semantics() {
+        for (semantics, label) in [
+            ("lifetime_average", "CPU lifetime average 12.5%"),
+            ("decaying_average", "CPU decaying average 12.5%"),
+            ("best_effort", "CPU best-effort 12.5%"),
+            ("unknown", "CPU best-effort 12.5%"),
+        ] {
+            let lines = status_lines(&serde_json::json!({
+                "pid": 1,
+                "version": "1.0",
+                "protocol": 1,
+                "sessions": 0,
+                "running_sessions": [],
+                "resources": {
+                    "memory_bytes": 1024,
+                    "cpu_percent": 12.5,
+                    "cpu_percent_semantics": semantics,
+                    "cpu_time": "00:01:00"
+                }
+            }));
+            assert!(lines.iter().any(|line| line.contains(label)));
+        }
     }
 }

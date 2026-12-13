@@ -7,6 +7,8 @@
 
 pub use formless_core::files::path_and_line;
 use ratatui::buffer::{Buffer, Cell};
+// Paint with Ratatui's backend version so Cell colors use its From impls.
+use ratatui::crossterm;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use std::collections::{BTreeSet, HashSet};

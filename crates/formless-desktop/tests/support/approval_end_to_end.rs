@@ -5,6 +5,7 @@ use formless_desktop::approvals::{Action, Inventory, Outcome, Status};
 use formless_desktop::client::Endpoint;
 use formless_protocol::{Request, SendMode};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -20,7 +21,7 @@ struct Fixture {
     server: tokio::task::JoinHandle<Result<(), String>>,
     provider: tokio::task::JoinHandle<()>,
     calls: Arc<AtomicUsize>,
-    tool_response: Arc<tokio::sync::Semaphore>,
+    provider_response: Arc<tokio::sync::Semaphore>,
 }
 fn response(n: usize, tool_call: bool) -> axum::response::Response {
     let value = if tool_call {
@@ -54,9 +55,9 @@ impl Fixture {
         std::fs::create_dir(&root).unwrap();
         let marker = root.join("approved-marker.txt");
         let calls = Arc::new(AtomicUsize::new(0));
-        let tool_response = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider_response = Arc::new(tokio::sync::Semaphore::new(0));
         let (daemon,server,provider,endpoint,session,tool)=runtime.block_on(async{
-            let app=axum::Router::new().route("/models",axum::routing::get(||async{axum::Json(json!({"data":[{"id":"approval-private"}]}))})).route("/chat/completions",axum::routing::post({let calls=calls.clone();let tool_response=tool_response.clone();move|axum::Json(body):axum::Json<Value>|{let calls=calls.clone();let tool_response=tool_response.clone();async move{let n=calls.fetch_add(1,Ordering::SeqCst);assert!(n<4,"unexpected extra provider work");let tool_call=if multiple{!body["messages"].as_array().unwrap().iter().any(|m|m["role"]=="tool")}else{n.is_multiple_of(2)};if tool_call { tool_response.acquire().await.unwrap().forget(); } response(n,tool_call)}}}));
+            let app=axum::Router::new().route("/models",axum::routing::get(||async{axum::Json(json!({"data":[{"id":"approval-private"}]}))})).route("/chat/completions",axum::routing::post({let calls=calls.clone();let provider_response=provider_response.clone();move|axum::Json(body):axum::Json<Value>|{let calls=calls.clone();let provider_response=provider_response.clone();async move{let n=calls.fetch_add(1,Ordering::SeqCst);assert!(n<4,"unexpected extra provider work");let tool_call=if multiple{!body["messages"].as_array().unwrap().iter().any(|m|m["role"]=="tool")}else{n.is_multiple_of(2)};if multiple || tool_call { provider_response.acquire().await.unwrap().forget(); } response(n,tool_call)}}}));
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let base=format!("http://{}",listener.local_addr().unwrap());let provider=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
             let paths=formless_core::Paths::from_dirs(root.join("d"),root.join("c")).unwrap();let mut config=formless_core::Config::default();config.provider.base_url=base;config.provider.api_style="chat".into();config.provider.model="approval-private".into();config.provider.max_retries=0;config.provider.auto_test_models=false;config.provider.model_context_tokens.insert("approval-private".into(),100_000);config.security.secure=true;config.naming.enabled=false;config.skills.auto_create=false;config.tools.approval_summaries=false;config.daemon.idle_grace_secs=3600;config.save(&paths).unwrap();
             let store=formless_core::Store::open(&paths.db_file()).unwrap();let project=root.join("project");std::fs::create_dir(&project).unwrap();let session=store.create_session(Some("Native approval private flow".into())).unwrap();store.set_session_cwd(&session.id,project.to_str()).unwrap();
@@ -79,7 +80,7 @@ impl Fixture {
             server,
             provider,
             calls,
-            tool_response,
+            provider_response,
         }
     }
     fn send(&self, session: &str) -> tokio::task::JoinHandle<Value> {
@@ -236,6 +237,14 @@ fn until_with_approval_diagnostic(
         ))
     });
 }
+fn record_category(samples: &mut VecDeque<String>, category: String) {
+    if samples.back() != Some(&category) {
+        if samples.len() == 6 {
+            samples.pop_front();
+        }
+        samples.push_back(category);
+    }
+}
 fn until_with_failure_category(
     cx: &mut TestAppContext,
     handle: WindowHandle<Root>,
@@ -245,18 +254,31 @@ fn until_with_failure_category(
     mut failure_category: impl FnMut(&Shell) -> Option<String>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(15);
+    // Keep only changes in the allowlisted categories, never raw notices, IDs or responses.
+    let mut samples = VecDeque::new();
     loop {
         pump(cx, handle, shell);
-        if step(cx, handle, |_, cx| test(shell.read(cx))) {
+        if step(cx, handle, |_, cx| {
+            let s = shell.read(cx);
+            if test(s) {
+                return true;
+            }
+            if let Some(category) = failure_category(s) {
+                record_category(&mut samples, category);
+            }
+            false
+        }) {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "{}",
-            step(cx, handle, |_, cx| match failure_category(shell.read(cx)) {
-                Some(category) => format!("{label}; approval status category: {category}"),
+            match samples.back() {
+                Some(category) => format!(
+                    "{label}; approval status category: {category}; recent samples: {samples:?}"
+                ),
                 None => label.to_owned(),
-            })
+            }
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -358,13 +380,22 @@ fn approval_status_diagnostic_exposes_only_state_categories() {
             "finished-other-allow-accepted-audited",
         ),
     ];
+    let mut samples = VecDeque::new();
     for (status, expected) in statuses {
         let category = approval_status_category(&status, &selected_id);
         assert_eq!(category, expected);
         assert!(!category.contains(selected_id.as_str()));
         assert!(!category.contains(other_id.as_str()));
         assert!(!category.contains("private rejection detail"));
+        record_category(&mut samples, category.clone());
+        record_category(&mut samples, category);
     }
+    assert_eq!(samples.len(), 6);
+    assert_eq!(samples.front().unwrap(), "sent-other-deny");
+    assert_eq!(
+        samples.back().unwrap(),
+        "finished-other-allow-accepted-audited"
+    );
 }
 #[gpui_kit::test]
 fn native_security_approval_once_then_deny_reaches_real_daemon_without_persisting_grants(
@@ -417,7 +448,7 @@ fn native_security_approval_once_then_deny_reaches_real_daemon_without_persistin
                     && f.daemon.subscriber_count() > 0
             },
         );
-        f.tool_response.add_permits(1);
+        f.provider_response.add_permits(1);
         f.wait(cx, handle, &shell, "one real approval", || {
             f.pending().as_array().is_some_and(|a| a.len() == 1)
         });
@@ -619,7 +650,7 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
                 .is_some_and(|r| r.run_state == formless_desktop::model::RunState::Running)
             && f.daemon.subscriber_count() > 0
     });
-    f.tool_response.add_permits(2);
+    f.provider_response.add_permits(2);
     f.wait(cx, h, &s, "two simultaneous approvals", || {
         f.pending().as_array().unwrap().len() == 2
     });
@@ -659,6 +690,9 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
         &chosen.0,
         |s| matches!(s.approval_review_status(),Status::Finished{action,outcome:Outcome::Accepted{audit_recorded:true}}if action.allow&&action.prompt.id()==chosen.0),
     );
+    // Finish the fake provider turn only after the decision receipt has reached
+    // the view. The other approval stays pending throughout this transition.
+    f.provider_response.add_permits(1);
     f.wait(cx, h, &s, "selected Run completed only", || {
         snapshot(&chosen.1)["running"] == false && f.pending().as_array().unwrap().len() == 1
     });
@@ -687,6 +721,7 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
         "other deny receipt",
         |s| matches!(s.approval_review_status(),Status::Finished{action,outcome:Outcome::Accepted{audit_recorded:true}}if !action.allow&&action.prompt.session()==remaining),
     );
+    f.provider_response.add_permits(1);
     f.wait(cx, h, &s, "both explicit Runs idle", || {
         snapshot(&f.session)["running"] == false
             && snapshot(&other)["running"] == false

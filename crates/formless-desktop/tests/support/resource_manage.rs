@@ -294,19 +294,62 @@ fn rejected_skill_and_job_adds_keep_their_drafts_until_success(cx: &mut TestAppC
             settle_frames(window, cx);
             window.click("resource-add", cx);
             let first = shell.update(cx, |s, _| s.take_client_commands());
-            shell.update(cx, |s, cx| {
-                s.apply_client_update(
-                    Update::ManagementNotice {
-                        destination,
-                        notice: "Could not add: rejected".into(),
-                    },
-                    window,
-                    cx,
+            if destination == Destination::Jobs {
+                let previews = |commands: &[WireCommand]| {
+                    commands
+                        .iter()
+                        .filter_map(|command| match command {
+                            WireCommand::PreviewJobSchedule { prompt, schedule } => {
+                                Some((prompt.clone(), schedule.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    previews(&first),
+                    vec![(text.to_string(), schedule.to_string())]
                 );
-            });
+                shell.update(cx, |s, cx| {
+                    s.apply_client_update(
+                        Update::JobSchedulePreview {
+                            prompt: text.into(),
+                            schedule: schedule.into(),
+                            result: Err("rejected".into()),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            } else {
+                shell.update(cx, |s, cx| {
+                    s.apply_client_update(
+                        Update::ManagementNotice {
+                            destination,
+                            notice: "Could not add: rejected".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
             settle_frames(window, cx);
             window.click("resource-add", cx);
             let retry = shell.update(cx, |s, _| s.take_client_commands());
+            if destination == Destination::Jobs {
+                let previews = |commands: &[WireCommand]| {
+                    commands
+                        .iter()
+                        .filter_map(|command| match command {
+                            WireCommand::PreviewJobSchedule { prompt, schedule } => {
+                                Some((prompt.clone(), schedule.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(previews(&retry), previews(&first));
+            }
             let requests = |commands: Vec<WireCommand>| {
                 commands
                     .into_iter()
@@ -319,9 +362,11 @@ fn rejected_skill_and_job_adds_keep_their_drafts_until_success(cx: &mut TestAppC
                     })
                     .collect::<Vec<_>>()
             };
-            let first = requests(first);
-            assert_eq!(first.len(), 1);
-            assert_eq!(requests(retry), first);
+            if destination == Destination::Skills {
+                let first = requests(first);
+                assert_eq!(first.len(), 1);
+                assert_eq!(requests(retry), first);
+            }
             shell.update(cx, |s, cx| {
                 s.apply_client_update(
                     Update::ResourceAdded {
@@ -335,7 +380,7 @@ fn rejected_skill_and_job_adds_keep_their_drafts_until_success(cx: &mut TestAppC
             });
             settle_frames(window, cx);
             window.click("resource-add", cx);
-            assert!(requests(shell.update(cx, |s, _| s.take_client_commands())).is_empty());
+            assert!(shell.update(cx, |s, _| s.take_client_commands()).is_empty());
             window.render_frame(cx);
             assert!(window
                 .find("resource-validation-error")

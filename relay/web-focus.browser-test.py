@@ -13,7 +13,7 @@ import http.server
 import pathlib
 import sys
 import threading
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from browser_fixture import artifact_dir, chromium_executable
 
@@ -283,7 +283,7 @@ def run():
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox'])
             context = browser.new_context(viewport={'width':1280,'height':900}, reduced_motion='reduce')
-            context.route('**/app.js', expose_script)
+            context.route('**/app.js*', expose_script)
             page = context.new_page()
             page.set_default_timeout(5000)
             errors=[]
@@ -563,8 +563,9 @@ def run():
             page.get_by_role('menuitem',name='Rename',exact=True).click()
             page.wait_for_selector('#ask-backdrop:not(.hidden)')
             page.locator('#ask-cancel').click()
+            expect(page.locator('#ask-backdrop')).to_be_hidden()
             check(page.locator('#sidebar').evaluate('(e)=>e.classList.contains("open")'),'mobile prompt Cancel preserves background drawer')
-            check(page.locator(session_trigger).evaluate('(e)=>e===document.activeElement'),'mobile prompt Cancel restores invoking menu trigger')
+            expect(page.locator(session_trigger), 'mobile prompt Cancel restores invoking menu trigger').to_be_focused()
             page.evaluate('() => {__focus817.modal("Mobile close fixture",__focus817.h("p",null,"Pointer close fixture"));}')
             check(page.evaluate('() => __focus817.activeDialog().trigger===document.querySelector("#sessions .session.active .menu")'),'mobile close modal captures invoking menu trigger')
             page.evaluate('__focus817.renderSessions()')
@@ -580,15 +581,28 @@ def run():
             check(page.locator('#tabs button[aria-current="page"]').evaluate('(e)=>e===document.activeElement'),'removed invoking session uses active view focus fallback')
             page.evaluate('''() => {const d=__focus817;if(d.removedSessionForTest)d.S.sessions.push(d.removedSessionForTest);delete d.removedSessionForTest;d.renderSessions();}''')
             inactive_session_menu='#sessions [data-session-id="focus-second"] .menu'
-            page.locator('#sessions [data-session-id="focus-second"] .session-open').focus()
+            inactive_row = page.locator('#sessions [data-session-id="focus-second"]')
+            inactive_row.hover()
+            check(page.locator(inactive_session_menu).evaluate('(e)=>getComputedStyle(e).visibility==="visible"'),'hover reveals the inactive session menu in a narrow desktop drawer')
+            # Keep the pointer over a stable control outside the list during the
+            # keyboard sequence, including when renderSessions replaces the row.
+            page.locator('#search').hover()
+            check(page.locator(inactive_session_menu).evaluate('(e)=>!e.closest(".session").matches(":hover, :focus-within") && getComputedStyle(e).visibility==="hidden"'),'inactive menu starts hidden without pointer hover or keyboard focus')
+            inactive_row.locator('.session-open').focus()
             page.keyboard.press('Tab')
             check(page.locator(inactive_session_menu).evaluate('(e)=>e===document.activeElement'),'keyboard reaches an inactive session menu')
             page.evaluate('() => {__focus817.modal("Inactive session fixture",__focus817.h("p",null,"Keyboard focus return"));}')
             page.evaluate('__focus817.renderSessions()')
             check(page.locator('[aria-label="Inactive session fixture"]').get_by_role('button',name='Close',exact=True).evaluate('(e)=>e===document.activeElement'),'inactive session rerender preserves modal focus')
             check(page.locator(inactive_session_menu).evaluate('(e)=>getComputedStyle(e).visibility==="hidden"'),'inactive replacement menu is hidden while modal owns focus')
+            page.evaluate("""() => {
+              const list = document.querySelector("#sessions");
+              window.returnedSessionFocus = [];
+              list.addEventListener("focusin", e => window.returnedSessionFocus.push(e.target.className), {once:true});
+            }""")
             page.locator('[aria-label="Inactive session fixture"]').get_by_role('button',name='Close',exact=True).click()
             check(page.locator(inactive_session_menu).evaluate('(e)=>e===document.activeElement && getComputedStyle(e).visibility==="visible"'),'modal close restores keyboard focus to inactive session menu')
+            check(page.evaluate('window.returnedSessionFocus.length===1 && window.returnedSessionFocus[0].split(" ").includes("menu")'),'modal close returns directly to the inactive menu without focusing its neighbor')
             page.evaluate('''() => {const d=__focus817;d.scrollFocusFixture={sessions:d.S.sessions.slice(),current:d.S.current};d.S.sessions=Array.from({length:16},(_,i)=>({id:'scroll-'+i,name:'Scroll '+i,tags:[],updated_at:new Date(Date.UTC(2026,10,20-i,12)).toISOString()}));d.S.current='scroll-15';d.renderSessions();const list=document.querySelector('#sessions');list.scrollTop=list.scrollHeight;document.querySelector('#sessions .session.active .menu').focus({preventScroll:true});}''')
             check(page.evaluate('''() => {const list=document.querySelector('#sessions'),e=document.querySelector('#sessions .session.active .menu'),r=e.getBoundingClientRect(),b=list.getBoundingClientRect();return e===document.activeElement&&r.top>=b.top&&r.bottom<=b.bottom;}'''),'scroll fixture starts with the target session visible')
             page.evaluate('() => {__focus817.modal("Reordered session fixture",__focus817.h("p",null,"Scroll focus return"));}')

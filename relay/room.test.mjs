@@ -25,7 +25,7 @@ try{
 
 function assertFrontendHeaders(response, https = true) {
   assert.equal(response.headers.get('strict-transport-security'), https ? 'max-age=31536000; includeSubDomains' : null);
-  assert.equal(response.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  assert.equal(response.headers.get('permissions-policy'), 'camera=(self), microphone=(self), geolocation=(), payment=(), usb=()');
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.match(response.headers.get('content-security-policy'), /connect-src 'self';/);
@@ -36,7 +36,7 @@ const healthResponse = await worker.fetch(new Request('https://relay.test/health
 assertFrontendHeaders(healthResponse);
 assert.match(healthResponse.headers.get('content-type'), /^application\/json/);
 const health = await healthResponse.json();
-assert.equal(health.push, 'misconfigured');
+assert.deepEqual([health.ok, health.service, health.version, health.mux, health.push], [true, 'formless-relay', 2, 1, 'misconfigured']);
 assert.ok(!JSON.stringify(health).includes('{bad'));
 const noPush = await worker.fetch(new Request('https://relay.test/push/key'), {});
 assert.equal(noPush.status, 404);

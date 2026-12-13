@@ -40,11 +40,46 @@ To create a recurring Job:
 ```sh
 formless jobs add "Summarize this project's open work" --every "every weekday at 9am"
 formless jobs add "Summarize this project's open work" --cron "0 9 * * 1-5"
+formless jobs add "Check the build" --at "in 30m" --json
 ```
 
 These are alternatives: create the one you want. Recurring schedules use
-the daemon host's local time. Creation prints the stored next run; check it
-before relying on the schedule.
+the daemon host's local time. Check the next firings printed before the
+schedule is stored. After saving, check the next run returned with the Job.
+
+Plain-English defaults are explicit: `weekly` means Monday at 00:00,
+`monthly` means day 1 at 00:00, `yearly`/`annually` means January 1 at
+00:00, an omitted time means 00:00, `morning` means 09:00, `evening` means
+18:00, and `night` means 00:00. The cron alias `@weekly` remains Sunday at
+00:00. When a schedule uses a default, `jobs add` echoes the original phrase,
+the assumption, its cron expression and projected times before saving, then
+asks for confirmation. `--yes` confirms non-interactively while still
+printing that interpretation. With `--json`, the interpretation and any
+confirmation prompt go to stderr, leaving stdout for the created Job only.
+
+Desktop and browser recurring-job forms also show the daemon's resolved cron,
+assumptions and next runs before storing a Job. Canceling that confirmation
+does not create a Job. Agent-created recurring Jobs show the original phrase,
+resolved cron and assumptions in the approval request.
+
+Intervals of 60 minutes and 24 hours mean hourly and daily. Sixty minutes
+means minute 0 of each hour; 24 hours means 00:00 unless a time is stated.
+Other minute intervals restart at minute 0 each hour, and other hour
+intervals shorter than 24 hours are anchored at 00:00. Other minute and
+hour intervals must divide their respective clock cycles evenly. An interval
+such as every 2 days or every 2 weeks is rejected with an interval-specific
+error rather than silently changed into a calendar schedule. Invalid times
+and weekdays identify the failing component.
+
+The original schedule text is retained and shown alongside cron by
+`formless jobs list`. To change a recurring schedule:
+
+```sh
+formless jobs edit-schedule JOB_ID "every weekday at 9am"
+```
+
+If the replacement uses a default, the command shows the interpretation and
+asks before saving it. `--yes` confirms explicitly without prompting.
 
 CLI-created Jobs are approved by your explicit command. When the agent
 proposes a recurring Job, Formless asks for approval; if nobody is connected,
@@ -80,6 +115,32 @@ Delivery options can be added when creating a Job:
 Delivery destinations receive the answer. Check that the path or endpoint
 belongs to the host or service you intend. Inspect history if delivery fails.
 
+## Inspect or edit job options
+
+View the stored overlap and delivery options, including exact targets in JSON:
+
+```sh
+formless jobs options JOB_ID
+formless jobs options JOB_ID --json
+```
+
+Change options after creation. Delivery flags update only their named target,
+preserving other targets; concurrent edits are merged against the latest saved
+targets using an atomic patch request. A daemon that does not support this
+request returns an explicit unsupported error instead of applying a replacement.
+`--clear-delivery` removes all delivery targets.
+
+```sh
+formless jobs options JOB_ID --overlap queue
+formless jobs options JOB_ID --notify --to-file /absolute/path/to/briefing.md
+formless jobs options JOB_ID --clear-webhook
+formless jobs options JOB_ID --clear-delivery
+```
+
+Use `--no-notify`, `--clear-file` and `--clear-webhook` to remove individual
+targets. `--overlap` accepts `skip` or `queue`. `jobs options --json` prints
+the complete stored Job after a change, including exact delivery targets.
+
 ## Keep the daemon available
 
 Jobs need a running daemon and an awake host. By default the daemon can
@@ -102,10 +163,15 @@ firing instead of replaying every missed slot. See
 formless jobs history JOB_ID
 formless jobs disable JOB_ID
 formless jobs run JOB_ID
+formless jobs run JOB_ID --json
 formless jobs rm JOB_ID
 ```
 
 History shows recent firing outcomes and their Sessions. `disable` pauses future
 firings. `run` explicitly fires once now without enabling a paused schedule
-or changing it. `rm` removes the schedule. The TUI's `/jobs` and the web
+or changing it. A manual firing succeeds when its Run starts or its message is
+accepted into the Session queue; skipped, paused, or error results exit with
+status 1 (including with `--json`, which prints the result before exiting).
+`jobs add --json` prints the created Job, with any keep-alive warning,
+as one JSON object. `rm` removes the schedule. The TUI's `/jobs` and the web
 Settings Jobs section also let you inspect, approve and manage Jobs.
