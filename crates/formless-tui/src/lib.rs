@@ -405,6 +405,10 @@ enum Pending {
     StepLimit,
     /// `/approvals [family]`: the central list (SPEC §10.3).
     Approvals,
+    ApprovalDenials {
+        family: Option<String>,
+    },
+    ForgotDenial,
     /// `/revoke all [family]`: revoke what the list returns.
     RevokeAll,
     DryRunTool,
@@ -4302,6 +4306,26 @@ impl App {
                                 viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                            // Only the latest grants page owns the follow-up denials list.
+                            self.pending.retain(|_, pending| {
+                                !matches!(pending, Pending::ApprovalDenials { .. })
+                            });
+                            self.request(Pending::ApprovalDenials { family }, Request::ListDenials);
+                        }
+                        Pending::ApprovalDenials { family } => {
+                            if let Some(pager) = self
+                                .pager
+                                .as_mut()
+                                .filter(|p| p.title == "Approvals" && self.grants_family == family)
+                            {
+                                if let Ok(rows) = serde_json::from_value::<Vec<DenialInfo>>(result)
+                                {
+                                    pager.append_lines(denial_lines(&rows, family.as_deref()));
+                                }
+                            }
+                        }
+                        Pending::ForgotDenial => {
+                            self.request(Pending::Approvals, Request::ListApprovals);
                         }
                         Pending::HarnessPermissions { closed } => {
                             let events: Vec<Event> =
@@ -9562,6 +9586,14 @@ impl App {
                     before: None,
                 },
             ),
+            cmd if cmd == "approvals forget" || cmd.starts_with("approvals forget ") => {
+                let capability = cmd["approvals forget".len()..].trim();
+                if capability.is_empty() {
+                    self.notes.push("Usage: /approvals forget CAPABILITY".into());
+                } else {
+                    self.request(Pending::ForgotDenial, Request::ForgetDenial { capability: Some(capability.into()) });
+                }
+            }
             cmd if cmd == "approvals" || cmd.starts_with("approvals ") => {
                 let family = cmd["approvals".len()..].trim();
                 self.grants_family = (!family.is_empty()).then(|| family.to_string());
@@ -11395,7 +11427,7 @@ impl App {
                 let remember = req.tool_id.is_some();
                 let _ = self.take_paths(&req.approval_id);
                 let note = if remember {
-                    format!("denied {} and will always deny its new access (formless approvals denials to undo)", req.tool_name)
+                    format!("denied {} and will always deny its new access (see /approvals; undo with /approvals forget CAPABILITY)", req.tool_name)
                 } else {
                     format!(
                         "denied {} (always-deny is for Tool approvals; this asks again next time)",
@@ -15327,6 +15359,28 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, focus: Option<keys::ChatFoc
 }
 
 /// The central approvals list (SPEC §10.3), optionally one family.
+fn denial_lines(rows: &[DenialInfo], family: Option<&str>) -> Vec<String> {
+    let mut lines = vec![String::new(), "Remembered denials".into()];
+    let matching = rows
+        .iter()
+        .filter(|row| family.is_none_or(|f| cap_family(&row.capability) == f));
+    let mut any = false;
+    for row in matching {
+        any = true;
+        lines.push(format!(
+            "{} · {}",
+            text::escape_approval_controls(&row.capability),
+            text::escape_approval_controls(&row.tool_name)
+        ));
+    }
+    lines.push(if any {
+        "Forget one with /approvals forget CAPABILITY.".into()
+    } else {
+        "No matching denials.".into()
+    });
+    lines
+}
+
 fn approval_lines(grants: &[GrantInfo], family: Option<&str>) -> Vec<String> {
     let rows: Vec<&GrantInfo> = grants
         .iter()
@@ -31950,6 +32004,107 @@ mod tests {
             app.notes.last().unwrap(),
             "approved sweeper for this Session"
         );
+    }
+
+    #[test]
+    fn always_deny_points_to_the_tui_after_acknowledgement() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut event = reconnect_approval("decision", "s1");
+        if let Event::ApprovalRequested { tool_id, .. } = &mut event {
+            *tool_id = Some("fixture".into());
+        }
+        app.on_event(event);
+        app.input_focus = false;
+        app.key(key(KeyCode::Char('N')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::ApprovalDecision {
+                approved: false,
+                remember_denial: true,
+                ..
+            }
+        ));
+        let hint = "/approvals forget CAPABILITY";
+        assert!(!app.notes.iter().any(|line| line.contains(hint)));
+        approval_ack_test_reply(&mut app, true);
+        assert!(app.notes.iter().any(|line| line.contains(hint)));
+    }
+
+    #[test]
+    fn approvals_forget_preserves_the_exact_capability_and_refreshes_the_list() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, inbox) = mpsc::channel();
+        app.inbox = Some(inbox);
+        let next =
+            || -> RequestEnvelope { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let reply = |app: &mut App, id, value| {
+            tx.send(ServerMessage::Response {
+                id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+        };
+        app.slash("approvals forget");
+        assert!(sent.try_recv().is_err(), "never clear all by omission");
+        let cap = "fs:read:/My Fixture/First";
+        app.slash("approvals fs");
+        for initial in [true, false] {
+            let grants = next();
+            assert!(matches!(grants.request, Request::ListApprovals));
+            reply(&mut app, grants.id, serde_json::json!([]));
+            let denials = next();
+            assert!(matches!(denials.request, Request::ListDenials));
+            let listed = if initial {
+                serde_json::json!([{
+                    "capability":cap, "tool_name":"Reader",
+                    "denied_by":"TUI", "created_at":"2026-01-01"
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            reply(&mut app, denials.id, listed);
+            let lines = &app.pager.as_ref().unwrap().lines;
+            assert_eq!(lines.iter().any(|line| line.contains(cap)), initial);
+            if initial {
+                app.pager = None;
+                app.slash(&format!("approvals forget {cap}"));
+                let forget = next();
+                assert!(matches!(
+                    forget.request,
+                    Request::ForgetDenial { capability: Some(ref value) } if value == cap
+                ));
+                reply(&mut app, forget.id, serde_json::json!({"forgotten":1}));
+            } else {
+                assert!(lines.iter().any(|line| line == "No matching denials."));
+            }
+        }
+    }
+
+    #[test]
+    fn denial_pager_lists_only_matching_capabilities_and_forget_instructions() {
+        let row = DenialInfo {
+            capability: "fs:read:/fixture".into(),
+            tool_name: "Reader".into(),
+            denied_by: "plain".into(),
+            created_at: "2026-01-01".into(),
+        };
+        assert!(denial_lines(std::slice::from_ref(&row), Some("net"))
+            .contains(&"No matching denials.".into()));
+        let lines = denial_lines(&[row], Some("fs"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("fs:read:/fixture") && line.contains("Reader")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("/approvals forget CAPABILITY")));
     }
 
     #[test]
