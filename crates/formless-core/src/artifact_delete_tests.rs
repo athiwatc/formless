@@ -327,6 +327,7 @@ fn actual_unprivileged_permission_failure_preserves_artifacts_and_message_metada
             "--test-threads=1",
         ])
         .env("FORMLESS_PRIVATE_ARTIFACT_PERMISSION_DATA", &data);
+    // SAFETY: geteuid takes no arguments and returns the effective UID by value.
     if unsafe { libc::geteuid() } == 0 {
         child.gid(65534).uid(65534);
     }

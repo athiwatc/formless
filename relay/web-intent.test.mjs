@@ -100,6 +100,7 @@ function setup(names, extras = {}) {
     assert.ok(start >= 0 && end > start, 'approval text helpers');
     vm.runInContext(source.slice(start, end), context);
   }
+  if (names.includes('renderApproval')) dependencies.push('approvalSource');
   const implementations = names.includes('applyIncomingShare') ? [...names, 'applyIncomingShareRecord'] : names;
   vm.runInContext([...new Set([...dependencies, ...implementations])].map(fn).join('\n'), context);
   return context;
@@ -1421,6 +1422,22 @@ test('approval decisions stay pending until confirmed; failures remain retryable
   assert.equal(c.S.approvals.length, 0); assert.equal(c.S.batchAnswers.b[1], 'once');
   assert.equal(notes.filter(x => x.startsWith('approved ')).length, 1);
 });
+test('only a confirmed Always deny points to Forget in web Approvals', async () => {
+  const notes = [], sent = [];
+  const c = setup(['decide'], {
+    request: async req => { sent.push(req); return { resolved: req.approval_id !== 'gone' }; },
+    renderApproval() {}, renderStatus() {}, note: x => notes.push(x), isRunning: () => false,
+    isBroad: () => false, pickedPaths: () => ({}),
+  });
+  c.S.approvalHelpSeen = true;
+  for (const [id, remember] of [['gone', true], ['once', false], ['remember', true]]) {
+    c.S.approvals = [{ kind: 'tool', id, tool_id: 'reader-id', tool_name: 'reader' }];
+    await c.decide(false, 'always', remember);
+  }
+  assert.deepEqual(sent.map(req => req.remember_denial), [true, false, true]);
+  assert.equal(notes.filter(line => line.includes('Remembered denials')).length, 1);
+  assert.match(notes.at(-1), /Approvals.*Remembered denials.*Forget/);
+});
 test('a stale approval response cannot be reported as an accepted denial', async () => {
   const notes = [];
   const c = setup(['decide'], { request: async () => ({ resolved: false }), renderApproval() {}, renderStatus() {},
@@ -1810,6 +1827,30 @@ function liveSetup(extras = {}) {
   c.S.running = new Set(); c.S.approvals = []; c.S.questions = []; c.S.liveTools = [];
   return { c, wait };
 }
+test('comparison watch follows only the current, capable subscription', async () => {
+  const sent = [], replies = [deferred(), deferred(), deferred()];
+  let n = 0;
+  const { c, wait } = liveSetup({ request: async req => {
+    if (req.type === 'subscribe') return replies[n++].promise;
+    if (req.type === 'watch_comparison_notices') sent.push(req.session_id);
+    return {};
+  } });
+  const opening = [c.openSession('A'), c.openSession('B')];
+  replies[0].resolve({ conn: 1, comparison_ack_v1: true }); // stale
+  replies[1].resolve({ conn: 2 }); // legacy
+  wait.resolve({ messages: [], running: false, pending_events: [] });
+  await Promise.all(opening);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  assert.equal(c.S.conn, 2);
+  const fresh = c.openSession('B');
+  replies[2].resolve({ conn: 3, comparison_ack_v1: true });
+  await fresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['B']);
+  assert.equal(c.S.conn, 3);
+});
+
 test('same-session foreground refresh preserves unsent text in a message edit', async () => {
   const { c, wait } = liveSetup();
   c.S.current = 'A';
@@ -3329,12 +3370,16 @@ test('invocation served-model details use the actual mechanism label', () => {
   assert.equal(context.servedModelText({ name: 'picked-model', via: 'routing:picked-model' }), 'via picked-model (routing:picked-model)');
 });
 
-test('model comparison event labels a fork with its served model', () => {
-  const shown = [];
+test('model comparison labels served models and confirms deletion of sibling forks', async () => {
+  const shown = [], deleted = [];
+  let confirmed = false;
   const c = setup(['onEvent'], {
     h: (tag, attrs, ...children) => ({ tag, attrs, children }),
     modal: (title, body) => shown.push({ title, body }),
     markdown: content => content,
+    ask: async () => confirmed,
+    act: async req => { deleted.push(req.id); return true; },
+    refreshSessions() {},
     branchSummaryEvent() {},
     notifyFor() {},
   });
@@ -3347,6 +3392,45 @@ test('model comparison event labels a fork with its served model', () => {
   assert.equal(shown[0].title, 'Compare: requested → served (via fallback) vs unchanged');
   assert.ok(plainText(shown[0].body.children[0][0]).includes('requested → served (via fallback)'));
   assert.ok(plainText(shown[0].body.children[0][1]).includes('unchanged'));
+  const keep = shown[0].body.children[0][0].children.at(-1).attrs.onclick;
+  const event = {currentTarget: {closest: () => ({})}};
+  await keep(event);
+  assert.deepEqual(deleted, []);
+  confirmed = true;
+  await keep(event);
+  assert.deepEqual(deleted, ['other']);
+
+  c.onEvent({type: 'comparison_ready', session_id: 'A', results: [
+    {model: 'alpha', session_id: 'A', status: 'completed', duration_ms: 1},
+    {model: 'beta', session_id: 'B', status: 'unavailable', duration_ms: 0},
+  ]});
+  const [adopted, missing] = shown[1].body.children[0];
+  assert.equal(adopted.children.at(-1), null, 'cannot delete the adopted report destination');
+  assert.equal(missing.children.at(-2), null, 'cannot continue in a removed fork');
+  assert.equal(missing.children.at(-1), null, 'cannot keep a removed fork');
+});
+
+test('comparison ACK follows presentation, ignores other Sessions and retries only the receipt on replay', () => {
+  const events = [];
+  const c = setup(['onEvent'], {
+    h: node, markdown: text => text, notifyFor() {},
+    modal: title => events.push(title),
+    note: text => events.push(text),
+    request: async req => events.push([req.type, req.comparison_id, c.S.conn]),
+  });
+  const ready = {type:'comparison_ready', session_id:'A', comparison_id:'cmp1:g', ack_required:true, results:[
+    {model:'alpha',session_id:'fork1',status:'completed',duration_ms:1},
+    {model:'beta',session_id:'fork2',status:'paused',duration_ms:1}
+  ]};
+  c.S.conn = 1;
+  c.onEvent({...ready, session_id:'B'});
+  assert.deepEqual(events, []);
+  c.onEvent(ready);
+  c.S.conn = 2;
+  c.onEvent(ready);
+  assert.deepEqual(events, ['Compare: alpha vs beta', ['ack_comparison_notice','cmp1:g',1], ['ack_comparison_notice','cmp1:g',2]]);
+  c.onEvent({...ready, comparison_id:'cmp1:large', error:'Read individual Runs', results:[]});
+  assert.deepEqual(events.slice(-2), ['Read individual Runs', ['ack_comparison_notice','cmp1:large',2]]);
 });
 
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
@@ -3368,12 +3452,13 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true, comparison_id:"cmp1:example"};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
   assert.equal(prompts.length,1);
   assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt',ack_notice:true}]);
   assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(notes.some(text => text.includes('formless sessions comparison cmp1:example')));
   assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
   assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
@@ -4580,4 +4665,34 @@ test('removed attachment rows do not allocate late playback object URLs', async 
   await playback;
   assert.deepEqual(created, []);
   assert.equal(row.children.some(child => child.tag === 'audio'), false);
+});
+
+test('Approvals forgets only the selected denial after confirmation and reloads the security report', async () => {
+  const requests = [], rows = [];
+  let confirmed = false, denied = true;
+  const c = setup(['refreshDenialOverview'], {
+    denialOverviewSeq: 0, S: { view: 'approvals', storageScope: 'local', ws: {} },
+    request: async req => {
+      requests.push({...req});
+      if (req.type === 'list_denials') return denied ? [{capability:'fs:read:/fixture',tool_name:'Reader'}] : [];
+      if (req.type === 'security_status') return {report: denied ? 'Always denied: 1' : 'Always denied: 0'};
+      assert.equal(req.type, 'forget_denial');
+      denied = false;
+      return {forgotten:1};
+    },
+    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    ask: async () => confirmed,
+  });
+  c.$('denial-overview').open = true;
+  c.$('remembered-denials').append = node => rows.push(node);
+  await c.refreshDenialOverview();
+  const forget = rows[0].children.find(node => node.tag === 'button').attrs.onclick;
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 1');
+  await forget();
+  assert.equal(requests.length, 2);
+  confirmed = true;
+  await forget();
+  assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
+  assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
 });

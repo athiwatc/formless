@@ -12,12 +12,13 @@ fn fixture() -> (std::path::PathBuf, Paths) {
     config.save(&paths).unwrap();
     drop(Store::open(&paths.db_file()).unwrap());
     let db = rusqlite::Connection::open(paths.db_file()).unwrap();
-    // All current columns are present, so replaying the v84 column check is
-    // a no-op that still requires a real pre-migration backup.
+    // The v85 usage table, singleton and triggers already exist. Replaying
+    // their IF NOT EXISTS / OR IGNORE setup requires a real migration backup
+    // without changing the schema or any Tool store data.
     db.execute_batch(
         "CREATE TABLE fixture_payload(body BLOB NOT NULL);
         INSERT INTO fixture_payload VALUES (zeroblob(16777216));
-        PRAGMA user_version=83;",
+        PRAGMA user_version=84;",
     )
     .unwrap();
     db.execute(
@@ -153,6 +154,33 @@ async fn first_ping_succeeds_while_all_expired_deletions_are_blocked() {
     assert!(daemon
         .with_reader(|st| st.session_deletion_matches(id, &new_stamp))
         .unwrap());
+    // Let the startup sweep finish: every other expired row must be gone
+    // and the restored Session must retain its new undo window.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let complete = {
+                let phases = daemon.startup_phases.locked();
+                phases.contains_key("expired_session_purge") && phases.contains_key("mcp_sync")
+            };
+            if complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup cleanup and discovery should finish");
+    let status = daemon.handle(Request::Status).await.unwrap();
+    for phase in ["restart_notes", "expired_session_purge", "mcp_sync"] {
+        assert!(status["startup_phases_ms"][phase].is_u64(), "{phase}");
+    }
+    assert!(daemon
+        .with_reader(|st| st.sessions_deleted_before(STAMP))
+        .unwrap()
+        .is_empty());
+    assert!(daemon
+        .with_reader(|st| st.session_deletion_matches(id, &new_stamp))
+        .unwrap());
     daemon.request_shutdown();
     server.await.unwrap().unwrap();
     drop(daemon);
@@ -162,25 +190,40 @@ async fn first_ping_succeeds_while_all_expired_deletions_are_blocked() {
 /// Compare the old serial-purge ordering with the production startup path
 /// against identical synthetic databases. Timings depend on the machine.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "manual cold-start timing comparison"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "manual cold-start timing comparison"
+)]
 async fn measure_time_to_first_ping_before_and_after_deferring_the_purge() {
+    use std::io::Write as _;
     let _env = crate::credential_env::EnvGuard::isolated();
     for serial_purge in [true, false] {
         let (root, paths) = fixture();
         let db_bytes = std::fs::metadata(paths.db_file()).unwrap().len();
+        assert!(db_bytes >= 16 * 1024 * 1024);
         let started = Instant::now();
         let daemon = Arc::new(Daemon::new_for_serving(paths.clone()).unwrap());
         if serial_purge {
             daemon.purge_expired_deleted_sessions().await.unwrap();
         }
+        // Hold cleanup constant after serve starts. Assert order, not a speed
+        // ratio: these timings include scheduling and filesystem noise.
+        let gate = daemon.session_purge.lock().await;
         let server = tokio::spawn(daemon.clone().serve());
         ping(&paths).await;
-        eprintln!(
-            "serial_purge={serial_purge} database_bytes={db_bytes} expired_sessions={EXPIRED} first_ping_ms={}",
-            started.elapsed().as_millis()
-        );
+        let elapsed = started.elapsed().as_millis();
+        let remaining = daemon
+            .with_reader(|st| st.sessions_deleted_before(STAMP))
+            .unwrap()
+            .len();
+        assert_eq!(remaining, if serial_purge { 0 } else { EXPIRED });
+        writeln!(
+            std::io::stderr().lock(),
+            "serial_purge={serial_purge} database_bytes={db_bytes} expired_sessions={EXPIRED} remaining_at_ping={remaining} first_ping_ms={elapsed}",
+        ).unwrap();
         daemon.request_shutdown();
         server.await.unwrap().unwrap();
+        drop(gate);
         drop(daemon);
         std::fs::remove_dir_all(root).unwrap();
     }
