@@ -488,8 +488,9 @@ enum Cmd {
         /// image handling as /attach)
         #[arg(long = "attach", value_name = "FILE")]
         attach: Vec<std::path::PathBuf>,
-        /// Pause the Run after this many steps (as /limit; overrides
-        /// limits.run_steps for this Run)
+        /// Pause after this many completed main-loop turns (as /limit;
+        /// overrides limits.run_steps). Retries, sub-agent turns, and
+        /// Tool-side model completions are excluded.
         #[arg(long, value_name = "N")]
         max_steps: Option<u32>,
         #[command(flatten)]
@@ -6095,11 +6096,31 @@ fn run_headless(
             mime: None,
         }));
     }
-    if max_steps.is_some() {
-        client.send(Request::SetStepLimit {
-            session_id: session_id.clone(),
-            max_steps,
-        });
+    if let Some(limit) = max_steps {
+        // The daemon processes commands in order, but rejecting one does not
+        // cancel the next. Confirm the limit before either launch is queued.
+        let reply = headless_preview_request(
+            &client,
+            &rx,
+            Request::SetStepLimit {
+                session_id: session_id.clone(),
+                max_steps: Some(limit),
+            },
+        );
+        let confirmed = match reply {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("error: --max-steps was not confirmed: {error}");
+                return Ok(2);
+            }
+        };
+        let expected = serde_json::json!((limit > 0).then_some(limit));
+        if confirmed.get("max_steps") != Some(&expected)
+            || !confirmed.get("active_run").is_some_and(Value::is_boolean)
+        {
+            eprintln!("error: daemon did not confirm the requested --max-steps limit");
+            return Ok(2);
+        }
     }
     let mut sends = formless_tui::client::SendTracker::default();
     if cfg.limits.forecast_confirm_usd.is_some() {
@@ -6593,6 +6614,13 @@ fn headless_preview_request(
                     "{}",
                     error.unwrap_or_else(|| "setup/forecast rejected".into())
                 ));
+            }
+            // Setup can consume an earlier attachment reply before the Run loop.
+            if result
+                .as_ref()
+                .is_some_and(|value| value["metadata_notice"] == "photo metadata stripped")
+            {
+                eprintln!("photo metadata stripped");
             }
             if id == wanted {
                 return Ok(result.unwrap_or_default());

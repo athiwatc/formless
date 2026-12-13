@@ -154,6 +154,27 @@ fn every_visible_command_and_argument_has_informative_help() {
 }
 
 #[test]
+fn max_steps_help_defines_main_loop_counting_and_exclusions() {
+    let command = command_tree();
+    let run = command.find_subcommand("run").unwrap();
+    let help = run
+        .get_arguments()
+        .find(|arg| arg.get_id() == "max_steps")
+        .unwrap()
+        .get_help()
+        .unwrap()
+        .to_string();
+    for term in [
+        "completed main-loop turns",
+        "Retries",
+        "sub-agent turns",
+        "Tool-side model completions",
+    ] {
+        assert!(help.contains(term), "missing {term:?} in {help:?}");
+    }
+}
+
+#[test]
 fn every_visible_path_renders_short_and_long_help_without_running_commands() {
     let mut count = 0;
     check_rendered_help(&command_tree(), &["formless".into()], &mut count);

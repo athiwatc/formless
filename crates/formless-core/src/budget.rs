@@ -110,7 +110,7 @@ impl Admission {
             return Err(anyhow!("budget: prior model request spend is incomplete or unknown under explicit --max-usd; no further request was sent"));
         }
         if let Some(max) = limits.run_usd.filter(|_| !run.is_empty()) {
-            let (rows, _) = st.usage_rows(None, Some(run))?;
+            let rows = st.run_usd_usage_rows(run)?;
             if rows.iter().any(|row| row.7) {
                 return Err(anyhow!("budget: native media cost is unknown for this Run; strict run_usd cannot authorize more spending"));
             }

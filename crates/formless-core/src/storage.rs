@@ -564,7 +564,28 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn run_usd_lineage_requires_a_same_session_root() -> Result<()> {
+    let st = Store::open_in_memory()?;
+    st.conn.execute_batch(
+        "INSERT INTO sessions(id,name,created_at,updated_at) VALUES
+           ('s','fixture','',''),('other','other','','');
+         INSERT INTO runs(id,session_id,status,created_at,updated_at,run_usd_parent_id) VALUES
+           ('a','s','resumed','','',NULL),('b','s','resumed','','','a'),
+           ('c','s','running','','','b'),('d','other','running','','','a');",
+    )?;
+    assert!(st.run_usd_ancestor_ids("branch-summary")?.is_empty());
+    assert!(st.run_usd_ancestor_ids("a")?.is_empty());
+    assert_eq!(st.run_usd_ancestor_ids("c")?, ["b", "a"]);
+    assert!(st.run_usd_usage_rows("d").is_err());
+    st.conn
+        .execute("UPDATE runs SET run_usd_parent_id='b' WHERE id='a'", [])?;
+    assert!(st.run_usd_usage_rows("c").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_paths_from_v80_v81_and_v82_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -624,6 +645,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        assert!(has_col("runs", "run_usd_parent_id"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1627,7 +1649,7 @@ fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 86;
+pub const SCHEMA_VERSION: i64 = 87;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1935,7 +1957,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 84] = [
+const MIGRATIONS: [(i64, MigrationStep); 85] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2316,6 +2338,13 @@ const MIGRATIONS: [(i64, MigrationStep); 84] = [
             [],
         )?;
         Ok(())
+    }),
+    (87, |c| {
+        add_column(
+            c,
+            "runs",
+            "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
+        )
     }),
 ];
 
@@ -5218,6 +5247,30 @@ impl Store {
             )
             .ok())
     }
+    pub(crate) fn run_usd_parent(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run_usd_parent_id FROM runs WHERE id=?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+    pub(crate) fn set_run_usd_parent(&self, run_id: &str, parent: &str) -> Result<()> {
+        if run_id == parent {
+            return Err(anyhow!("a Run cannot carry its own prior spend"));
+        }
+        let changed = self.conn.execute(
+            "UPDATE runs SET run_usd_parent_id=?2 WHERE id=?1 AND session_id=(SELECT session_id FROM runs WHERE id=?2)",
+            params![run_id, parent],
+        )?;
+        if changed != 1 {
+            return Err(anyhow!("could not associate resumed Run with prior spend"));
+        }
+        Ok(())
+    }
 
     pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self
@@ -5845,6 +5898,47 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok((rows, steps))
+    }
+
+    pub(crate) fn run_usd_ancestor_ids(&self, run_id: &str) -> Result<Vec<String>> {
+        // UNION visits each stored Run once. A same-Session walk must reach a
+        // root: a broken link or repeated edge must not truncate charged spend.
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE lineage(id, session_id, parent_id) AS (
+               SELECT id, session_id, run_usd_parent_id FROM runs WHERE id=?1
+               UNION
+               SELECT p.id, p.session_id, p.run_usd_parent_id FROM runs p
+               JOIN lineage child ON p.id=child.parent_id AND p.session_id=child.session_id
+             )
+             SELECT id, parent_id IS NULL FROM lineage",
+        )?;
+        let mut rows = stmt.query(params![run_id])?;
+        let mut ancestors = Vec::new();
+        let mut has_run = false;
+        let mut rooted = false;
+        while let Some(row) = rows.next()? {
+            has_run = true;
+            let id: String = row.get(0)?;
+            rooted |= row.get::<_, bool>(1)?;
+            if id != run_id {
+                ancestors.push(id);
+            }
+        }
+        // Standalone usage (such as branch summaries) has no Run row.
+        anyhow::ensure!(
+            !has_run || rooted,
+            "cannot verify prior Run spend: inconsistent Run lineage"
+        );
+        Ok(ancestors)
+    }
+
+    pub(crate) fn run_usd_usage_rows(&self, run_id: &str) -> Result<Vec<ModelUsage>> {
+        let (mut rows, _) = self.usage_rows(None, Some(run_id))?;
+        for ancestor in self.run_usd_ancestor_ids(run_id)? {
+            let (mut ancestor_rows, _) = self.usage_rows(None, Some(&ancestor))?;
+            rows.append(&mut ancestor_rows);
+        }
+        Ok(rows)
     }
 
     /// Error of the immediately preceding Run only when it was explicitly
