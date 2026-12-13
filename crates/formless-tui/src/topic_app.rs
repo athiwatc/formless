@@ -145,9 +145,7 @@ impl App {
             return;
         }
         let source = self
-            .sessions
-            .iter()
-            .find(|session| session.id == current)
+            .current_session()
             .or_else(|| self.topic.main().filter(|main| main.id == current))
             .cloned();
         let Some(source) = source else {
@@ -1086,6 +1084,57 @@ mod tests {
             tags: Vec::new(),
             instructions: None,
         }
+    }
+
+    #[test]
+    fn topic_proposal_keeps_the_off_page_source_after_an_archived_refresh() {
+        let (mut app, wire) = connected(vec![]);
+        let mut source = session("open");
+        source.cwd = Some("/work/retained-topic".into());
+        app.current = Some(source.id.clone());
+        app.topic.set_main(session("main"));
+        app.apply_session_list(vec![source], false, None);
+        let mut archived = session("archived");
+        archived.archived = true;
+        app.session_page_archived = Some(true);
+        app.apply_session_list(vec![archived], false, None);
+        assert!(app.sessions.iter().all(|s| s.id != "open"));
+        app.messages = vec![MessageInfo {
+            id: "m1".into(),
+            session_id: "open".into(),
+            seq: 1,
+            role: "user".into(),
+            content: "Review the retained project".into(),
+            created_at: String::new(),
+            meta: None,
+            generated_by: None,
+        }];
+        app.topic_slash("topic", "");
+        assert!(app.topic.overlay_open());
+        assert!(render(&mut app, 120).contains("Review the retained project"));
+        press(&mut app, KeyCode::Enter);
+        assert!(render(&mut app, 120).contains("/work/retained-topic"));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.topic.overlay_open());
+        assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn topic_proposal_needs_matching_metadata_or_the_exact_main_chat() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("missing".into());
+        app.topic.set_main(session("main"));
+        for info in [None, Some(session("previous"))] {
+            app.current_session_info = info;
+            app.topic_slash("topic", "new");
+            assert!(!app.topic.overlay_open());
+            assert!(app.notes.last().unwrap().contains("still loading"));
+        }
+        app.current = Some("main".into());
+        app.topic_slash("topic", "new");
+        assert!(app.topic.overlay_open());
+        press(&mut app, KeyCode::Esc);
+        assert!(wire.requests().is_empty());
     }
 
     #[test]
