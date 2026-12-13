@@ -92,7 +92,7 @@ impl RoomPeer {
             text.len()
         );
         self.biggest = self.biggest.max(text.len());
-        self.ws.send(Message::Text(text)).await.unwrap();
+        self.ws.send(Message::text(text)).await.unwrap();
     }
     async fn control(&mut self, inner: Value) {
         let receipt = self.receipt();
@@ -282,7 +282,7 @@ impl RoomPeer {
         let initial_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if let Some(frame) = self.pending.pop_front() {
-                return Some(Ok(Message::Text(frame.to_string())));
+                return Some(Ok(Message::text(frame.to_string())));
             }
             if self.permits.is_empty() && self.down_fragments == 0 {
                 let wait = initial_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -298,7 +298,7 @@ impl RoomPeer {
     pub async fn next(&mut self) -> Option<Result<Message, std::io::Error>> {
         loop {
             if let Some(frame) = self.pending.pop_front() {
-                return Some(Ok(Message::Text(frame.to_string())));
+                return Some(Ok(Message::text(frame.to_string())));
             }
             self.pump().await;
         }
