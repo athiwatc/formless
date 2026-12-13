@@ -11399,7 +11399,7 @@ impl App {
                 let remember = req.tool_id.is_some();
                 let _ = self.take_paths(&req.approval_id);
                 let note = if remember {
-                    format!("denied {} and will always deny its new access (formless approvals denials to undo)", req.tool_name)
+                    format!("denied {} and will always deny its new access (see /approvals; undo with /approvals forget CAPABILITY)", req.tool_name)
                 } else {
                     format!(
                         "denied {} (always-deny is for Tool approvals; this asks again next time)",
@@ -31831,6 +31831,88 @@ mod tests {
             app.notes.last().unwrap(),
             "approved sweeper for this Session"
         );
+    }
+
+    #[test]
+    fn always_deny_points_to_the_tui_after_acknowledgement() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let mut event = reconnect_approval("decision", "s1");
+        if let Event::ApprovalRequested { tool_id, .. } = &mut event {
+            *tool_id = Some("fixture".into());
+        }
+        app.on_event(event);
+        app.input_focus = false;
+        app.key(key(KeyCode::Char('N')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::ApprovalDecision {
+                approved: false,
+                remember_denial: true,
+                ..
+            }
+        ));
+        let hint = "/approvals forget CAPABILITY";
+        assert!(!app.notes.iter().any(|line| line.contains(hint)));
+        approval_ack_test_reply(&mut app, true);
+        assert!(app.notes.iter().any(|line| line.contains(hint)));
+    }
+
+    #[test]
+    fn approvals_forget_preserves_the_exact_capability_and_refreshes_the_list() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, inbox) = mpsc::channel();
+        app.inbox = Some(inbox);
+        let next =
+            || -> RequestEnvelope { serde_json::from_str(&sent.try_recv().unwrap()).unwrap() };
+        let reply = |app: &mut App, id, value| {
+            tx.send(ServerMessage::Response {
+                id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+        };
+        app.slash("approvals forget");
+        assert!(sent.try_recv().is_err(), "never clear all by omission");
+        let cap = "fs:read:/My Fixture/First";
+        app.slash("approvals fs");
+        for initial in [true, false] {
+            let grants = next();
+            assert!(matches!(grants.request, Request::ListApprovals));
+            reply(&mut app, grants.id, serde_json::json!([]));
+            let denials = next();
+            assert!(matches!(denials.request, Request::ListDenials));
+            let listed = if initial {
+                serde_json::json!([{
+                    "capability":cap, "tool_name":"Reader",
+                    "denied_by":"TUI", "created_at":"2026-01-01"
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            reply(&mut app, denials.id, listed);
+            let lines = &app.pager.as_ref().unwrap().lines;
+            assert_eq!(lines.iter().any(|line| line.contains(cap)), initial);
+            if initial {
+                app.pager = None;
+                app.slash(&format!("approvals forget {cap}"));
+                let forget = next();
+                assert!(matches!(
+                    forget.request,
+                    Request::ForgetDenial { capability: Some(ref value) } if value == cap
+                ));
+                reply(&mut app, forget.id, serde_json::json!({"forgotten":1}));
+            } else {
+                assert!(lines.iter().any(|line| line == "No matching denials."));
+            }
+        }
     }
 
     #[test]

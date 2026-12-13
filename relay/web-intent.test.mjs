@@ -1421,6 +1421,22 @@ test('approval decisions stay pending until confirmed; failures remain retryable
   assert.equal(c.S.approvals.length, 0); assert.equal(c.S.batchAnswers.b[1], 'once');
   assert.equal(notes.filter(x => x.startsWith('approved ')).length, 1);
 });
+test('only a confirmed Always deny points to Forget in web Approvals', async () => {
+  const notes = [], sent = [];
+  const c = setup(['decide'], {
+    request: async req => { sent.push(req); return { resolved: req.approval_id !== 'gone' }; },
+    renderApproval() {}, renderStatus() {}, note: x => notes.push(x), isRunning: () => false,
+    isBroad: () => false, pickedPaths: () => ({}),
+  });
+  c.S.approvalHelpSeen = true;
+  for (const [id, remember] of [['gone', true], ['once', false], ['remember', true]]) {
+    c.S.approvals = [{ kind: 'tool', id, tool_id: 'reader-id', tool_name: 'reader' }];
+    await c.decide(false, 'always', remember);
+  }
+  assert.deepEqual(sent.map(req => req.remember_denial), [true, false, true]);
+  assert.equal(notes.filter(line => line.includes('Remembered denials')).length, 1);
+  assert.match(notes.at(-1), /Approvals.*Remembered denials.*Forget/);
+});
 test('a stale approval response cannot be reported as an accepted denial', async () => {
   const notes = [];
   const c = setup(['decide'], { request: async () => ({ resolved: false }), renderApproval() {}, renderStatus() {},

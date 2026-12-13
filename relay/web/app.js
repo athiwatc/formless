@@ -7682,7 +7682,9 @@
       try { await rememberApprovalHelp(); }
       catch (error) { note("Could not save the approval help preference (" + error.message + ")", true); }
     }
-    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : ""));
+    const denialHint = !approved && rememberDenial && req.tool_id && req.kind !== "promotion"
+      ? ". To undo, open Approvals → Remembered denials and choose Forget." : "";
+    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : "") + denialHint);
     if (!S.approvals.length && isRunning()) setActivity("waiting for model");
     renderApproval();
     renderStatus();

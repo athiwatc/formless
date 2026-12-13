@@ -73,11 +73,34 @@ async fn a_remembered_denial_refuses_without_asking_and_says_why() {
     );
     assert_eq!(status["denials"], 1);
     assert!(formless_protocol::security_report(&status).contains("Always denied: 1"));
+    // Both clients use the CLI's audited request, not blanket removal.
+    let store = Store::open(&paths.db_file()).unwrap();
+    let other = "fs:read:/My Fixture/First";
+    store.add_denial(other, "reader", "TUI").unwrap();
+    let forgot = daemon
+        .handle(Request::ForgetDenial {
+            capability: Some(other.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(forgot["forgotten"], 1);
+    let remaining = daemon.handle(Request::ListDenials).await.unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["capability"], "net:*.example.com");
+    let audit = store
+        .list_audit(Some("tool.denial_forget"), None, 10)
+        .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].actor, "user");
+    assert_eq!(audit[0].action, "tool.denial_forget");
+    assert_eq!(audit[0].detail, other);
+    drop(store);
     let forgot = daemon
         .handle(Request::ForgetDenial { capability: None })
         .await
         .unwrap();
     assert_eq!(forgot["forgotten"], 1);
+    drop(daemon);
     let _ = std::fs::remove_dir_all(dir);
 }
 
