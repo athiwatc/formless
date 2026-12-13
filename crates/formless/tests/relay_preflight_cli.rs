@@ -2,35 +2,32 @@ use formless_core::{Config, Paths};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 struct Fixture {
-    root: PathBuf,
+    root: tempfile::TempDir,
     paths: Paths,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "formless-relay-preflight-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        // Concurrent tests can observe the same clock tick. Create and own
+        // a distinct directory instead of sharing a PID/timestamp path.
+        let root = tempfile::Builder::new()
+            .prefix("formless-relay-preflight-")
+            .tempdir()
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let paths = Paths::from_dirs(root.join("data/p"), root.join("config/p")).unwrap();
+        let paths =
+            Paths::from_dirs(root.path().join("data/p"), root.path().join("config/p")).unwrap();
         store_fixture_secret(&paths);
         Self { root, paths }
     }
@@ -46,8 +43,8 @@ impl Fixture {
         command
             .args(["--profile", "p"])
             .args(args)
-            .env("FORMLESS_DATA_DIR", self.root.join("data"))
-            .env("FORMLESS_CONFIG_DIR", self.root.join("config"))
+            .env("FORMLESS_DATA_DIR", self.root.path().join("data"))
+            .env("FORMLESS_CONFIG_DIR", self.root.path().join("config"))
             .env("RUST_LOG", "error")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null());
@@ -56,12 +53,6 @@ impl Fixture {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
