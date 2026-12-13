@@ -357,6 +357,66 @@ fn now() -> String {
 
 #[cfg(test)]
 #[test]
+fn mcp_retirement_projection_matches_current_registry() {
+    let store = Store::open_in_memory().unwrap();
+    let target = r#"["mcp:peer"]"#;
+    for (name, author, caps) in [
+        ("z_disabled", "mcp", target),
+        (
+            "a_multiple",
+            "mcp",
+            r#"["mcp:other","mcp:peer","mcp:peer"]"#,
+        ),
+        ("escaped", "mcp", r#"["mcp:\u0070eer"]"#),
+        ("historical", "mcp", r#"["mcp:other"]"#),
+        ("case", "mcp", r#"["mcp:Peer"]"#),
+        ("prefix", "mcp", r#"["mcp:peer-extra"]"#),
+        ("malformed", "mcp", "["),
+        ("mixed", "mcp", r#"["mcp:peer",null]"#),
+        ("wrong_author", "MCP", target),
+        ("wrapper", "agent", target),
+        ("missing", "mcp", target),
+        ("retired", "mcp", target),
+    ] {
+        store.ex(
+            "INSERT INTO tools(id,name,name_lower,current_version,retired,disabled,created_at,updated_at)
+             VALUES(?1,?1,?1,2,?2,?3,'c','u')",
+            params![name, name == "retired", name == "z_disabled"],
+        ).unwrap();
+        for (version, author, caps) in [(1, "mcp", target), (2, author, caps)] {
+            if version == 2 && name == "missing" {
+                continue;
+            }
+            store.ex(
+                "INSERT INTO tool_versions(id,tool_id,version,input_schema,output_schema,code,capabilities,author,created_at)
+                 VALUES(?1,?2,?3,'{}','{}','',?4,?5,'c')",
+                params![format!("{name}-{version}"), name, version, caps, author],
+            ).unwrap();
+        }
+    }
+    let expected: Vec<_> = store
+        .registry_tool_summaries(false)
+        .unwrap()
+        .into_iter()
+        .filter(|tool| tool.author == "mcp")
+        .map(|tool| (tool.id, tool.capabilities))
+        .collect();
+    assert_eq!(store.active_mcp_tool_capabilities().unwrap(), expected);
+    let retire = || crate::mcp::retire_registry_tools_for_server(&store, "peer");
+    assert_eq!(retire().unwrap(), 3);
+    assert_eq!(retire().unwrap(), 0);
+    let retired: Vec<_> = store
+        .registry_tool_summaries(true)
+        .unwrap()
+        .into_iter()
+        .filter(|tool| tool.retired)
+        .map(|tool| tool.id)
+        .collect();
+    assert_eq!(retired, ["a_multiple", "escaped", "retired", "z_disabled"]);
+}
+
+#[cfg(test)]
+#[test]
 fn tool_list_reports_the_latest_retained_start_independently_of_metadata() {
     let store = Store::open_in_memory().unwrap();
     let caps = Capabilities::parse(&[]).unwrap();
@@ -7399,6 +7459,25 @@ impl Store {
     pub fn list_tool_summaries(&self, include_retired: bool) -> Result<Vec<ToolSummary>> {
         self.registry_tool_summaries(include_retired)
             .map(|tools| tools.iter().map(ToolSummary::from).collect())
+    }
+
+    /// Retiring a changed MCP peer only needs the current bindings. Keep the
+    /// summary's order and tolerant capability decoding, but not its schemas,
+    /// descriptions or invocation totals. Collect before any retirement writes.
+    pub(crate) fn active_mcp_tool_capabilities(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let mut stmt = self.ps("SELECT t.id,v.capabilities
+             FROM tools t
+             JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
+             WHERE t.retired=0 AND v.author='mcp'
+             ORDER BY t.name_lower")?;
+        let rows = stmt.query_map([], |r| {
+            let capabilities = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            Ok((
+                r.get(0)?,
+                serde_json::from_str(&capabilities).unwrap_or_default(),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(crate) fn registry_tool_summaries(
