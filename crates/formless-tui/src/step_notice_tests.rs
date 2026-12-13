@@ -263,3 +263,49 @@ fn step_notice_uses_stored_run_and_protocol_inventory_and_stop_is_explicit() {
     );
     assert!(sent.try_recv().is_err());
 }
+
+fn check_unprimed_step_notice(listed_switch: bool) {
+    for resolved_before_reply in [true, false] {
+        let mut app = test_app();
+        let (tx, sent) = lifecycle_test_transport(&mut app);
+        let snapshot = step_notice_snapshot();
+        let row = serde_json::from_value(snapshot["session"].clone()).unwrap();
+        app.current = listed_switch.then(|| "s2".into());
+        assert!(app.running_sessions.is_empty());
+        app.apply_session_list(vec![row], false, None);
+        if listed_switch {
+            app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+            app.key(key(KeyCode::Enter));
+        }
+        assert_eq!(app.current.as_deref(), Some("s1"));
+        let read = call_jump_subscribed_read(&sent);
+        assert!(matches!(app.pending.get(&read), Some(Pending::GetSession)));
+        if resolved_before_reply {
+            app.on_event(step_notice_resolved("p1"));
+        }
+        call_jump_reply(&mut app, &tx, read, Some(snapshot));
+        assert!(app.running_sessions.is_empty() && !app.running());
+        assert!(app.step.is_none() && !app.editing_step);
+        assert_eq!(app.step_notice_line().is_some(), !resolved_before_reply);
+        assert!(sent.try_recv().is_err());
+        if !resolved_before_reply {
+            app.input.set("/stop");
+            app.key(key(KeyCode::Enter));
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(request.request, Request::InterruptRun { session_id } if session_id == "s1")
+            );
+            assert!(sent.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn step_notice_startup_uses_the_snapshot_without_a_live_run_event() {
+    check_unprimed_step_notice(false);
+}
+
+#[test]
+fn step_notice_listed_switch_uses_the_snapshot_without_a_live_run_event() {
+    check_unprimed_step_notice(true);
+}
