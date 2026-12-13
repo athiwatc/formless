@@ -410,7 +410,7 @@ fn protected_metadata(
         target.push_str(query);
     }
     match fetch(&target)? {
-        None if !path.is_empty() => fetch(&root)?.context(MISSING),
+        None if target != root => fetch(&root)?.context(MISSING),
         document => document.context(MISSING),
     }
 }
@@ -744,11 +744,6 @@ mod resource_binding_tests {
         for (url, hint, only) in [
             (url, Some(hint), hint),
             ("https://example.invalid/", None, root),
-            (
-                "https://example.invalid/?lang=en",
-                None,
-                "https://example.invalid/.well-known/oauth-protected-resource?lang=en",
-            ),
         ] {
             seen.clear();
             let endpoint = resource_url(url).unwrap();
@@ -762,8 +757,28 @@ mod resource_binding_tests {
     }
 
     #[test]
+    fn absent_root_query_metadata_tries_bare_root_without_changing_the_resource() {
+        let url = "https://example.invalid/?lang=en";
+        let endpoint = resource_url(url).unwrap();
+        let root = "https://example.invalid/.well-known/oauth-protected-resource";
+        let mut seen = Vec::new();
+        let doc = protected_metadata(&endpoint, None, |location| {
+            seen.push(location.to_owned());
+            Ok((location == root).then(|| json!({"resource":url})))
+        })
+        .unwrap();
+        assert_eq!(seen, [format!("{root}?lang=en"), root.to_string()]);
+        assert_eq!(discovery_resource(&doc, &endpoint).unwrap(), url);
+        check_existing_or_failed_metadata(url);
+    }
+
+    #[test]
     fn existing_or_failed_path_metadata_never_falls_back() {
-        let endpoint = resource_url("https://example.invalid/team/mcp").unwrap();
+        check_existing_or_failed_metadata("https://example.invalid/team/mcp");
+    }
+
+    fn check_existing_or_failed_metadata(url: &str) {
+        let endpoint = resource_url(url).unwrap();
         for result in [
             Err(anyhow!("access denied")),
             Err(anyhow!("invalid JSON")),
@@ -772,7 +787,9 @@ mod resource_binding_tests {
         ] {
             let mut first = Some(result);
             let doc = protected_metadata(&endpoint, None, |_| {
-                first.take().expect("only the path document is consulted")
+                first
+                    .take()
+                    .expect("only the qualified document is consulted")
             });
             assert!(doc
                 .and_then(|doc| discovery_resource(&doc, &endpoint))
