@@ -9908,6 +9908,7 @@
       h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
+    if (tool.off_no_longer_offered === true) return "off, no longer offered (turn on to forget)";
     if (typeof tool.enabled !== "boolean") return "unknown";
     if (typeof tool.listed_in_new_session_prefix !== "boolean"
       || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
@@ -9988,6 +9989,7 @@
             }
             enabled = desired;
             if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            if (enabled && updated.sync_pending) note("Tool preference saved; server sync is pending.");
             refreshSettings();
             if (!body.isConnected) return;
             const fresh = await list();

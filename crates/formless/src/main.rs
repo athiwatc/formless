@@ -9169,6 +9169,9 @@ mod mcp_import_compat_tests {
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
@@ -9249,6 +9252,12 @@ mod mcp_tool_listing_output_tests {
 
     #[test]
     fn output_distinguishes_prefix_tools_from_find_tools_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(
+                &serde_json::json!({"enabled": false, "off_no_longer_offered": true})
+            ),
+            "off, no longer offered (turn on to forget)"
+        );
         assert_eq!(
             mcp_tool_access_label(&serde_json::json!({
                 "enabled": true,
@@ -9800,7 +9809,16 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 println!("{}", mcp_json(&r)?);
                 return Ok(());
             }
-            println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            println!(
+                "{name}: {tool} is {}",
+                if on && r["sync_pending"] == true {
+                    "pending server sync"
+                } else if on {
+                    "allowed"
+                } else {
+                    "off"
+                }
+            );
             if !on {
                 for message in mcp_tool_disable_messages(&r) {
                     println!("{message}");
