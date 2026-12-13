@@ -6160,12 +6160,13 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
 - Each client uses the same formatting locales: `en-US` for English,
   `th-TH` for Thai, and `de-DE` for German in Auto (with English interface
   strings). Other locales fall back to `en-US`. Dates retain the Gregorian
-  calendar and Latin digits. Full token counts use locale-specific digit
-  grouping; narrow summaries can abbreviate them. Currency remains USD and
-  uses locale-specific symbols and separators with precision shared across
-  clients. Displayed USD amounts round decimal ties away from zero, without
-  changing stored values. Tools and Sessions use locale-aware collation when sorted by name;
-  recent Sessions still come first by default. In the TUI, changing the
+  calendar and Latin digits. Full token counts use a shared digit-grouping
+  policy with locale-specific separators; narrow summaries can abbreviate them.
+  Currency remains USD and uses locale-specific symbols and separators with
+  precision shared across clients. Displayed USD amounts round decimal ties
+  away from zero, without changing stored values. Tools and Sessions use
+  locale-aware collation when sorted by name; recent Sessions still come
+  first by default. In the TUI, changing the
   language preserves the selected Tool and Session as their lists reorder.
   Web Session shortcuts follow the visible sidebar rows when name sorting
   is enabled. The web document's `lang` follows the text catalog, including
