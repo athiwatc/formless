@@ -11,6 +11,10 @@ repository.workspace = true
 name = "formless"
 path = "src/main.rs"
 
+[features]
+default = []
+embedded-llm = ["formless-core/embedded-llm"]
+
 [dependencies]
 base64.workspace = true
 anyhow.workspace = true

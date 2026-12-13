@@ -1147,7 +1147,7 @@
     const t = typeof ts === "number" ? ts : Date.parse(ts);
     return Number.isFinite(t) ? uiFormat(new Date(t), { hour: "2-digit", minute: "2-digit" }) : "";
   }
-  function turnTimestamp(ts, today) {
+  function turnTimestamp(ts, today, format = uiFormat) {
     if (typeof ts !== "number") {
       // Stored times use RFC 3339. Guard against Date treating incomplete
       // strings as dates or rolling an impossible day into the next month.
@@ -1163,9 +1163,9 @@
     const year = date.getUTCFullYear();
     if (!Number.isFinite(year) || year < 1 || year > 9999) return null;
     const clockOptions = { hour: "2-digit", minute: "2-digit" };
-    const visible = uiFormat(date, date.toDateString() === today
+    const visible = format(date, date.toDateString() === today
       ? clockOptions : { ...clockOptions, year: "numeric", month: "short", day: "numeric" });
-    const full = tr("Turn started") + " " + uiFormat(date, {
+    const full = tr("Turn started") + " " + format(date, {
       ...clockOptions, year: "numeric", month: "long", day: "numeric", second: "2-digit", timeZoneName: "shortOffset",
     });
     return h("time", { datetime: date.toISOString() },
@@ -1881,7 +1881,7 @@
     if (view === "tools") { refreshTools(); refreshModules(); }
     if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
     if (view === "proposals") refreshProposals();
-    if (view === "approvals") refreshApprovals();
+    if (view === "approvals") { refreshApprovals(); refreshDenialOverview(); }
     if (view === "settings") refreshSettings();
     renderChrome();
     renderView();
@@ -2146,7 +2146,10 @@
     }, { newContent: false, geometryChanged });
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
+    // Session layout can settle before a resumed stream has a live block.
+    // Do not replace a pending stream bookmark with unrelated history.
+    const waiting = reading.anchor?.candidates.some(c => c.live && c.stream && !c.node?.isConnected);
+    if (!S.follow && !waiting && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
     if (!viewportFrame) viewportFrame = requestAnimationFrame(syncViewport);
@@ -2162,8 +2165,25 @@
   document.addEventListener("focusin", scheduleViewportSync);
   document.addEventListener("focusout", scheduleViewportSync);
   document.addEventListener("visibilitychange", scheduleViewportSync);
-  window.addEventListener("beforeprint", () => { viewportPrinting = true; });
-  window.addEventListener("afterprint", () => { viewportPrinting = false; scheduleViewportSync(); });
+  // Print snapshots synchronously: neither a spacer nor an observer callback
+  // can supply an unvisited message once the browser starts paginating.
+  window.addEventListener("beforeprint", () => {
+    viewportPrinting = true;
+    if (historyRender.window) {
+      historyRender.window.printTop = $("transcript").scrollTop;
+      renderHistory();
+    }
+  });
+  window.addEventListener("afterprint", () => {
+    viewportPrinting = false;
+    const view = historyRender.window;
+    if (view && view.printTop != null) {
+      renderHistory();
+      if (!S.follow) writeReadingTop(view.printTop);
+      view.printTop = null;
+    }
+    scheduleViewportSync();
+  });
   $("view-chat").addEventListener("scroll", scheduleViewportSync, { passive: true });
   const viewportResize = new ResizeObserver(scheduleViewportSync);
   for (const node of [$("composer"), $("input"), $("app"), document.querySelector(".topbar"), document.querySelector(".statusbar")]) viewportResize.observe(node);
@@ -2420,8 +2440,12 @@
       ok: "Run comparison",
     }))) return;
     if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
-    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null, ack_notice: true });
+    if (r) {
+      note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish");
+      if (r.comparison_id) note("Read these results with: formless sessions comparison " + r.comparison_id);
+      refreshSessions();
+    }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -2625,7 +2649,8 @@
         const s = row.session;
         const running = S.running.has(s.id);
         const paused = !running && s.last_run_status === "paused";
-        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused"].filter(Boolean).join(", ");
+        const comparison = s.forked_from && (s.tags || []).find(t => t.startsWith("comparison:cmp1:"));
+        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused", comparison && "Comparison"].filter(Boolean).join(", ");
         const stateId = "session-state-" + s.id;
         const menu = h("button", {
           class: "icon-btn menu", type: "button", "aria-label": "Session actions", "aria-haspopup": "menu",
@@ -2644,6 +2669,7 @@
           running ? h("span", { class: "running", title: "running", "aria-hidden": "true" })
             : paused ? h("span", { class: "state", title: "paused", "aria-hidden": "true" }, "⏸") : null,
           h("span", { class: "name", title: s.name, style: "padding-inline-start:" + (row.depth * 0.75) + "rem" }, s.pinned ? "★ " : null, row.depth ? "↳ " : null, s.name,
+            comparison ? h("span", { class: "muted", title: "formless sessions comparison " + comparison.slice("comparison:".length) }, " · Comparison") : null,
             row.note ? h("span", { class: "muted lineage", title: row.note }, " · " + row.note) : null,
             s.preview ? h("span", { class: "preview", title: s.preview }, s.preview) : null),
           h("span", { class: "when", "data-updated-at": s.updated_at,
@@ -4183,10 +4209,17 @@
     const view = h("div", { class: "diagram-view" }, h("span", { class: "muted" }, closed ? "Rendering diagram…" : "Waiting for the diagram to finish…"));
     const box = h("div", { class: "codeblock diagram" });
     const errorMessage = h("div", { class: "diagram-error error", role: "status", hidden: true });
-    let wantedSource = !closed;
+    const connection = globalThis.navigator?.connection;
+    let deferred = closed && (connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType));
+    let wantedSource = !closed || deferred;
     let generation = 0, theme = null, pending = false;
-    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? "Diagram" : "Source"; };
-    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src"); setSource(wantedSource); } }, "Source");
+    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? (deferred ? "Render diagram" : "Diagram") : "Source"; };
+    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src");
+      if (deferred) {
+        deferred = false;
+        render();
+      }
+      setSource(wantedSource); } }, "Source");
     const save = h("button", { class: "btn ghost small", type: "button", hidden: true }, "SVG");
     const retry = h("button", { class: "btn ghost small", type: "button", hidden: true, onclick: () => { if (!pending) render(true); } }, "Retry");
     const update = (change) => {
@@ -4201,7 +4234,7 @@
     };
     const render = (force = false) => {
       const nextTheme = mermaidTheme();
-      if (!closed || (!force && theme === nextTheme)) return;
+      if (!closed || deferred || (!force && theme === nextTheme)) return;
       theme = nextTheme;
       const attempt = ++generation;
       const current = () => attempt === generation && theme === nextTheme && mermaidTheme() === nextTheme;
@@ -4246,7 +4279,7 @@
     };
     box.append(h("div", { class: "lang" }, h("span", null, "mermaid"), h("span", { class: "spacer" }), toggle, save, retry, copyButton(src)), errorMessage, view, code);
     diagramStates.set(box, { refresh: () => render() });
-    if (!closed) setSource(true);
+    if (!closed || deferred) setSource(true);
     else render();
     return box;
   }
@@ -4428,9 +4461,11 @@
   function toolCallChip(call) {
     const f = call.function || {};
     const name = f.name || "tool";
-    return h("details", { class: "chip tool-call" },
-      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))),
-      payload(f.arguments || ""));
+    return h("details", { class: "chip tool-call", ontoggle: event => {
+      const chip = event.currentTarget;
+      if (chip.open && chip.childElementCount === 1) chip.append(payload(f.arguments || ""));
+    } },
+      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))));
   }
   function toolResultChip(content, meta) {
     // The daemon stores the error outcome separately from arbitrary output.
@@ -4450,15 +4485,17 @@
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
     const canvas = canvasRef(content);
-    const chip = h("details", { class: "chip result" + (failed ? " failed" : "") },
+    const chip = h("details", { class: "chip result" + (failed ? " failed" : ""), ontoggle: event => {
+      const details = event.currentTarget;
+      if (details.open && details.childElementCount === 1) details.append(payload(content));
+    } },
       h("summary", null,
         h("span", { class: "tname" },
           h("span", { "aria-hidden": "true" }, "↳ "), label),
         content ? h("span", { class: "sr-only" }, ", output: ") : null,
         h("span", { class: "targs" }, truncate(content, 160)),
         lines > 1 ? h("span", { class: "sr-only" }, ", ") : null,
-        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null),
-      payload(content));
+        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null));
     if (!refs.length && !canvas) return chip;
     return h("div", null, chip,
       ...refs.map((id) => h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")),
@@ -5440,6 +5477,39 @@
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
     if (node.data !== text) node.data = text;
   }
+  let messageObserver = null;
+  const pendingBodies = new Set();
+  let bodyFrame = 0;
+  function drawNearMessages() {
+    bodyFrame = 0;
+    const until = performance.now() + 8;
+    for (const node of pendingBodies) {
+      pendingBodies.delete(node);
+      if (node.isConnected && node.nearViewport) node.showBody();
+      if (performance.now() >= until) break;
+    }
+    if (pendingBodies.size) bodyFrame = requestAnimationFrame(drawNearMessages);
+  }
+  function clearRenderedMessages() {
+    historyRender.window?.dispose();
+    messageObserver?.disconnect();
+    pendingBodies.clear();
+    if (bodyFrame) cancelAnimationFrame(bodyFrame);
+    bodyFrame = 0;
+    rendered.clear();
+  }
+  function observeMessage(node) {
+    if (!messageObserver) messageObserver = new IntersectionObserver((entries) => {
+      for (const {target, isIntersecting} of entries) {
+        if (!target.isConnected || rendered.get(target.currentMessage.id) !== target) continue;
+        target.nearViewport = isIntersecting;
+        if (isIntersecting) pendingBodies.add(target);
+        else pendingBodies.delete(target);
+      }
+      if (pendingBodies.size && !bodyFrame) bodyFrame = requestAnimationFrame(drawNearMessages);
+    }, { root: $("transcript"), rootMargin: "400px 0px" });
+    messageObserver.observe(node);
+  }
   function messageBody(m, build) {
     let node = rendered.get(m.id);
     if (!node) {
@@ -5447,12 +5517,18 @@
       rendered.set(m.id, node);
     }
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
-    const changed = !node.messageSignature || signature.some((part, i) => part !== node.messageSignature[i]);
     node.currentMessage = m;
-    if (changed) {
-      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+    node.showBody = () => {
+      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) {
+        // A detached cached body missed the document-wide theme change.
+        if (!node.isConnected) refreshDiagrams(node);
+        return;
+      }
+      const revealFocus = node.observedMessage && !node.messageSignature && node.firstElementChild === document.activeElement;
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
+      if (node.observedMessage) node.style.minHeight = "";
       build(node);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
@@ -5462,8 +5538,23 @@
           onclick: (e) => { e.stopPropagation(); messageMenu(e.currentTarget, node.currentMessage, node); } }, "⋯"));
       }
       node.messageSignature = signature;
+      refreshDiagrams(node);
+      // Both Enter and the observer can replace the focused Show message button.
+      if (revealFocus && node.isConnected) {
+        node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+      }
+    };
+    const lazy = S.messages.length >= 64 && !viewportPrinting && typeof IntersectionObserver === "function";
+    if (lazy && !node.observedMessage) {
+      node.observedMessage = true;
+      if (!node.messageSignature) {
+        node.style.minHeight = "48px";
+        node.append(h("button", { type: "button", class: "btn ghost small", onclick: () => node.showBody() }, "Show message"));
+      }
+      observeMessage(node);
     }
-    refreshDiagrams(node);
+    if (!lazy || node.nearViewport || node.messageSignature) node.showBody();
     return node;
   }
   function copy(text, what) {
@@ -5557,6 +5648,131 @@
     }
     return historyRender.loadNotice.node;
   }
+  // Spacer heights let a scrollbar drag land inside either omitted range.
+  // Retain an overlapping portion so the reading anchor survives a shift.
+  function historyWindow(box) {
+    const count = S.messages.length, size = 16;
+    if (count < 64) {
+      // Edit and re-run can shorten a Session without changing its ID.
+      historyRender.window?.dispose();
+      return { rows: S.messages };
+    }
+    if (viewportPrinting) return { rows: S.messages };
+    let view = historyRender.window;
+    if (!view || view.session !== S.current) {
+      // A streamed step can finish while we are away, without a completion
+      // event. Resolve its saved signature before choosing which rows to mount.
+      let anchor = -1;
+      for (const candidate of reading.anchor?.candidates || []) {
+        if (candidate.live && candidate.stream) anchor = S.messages.findIndex(message => remapReadingStream(candidate, message));
+        else if (candidate.id) anchor = S.messages.findIndex(message => message.id === candidate.id);
+        if (anchor < 0) continue;
+        // The saved stream itself is not new output, but subsequent steps
+        // may have arrived without events. Respect earlier unread bookmarks.
+        if (candidate.stream && !reading.pendingLive) {
+          reading.afterSeq = Math.max(reading.afterSeq, S.messages[anchor].seq);
+          reading.pendingLive = S.messages[count - 1].seq > reading.afterSeq;
+        }
+        break;
+      }
+      view = { session: S.current, start: anchor < 0 ? count - size : Math.max(0, anchor - size / 2) };
+      historyRender.window = view;
+      const changeWindow = (start) => {
+        start = Math.max(0, Math.min(S.messages.length - size, start));
+        if (view !== historyRender.window || start === view.start) return;
+        view.start = start;
+        renderHistory();
+      };
+      const spacer = (earlier) => {
+        const button = h("button", { type: "button", class: "btn ghost small", onclick: (event) => {
+          // Replacing rows without moving the viewport can strand the reader
+          // inside a spacer. Anchor the nearest newly revealed message instead.
+          const moveFocus = document.activeElement === event.currentTarget;
+          const next = S.messages[view.start + (earlier ? -1 : size)];
+          if (view !== historyRender.window || !next) return;
+          S.follow = false;
+          reading.anchor = null;
+          changeWindow(view.start + (earlier ? -1 : 1) * size / 2);
+          const row = rendered.get(next.id);
+          if (!row?.isConnected) return;
+          row.showBody();
+          writeReadingTop(box.scrollTop + row.getBoundingClientRect().top -
+            box.getBoundingClientRect().top - box.clientHeight / 3);
+          reading.anchor = captureReadingAnchor();
+          if (moveFocus) {
+            row.tabIndex = -1;
+            row.focus({ preventScroll: true });
+          }
+        } }, earlier ? "Show earlier messages" : "Show later messages");
+        const el = h("div", { class: earlier ? "history-spacer earlier" : "history-spacer later" }, button);
+        if (earlier) el.style.alignContent = "end";
+        return el;
+      };
+      view.before = spacer(true);
+      view.after = spacer(false);
+      view.onScroll = () => {
+        if (view !== historyRender.window || view.frame) return;
+        view.frame = requestAnimationFrame(() => {
+          view.frame = 0;
+          if (view !== historyRender.window || S.follow || viewportPrinting) return;
+          // Tab can scroll a spacer's button into view. Do not skip another
+          // window before Enter or Space has activated that control.
+          if (performance.now() >= reading.intentUntil &&
+              (view.before.contains(document.activeElement) || view.after.contains(document.activeElement))) return;
+          if (reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && performance.now() < reading.writeUntil) return;
+          const viewport = box.getBoundingClientRect();
+          const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();
+          if (view.before.isConnected && before.bottom > viewport.top - 40) {
+            changeWindow(view.start - Math.max(size / 2, Math.ceil((before.bottom - viewport.top) / 96)));
+          } else if (view.after.isConnected && after.top < viewport.bottom + 40) {
+            changeWindow(view.start + Math.max(size / 2, Math.ceil((viewport.bottom - after.top) / 96)));
+          }
+        });
+      };
+      view.dispose = () => {
+        box.removeEventListener("scroll", view.onScroll);
+        if (view.frame) cancelAnimationFrame(view.frame);
+        view.below.clear();
+        view.source = view.cache = null;
+        historyRender.window = null;
+      };
+      box.addEventListener("scroll", view.onScroll, { passive: true });
+    }
+    if (S.follow) view.start = count - size;
+    view.start = Math.min(view.start, count - size);
+    // Off-window completions and corrections produce no DOM mutation. Keep
+    // only references to the omitted records below the reader, never nodes.
+    const end = view.start + size, oldEnd = view.end ?? count;
+    const previous = view.below;
+    const changedData = view.source !== S.messages || view.count !== count || reading.changed;
+    const rebuild = changedData || (reading.pendingLive && !view.pendingLive);
+    view.pendingLive = reading.pendingLive;
+    if (changedData) view.cache = {};
+    view.source = S.messages;
+    view.count = count;
+    view.end = end;
+    // A geometry-only repaint does not need to walk the history. Moving
+    // the window changes just the records that cross its lower boundary.
+    if (rebuild) view.below = new Map();
+    else if (end === count) view.below.clear();
+    else for (let i = oldEnd; i < end; i++) view.below.delete(S.messages[i].id);
+    if (!S.follow && end < count) {
+      const pending = [...reading.unseen.keys(), ...reading.deferred.keys()];
+      const until = rebuild ? count : oldEnd;
+      for (let i = end; i < until; i++) {
+        const message = S.messages[i], row = rendered.get(message.id);
+        const old = previous?.get(message.id) || row?.currentMessage;
+        const changed = reading.changed && (!old || old.content !== message.content || old.meta !== message.meta);
+        const evicted = row && pending.some(node => row.contains(node));
+        if (changed || evicted || (reading.pendingLive && message.seq > reading.afterSeq)) reading.unseenIds.add(message.id);
+        view.below.set(message.id, message);
+      }
+    }
+    view.before.style.height = (view.start * 96) + "px";
+    view.after.style.height = ((count - view.start - size) * 96) + "px";
+    return { rows: S.messages.slice(view.start, end), start: view.start, cache: view.cache, before: view.start ? view.before : null,
+      after: view.start + size < count ? view.after : null };
+  }
   function renderHistory({ newContent = false } = {}) {
     if (S.canvas && S.canvas.sessionId !== S.current) closeCanvas();
     const box = $("transcript");
@@ -5567,14 +5783,14 @@
         historyRender.live = null;
         historyRender.welcome = null;
         historyRender.banner = null;
-        rendered.clear();
+        clearRenderedMessages();
       }
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
-        rendered.clear();
+        clearRenderedMessages();
         if (!historyRender.welcome) historyRender.welcome = welcome();
         if (S.current && !S.daemonOnline) {
           if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
@@ -5592,33 +5808,63 @@
         if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
         wanted.push(historyRender.banner);
       }
-      const lastUser = [...S.messages].reverse().find((m) => m.role === "user" && m.generated_by == null);
-      const lastAnswer = [...S.messages].reverse().find((m) => m.role === "assistant" && m.content);
+      const window = historyWindow(box), cache = window.cache || {};
+      if (!("lastUser" in cache)) {
+        const newest = [...S.messages].reverse();
+        cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
+        cache.lastAnswer = newest.find((m) => m.role === "assistant" && m.content);
+      }
+      const { lastUser, lastAnswer } = cache;
       const active = new Set(), messageIds = new Set();
       // Recompute the display context on normal renders, including local
       // midnight and timezone changes, without touching stable turn nodes.
       const today = new Date().toDateString();
       const timeContext = [uiLocale(), today, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");
+      // Intl.DateTimeFormat setup dominates a mobile frame when repeated per row.
+      if (historyRender.formatContext !== timeContext) {
+        const formatters = new Map();
+        historyRender.formatContext = timeContext;
+        historyRender.formatStamp = (value, options) => {
+          const key = JSON.stringify(options);
+          if (!formatters.has(key)) formatters.set(key, new Intl.DateTimeFormat(uiLocale(), options));
+          return formatters.get(key).format(value);
+        };
+      }
       let turn = null, group = null;
       const open = (role, when, msg) => {
         const g = speaker(role);
         if (g === group && turn) return turn.items;
         group = g;
-        // A turn's first message is its stable key. Users always start a turn.
-        const key = g + ":" + currentMessage.id;
+        // A window can start inside one long assistant/Tool turn. Preserve
+        // its real key so moving the window never detaches the focused row.
+        let first = currentMessage;
+        if (window.before && currentMessage === window.rows[0] && g !== "user") {
+          let start = window.start;
+          const known = cache.leadingTurn;
+          while (start > 0) {
+            if (known && start >= known.start && start <= known.end) { start = known.start; break; }
+            const prior = S.messages[start - 1];
+            if (speaker(prior.role === "user" && prior.generated_by != null ? "assistant" : prior.role) !== g) break;
+            start--;
+          }
+          cache.leadingTurn = { start, end: window.start };
+          first = S.messages[start];
+          when = first.created_at;
+        }
+        const key = g + ":" + first.id;
         turn = historyRender.turns.get(key);
         if (!turn) {
           const who = h("div", { class: "who " + g }, WHO[g]);
           const time = h("span");
           who.append(time);
           const body = h("div");
-          turn = { el: h("div", { class: "turn " + g, "data-turn-id": currentMessage.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
+          turn = { el: h("div", { class: "turn " + g, "data-turn-id": first.id }, who, body), who, time, body, edit: null, decorations: null, decorationKey: null };
           historyRender.turns.set(key, turn);
         }
         turn.items = [];
         turn.message = currentMessage;
         if (turn.when !== when || turn.timeContext !== timeContext) {
-          const stamp = turnTimestamp(when, today);
+          const stamp = turnTimestamp(when, today, historyRender.formatStamp);
           turn.time.replaceChildren(...(stamp ? [stamp] : []));
           turn.time.hidden = !stamp;
           turn.when = when;
@@ -5635,7 +5881,8 @@
         return turn.items;
       };
       let currentMessage;
-      for (const m of S.messages) {
+      if (window.before) wanted.push(window.before);
+      for (const m of window.rows) {
         currentMessage = m;
         messageIds.add(m.id);
         if (m.role === "user" && m.generated_by == null) {
@@ -5681,6 +5928,7 @@
           }));
         }
       }
+      if (window.after) wanted.push(window.after);
       for (const [key, entry] of historyRender.turns) {
         if (!active.has(key)) {
           releaseAttachmentObjectUrls(entry.el);
@@ -5701,7 +5949,11 @@
         }
         reconcileChildren(entry.body, entry.items);
       }
-      for (const id of rendered.keys()) if (!messageIds.has(id)) rendered.delete(id);
+      for (const [id, node] of rendered) if (!messageIds.has(id)) {
+        messageObserver?.unobserve(node);
+        pendingBodies.delete(node);
+        rendered.delete(id);
+      }
       if (!historyRender.live) historyRender.live = h("div", { id: "live", class: "turn", "data-live-root": S.current });
       wanted.push(historyRender.live);
       reconcileChildren(box, wanted);
@@ -6419,11 +6671,28 @@
     // A Session may have finished while it was not selected. Resolve a saved
     // live bookmark against the matching persisted step, not an empty #live.
     if (candidate.live && candidate.stream) {
-      const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
-      if (committed) remapReadingStream(candidate, committed);
+      // Replayed arrays can replace old content; ordinary live fragments
+      // should not rescan the same history while waiting for the saved block.
+      // In-place completions already remap through commitReadingStream().
+      const checked = candidate.checked ||= new WeakMap();
+      if (checked.get(S.messages) !== S.messages.length) {
+        const committed = S.messages.find(message => readingStreamMatches(message, candidate.stream));
+        if (committed) remapReadingStream(candidate, committed);
+        else checked.set(S.messages, S.messages.length);
+      }
+      if (candidate.live) {
+        // Tool rows before the live text may have disappeared while away.
+        const live = box.querySelector("[data-live-root] .streaming");
+        const block = live?.querySelectorAll(anchorBlocks)[candidate.stream.block];
+        if (block) candidate.node = block;
+        return block;
+      }
     }
     const message = candidate.live ? box.querySelector("[data-live-root]")
       : [...box.querySelectorAll("[data-message-id]")].find(node => node.dataset.messageId === candidate.id);
+    // A saved block can be deep inside a tall message. Its short placeholder
+    // may never intersect if we restore the old scrollTop before building it.
+    if (candidate.block >= 0 && message?.observedMessage && !message.messageSignature) message.showBody();
     const node = message && (candidate.block < 0 ? message : message.querySelectorAll(anchorBlocks)[candidate.block]);
     if (node) candidate.node = node;
     return node;
@@ -6561,7 +6830,9 @@
     for (const [node, start] of reading.unseen) {
       if (!node.isConnected || !box.contains(node) || outputBottom(node, start) <= bottom + 1) reading.unseen.delete(node);
     }
-    $("jump").classList.toggle("hidden", S.follow || !reading.unseen.size);
+    const omitted = historyRender.window?.after.isConnected &&
+      [...reading.unseenIds].some(id => historyRender.window.below.has(id));
+    $("jump").classList.toggle("hidden", S.follow || !(reading.unseen.size || omitted));
   }
   function observeReadingNodes(records) {
     const changed = readingGeometryChanged(records);
@@ -6630,6 +6901,7 @@
   watchReadingDetails($("transcript"));
   function resumeReadingFollow() {
     S.follow = true;
+    if ($("transcript").querySelector(".history-spacer.later")) renderHistory();
     reading.unseen.clear(); reading.unseenIds.clear(); reading.deferred.clear();
     reading.pendingContent = false; reading.pendingLive = false;
     setReadingAdjustment(0);
@@ -7207,8 +7479,28 @@
   function approvalContextCard(context) {
     if (!context) return null;
     const call = context.call;
+    const environment = context.environment;
     return h("div", { class: "approval-context" },
       (context.scope_warnings || []).map(warning => h("p", { class: "error scope-warning" }, "⚠ " + approvalText(warning))),
+      environment ? h("section", { class: "environment-preview" },
+        (environment.declared_keys || []).length ? h("p", null,
+          "Environment names declared for this Tool (values hidden): ",
+          environment.declared_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        (environment.invocation_keys || []).length ? h("p", null,
+          "Environment names in this invocation preview (values hidden): ",
+          environment.invocation_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        environment.invocation_keys_incomplete ? h("p", { class: "muted" },
+          "⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.") : null,
+        (environment.missing_grants || []).map(key => h("p", { class: "error scope-warning" },
+          "⚠ If passed to a child process, " + approvalText(key) + " requires env:" + approvalText(key) + "; otherwise that process call is denied.")),
+        environment.runtime_unknown ? h("p", { class: "muted" },
+          "This Tool may set child environment variables at run time. Names computed by its code are not known before execution. When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.") : null) : null,
       (context.sources || []).length ? h("section", { class: "attention source-taint" },
         h("strong", null, "This Run read external content:"),
         h("ul", null, context.sources.map(source => h("li", null, approvalText(source.tool + " (" + source.kind + "): " + source.origin))))) : null,
@@ -7302,6 +7594,7 @@
               scopePicker(req, c))),
         req.detail && !req.tool_id ? null : h("li", null, h("span", { class: "tag" }, "memory " + req.memory_mb + " MB"))),
       req.code ? h("details", { class: "chip" }, h("summary", null, "Code (first lines)"), h("pre", { class: "diff" }, approvalText(req.code))) : null,
+      req.tool_id && Number.isSafeInteger(req.version) && req.version > 0 ? approvalSource(req) : null,
       h("p", { class: "muted" }, tr(promo
         ? "The new version replaces the current one; rollback stays available."
         : "Approve lasts for this Tool until its capabilities widen. Allow once covers this call only."))));
@@ -7682,7 +7975,9 @@
       try { await rememberApprovalHelp(); }
       catch (error) { note("Could not save the approval help preference (" + error.message + ")", true); }
     }
-    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : ""));
+    const denialHint = !approved && rememberDenial && req.tool_id && req.kind !== "promotion"
+      ? ". To undo, open Approvals → Remembered denials and choose Forget." : "";
+    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : "") + denialHint);
     if (!S.approvals.length && isRunning()) setActivity("waiting for model");
     renderApproval();
     renderStatus();
@@ -7834,6 +8129,47 @@
     renderApprovals();
     return true;
   }
+  let denialOverviewSeq = 0;
+  async function refreshDenialOverview() {
+    const seq = ++denialOverviewSeq;
+    if (!$("denial-overview").open || S.view !== "approvals") return;
+    const scope = S.storageScope, socket = S.ws;
+    const current = () => seq === denialOverviewSeq && S.ws === socket && S.storageScope === scope
+      && S.view === "approvals" && $("denial-overview").open;
+    const list = $("remembered-denials"), overview = $("security-overview");
+    list.textContent = "Loading…";
+    overview.textContent = "Loading…";
+    const [denials, security] = await Promise.allSettled([request({ type: "list_denials" }), request({ type: "security_status" })]);
+    if (!current()) return;
+    if (security.status === "fulfilled") {
+      overview.textContent = security.value.report || JSON.stringify(security.value, null, 2);
+    } else {
+      overview.textContent = "Security overview unavailable.";
+    }
+    if (denials.status !== "fulfilled" || !Array.isArray(denials.value)) {
+      list.textContent = "Remembered denials unavailable.";
+      return;
+    }
+    list.replaceChildren();
+    if (!denials.value.length) list.textContent = "No remembered denials.";
+    for (const row of denials.value) {
+      list.append(h("div", { class: "actions" },
+        h("code", {}, row.capability),
+        h("span", { class: "muted" }, row.tool_name),
+        h("button", { type: "button", class: "btn small", onclick: async () => {
+          if (!current()) return;
+          if (!await ask({ title: "Forget remembered denial?", body: h("p", {}, row.capability), ok: "Forget" })) return;
+          if (!current()) return;
+          try {
+            await request({ type: "forget_denial", capability: row.capability });
+          } catch (error) {
+            if (current()) toast("Could not confirm removal: " + error.message, true);
+          }
+          if (current()) await refreshDenialOverview();
+        } }, "Forget")));
+    }
+  }
+  $("denial-overview").addEventListener("toggle", refreshDenialOverview);
   const grantKey = (g) => [g.tool_id, g.capability, g.scope, g.session_id || ""].join("|");
   function shownGrants() {
     const fam = $("approvals-family").value;
@@ -7936,10 +8272,73 @@
   $("revoke-selected").onclick = () => revokeGrants(shownGrants().filter((g) => S.grantsSelected.has(grantKey(g))));
   $("revoke-all").onclick = () => revokeGrants(shownGrants());
 
+  // Older daemons ignore the selector. Never present their latest source as
+  // the requested historical version, especially in a pending approval.
+  async function loadRegistrySource(kind, id, version, pre, active) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const valid = () => S.channel === channel && S.ws === ws && S.conn === conn && pre.isConnected && active();
+    if (!valid()) return false;
+    pre.textContent = "Loading v" + version + "…";
+    try {
+      const result = await request({ type: "get_" + kind, id, versions: { version } });
+      if (!valid()) return false;
+      const selected = result?.[kind]?.id === id && Array.isArray(result.versions) &&
+        result.versions.find((v) => v.version === version);
+      if (typeof selected?.code !== "string") throw new Error("No source returned for v" + version + ".");
+      pre.textContent = approvalText(selected.code);
+      return true;
+    } catch (e) {
+      if (valid()) pre.textContent = approvalText(e.message || e);
+      return false;
+    }
+  }
+  function approvalSource(req) {
+    const pre = h("pre", { class: "diff" });
+    let pending = false;
+    const details = h("details", { class: "chip", ontoggle: async () => {
+      if (!details.open || pending) return;
+      pending = true;
+      pending = await loadRegistrySource("tool", req.tool_id, req.version, pre, () => S.approvals[0] === req);
+    } }, h("summary", null, "Full code v" + req.version), pre);
+    return details;
+  }
+  function registryHistory(kind, d, rollback) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const owner = d[kind];
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
+    const select = h("select", { "aria-label": owner.name + " source version" },
+      history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
+        "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
+        (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
+        (v.size_bytes == null ? "" : " · " + uiFormat(v.size_bytes) + " B"))));
+    const action = h("div", { class: "detail-actions" });
+    let sequence = 0;
+    select.addEventListener("change", async () => {
+      const step = ++sequence, version = Number(select.value);
+      const active = () => step === sequence && select.isConnected &&
+        S.channel === channel && S.ws === ws && S.conn === conn &&
+        (kind === "module" ? S.moduleDetail === d : S.toolDetail === d && S.selectedTool === owner.id);
+      action.replaceChildren();
+      pre.textContent = "";
+      pre.hidden = version === owner.current_version;
+      if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
+      const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
+      if (loaded && active()) action.replaceChildren(h("button", {
+        type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
+      }, "Roll back to v" + version));
+    });
+    return h("div", { class: "versions" }, select, pre, action);
+  }
+
   // ----------------------------------------------------- modules (§7.7)
+  let moduleSeq = 0;
   async function openModule(id) {
+    const seq = ++moduleSeq, channel = S.channel, ws = S.ws, conn = S.conn;
     S.moduleEditing = false;
-    S.moduleDetail = id ? await act({ type: "get_module", id }) : null;
+    const detail = id ? await act({ type: "get_module", id, versions: "history" }) : null;
+    if (seq !== moduleSeq || channel !== S.channel || ws !== S.ws || conn !== S.conn) return;
+    S.moduleDetail = detail;
     renderTools();
   }
   function moduleDetail(d) {
@@ -7948,12 +8347,9 @@
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-          v.version === m.current_version
-            ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-            : h("button", { class: "version", type: "button", title: "Make v" + v.version + "'s code current again (as a new version)", onclick: async () => {
-              if (await act({ type: "rollback_module", id: m.id, version: v.version }, "Rolled " + m.name + " back to v" + v.version + "'s code")) openModule(m.id);
-            } }, "v" + v.version + " " + v.author)))),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, async (version) => {
+          if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+        })),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
     if (S.moduleEditing) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
@@ -8099,10 +8495,11 @@
     const channel = S.channel, ws = S.ws, conn = S.conn;
     const valid = () => {
       const d = S.toolDetail;
-      const idx = d && d.versions.findIndex((v) => v.version === to);
+      const history = d?.version_summaries?.length ? d.version_summaries : d?.versions;
+      const idx = history?.findIndex((v) => v.version === to);
       return S.channel === channel && S.ws === ws && S.conn === conn &&
         S.selectedTool === id && d && d.tool.id === id && d.tool.current_version === to &&
-        idx > 0 && d.versions[idx - 1].version === from;
+        idx > 0 && history[idx - 1].version === from;
     };
     const pre = h("pre", { class: "diff" }, "Open to load changes.");
     const details = h("details", { class: "chip" }, h("summary", null, "Changes v" + from + " → v" + to), pre);
@@ -8142,10 +8539,7 @@
     box.append(h("h3", null, toolLabel(t)), h("p", { class: "muted", style: "margin:0" }, t.description), descriptionReviewCard(d.description_review, d.description_reviews));
     box.append(h("dl", { class: "kv" },
       h("dt", null, "Status"), h("dd", null, h("span", { class: "status-pill " + (t.disabled ? "mid" : t.needs_attention ? "bad" : t.retired ? "" : "good") }, t.disabled ? "switched off" : t.needs_attention ? "needs attention" : t.retired ? "retired" : "active")),
-      h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-        v.version === t.current_version
-          ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-          : h("button", { class: "version", type: "button", title: "Roll back to v" + v.version, onclick: () => rollbackTool(t, v.version) }, "v" + v.version + " " + v.author)))),
+      h("dt", null, "Versions"), h("dd", null, registryHistory("tool", d, (version) => rollbackTool(t, version))),
       h("dt", null, "Tags"), h("dd", null, h("input", { class: "tags-input", type: "text", value: (t.tags || []).join(" "), placeholder: "git web …", "aria-label": "Tags, separated by spaces", title: "Enter saves",
         onkeydown: (e) => { if (e.key === "Enter") act({ type: "set_tool_tags", id: t.id, tags: e.target.value.split(/[\s,]+/).filter(Boolean) }, "Tags saved"); } })),
       h("dt", null, "Uses"), h("dd", null, dependencyLinks(d.uses), (d.modules || []).length ? h("span", { class: "muted" }, (d.uses || []).length ? " · modules " : "modules ", d.modules.join(", ")) : null, !(d.uses || []).length && !(d.modules || []).length ? h("span", { class: "muted" }, "nothing") : null),
@@ -8179,10 +8573,11 @@
         h("div", { class: "muted" }, "input"), h("pre", null, pretty(d.example.input)),
         h("div", { class: "muted" }, "output"), h("pre", null, pretty(d.example.output))));
     }
-    const idx = d.versions.findIndex((v) => v.version === t.current_version);
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const idx = history.findIndex((v) => v.version === t.current_version);
     if (idx > 0) {
       // What the current version changed (optimiser promotion or agent edit).
-      const from = d.versions[idx - 1].version;
+      const from = history[idx - 1].version;
       box.append(toolVersionChanges(t.id, from, t.current_version));
     }
     const editing = S.editingCode && S.editingCode.toolId === t.id;
@@ -8489,6 +8884,10 @@
     return value;
   }
 
+  function mcpLoginVisible(server) {
+    return server.transport === "http" && server.state === "auth needed";
+  }
+
   function renderSettings() {
     const box = $("settings");
     const focused = document.activeElement;
@@ -8565,7 +8964,7 @@
           h("td", { class: "num" }, m.tool_count + " tools" + (m.disabled_tools && m.disabled_tools.length ? " (" + m.disabled_tools.length + " off)" : "")),
           h("td", null,
             h("button", { class: "btn small", type: "button", onclick: () => act({ type: "restart_mcp_server", name: m.name }, "Restarted " + m.name).then(refreshSettings) }, "Restart"),
-            m.state === "auth needed" ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
+            mcpLoginVisible(m) ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
             m.transport === "stdio" ? h("button", { class: "btn small", type: "button", onclick: () => showMcpLog(m.name) }, "Log") : null,
             m.disabled ? null : h("button", { class: "btn small", type: "button", onclick: () => showMcpTools(m.name) }, "Tools"),
             h("button", { class: "btn small danger", type: "button", onclick: async () => {
@@ -9475,10 +9874,12 @@
     const v = await act({ type: "status" });
     if (!v) return;
     const r = v.resources || {};
+    const cpuSemantics = r.cpu_percent_semantics === "lifetime_average" ? "lifetime average" :
+      r.cpu_percent_semantics === "decaying_average" ? "decaying average" : "best-effort";
     const rows = [
       ["daemon", "pid " + v.pid + " · " + v.version],
       ["uptime", r.uptime_secs != null ? daemonUptime(r.uptime_secs) : "?"],
-      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · cpu " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
+      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · CPU " + cpuSemantics + " " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
       ["database", humanBytes(r.db_bytes) + " · artifacts " + humanBytes(r.artifacts_bytes)],
       ["work", v.sessions + " Sessions · " + (v.running_sessions || []).length + " running Runs · " + r.running_invocations + " pending Invocations"],
     ];
@@ -9507,6 +9908,7 @@
       h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
+    if (tool.off_no_longer_offered === true) return "off, no longer offered (turn on to forget)";
     if (typeof tool.enabled !== "boolean") return "unknown";
     if (typeof tool.listed_in_new_session_prefix !== "boolean"
       || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
@@ -9587,6 +9989,7 @@
             }
             enabled = desired;
             if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            if (enabled && updated.sync_pending) note("Tool preference saved; server sync is pending.");
             refreshSettings();
             if (!body.isConnected) return;
             const fresh = await list();
@@ -9658,8 +10061,14 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const response = await act({ type: "mcp_import_candidates", cwd: null, include_errors: true });
-    if (!response) return;
+    const channel = S.channel, sessionId = S.current;
+    // Main Chat may not be in the sessions page after a refresh.
+    const projectCwd = () => (S.sessions.find((s) => s.id === sessionId)
+      || (S.mainChat?.id === sessionId ? S.mainChat : null))?.cwd || null;
+    const cwd = projectCwd();
+    const current = () => channel === S.channel && sessionId === S.current && cwd === projectCwd();
+    const response = await act({ type: "mcp_import_candidates", cwd, include_errors: true });
+    if (!response || !current()) return;
     const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
     const safeImport = list.safe_import === true;
     const candidates = (list.candidates || []).map(candidate => ({
@@ -9667,28 +10076,39 @@
       unresolved: candidate.unresolved || candidate.missing_env || [],
     }));
     const errors = list.errors || [];
-    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const searched = (Array.isArray(list.searched) ? list.searched : [])
+      .filter((location) => location && typeof location.source === "string")
+      .map((location) => location.file ? location.source + ": " + location.file : location.source)
+      .join(", ");
+    const emptyText = searched
+      ? "no MCP servers found. Searched: " + searched
+      : "no MCP servers found in Claude Desktop, Cursor or VS Code configs";
+    if (!candidates.length && !errors.length && !searched) return note(emptyText);
     const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
         c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
       h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
         ? h("span", { class: "error" }, "update the daemon for safe imports")
         : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
+          c.file ? h("p", null, "From ", h("code", null, c.file)) : null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
           h("label", null, skip, " Skip secrets; I'll set env/header values myself"));
         const warning = c.unresolved.length
           ? "\nUnresolved placeholders: " + c.unresolved.join(", ") + ". Confirm explicitly; this server may not work until they're resolved."
           : "";
         if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling." + warning, body, ok: "Import disabled" }))) return;
+        if (!current()) return toast("The active Session changed. Reopen MCP import.", true);
         const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked, allow_unresolved: c.unresolved.length > 0, replace: false }, null, 120000);
         if (!r) return;
         ev.target.replaceWith(h("span", { class: "muted" }, "imported disabled and untrusted"));
         refreshSettings();
       } }, "Add"))));
     modal("Import MCP servers", h("div", null,
-      h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      h("p", { class: "muted" }, rows.length
+        ? "Check each command before adding it: it runs on the daemon's machine." : emptyText),
       ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
       !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
       rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
@@ -10060,7 +10480,7 @@
     S.toolDetailError = null;
     renderView();
     if (!quiet && S.editingCode && S.editingCode.toolId !== id) S.editingCode = null;
-    const d = await act({ type: "get_tool", id }, null, undefined, () => selectTool(id, true));
+    const d = await act({ type: "get_tool", id, versions: "history" }, null, undefined, () => selectTool(id, true));
     if (seq !== toolSeq || S.selectedTool !== id) return;
     if (d) S.toolDetail = d;
     else S.toolDetailError = id;
@@ -10218,7 +10638,6 @@
       if (r.last_run && r.last_run.steps) (S.usage = S.usage || {})[id] = r.last_run;
       renderStatus();
     }).catch(() => {});
-    if (!sameSession) rendered.clear(); // a reload may carry edited messages
     renderChips();
     const draftKey = sessionCacheKey(S.storageScope, id);
     const draft = Object.prototype.hasOwnProperty.call(attachmentDrafts, draftKey) ? attachmentDrafts[draftKey] : loadDraft(S.storageScope, id);
@@ -10233,10 +10652,12 @@
     S.others = [];
     request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
       .then((r) => {
+        if (seq !== sessionSeq || S.current !== id) return;
         // The client list can arrive before this reply: drop ourselves now.
         S.conn = r && r.conn;
         S.others = (S.others || []).filter((c) => c.conn !== S.conn);
         renderStatus();
+        if (r?.comparison_ack_v1) return request({ type: "watch_comparison_notices", session_id: id });
       }).catch(() => {});
     prefs.set(sessionStorageKey(S.storageScope), id);
     S.editMessageId = editingMessageId || null;
@@ -11628,14 +12049,45 @@
         return;
       case "comparison_ready":
         if (here) {
+          // Remember only recently presented IDs across connection changes.
+          // A lost ACK must trigger a new receipt, not a second dialog.
+          const id = ev.ack_required && ev.comparison_id;
+          const seen = S.presentedComparisons ||= new Set();
+          const acknowledge = () => {
+            if (!id) return;
+            seen.add(id);
+            if (seen.size > 128) seen.delete(seen.values().next().value);
+            request({ type: "ack_comparison_notice", comparison_id: id }).catch(() => {});
+          };
+          if (id && seen.has(id)) { acknowledge(); break; }
+          if (ev.error) { note(ev.error, true); acknowledge(); break; }
           const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
+          const channel = S.channel, conn = S.conn;
+          const stillHere = () => S.current === ev.session_id && S.channel === channel && S.conn === conn;
+          // An adopted report can be displayed on one of its own forks.
+          // Never offer to delete the active Session or keep a missing fork.
+          const canClean = ev.results.length > 1 && ev.results.every(r => r.session_id && r.session_id !== ev.session_id && r.status !== "unavailable");
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
-            h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
+            r.status !== "unavailable" && r.session_id ? h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session") : null,
+            canClean ? h("button", { class: "btn small", type: "button", onclick: async (e) => {
+              const dialog = e.currentTarget.closest(".backdrop");
+              if (!stillHere()) return;
+              const others = ev.results.filter(other => other.session_id !== r.session_id && other.session_id !== ev.session_id);
+              const ok = await ask({title: "Keep " + modelLabel(r) + " and delete other forks?", text: others.map(modelLabel).join(", "), ok:"Delete other forks", danger:true});
+              if (!ok || !stillHere()) return;
+              closeDialog(dialog);
+              for (const other of others) {
+                if (!stillHere()) return;
+                if (!await act({type:"delete_session", id:other.session_id})) return;
+              }
+              await refreshSessions();
+            } }, "Keep this fork and delete the others") : null));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
+          acknowledge();
         }
         break;
       case "step_pending":
