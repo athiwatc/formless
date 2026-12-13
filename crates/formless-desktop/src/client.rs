@@ -3770,14 +3770,19 @@ impl<R: AsyncBufRead + Unpin> Frames<R> {
             self.partial.extend_from_slice(&bytes[..len]);
             self.reader.consume(len);
             if end.is_some() {
-                let message = serde_json::from_slice(&self.partial).map_err(|e| {
+                let message = serde_json::from_slice(&self.partial);
+                let skip =
+                    message.is_err() && formless_protocol::is_unknown_event_frame(&self.partial);
+                self.partial.clear();
+                if skip {
+                    continue;
+                }
+                return message.map(Some).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("Unrecognized daemon frame: {e}"),
                     )
                 });
-                self.partial.clear();
-                return message.map(Some);
             }
         }
     }
@@ -6414,6 +6419,56 @@ mod tests {
         ));
         drop(writer);
         assert!(frames.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_optional_events_do_not_drop_the_next_reply() {
+        let wire = concat!(
+            "{\"kind\":\"event\",\"type\":\"future_progress\",\"progress\":{\"value\":30}}\n",
+            "{\"kind\":\"event\",\"type\":\"future_status\"}\n",
+            "{\"kind\":\"response\",\"id\":7,\"ok\":true,\"result\":{\"subscribed\":true}}\n",
+            "{\"kind\":\"event\",\"type\":\"approval_help_seen\"}\n",
+            "{\"kind\":\"response\",\"id\":8,\"ok\":false,\"error\":\"permission denied\"}\n",
+        );
+        let mut frames = Frames::new(BufReader::with_capacity(23, wire.as_bytes()));
+        assert!(matches!(
+            frames.next().await.unwrap(),
+            Some(ServerMessage::Response { id: 7, ok: true, result: Some(result), .. })
+                if result == json!({"subscribed": true})
+        ));
+        assert!(matches!(
+            frames.next().await.unwrap(),
+            Some(ServerMessage::Event(Event::ApprovalHelpSeen))
+        ));
+        assert!(matches!(
+            frames.next().await.unwrap(),
+            Some(ServerMessage::Response { id: 8, ok: false, error: Some(error), .. })
+                if error == "permission denied"
+        ));
+        assert!(frames.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn required_and_malformed_frames_still_fail_validation() {
+        for invalid in [
+            r#"{"kind":"response","id":7}"#,
+            r#"{"kind":"response","type":"future_progress","id":7}"#,
+            r#"{"kind":"future_reply","type":"future_progress"}"#,
+            r#"{"kind":"event","type":"approval_requested"}"#,
+            r#"{"kind":"event","type":"main_chat_backend_changed","backend":{"kind":"future_backend"}}"#,
+            r#"{"kind":"event","type":null}"#,
+            r#"{"kind":"event","type":""}"#,
+            r#"{"kind":"event","type":"future_progress","type":"future_status"}"#,
+            r#"{"kind":"event","kind":"response","type":"future_progress"}"#,
+            r#"["event","future_progress"]"#,
+            r#"{"kind":"event","type":"future_progress","progress":}"#,
+        ] {
+            let wire = format!("{invalid}\n");
+            let mut frames = Frames::new(BufReader::new(wire.as_bytes()));
+            let error = frames.next().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{invalid}");
+            assert!(error.to_string().starts_with("Unrecognized daemon frame:"));
+        }
     }
 
     #[tokio::test]
