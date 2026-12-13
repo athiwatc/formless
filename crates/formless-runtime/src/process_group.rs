@@ -84,6 +84,16 @@ impl SupervisedChild {
         self.child.wait().await
     }
 
+    pub async fn terminate_gracefully(self, grace: std::time::Duration) -> io::Result<ExitStatus> {
+        tokio::time::sleep(grace).await;
+        #[cfg(unix)]
+        if let Some(group) = &self.group {
+            group.terminate();
+            tokio::time::sleep(grace).await;
+        }
+        self.finish().await
+    }
+
     fn terminate(&mut self) {
         if let Some(group) = self.group.take() {
             #[cfg(unix)]
@@ -207,6 +217,12 @@ mod platform {
     }
     pub(crate) struct Group(pub(crate) u32);
     impl Group {
+        pub(crate) fn terminate(&self) {
+            // SAFETY: this Invocation created the group with its own child PID.
+            unsafe {
+                libc::killpg(self.0 as libc::pid_t, libc::SIGTERM);
+            }
+        }
         pub(crate) fn kill(&self) {
             // SAFETY: this Invocation created the group with its own child PID.
             unsafe {

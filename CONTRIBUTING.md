@@ -39,8 +39,8 @@ The script runs the shared CI formatting, Clippy, relay tests, wire
 conformance, documentation-link, and locked workspace test commands. It is not
 all of CI. The CI workflow additionally runs:
 
-- A Linux/macOS workspace build-and-test matrix and a separate Windows daemon
-  and console smoke job.
+- A Linux workspace build-and-test job and separate Windows daemon and
+  console tests. Manual dispatch also runs macOS workspace checks.
 - Pi extension tests, relay test-inventory validation, and Linux Chromium and
   loopback-push browser regressions.
 - Offline documentation/tooling suites and Linux AUR, Debian, and RPM
@@ -48,8 +48,8 @@ all of CI. The CI workflow additionally runs:
 - A release workspace build and smoke checks for the binary and generated
   assets.
 
-A separate desktop workflow tests the desktop crate on macOS, Linux, and
-Windows when relevant paths change. See
+A separate desktop workflow tests the desktop crate on Linux and Windows
+when relevant paths change. Manual dispatch adds macOS. See
 [the CI workflow](.github/workflows/ci.yml) and
 [desktop workflow](.github/workflows/desktop.yml) for the full matrix.
 

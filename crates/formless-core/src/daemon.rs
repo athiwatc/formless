@@ -1602,6 +1602,15 @@ impl MessageSearchMaintenance {
     }
 }
 
+const RESOURCE_CACHE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct ResourceCacheState {
+    resources: Option<Value>,
+    sampled_at: Option<std::time::Instant>,
+    sampling: bool,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1609,6 +1618,8 @@ pub struct Daemon {
     /// Read-only connections for client queries (lists, search, exports),
     /// so a slow read never holds up writes behind the main store lock.
     readers: Vec<StdMutex<Store>>,
+    resource_cache: Arc<tokio::sync::Mutex<ResourceCacheState>>,
+    resource_cache_changed: tokio::sync::watch::Sender<()>,
     pub(crate) runs: Arc<StdMutex<HashMap<String, RunCtl>>>,
     /// Runs whose terminal snapshot/event publication has not finished yet.
     run_publications: StdMutex<HashMap<(String, String), usize>>,
@@ -1647,6 +1658,8 @@ pub struct Daemon {
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
+    /// Each outstanding registry post-hook call holds one additional reference.
+    registry_post_hooks: Arc<()>,
     pipeline_keys: StdMutex<HashMap<SendKey, pipeline_daemon::CachedPipeline>>,
     input_taint: crate::approval_preview::TaintIndex,
     #[cfg(test)]
@@ -1741,7 +1754,7 @@ pub struct Daemon {
     /// A prompt proposal is being generated (one at a time).
     pub(crate) proposing: Arc<AtomicBool>,
     /// Hook commands the user approved this daemon lifetime (SPEC §9.8).
-    hook_approvals: StdMutex<std::collections::HashSet<String>>,
+    hook_approvals: StdMutex<crate::hook_grants::HookGrants>,
     /// The opt-in localhost web UI, while running (SPEC §12).
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
@@ -1921,6 +1934,8 @@ impl Daemon {
             paths,
             store: Arc::new(StdMutex::new(store)),
             readers,
+            resource_cache: Arc::new(tokio::sync::Mutex::new(ResourceCacheState::default())),
+            resource_cache_changed: tokio::sync::watch::channel(()).0,
             runs: Arc::new(StdMutex::new(HashMap::new())),
             run_publications: StdMutex::new(Default::default()),
             approvals: Arc::new(StdMutex::new(HashMap::new())),
@@ -1948,6 +1963,7 @@ impl Daemon {
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
+            registry_post_hooks: Arc::new(()),
             pipeline_keys: StdMutex::new(Default::default()),
             input_taint: Arc::new(StdMutex::new(Default::default())),
             #[cfg(test)]
@@ -2838,6 +2854,143 @@ impl Daemon {
         Ok(topic)
     }
 
+    async fn status_response(self: &Arc<Self>) -> Result<serde_json::Value> {
+        let auth = self.config().map(|cfg| {
+            let status = crate::auth::auth_status(&self.paths, &cfg.provider);
+            json!({
+                "mode": status.mode,
+                "credential_present": status.credential_present,
+                "has_refresh_token": status.has_refresh_token,
+                "expires_at": status.expires_at,
+            })
+        });
+        let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
+        running.sort();
+        let on_disk = build_id();
+        let stale = !on_disk.is_empty() && on_disk != self.build;
+        let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
+        let (missing, model_checked_at, model_checks_skipped) =
+            self.model_listing_health.locked().report();
+        let mut status = json!({
+            "rate_limits": crate::provider::rate_limits(),
+            "attachment_limits": self.attachment_limits,
+            "missing_models": missing,
+            "model_listing_checked_at": model_checked_at,
+            "model_listing_checks_skipped": model_checks_skipped,
+            "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
+            "protocol": PROTOCOL_VERSION,
+            "min_protocol": MIN_PROTOCOL_VERSION,
+            "max_protocol": PROTOCOL_VERSION,
+            "features": formless_protocol::FEATURES,
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": self.build,
+            // The binary on disk was replaced since start-up (§9.3).
+            "stale": stale,
+            // The approval mode this daemon enforces now (§10.3).
+            "secure": secure,
+            "approval_help_seen": crate::onboarding::load(&self.paths)
+                .map(|seen| seen.approval_help).unwrap_or_default(),
+            "running_sessions": running,
+            "pid": std::process::id(),
+            "auth": auth.ok(),
+        });
+        let mut resources = self.cached_resources().await;
+        status["sessions"] = resources
+            .get("session_count")
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        if let Some(object) = resources.as_object_mut() {
+            object.remove("session_count");
+        }
+        status["resources"] = resources;
+        Ok(status)
+    }
+
+    async fn cached_resources(self: &Arc<Self>) -> Value {
+        let daemon = Arc::clone(self);
+        self.cached_resources_with(move || daemon.measure_resources())
+            .await
+    }
+
+    async fn cached_resources_with<F>(self: &Arc<Self>, sample: F) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        self.cached_resources_with_interval(RESOURCE_CACHE_INTERVAL, sample)
+            .await
+    }
+
+    async fn cached_resources_with_interval<F>(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+        sample: F,
+    ) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        loop {
+            let mut changed = self.resource_cache_changed.subscribe();
+            let mut cache = self.resource_cache.lock().await;
+            if cache.sampled_at.is_some_and(|at| at.elapsed() < interval) {
+                if let Some(resources) = &cache.resources {
+                    return resources.clone();
+                }
+            }
+            if cache.sampling {
+                drop(cache);
+                let _ = changed.changed().await;
+                continue;
+            }
+
+            cache.sampling = true;
+            let state = Arc::clone(&self.resource_cache);
+            let sender = self.resource_cache_changed.clone();
+            drop(cache);
+
+            let refresh = tokio::spawn(async move {
+                let resources = tokio::task::spawn_blocking(sample)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let mut cache = state.lock().await;
+                cache.resources = Some(resources.clone());
+                cache.sampled_at = Some(std::time::Instant::now());
+                cache.sampling = false;
+                drop(cache);
+                sender.send_replace(());
+                resources
+            });
+            return refresh.await.unwrap_or_else(|_| json!({}));
+        }
+    }
+
+    fn measure_resources(&self) -> Value {
+        let mut resources = crate::housekeeping::process_usage(std::process::id());
+        resources["session_count"] = json!(self
+            .with_reader(|store| store.count_sessions())
+            .unwrap_or(0));
+        resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
+        resources["artifacts_bytes"] = json!(self
+            .with_reader(crate::artifacts::usage)
+            .map(|(_, bytes)| bytes)
+            .unwrap_or(0));
+        resources["running_invocations"] = json!(self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.result.locked().is_none())
+            .count());
+        resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
+        resources["client_queues"] = json!(self
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()}))
+            .collect::<Vec<_>>());
+        resources
+    }
+
     /// Handle one request as a connected client's would be (in-process
     /// callers and tests; `Subscribe` needs a connection).
     /// Keep the large protocol dispatch state on the heap. Callers (including
@@ -2860,75 +3013,7 @@ impl Daemon {
                 "max_protocol": PROTOCOL_VERSION,
                 "features": formless_protocol::FEATURES,
             })),
-            Request::Status => {
-                let sessions = self.with_reader(|s| Ok(s.list_sessions()?.len()))?;
-                let auth = self.config().map(|cfg| {
-                    let status = crate::auth::auth_status(&self.paths, &cfg.provider);
-                    json!({
-                        "mode": status.mode,
-                        "credential_present": status.credential_present,
-                        "has_refresh_token": status.has_refresh_token,
-                        "expires_at": status.expires_at,
-                    })
-                });
-                let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
-                running.sort();
-                let on_disk = build_id();
-                let stale = !on_disk.is_empty() && on_disk != self.build;
-                let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
-                // Why the machine might be busy (SPEC §9.3).
-                let mut resources = crate::housekeeping::process_usage(std::process::id());
-                resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
-                resources["artifacts_bytes"] = json!(self
-                    .with_reader(|st| crate::artifacts::usage(st))
-                    .map(|(_, b)| b)
-                    .unwrap_or(0));
-                resources["running_invocations"] = json!(self
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|e| e.result.locked().is_none())
-                    .count());
-                resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
-                // How full each client's queue is (SPEC §9.3).
-                resources["client_queues"] = json!(self
-                    .subs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(
-                        |s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()})
-                    )
-                    .collect::<Vec<_>>());
-                let (missing, model_checked_at, model_checks_skipped) =
-                    self.model_listing_health.locked().report();
-                Ok(json!({
-                    "rate_limits": crate::provider::rate_limits(),
-                    "attachment_limits": self.attachment_limits,
-                    "missing_models": missing,
-                    "model_listing_checked_at": model_checked_at,
-                    "model_listing_checks_skipped": model_checks_skipped,
-                    "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
-                    "resources": resources,
-                    "protocol": PROTOCOL_VERSION,
-                    "min_protocol": MIN_PROTOCOL_VERSION,
-                    "max_protocol": PROTOCOL_VERSION,
-                    "features": formless_protocol::FEATURES,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "build": self.build,
-                    // The binary on disk was replaced since start-up (§9.3).
-                    "stale": stale,
-                    // The approval mode this daemon enforces now (§10.3).
-                    "secure": secure,
-                    "approval_help_seen": crate::onboarding::load(&self.paths)
-                        .map(|seen| seen.approval_help).unwrap_or_default(),
-                    "sessions": sessions,
-                    "running_sessions": running,
-                    "pid": std::process::id(),
-                    "auth": auth.ok(),
-                }))
-            }
+            Request::Status => self.status_response().await,
             Request::GetSettings => {
                 let mut v = self.config()?.settings_summary(&self.paths);
                 v["jobs_warning"] = json!(self.jobs_keep_alive_warning());
@@ -4028,16 +4113,15 @@ impl Daemon {
                 Err(anyhow!("subscribe applies to a client connection"))
             }
             Request::DiffToolVersions { id, from, to } => {
-                let d = self
-                    .with_reader(|st| st.tool_detail(&id))?
-                    .context(RequestFailure::not_found("tool not found"))?;
-                let find = |v: i64| d.versions.iter().find(|x| x.version == v);
-                let (a, b) = (
-                    find(from)
-                        .with_context(|| RequestFailure::not_found(format!("no version {from}")))?,
-                    find(to)
-                        .with_context(|| RequestFailure::not_found(format!("no version {to}")))?,
-                );
+                let (a, b) = self.with_reader(|st| {
+                    st.tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let selected = |v| {
+                        st.selected_tool_version(&id, v)?
+                            .with_context(|| RequestFailure::not_found(format!("no version {v}")))
+                    };
+                    Ok((selected(from)?, selected(to)?))
+                })?;
                 let compatibility = self.with_reader(|st| {
                     st.schema_change_report_from_version(
                         &id,
@@ -4047,7 +4131,7 @@ impl Daemon {
                     )
                 })?;
                 Ok(
-                    json!({"diff": crate::diff::version_diff(a, b), "schema_compatibility": compatibility}),
+                    json!({"diff": crate::diff::version_diff(&a, &b), "schema_compatibility": compatibility}),
                 )
             }
             Request::ListMcpServers => Ok(serde_json::to_value(self.mcp_servers().await?)?),
@@ -4488,7 +4572,14 @@ impl Daemon {
                 tool_id,
                 capability,
             } => {
-                if !self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))? {
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals
+                        .locked()
+                        .revoke(&tool_id, capability.as_deref(), None)
+                } else {
+                    self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                };
+                if !revoked {
                     return Err(anyhow!("nothing to revoke"));
                 }
                 let what = format!("{tool_id} {}", capability.as_deref().unwrap_or("(all)"));
@@ -4583,24 +4674,31 @@ impl Daemon {
                 scope,
                 session_id,
             } => {
-                let revoked = match scope {
-                    ApprovalScope::Session => {
-                        let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
-                        revoke_in(
-                            &mut self.session_grants.locked(),
-                            &key,
-                            capability.as_deref(),
-                            |g| &mut g.0,
-                        )
-                    }
-                    ApprovalScope::Hour => revoke_in(
-                        &mut self.timed_grants.locked(),
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals.locked().revoke(
                         &tool_id,
                         capability.as_deref(),
-                        |g| &mut g.0,
-                    ),
-                    _ => {
-                        self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                        Some((scope, session_id.as_deref())),
+                    )
+                } else {
+                    match scope {
+                        ApprovalScope::Session => {
+                            let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
+                            revoke_in(
+                                &mut self.session_grants.locked(),
+                                &key,
+                                capability.as_deref(),
+                                |g| &mut g.0,
+                            )
+                        }
+                        ApprovalScope::Hour => revoke_in(
+                            &mut self.timed_grants.locked(),
+                            &tool_id,
+                            capability.as_deref(),
+                            |g| &mut g.0,
+                        ),
+                        _ => self
+                            .with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?,
                     }
                 };
                 if !revoked {
@@ -5645,24 +5743,24 @@ impl Daemon {
             }
             Request::McpServerLog { name, lines } => {
                 let cfg = self.config()?;
-                if !cfg.mcp.servers.contains_key(&name) {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no MCP server '{name}'"
-                    ))));
+                let server = cfg.mcp.servers.get(&name).with_context(|| {
+                    RequestFailure::not_found(format!("no MCP server '{name}'"))
+                })?;
+                if server.transport == "http" {
+                    return Ok(json!({"name":name, "file":null, "bytes":0, "lines":[],
+                        "message":"No stderr log (remote server)."}));
                 }
-                let file = crate::mcp_log::path(&self.paths, &name);
+                let file = crate::mcp_log::path(&self.paths, &name)?;
                 let log = file.clone();
+                let server = server.clone();
                 let lines = lines.unwrap_or(50).clamp(1, 1000);
-                let recent =
-                    tokio::task::spawn_blocking(move || crate::mcp_log::read_lines(&log, lines))
-                        .await?
-                        .unwrap_or_default();
-                let server = &cfg.mcp.servers[&name];
-                let tail = recent
-                    .iter()
-                    .map(|line| crate::mcp_catalog::redact_server_text(server, line))
-                    .collect::<Vec<_>>();
-                Ok(json!({"name": name, "file": file.display().to_string(), "lines": tail}))
+                let (bytes, tail) = tokio::task::spawn_blocking(move || {
+                    crate::mcp_log::read_lines(&log, lines, &server)
+                })
+                .await??;
+                Ok(
+                    json!({"name": name, "file": file.display().to_string(), "bytes":bytes, "lines": tail}),
+                )
             }
             Request::ListMcpTools { name } => {
                 let cfg = self.config()?;
@@ -6133,38 +6231,24 @@ impl Daemon {
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),
-            Request::GetModule { id } => {
-                let detail = self.with_reader(|st| {
-                    let Some(module) = st.find_module(&id)? else {
-                        return Ok(None);
-                    };
-                    let versions = st
-                        .module_versions(&module.id)?
-                        .into_iter()
-                        .map(|(version, code, author, created_at)| ModuleVersionInfo {
-                            version,
-                            author,
-                            created_at,
-                            code,
-                        })
-                        .collect();
-                    let mut used_by = st.module_dependents(&module.name)?;
-                    used_by.sort();
-                    Ok(Some(ModuleDetail {
-                        description_review: crate::descriptions::screen(&module.description),
-                        description_reviews: st.description_reviews(
-                            Some("module"),
-                            Some(&module.name),
-                            20,
-                        )?,
-                        module,
-                        versions,
-                        used_by,
-                    }))
-                })?;
-                Ok(serde_json::to_value(
-                    detail.context(RequestFailure::not_found("module not found"))?,
-                )?)
+            Request::GetModule {
+                id,
+                versions: selection,
+            } => {
+                if matches!(selection, RegistryVersions::Version(v) if v <= 0) {
+                    bail!(RequestFailure::invalid("version must be positive"));
+                }
+                let detail = self
+                    .with_reader(|st| st.module_detail_for(&id, selection))?
+                    .context(RequestFailure::not_found("module not found"))?;
+                if let RegistryVersions::Version(v) = selection {
+                    if detail.versions.is_empty() {
+                        bail!(RequestFailure::not_found(format!(
+                            "module has no stored version {v}"
+                        )));
+                    }
+                }
+                Ok(serde_json::to_value(detail)?)
             }
             Request::UpdateModuleCode { id, code } => {
                 let m = self
@@ -6183,10 +6267,8 @@ impl Daemon {
                         .find_module(&id)?
                         .context(RequestFailure::not_found("module not found"))?;
                     let code = st
-                        .module_versions(&m.id)?
-                        .into_iter()
-                        .find(|v| v.0 == version)
-                        .map(|v| v.1)
+                        .selected_module_version(&m.id, version)?
+                        .map(|v| v.code)
                         .with_context(|| {
                             RequestFailure::not_found(format!(
                                 "{} has no version {version}",
@@ -6217,9 +6299,8 @@ impl Daemon {
                 session_id,
             } => {
                 let tool = self
-                    .with_reader(|st| st.tool_detail(&id))?
-                    .context(RequestFailure::not_found("tool not found"))?
-                    .tool;
+                    .with_reader(|st| st.tool_info(&id))?
+                    .context(RequestFailure::not_found("tool not found"))?;
                 if tool.retired {
                     return Err(anyhow!("'{}' is retired", tool.name));
                 }
@@ -6340,10 +6421,25 @@ impl Daemon {
                 }
                 Ok(out)
             }
-            Request::GetTool { id } => {
+            Request::GetTool {
+                id,
+                versions: selection,
+            } => {
+                if matches!(selection, RegistryVersions::Version(v) if v <= 0) {
+                    bail!(RequestFailure::invalid("version must be positive"));
+                }
                 let mut d = self
-                    .with_reader(|st| st.tool_detail(&id))?
+                    .with_reader(|st| st.tool_detail_for(&id, selection))?
                     .context(RequestFailure::not_found("tool not found"))?;
+                if let RegistryVersions::Version(v) = selection {
+                    if d.versions.is_empty() {
+                        bail!(RequestFailure::not_found(format!("no version {v}")));
+                    }
+                    return Ok(serde_json::to_value(d)?);
+                }
+                if selection == RegistryVersions::Summaries {
+                    return Ok(serde_json::to_value(d)?);
+                }
                 // What listing it costs per request (the price of pinning).
                 if let Some(v) = d
                     .versions
@@ -7135,6 +7231,7 @@ impl Daemon {
     }
 
     async fn stop_one_session_work(&self, session_id: &str) -> Result<()> {
+        self.hook_approvals.locked().end_session(session_id);
         // Session-only approvals end with the Session (SPEC §10.3).
         self.session_grants
             .lock()
@@ -8220,7 +8317,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8233,18 +8330,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8289,13 +8399,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8395,26 +8505,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -8973,7 +9104,7 @@ impl Daemon {
             if let Some(policy) = &pipeline {
                 policy.options.project_context(&mut ctx)?;
             }
-            ctx
+            Arc::new(ctx)
         } else {
             self.session_context_with_policy(
                 session_id,
@@ -8999,6 +9130,7 @@ impl Daemon {
             &route_defs,
             &cfg,
         )?;
+        drop(route_context);
         let model = self.resolve_model_named(&requested_model, &cfg, provider.name(), complex)?;
         let routing_pick = target
             .routing_pick
@@ -9086,7 +9218,7 @@ impl Daemon {
                     policy.options.project_context(&mut ctx)?;
                 }
                 (
-                    ctx,
+                    Arc::new(ctx),
                     defs,
                     Some(sources),
                     first_message_seq,
@@ -9334,12 +9466,16 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(
-                    provider.settings(),
-                    &result.model_used,
-                    true,
-                    started,
-                ),
+                Ok(result) => {
+                    let model = provider.settings().resolve_alias(&result.model_used);
+                    self.with_store(|st| {
+                        st.record_successful_step(
+                            run_id,
+                            &model,
+                            started.elapsed().as_millis() as i64,
+                        )
+                    })?;
+                }
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
                         self.record_model_outcome(
@@ -9357,7 +9493,6 @@ impl Daemon {
 
             let mut result = match outcome {
                 Ok(r) => {
-                    let _ = self.with_store(|st| st.bump_run_steps(run_id));
                     if let Ok(mut usage) = self.usage_info(None, Some(run_id), &cfg) {
                         usage.context_used = r.usage.as_ref().map_or(0, |u| u.prompt_tokens as i64);
                         usage.context_tokens = i64::from(context_tokens);
@@ -10387,6 +10522,7 @@ impl Daemon {
                 });
             }
         }
+        let hooks = self.hook_approvals.locked().list();
         // Config trust still approves these, whatever the grant says.
         if let Ok(cfg) = self.config() {
             for g in &mut out {
@@ -10396,6 +10532,7 @@ impl Daemon {
         for grant in &mut out {
             grant.scope_warning = formless_protocol::net_scope::scope_warning(&grant.capability);
         }
+        out.extend(hooks);
         Ok(out)
     }
 
@@ -10742,6 +10879,18 @@ impl Daemon {
                 depth: 0,
             });
         }
+        let has_post_hook = cfg.hooks.iter().any(|hook| {
+            hook.event == "post_tool" && crate::hooks::matches(hook, &tc.name, &hook_caps)
+        });
+        // Acquire both leases before the worker can publish completion and
+        // release its own pipeline policy, including at the soft deadline.
+        let hook_lifetime = (!bootstrap && has_post_hook).then(|| {
+            (
+                self.pipeline_policies.locked().lookup(run_id),
+                self.registry_post_hooks.clone(),
+            )
+        });
+        let mut pending = None;
         let text = match tc.name.as_str() {
             crate::main_topic_suggestions::READ_TOPIC_CONTEXT
             | crate::main_topic_suggestions::PROPOSE_TOPIC => {
@@ -11127,17 +11276,20 @@ impl Daemon {
                 if denied.contains_key(&tc.id) {
                     return call_failed(format!("error: {}", self.denied_text(name)));
                 }
-                self.dispatch_pending(
-                    session_id,
-                    run_id,
-                    name,
-                    args.clone(),
-                    cfg,
-                    cancel_flag,
-                    cancel,
-                    agent_depth,
-                )
-                .await
+                let (text, entry) = self
+                    .dispatch_pending(
+                        session_id,
+                        run_id,
+                        name,
+                        args.clone(),
+                        cfg,
+                        cancel_flag,
+                        cancel,
+                        agent_depth,
+                    )
+                    .await;
+                pending = entry;
+                text
             }
         };
         if bootstrap {
@@ -11161,20 +11313,50 @@ impl Daemon {
                 elapsed_ms,
             });
         }
-        if !cancel.is_cancelled() && cfg.hooks.iter().any(|h| h.event == "post_tool") {
-            let result: String = text.chars().take(4000).collect();
-            self.run_tool_hooks(
-                "post_tool",
-                session_id,
-                run_id,
-                &tc.name,
-                &args,
-                &hook_caps,
-                Some(&result),
-                cfg,
-                cancel,
-            )
-            .await;
+        if !cancel.is_cancelled() && has_post_hook {
+            if let Some(entry) = pending {
+                let daemon = self.clone();
+                let cfg = cfg.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(crate::routing_task_observation::scope(
+                    entry.routing_task.clone(),
+                    async move {
+                        let _lifetime = hook_lifetime;
+                        if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await
+                        {
+                            daemon
+                                .run_tool_hooks(
+                                    "post_tool",
+                                    &entry.session_id,
+                                    &entry.run_id,
+                                    &entry.tool_name,
+                                    &args,
+                                    &hook_caps,
+                                    Some((ok, &result)),
+                                    &cfg,
+                                    &cancel,
+                                )
+                                .await;
+                        }
+                    },
+                ));
+            } else {
+                // The call owns its outcome. A successful Tool can return the
+                // same text as an error, including the "error:" prefix (§4).
+                let ok = !CALL_FAILED.with(std::cell::Cell::get);
+                self.run_tool_hooks(
+                    "post_tool",
+                    session_id,
+                    run_id,
+                    &tc.name,
+                    &args,
+                    &hook_caps,
+                    Some((ok, &text)),
+                    cfg,
+                    cancel,
+                )
+                .await;
+            }
         }
         text
     }
@@ -11216,24 +11398,27 @@ impl Daemon {
         tool: &str,
         args: &Value,
         caps: &[String],
-        result: Option<&str>,
+        result: Option<(bool, &str)>,
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
             "event": event, "tool": tool, "arguments": args,
             "capabilities": caps, "session_id": session_id, "run_id": run_id,
         });
-        if let Some(r) = result {
-            payload["result"] = json!(r);
-            payload["ok"] = json!(!r.starts_with("error:"));
+        if let Some((ok, text)) = result {
+            payload["result"] = json!(text.chars().take(4000).collect::<String>());
+            payload["ok"] = json!(ok);
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11243,6 +11428,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
@@ -11305,39 +11493,62 @@ impl Daemon {
         let Some((cmd, args)) = h.command.split_first() else {
             return (false, format!("{} hook has no configured action", h.event));
         };
-        let key = h.command.join(" ");
+        let key = serde_json::to_string(&h.command).expect("serializable hook argv");
+        let mut program = std::path::PathBuf::from(cmd);
         // With approvals off a hook command runs unasked like any Tool
-        // (logged); with them on, an untrusted one is asked about once.
+        // (logged); with them on, an untrusted one needs matching consent.
         if !h.trusted && !cfg.security.secure {
             let _ = self.with_store(|st| st.audit("approvals-off", "hook.run_unasked",
                 &format!("allow decision (approvals off): {key} (session {session_id}, run {run_id}, event {})", payload["event"].as_str().unwrap_or("hook"))));
-        } else if !h.trusted && !self.hook_approvals.locked().contains(&key) {
-            let (ok, _) = self
-                .ask_user_approval(
-                    session_id,
-                    run_id,
-                    "hook command",
-                    vec![format!("process:{cmd}")],
-                    format!(
-                        "Run hook command for {}: {key}",
-                        payload["event"].as_str().unwrap_or("hook")
-                    ),
-                    cancel,
-                )
-                .await;
-            if !ok {
-                if cancel.is_cancelled() {
-                    return (false, "interrupted".into());
+        } else if !h.trusted {
+            let (id, path) = match crate::hook_grants::identify(h).await {
+                Ok(identity) => identity,
+                Err(e) => return (false, format!("cannot identify hook executable {cmd}: {e}")),
+            };
+            program = path;
+            if !self.hook_approvals.locked().allows(&id, session_id) {
+                let (ok, scope) = self
+                    .ask_user_approval(
+                        session_id,
+                        run_id,
+                        "hook command",
+                        vec![format!("process:{cmd}")],
+                        format!(
+                            "Run hook command for {}: {key} (resolved to {program:?}). Always lasts until this daemon exits.",
+                            payload["event"].as_str().unwrap_or("hook")
+                        ),
+                        cancel,
+                    )
+                    .await;
+                if !ok {
+                    if cancel.is_cancelled() {
+                        return (false, "interrupted".into());
+                    }
+                    // Fail closed: an unapproved policy hook blocks its call.
+                    return (false, format!("hook command not approved: {key}"));
                 }
-                // Fail closed: an unapproved policy hook blocks its call.
-                return (false, format!("hook command not approved: {key}"));
+                if !cancel.is_cancelled() {
+                    // Consent can stay open while PATH or the executable changes.
+                    match crate::hook_grants::identify(h).await {
+                        Ok((current, _)) if current == id => {}
+                        _ => return (false, "hook executable changed during approval".into()),
+                    }
+                    self.hook_approvals.locked().remember(
+                        id,
+                        // Grant listings do not need the command's argument values.
+                        format!(
+                            "hook:{} {}",
+                            h.event,
+                            serde_json::to_string(cmd).expect("serializable program name")
+                        ),
+                        scope,
+                        session_id,
+                    );
+                }
             }
-            self.hook_approvals.locked().insert(key.clone());
         }
-        if cancel.is_cancelled() {
-            return (false, "interrupted".into());
-        }
-        crate::hooks::run_command(cmd, args, payload, timeout).await
+        crate::hooks::run_command_until_cancelled(cmd, &program, args, payload, timeout, cancel)
+            .await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
@@ -11667,10 +11878,11 @@ impl Daemon {
     ) -> Option<(bool, String)> {
         let wait = async {
             loop {
+                let notified = entry.notify.notified();
                 if let Some(r) = entry.result.locked().clone() {
                     return r;
                 }
-                entry.notify.notified().await;
+                notified.await;
             }
         };
         tokio::select! {
@@ -11697,15 +11909,18 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         agent_depth: usize,
-    ) -> String {
+    ) -> (String, Option<Arc<PendingEntry>>) {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
-                return call_correction(
-                    format!("error: no tool named '{name}'"),
-                    CorrectionClass::UnknownTool,
+                return (
+                    call_correction(
+                        format!("error: no tool named '{name}'"),
+                        CorrectionClass::UnknownTool,
+                    ),
+                    None,
                 )
             }
-            Err(error) => return call_failed(format!("error: {error}")),
+            Err(error) => return (call_failed(format!("error: {error}")), None),
             Ok(Some(_)) => {}
         }
         let handle = uuid::Uuid::new_v4().to_string();
@@ -11796,11 +12011,7 @@ impl Daemon {
             Some((ok, text)) => {
                 entry.delivered.store(true, Ordering::SeqCst);
                 self.forget_pending(&handle);
-                if ok {
-                    text
-                } else {
-                    call_failed(text)
-                }
+                (if ok { text } else { call_failed(text) }, None)
             }
             None => {
                 let _ = self.with_store(|st| st.add_pending_handle(&handle, session_id, name));
@@ -11811,13 +12022,13 @@ impl Daemon {
                     handle: handle.clone(),
                     tool_name: name.to_string(),
                 });
-                json!({
+                (json!({
                     "status": "pending",
                     "invocation_id": handle,
                     "tool": name,
                     "note": format!("still running after {}s; not terminated. Use await_invocation to wait, check_invocation to poll, abandon_invocation to drop it, or continue other work - the result will also be delivered when it completes.", cfg.tools.pending_threshold_secs)
                 })
-                .to_string()
+                .to_string(), Some(entry))
             }
         }
     }
@@ -12285,6 +12496,7 @@ impl Daemon {
                     v.disabled = true;
                     v.trusted = false;
                     server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
+                    crate::mcp_log::remove(&self.paths, &k)?;
                     cfg.mcp.servers.insert(k, v);
                     count(&mut added, "mcp_servers");
                 } else {
@@ -16075,32 +16287,29 @@ impl Daemon {
 
     fn read_tool_impl(&self, session_id: &str, args: &Value) -> Result<String> {
         let name = args["name"].as_str().context("name required")?;
-        let (info, _) = self
-            .with_store(|st| st.get_tool_by_name(name))?
+        let info = self
+            .with_reader(|st| st.tool_info_by_name(name))?
             .with_context(|| RequestFailure::not_found(format!("no tool named '{name}'")))?;
         let upgraded = self.refresh_pins(session_id, std::slice::from_ref(&info.id))?;
-        let detail = self
-            .with_store(|st| st.tool_detail(&info.id))?
-            .context("tool vanished")?;
         let want = args["version"].as_i64().unwrap_or(info.current_version);
-        let ver = detail
-            .versions
-            .iter()
-            .find(|v| v.version == want)
-            .with_context(|| {
+        let (ver, diff, versions) = self.with_reader(|st| {
+            let ver = st.selected_tool_version(&info.id, want)?.with_context(|| {
                 RequestFailure::not_found(format!("'{name}' has no version {want}"))
             })?;
-        if let Some(from) = args["diff_from"].as_i64() {
-            if !detail
-                .versions
-                .iter()
-                .any(|version| version.version == from)
-            {
-                bail!(RequestFailure::not_found(format!(
-                    "diff_from: '{name}' has no version {from}"
-                )));
-            }
-        }
+            let diff = match args["diff_from"].as_i64() {
+                None => None,
+                Some(from) if from == want => Some(crate::diff::version_diff(&ver, &ver)),
+                Some(from) => {
+                    let old = st.selected_tool_version(&info.id, from)?.with_context(|| {
+                        RequestFailure::not_found(format!(
+                            "diff_from: '{name}' has no version {from}"
+                        ))
+                    })?;
+                    Some(crate::diff::version_diff(&old, &ver))
+                }
+            };
+            Ok((ver, diff, st.tool_version_labels(&info.id)?))
+        })?;
         let failures = self.with_store(|st| st.recent_failures(&info.id, 5))?;
         let example = self.with_reader(|st| st.tool_example(&info.id))?;
         let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(json!(s));
@@ -16122,14 +16331,8 @@ impl Daemon {
             "version": ver.version,
             "current_version": info.current_version,
             "upgraded": upgraded,
-            "diff": args["diff_from"].as_i64().and_then(|from| {
-                detail
-                    .versions
-                    .iter()
-                    .find(|v| v.version == from)
-                    .map(|old| crate::diff::version_diff(old, ver))
-            }),
-            "versions": detail.versions.iter().map(|v| json!({"version": v.version, "author": v.author, "created_at": v.created_at})).collect::<Vec<_>>(),
+            "diff": diff,
+            "versions": versions.iter().map(|(v, author, at)| json!({"version": v, "author": author, "created_at": at})).collect::<Vec<_>>(),
             "input_schema": parse(&ver.input_schema),
             "output_schema": parse(&ver.output_schema),
             "capabilities": ver.capabilities,
@@ -17943,7 +18146,7 @@ impl Daemon {
         model: &str,
         context_tokens: u32,
         trigger_fraction: f64,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy(
             session_id,
             provider,
@@ -17962,7 +18165,7 @@ impl Daemon {
         context_tokens: u32,
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy_tracked(
             session_id,
             provider,
@@ -17983,7 +18186,7 @@ impl Daemon {
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<(
-        crate::storage::BuiltContext,
+        crate::storage::SharedContext,
         i64,
         Vec<crate::storage::SteerCandidate>,
     )> {
@@ -17998,26 +18201,37 @@ impl Daemon {
             .remove(session_id)
             .map(|(_, cache)| cache)
             .unwrap_or_default();
-        let built = self.with_store(|st| {
-            let mut built =
-                cache.build(st, session_id, &prompt, context_tokens, trigger_fraction)?;
-            if let Some(policy) = policy {
-                policy.project_context(&mut built.0)?;
-            }
-            let included_steer_candidates = cache.included_steer_candidates().to_vec();
-            let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
-            let key = crate::tokens::provider_key(provider.name(), provider.settings());
-            let estimated = crate::tokens::calibrated(
-                provider.prompt_tokens(&built.0, &defs, model),
-                st.token_ratio(&key, model)?,
-            );
-            let included_seq = cache.last_included_seq();
-            Ok((
-                cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
-                included_seq,
-                included_steer_candidates,
-            ))
-        });
+        let built = self
+            .with_store(|st| {
+                let built = cache.build_shared(
+                    st,
+                    session_id,
+                    &prompt,
+                    context_tokens,
+                    trigger_fraction,
+                    policy,
+                )?;
+                let included_steer_candidates = cache.included_steer_candidates().to_vec();
+                let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
+                let key = crate::tokens::provider_key(provider.name(), provider.settings());
+                Ok((
+                    built,
+                    defs,
+                    st.token_ratio(&key, model)?,
+                    included_steer_candidates,
+                ))
+            })
+            .map(|(built, defs, ratio, steer)| {
+                let estimated = crate::tokens::calibrated(
+                    provider.prompt_tokens(&built.0, &defs, model),
+                    ratio,
+                );
+                (
+                    cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
+                    cache.last_included_seq(),
+                    steer,
+                )
+            });
         if built.is_ok() {
             let mut contexts = self.contexts.lock().unwrap();
             contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
@@ -18038,7 +18252,7 @@ impl Daemon {
         window_source: &str,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<()> {
-        let (_ctx, needs, compact_up_to) = self.session_context_with_policy(
+        let (_, needs, compact_up_to) = self.session_context_with_policy(
             session_id,
             &provider,
             &model,
@@ -18112,14 +18326,10 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
-        let text = self.with_store(|st| {
-            let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
-            let msgs = st.list_messages(session_id)?;
-            Ok(compaction_text(
-                msgs.iter()
-                    .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
-            ))
-        })?;
+        let (previous, messages) =
+            self.with_reader(|st| st.compaction_slice(session_id, compact_up_to))?;
+        let text = compaction_text(messages.iter());
+        drop(messages);
         let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
         let configured_utility_model = provider_cfg
             .utility_model
@@ -18150,12 +18360,6 @@ impl Daemon {
         );
         let compact_provider = task_provider.resolved_dispatch(&cmodel);
         let main_provider = task_provider.resolved_dispatch(&main_model);
-        let previous = self.with_store(|st| {
-            Ok(st
-                .latest_checkpoint(session_id)?
-                .map(|(s, _)| s)
-                .unwrap_or_default())
-        })?;
         // Append, don't rewrite (§11): the earlier summary stays
         // byte-identical at the front of the system message, so the cached
         // prefix survives the compaction. Only when the accumulated summary
@@ -18764,6 +18968,8 @@ impl Daemon {
                 bail!("server already configured");
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // A newly added name may have a stale log from an older daemon.
+            crate::mcp_log::remove(&self.paths, name)?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -18785,6 +18991,10 @@ impl Daemon {
                 ))));
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // Legacy invalid names cannot own a managed log, but remain removable.
+            if crate::mcp_auth::server_name_is_safe(name) {
+                crate::mcp_log::remove(&self.paths, name)?;
+            }
             cfg.mcp.servers.remove(name);
             Ok(true)
         })?;
@@ -19317,16 +19527,18 @@ impl Daemon {
         }
     }
 
+    fn pending_work_in_flight(&self) -> bool {
+        self.pending
+            .locked()
+            .values()
+            .any(|entry| entry.result.locked().is_none())
+            || Arc::strong_count(&self.registry_post_hooks) > 1
+    }
+
     /// Would shutting down now interrupt anything? A Run, a held Tool
     /// call, or an attached client (which would see the connection drop).
     fn nothing_in_flight(&self) -> bool {
-        let held = self
-            .pending
-            .lock()
-            .unwrap()
-            .values()
-            .any(|e| e.result.locked().is_none());
-        !held
+        !self.pending_work_in_flight()
             && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
@@ -19392,12 +19604,6 @@ impl Daemon {
             if grace == u64::MAX {
                 continue; // idle-close disabled (used by explicit foreground serve in tests)
             }
-            let pending_running = self
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .any(|e| e.result.locked().is_none());
             let jobs_waiting = self.config().is_ok_and(|c| c.daemon.keep_alive_for_jobs)
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
@@ -19406,7 +19612,7 @@ impl Daemon {
                 self.forecast_admission.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             );
-            let busy = pending_running
+            let busy = self.pending_work_in_flight()
                 || stay
                 || jobs_waiting
                 || maintenance_in_flight
@@ -20441,17 +20647,30 @@ impl HostOps for NestedOps {
         value: Option<&Value>,
     ) -> std::result::Result<Value, String> {
         let ns = self.store_namespace(namespace);
-        self.daemon
-            .with_store(|st| match op {
-                "get" => Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null)),
-                "set" => st
-                    .kv_set(&ns, key, value.unwrap_or(&Value::Null))
-                    .map(|_| Value::Null),
-                "delete" => Ok(json!(st.kv_delete(&ns, key)?)),
-                "list" => Ok(json!(st.kv_list(&ns, key)?)),
-                other => Err(anyhow!("unknown store op {other}")),
-            })
-            .map_err(|e| e.to_string())
+        match op {
+            "set" => self.daemon.config().and_then(|cfg| {
+                self.daemon.with_store(|st| {
+                    st.kv_set_with_profile_limit(
+                        &ns,
+                        key,
+                        value.unwrap_or(&Value::Null),
+                        cfg.tools.max_store_profile_bytes,
+                    )?;
+                    Ok(Value::Null)
+                })
+            }),
+            "get" => self
+                .daemon
+                .with_store(|st| Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null))),
+            "delete" => self
+                .daemon
+                .with_store(|st| Ok(json!(st.kv_delete(&ns, key)?))),
+            "list" => self
+                .daemon
+                .with_store(|st| Ok(json!(st.kv_list(&ns, key)?))),
+            other => Err(anyhow!("unknown store op {other}")),
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn kv_contains(&self, namespace: &str, key: &str) -> std::result::Result<bool, String> {
@@ -25646,6 +25865,10 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+#[path = "status_resource_tests.rs"]
+mod status_resource_tests;
 
 #[cfg(test)]
 mod invalid_config_session_retention_tests {

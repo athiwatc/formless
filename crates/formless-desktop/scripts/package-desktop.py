@@ -168,8 +168,7 @@ def reviewed_notices(package, root, upstream, entry):
     return result
 
 
-def collect_notices(packages, built, destination, upstream=None, lockfile=None):
-    reviewed = {}
+def load_reviewed_notice_manifest(upstream, lockfile):
     if upstream is not None and upstream.is_symlink():
         raise ValueError("symlinked reviewed notice root")
     if upstream is not None and (upstream / "UPSTREAM.json").exists():
@@ -179,13 +178,20 @@ def collect_notices(packages, built, destination, upstream=None, lockfile=None):
         document = json.loads(manifest.read_text(encoding="utf-8"))
         if document.get("schema") != 1 or lockfile is None or digest(lockfile) != document.get("cargo_lock_sha256"):
             raise ValueError("reviewed notices do not match Cargo.lock; refresh notice review")
-        for entry in document.get("packages", []):
-            if not entry.get("name") or not entry.get("version") or not isinstance(entry.get("files"), list) or not entry["files"]:
-                raise ValueError("invalid reviewed notice package")
-            key = (entry["name"], entry["version"])
-            if key in reviewed:
-                raise ValueError("duplicate reviewed notice package")
-            reviewed[key] = entry
+        return document
+    return {}
+
+
+def collect_notices(packages, built, destination, upstream=None, lockfile=None):
+    reviewed = {}
+    document = load_reviewed_notice_manifest(upstream, lockfile)
+    for entry in document.get("packages", []):
+        if not entry.get("name") or not entry.get("version") or not isinstance(entry.get("files"), list) or not entry["files"]:
+            raise ValueError("invalid reviewed notice package")
+        key = (entry["name"], entry["version"])
+        if key in reviewed:
+            raise ValueError("duplicate reviewed notice package")
+        reviewed[key] = entry
     inventory = []
     for package in sorted(packages, key=lambda item: (item["name"], item["version"])):
         if package["id"] not in built:
@@ -316,6 +322,8 @@ def package(args, cli_binary=None):
     platform = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
     if platform is None:
         raise ValueError("unsupported packaging host: " + sys.platform)
+    # Reject stale provenance before resolving or compiling the desktop graph.
+    load_reviewed_notice_manifest(desktop / "notices", desktop / "Cargo.lock")
     # rustup selects the nearest toolchain file from the working directory,
     # not Cargo's --manifest-path. The desktop and CLI pins are independent.
     rustc = run(["rustc", "-vV"], desktop)

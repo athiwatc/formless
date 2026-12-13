@@ -508,7 +508,7 @@ async fn late_pending_model_input_retains_failed_audit_evidence_until_handle_con
     let mut cfg = daemon.config().unwrap();
     cfg.tools.pending_threshold_secs = 0;
     let cancel = CancellationToken::new();
-    let answer = daemon
+    let (answer, _) = daemon
         .dispatch_pending(
             &session,
             &producer,
