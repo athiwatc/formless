@@ -392,6 +392,119 @@ async fn queued_messages_retry_after_storage_recovery() {
     f.shutdown().await;
 }
 
+#[tokio::test]
+async fn manual_job_storage_full_code_preserves_legacy_reply() {
+    async fn rpc(daemon: &Arc<Daemon>, request: Request) -> ServerMessage {
+        let (client, server) = tokio::io::duplex(4096);
+        let connection = OwnedTask::new(tokio::spawn(daemon.clone().handle_conn(server)));
+        let mut client = BufReader::new(client);
+        let frame = serde_json::to_string(&RequestEnvelope {
+            id: 1,
+            protocol: PROTOCOL_VERSION,
+            request,
+        })
+        .unwrap();
+        client
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = read_frame(&mut client, 4096)
+                    .await
+                    .unwrap()
+                    .expect("missing reply");
+                let message = serde_json::from_str(&line).unwrap();
+                if matches!(message, ServerMessage::Response { id: 1, .. }) {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        connection.join().await;
+        reply
+    }
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d();
+    let job = daemon
+        .with_store(|st| {
+            st.create_job(
+                "record only",
+                Some(&f.session),
+                None,
+                &(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                true,
+                "user",
+            )
+        })
+        .unwrap();
+    let page_count = daemon
+        .with_store(|st| st.limit_to_current_page_count_for_test())
+        .unwrap();
+    let error = daemon.with_store(|st| st.probe_write()).unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+    let text = "disk full or storage quota exceeded; free space or increase the quota, then retry";
+    let legacy = rpc(daemon, Request::RunJobNow { id: job.id.clone() }).await;
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap(),
+        json!({"kind": "response", "id": 1, "ok": true, "result": {"id": job.id, "status": text}})
+    );
+    let coded_request = || Request::RunJobNowWithCode { id: job.id.clone() };
+    let missing = rpc(
+        daemon,
+        Request::RunJobNowWithCode {
+            id: "missing".into(),
+        },
+    )
+    .await;
+    assert_eq!(missing.error_code(), Some(codes::NOT_FOUND));
+    let coded = rpc(daemon, coded_request()).await;
+    assert_eq!(coded.error_code(), Some(codes::STORAGE_FULL));
+    assert_eq!(
+        serde_json::to_value(coded).unwrap(),
+        json!({"kind": "response", "id": 1, "ok": false, "result": {"code": "storage_full"}, "error": text})
+    );
+    assert!(daemon.storage_full.locked().is_some());
+    assert_eq!(f.count(), 0);
+    assert!(daemon
+        .with_reader(|st| st.job_runs(&job.id, 20))
+        .unwrap()
+        .is_empty());
+    assert!(daemon
+        .with_reader(|st| st.last_run(&f.session))
+        .unwrap()
+        .is_none());
+
+    daemon
+        .with_store(|st| st.set_max_page_count_for_test(page_count + 32))
+        .unwrap();
+    f.queue(Reply {
+        hold: true,
+        ..Reply::text("recorded")
+    });
+    let recovered = rpc(daemon, coded_request()).await;
+    assert_eq!(
+        serde_json::to_value(recovered).unwrap(),
+        json!({"kind": "response", "id": 1, "ok": true, "result": {
+            "id": job.id, "status": format!("started in session {}", f.session)
+        }})
+    );
+    assert!(daemon.storage_full.locked().is_none());
+    f.release.add_permits(1);
+    let run = daemon
+        .with_reader(|st| st.last_run(&f.session))
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(f.settled(&run).await, "completed");
+    assert_eq!(f.count(), 1);
+    f.shutdown().await;
+}
+
 fn schema_options() -> RunOptions {
     RunOptions {
         system: Some("one-Run-only ไทย private instructions".into()),

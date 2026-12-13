@@ -6024,18 +6024,8 @@ impl Daemon {
                     .collect();
                 Ok(json!({"cron": cron, "next": next}))
             }
-            Request::RunJobNow { id } => {
-                let job = self
-                    .with_store(|st| st.get_job(&id))?
-                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
-                let status = self
-                    .fire_job(&job, "manual", 0)
-                    .await
-                    .unwrap_or_else(|e| e.to_string());
-                let _ = self.with_store(|st| st.audit("user", "job.run_now", &id));
-                self.broadcast(Event::JobsChanged);
-                Ok(json!({"id": id, "status": status}))
-            }
+            Request::RunJobNow { id } => self.run_job_now(&id, false).await,
+            Request::RunJobNowWithCode { id } => self.run_job_now(&id, true).await,
             Request::JobRuns { id, limit } => {
                 Ok(serde_json::to_value(self.with_reader(|st| {
                     let runs = st.job_runs(&id, limit.unwrap_or(20).clamp(1, 500))?;
@@ -17231,6 +17221,23 @@ impl Daemon {
     /// Most job prompts one Session's queue holds; later firings are
     /// skipped (and audited) instead of piling up.
     const MAX_QUEUED_JOB_MESSAGES: usize = 5;
+
+    async fn run_job_now(self: &Arc<Self>, id: &str, code_storage_full: bool) -> Result<Value> {
+        let job = self
+            .with_store(|st| st.get_job(id))?
+            .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
+        let outcome = self.fire_job(&job, "manual", 0).await;
+        let _ = self.with_store(|st| st.audit("user", "job.run_now", id));
+        self.broadcast(Event::JobsChanged);
+        let status = match outcome {
+            Err(error) if code_storage_full && crate::storage::is_storage_full_error(&error) => {
+                let reason = RequestFailure::new(codes::STORAGE_FULL, error.to_string());
+                return Err(error.context(reason));
+            }
+            outcome => outcome.unwrap_or_else(|error| error.to_string()),
+        };
+        Ok(json!({"id": id, "status": status}))
+    }
 
     /// Fire one job (on schedule or by hand): its Session, the overlap
     /// policy, the history row. Returns the status line.
