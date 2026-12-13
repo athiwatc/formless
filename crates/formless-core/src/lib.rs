@@ -5,6 +5,8 @@
 //! - `win_pipe` builds owner-only descriptors and reads the process token.
 //!   `daemon` creates named pipes, detaches processes and checks the effective UID.
 //!   `logs` redirects standard streams and handles platform console resources.
+//!   On Windows it uses `SetFileInformationByHandle` to remove a log name
+//!   with extended disposition or to rename it and mark it for deletion on close.
 //! - `local_harness/pi` checks executable access and supervises child processes.
 //!   `mcp` sets the Linux parent-death signal before exec. `topic_orchestrator`
 //!   signals a child process group. `service` looks up the Unix account and

@@ -15002,13 +15002,12 @@ impl Daemon {
             return;
         };
         let _ = self.with_store(|st| {
-            st.record_task_with_id(
+            st.record_primary_task_with_id(
                 task.id(),
                 role,
                 &model,
                 session_id,
                 run_id,
-                "",
                 m.duration_ms,
                 m.prompt_tokens + m.completion_tokens,
                 m.steps,
