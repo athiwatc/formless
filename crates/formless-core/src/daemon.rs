@@ -1835,6 +1835,11 @@ pub struct Daemon {
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
+    // Only the previous daemon's handles are eligible for restart notes.
+    restart_handles: Arc<tokio::sync::Mutex<Vec<(String, String, String)>>>,
+    restart_notes_ready: AtomicBool,
+    /// Serialize restore with purging a verified deletion generation.
+    session_purge: tokio::sync::Mutex<()>,
     backup_retry_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
@@ -1989,26 +1994,100 @@ pub struct Daemon {
     build: String,
     /// When this daemon started (for `uptime_secs`).
     started: std::time::Instant,
+    startup_phases: StdMutex<BTreeMap<&'static str, u64>>,
     // Last: store/readers and other owned state drop before kernel ownership.
     _ownership: crate::profile_lock::ProfileLock,
 }
 
+/// Order transcript snapshots, appends, deletion and new Runs against
+/// existing Session history after the interrupted-handle notices. Restoring
+/// visibility, renaming, tagging, archiving, pinning and changing model or
+/// instructions affect metadata only. In contrast, a CWD change may append
+/// a note, and a Canvas save or review comment may append user content.
+/// Diagnostics and shutdown do not wait. Maintenance keeps its own idle guard.
+fn needs_restart_notes(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::ListSessions
+            | Request::GetTranscriptBarrier { .. }
+            | Request::GetSession { .. }
+            | Request::DeleteSession { .. }
+            | Request::ForkSession { .. }
+            | Request::CompareSessions { .. }
+            | Request::InspectBranchSummary { .. }
+            | Request::PrepareBranchSummary { .. }
+            | Request::CommitBranchSummary { .. }
+            | Request::SearchSessions { .. }
+            | Request::SearchSessionsWithScope { .. }
+            | Request::EditMessage { .. }
+            | Request::SetSessionCwd { .. }
+            | Request::CommentReviewHunk { .. }
+            | Request::SaveCanvasVersion { .. }
+            | Request::ForecastRun { .. }
+            | Request::ConfirmForecast { .. }
+            | Request::StartPipelineRun { .. }
+            | Request::SendMessage { .. }
+            | Request::SendOutboxMessage { .. }
+            | Request::SendReviewedMessage { .. }
+            | Request::SendReviewedSteer { .. }
+            | Request::RewindRun { .. }
+            | Request::RetryRun { .. }
+            | Request::ResumeRun { .. }
+            | Request::AbandonRun { .. }
+            | Request::LoadSkill { .. }
+            | Request::CompactSession { .. }
+            | Request::SuggestSessionName { .. }
+            | Request::ContextUsage { .. }
+            | Request::RunTool { .. }
+            | Request::ExportSession { .. }
+            | Request::ExportAll { sessions: true }
+            | Request::CompareModels { .. }
+            | Request::ProposeTopic { .. }
+            | Request::ApproveTopic { .. }
+            | Request::StartTopicWorkflow { .. }
+            | Request::RecoverTopic { .. }
+            | Request::RetryTopicFeature { .. }
+            | Request::TopicMcp { .. }
+    )
+}
+
+fn record_startup_phase(
+    phases: &StdMutex<BTreeMap<&'static str, u64>>,
+    phase: &'static str,
+    since: std::time::Instant,
+) {
+    let elapsed_ms = since.elapsed().as_millis() as u64;
+    phases.locked().insert(phase, elapsed_ms);
+    tracing::info!(phase, elapsed_ms, "daemon startup");
+}
+
 impl Daemon {
     pub fn new(paths: Paths) -> Result<Self> {
-        Self::new_mode(paths, false)
+        Self::new_mode(paths, false, false)
+    }
+
+    /// Server entry point: write restart notes after the listener accepts.
+    pub fn new_for_serving(paths: Paths) -> Result<Self> {
+        Self::new_mode(paths, false, true)
     }
 
     /// Offline restore rehearsal only: no live config, credentials or workers.
     pub(crate) fn for_restore_drill(paths: Paths) -> Result<Self> {
-        Self::new_mode(paths, true)
+        Self::new_mode(paths, true, false)
     }
 
-    fn new_mode(paths: Paths, offline: bool) -> Result<Self> {
+    fn new_mode(paths: Paths, offline: bool, defer_notes: bool) -> Result<Self> {
+        let started = std::time::Instant::now();
         let ownership = crate::profile_lock::ProfileLock::owner(&paths)?;
         if endpoint_occupied(&paths)? {
             bail!("a daemon is already running for this data dir");
         }
-        let store = Store::open(&paths.db_file())?;
+        let opening = std::time::Instant::now();
+        let startup_phases = StdMutex::new(BTreeMap::new());
+        let store = Store::open_with_startup_phases(&paths.db_file(), |phase, since| {
+            record_startup_phase(&startup_phases, phase, since)
+        })?;
+        record_startup_phase(&startup_phases, "database_open", opening);
         let cwd = std::env::current_dir()?;
         let mut sensitive_anchors = [&paths.data_dir, &paths.config_dir]
             .into_iter()
@@ -2081,6 +2160,7 @@ impl Daemon {
                 }
             }
         }
+        let orphan_sweep = std::time::Instant::now();
         store.mark_orphan_runs_interrupted()?;
         let comparison_notices = if offline {
             BTreeMap::new()
@@ -2091,15 +2171,12 @@ impl Daemon {
             })
         };
         store.recover_topic_workflows()?;
-        // Pending handles do not survive a restart; tell each Session's
-        // agent instead of leaving a handle that later reads "unknown".
-        for (handle, session_id, tool) in store.interrupt_pending_handles()? {
-            let note = format!(
-                "Invocation {handle} ({tool}) was interrupted by a daemon restart; its outcome \
-                 is unknown and it was not re-run. Check its side effects or run it again."
-            );
-            store.append_message(&session_id, "system-note", &note)?;
+        let mut restart_handles = store.restart_handles()?;
+        if !defer_notes {
+            store.write_restart_notes(&restart_handles)?;
+            restart_handles.clear();
         }
+        record_startup_phase(&startup_phases, "orphan_recovery", orphan_sweep);
         let readers = (0..READER_CONNECTIONS)
             .map(|_| Store::open_reader(&paths.db_file()).map(StdMutex::new))
             .collect::<Result<Vec<_>>>()?;
@@ -2150,6 +2227,9 @@ impl Daemon {
             budget_waived: Arc::new(StdMutex::new(Default::default())),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
+            restart_notes_ready: AtomicBool::new(restart_handles.is_empty()),
+            restart_handles: Arc::new(tokio::sync::Mutex::new(restart_handles)),
+            session_purge: tokio::sync::Mutex::new(()),
             backup_retry_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
@@ -2241,7 +2321,8 @@ impl Daemon {
             model_windows: StdMutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
             build: build_id(),
-            started: std::time::Instant::now(),
+            started,
+            startup_phases,
             sensitive_anchors,
             _ownership: ownership,
         })
@@ -3075,6 +3156,7 @@ impl Daemon {
         let mut status = json!({
             "rate_limits": crate::provider::rate_limits(),
             "attachment_limits": self.attachment_limits,
+            "startup_phases_ms": *self.startup_phases.locked(),
             "missing_models": missing,
             "model_listing_checked_at": model_checked_at,
             "model_listing_checks_skipped": model_checks_skipped,
@@ -3204,7 +3286,35 @@ impl Daemon {
         Box::pin(self.handle_inner(req))
     }
 
+    async fn finish_restart_notes(self: &Arc<Self>) -> Result<()> {
+        if self.restart_notes_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Wait asynchronously before taking a blocking worker. Transfer the
+        // guard to that worker so caller cancellation cannot start a second
+        // writer. A failed commit leaves the captured batch available to retry.
+        let mut handles = self.restart_handles.clone().lock_owned().await;
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let daemon = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let started = std::time::Instant::now();
+            for session in handles.chunk_by(|a, b| a.0 == b.0) {
+                daemon.with_store(|st| st.write_restart_notes(session))?;
+            }
+            handles.clear();
+            daemon.restart_notes_ready.store(true, Ordering::Release);
+            record_startup_phase(&daemon.startup_phases, "restart_notes", started);
+            Ok(())
+        })
+        .await?
+    }
+
     async fn handle_inner(self: &Arc<Self>, req: Request) -> Result<serde_json::Value> {
+        if needs_restart_notes(&req) {
+            self.finish_restart_notes().await?;
+        }
         self.flush_routing()?;
         match req {
             Request::Ping => Ok(json!({
@@ -3609,20 +3719,16 @@ impl Daemon {
                 let undo = self.config()?.daemon.delete_undo_secs;
                 self.stop_session_work(&id).await?;
                 // Hidden now, gone after the undo window (SPEC §5.1).
-                let existed = self.with_store(|st| st.soft_delete_session(&id))?;
-                if existed {
+                if let Some(deleted_at) = self.with_store(|st| st.mark_session_deleted(&id))? {
                     self.broadcast(Event::SessionDeleted { id: id.clone() });
                     let this = self.clone();
                     let sid = id.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(undo)).await;
-                        if this
-                            .with_store(|st| st.session_deleted(&sid))
-                            .unwrap_or(false)
+                        if let Err(error) =
+                            this.purge_session_if_still_deleted(&sid, &deleted_at).await
                         {
-                            if let Err(error) = this.purge_session(&sid).await {
-                                this.broadcast(Event::Note{session_id:Some(sid.clone()),text:format!("Session cleanup incomplete; artifact records retained: {error:#}")});
-                            }
+                            this.broadcast(Event::Note{session_id:Some(sid.clone()),text:format!("Session cleanup incomplete; artifact records retained: {error:#}")});
                         }
                     });
                     let _ = self.with_store(|st| st.audit("user", "session.delete", &id));
@@ -3631,6 +3737,7 @@ impl Daemon {
                 Ok(json!({"deleted": false}))
             }
             Request::RestoreSession { id } => {
+                let _purge = self.session_purge.lock().await;
                 let s = self
                     .with_store(|st| st.restore_session(&id))?
                     .context("nothing to restore (the undo window has passed)")?;
@@ -14504,6 +14611,14 @@ impl Daemon {
     }
 
     /// Delete a Session for good, with its stored outputs (SPEC §15).
+    async fn purge_session_if_still_deleted(&self, id: &str, deleted_at: &str) -> Result<()> {
+        let _purge = self.session_purge.lock().await;
+        if !self.with_store(|st| st.session_deletion_matches(id, deleted_at))? {
+            return Ok(());
+        }
+        self.purge_session(id).await
+    }
+
     async fn purge_session(&self, id: &str) -> Result<()> {
         let family = self.stop_session_work(id).await?;
         let mut expired_sessions = std::collections::BTreeSet::new();
@@ -16216,6 +16331,10 @@ impl Daemon {
         trigger: &str,
         missed: usize,
     ) -> Result<String> {
+        // Scheduled deliveries do not pass through the RPC dispatcher.
+        if job.session_id.is_some() {
+            self.finish_restart_notes().await?;
+        }
         let late = if missed > 0 {
             format!("ran late, {} firing(s) coalesced", missed + 1)
         } else {
@@ -19646,6 +19765,7 @@ impl Daemon {
     /// List every enabled MCP server's tools into the registry, then keep
     /// it current (`tools/list_changed`) and stop idle servers.
     async fn mcp_loop(self: Arc<Self>) {
+        let initial_sync = std::time::Instant::now();
         if let Ok((cfg, changed_config)) = self.current_mcp_config().await {
             let reconfigured = self.sync_reconfigured_mcp_servers().await;
             self.sync_mcp_peers(&cfg, cfg.mcp.servers.keys().cloned().collect())
@@ -19654,6 +19774,7 @@ impl Daemon {
                 self.broadcast(Event::McpServersChanged);
             }
         }
+        record_startup_phase(&self.startup_phases, "mcp_sync", initial_sync);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Ok((cfg, changed_config)) = self.current_mcp_config().await else {
@@ -20616,11 +20737,13 @@ impl Daemon {
     async fn purge_expired_deleted_sessions(&self) -> Result<()> {
         let undo = self.config()?.daemon.delete_undo_secs;
         let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
-        for id in self
-            .with_store(|st| st.sessions_deleted_before(&cutoff))
-            .unwrap_or_default()
-        {
-            if let Err(error) = self.purge_session(&id).await {
+        let deletions = self.with_reader(|st| st.expired_session_deletions(&cutoff))?;
+        for (id, deleted_at) in deletions {
+            tokio::task::yield_now().await;
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            if let Err(error) = self.purge_session_if_still_deleted(&id, &deleted_at).await {
                 self.broadcast(Event::Note {
                     session_id: Some(id.clone()),
                     text: format!(
@@ -20645,10 +20768,6 @@ impl Daemon {
             for (p, why) in cfg.security.roots_checked().1 {
                 tracing::warn!("security.trusted_paths: ignoring {p:?}: {why}");
             }
-        }
-        // Deletes whose undo window passed while the daemon was down.
-        if let Err(error) = self.purge_expired_deleted_sessions().await {
-            tracing::warn!("Skipping deleted-session startup cleanup: {error:#}");
         }
         let watcher = {
             let this = self.clone();
@@ -20690,7 +20809,30 @@ impl Daemon {
             let this = self.clone();
             tokio::spawn(async move { this.job_loop().await })
         };
-        let result = self.accept_loop(listener).await;
+        let (accepted, first_client) = tokio::sync::oneshot::channel();
+        let purge = {
+            let this = self.clone();
+            tokio::spawn(async move {
+                // A connecting client gets priority. An unattended daemon
+                // still reclaims expired Sessions shortly after startup.
+                tokio::select! {
+                    accepted = first_client => if accepted.is_err() { return; },
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                }
+                if let Err(error) = this.finish_restart_notes().await {
+                    tracing::warn!("Skipping startup purge: interrupted-handle restart notes failed: {error:#}");
+                    return;
+                }
+                let started = std::time::Instant::now();
+                if let Err(error) = this.purge_expired_deleted_sessions().await {
+                    tracing::warn!("Skipping deleted-session startup cleanup: {error:#}");
+                }
+                record_startup_phase(&this.startup_phases, "expired_session_purge", started);
+            })
+        };
+        let result = self.accept_loop(listener, accepted).await;
+        purge.abort();
+        let _ = purge.await;
         logs.abort();
         artifact_gc.abort();
         backups.abort();
@@ -20745,7 +20887,12 @@ impl Daemon {
     }
 
     #[cfg(unix)]
-    async fn accept_loop(self: &Arc<Self>, listener: tokio::net::UnixListener) -> Result<()> {
+    async fn accept_loop(
+        self: &Arc<Self>,
+        listener: tokio::net::UnixListener,
+        accepted_first: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<()> {
+        let mut first_accept = Some(accepted_first);
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -20755,8 +20902,14 @@ impl Daemon {
                         tracing::warn!("rejecting Unix socket peer without owner credentials");
                         continue;
                     }
+                    if first_accept.is_some() {
+                        record_startup_phase(&self.startup_phases, "first_accept_since_start", self.started);
+                    }
                     let this = self.clone();
                     tokio::spawn(async move { this.handle_conn(stream).await });
+                    if let Some(accepted) = first_accept.take() {
+                        let _ = accepted.send(());
+                    }
                 }
             }
         }
@@ -20788,7 +20941,9 @@ impl Daemon {
     async fn accept_loop(
         self: &Arc<Self>,
         mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+        accepted_first: tokio::sync::oneshot::Sender<()>,
     ) -> Result<()> {
+        let mut first_accept = Some(accepted_first);
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -20796,8 +20951,14 @@ impl Daemon {
                     r?;
                     // Keep the connected instance open while creating its replacement.
                     let next = self.pipe_instance(false)?;
+                    if first_accept.is_some() {
+                        record_startup_phase(&self.startup_phases, "first_accept_since_start", self.started);
+                    }
                     let this = self.clone();
                     tokio::spawn(async move { this.handle_conn(server).await });
+                    if let Some(accepted) = first_accept.take() {
+                        let _ = accepted.send(());
+                    }
                     server = next;
                 }
             }
@@ -21500,6 +21661,23 @@ mod mcp_state_tests {
                     assert!(servers
                         .iter()
                         .any(|s| s.name == "a-stalled" && !s.running && s.last_error.is_none()));
+                    // A client can already read entries published to the registry
+                    // without waiting for the initial peer group to finish.
+                    let tools = daemon
+                        .handle(formless_protocol::Request::ListTools)
+                        .await
+                        .unwrap();
+                    let expected = crate::mcp::registry_name("b-healthy", "echo");
+                    assert!(tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["name"] == expected));
+                    let status = daemon
+                        .handle(formless_protocol::Request::Status)
+                        .await
+                        .unwrap();
+                    assert!(status["startup_phases_ms"].get("mcp_sync").is_none());
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -27834,6 +28012,10 @@ mod session_selection_daemon_tests;
 #[cfg(test)]
 #[path = "status_resource_tests.rs"]
 mod status_resource_tests;
+
+#[cfg(test)]
+#[path = "startup_accept_tests.rs"]
+mod startup_accept_tests;
 
 #[cfg(test)]
 mod invalid_config_session_retention_tests {
