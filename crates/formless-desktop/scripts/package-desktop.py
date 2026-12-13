@@ -360,7 +360,9 @@ def package(args, cli_binary=None):
     verify_shipping_artifacts(metadata, built, root_features)
     cli_command = None
     if platform == "macos" and cli_binary is None:
-        cli_command = ["cargo", "build", "--locked", "-p", "formless-bin", "--bin", "formless", "--message-format=json-render-diagnostics"]
+        # Only the companion CLI ships the model runtime, never the GUI.
+        cli_command = ["cargo", "build", "--locked", "-p", "formless-bin",
+                       "--features", "embedded-llm", "--bin", "formless", "--message-format=json-render-diagnostics"]
         if args.profile == "release":
             cli_command.append("--release")
         if args.offline:

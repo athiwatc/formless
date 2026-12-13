@@ -17,9 +17,9 @@ upgrading that pin, refresh the notice manifest and the desktop CI and
 release toolchains together.
 
 There is no project build-time target. Full builds and tests vary with the
-platform and Cargo cache. The default `formless-core` feature,
-`embedded-llm`, includes optional CPU Candle model dependencies, so the full
-workspace path is heavier than a focused crate test. The separate
+platform and Cargo cache. Developer builds use heuristic Session names by
+default. To build the release naming path with Candle and tokenizers, run
+`cargo build -p formless-bin --features embedded-llm --locked`. The separate
 `crates/formless-desktop` crate is outside the workspace; see
 `.github/workflows/desktop.yml` when changing it.
 
@@ -39,8 +39,9 @@ The script runs the shared CI formatting, Clippy, relay tests, wire
 conformance, documentation-link, and locked workspace test commands. It is not
 all of CI. The CI workflow additionally runs:
 
-- A Linux workspace build-and-test job and separate Windows daemon and
-  console tests. Manual dispatch also runs macOS workspace checks.
+- Linux workspace tests with the shipping naming feature, a separate
+  model-free core build and test, and Windows daemon and console tests.
+  Manual dispatch also runs macOS workspace checks.
 - Pi extension tests, relay test-inventory validation, and Linux Chromium and
   loopback-push browser regressions.
 - Offline documentation/tooling suites and Linux AUR, Debian, and RPM
@@ -57,13 +58,12 @@ For a faster inner loop, test only the package and target you changed:
 
 ```bash
 cargo test -p formless-protocol --locked
-cargo test -p formless-core --no-default-features --test setting_docs --locked
+cargo test -p formless-core --test setting_docs --locked
 ```
 
-The first command does not build `formless-core` or Candle. The second turns
-off `formless-core`'s default `embedded-llm` feature, which is useful when the
-focused test does not exercise embedded session naming. Do not use it to
-validate that feature itself.
+To exercise the release feature through the CLI and the core together, run
+`cargo test --locked --workspace --features formless-bin/embedded-llm --test naming_features`.
+The enabled test uses a tiny, synthetic model and does not download weights.
 
 ### Terminal layout snapshots
 
@@ -108,9 +108,9 @@ Review the text and style changes before accepting them. Commit the updated
    explicit cases.
 
 ```bash
-cargo test -p formless-core --no-default-features --test setting_docs --locked
-cargo test -p formless-core --no-default-features --test settings_inventory --locked
-cargo test -p formless-core --no-default-features --test settings --locked
+cargo test -p formless-core --test setting_docs --locked
+cargo test -p formless-core --test settings_inventory --locked
+cargo test -p formless-core --test settings --locked
 ```
 
 ### Add a protocol request
@@ -132,7 +132,7 @@ cargo test -p formless-core --no-default-features --test settings --locked
 
 ```bash
 cargo test -p formless-protocol --locked
-cargo test -p formless-core --no-default-features --lib --locked
+cargo test -p formless-core --lib --locked
 ```
 
 ### Add a built-in tool
@@ -152,8 +152,8 @@ cargo test -p formless-core --no-default-features --lib --locked
    already show direct calls through the daemon). Then run:
 
 ```bash
-cargo test -p formless-core --no-default-features --lib --locked
-cargo test -p formless-core --no-default-features --test v2_builtins --locked
+cargo test -p formless-core --lib --locked
+cargo test -p formless-core --test v2_builtins --locked
 ```
 
 ## Before opening a pull request

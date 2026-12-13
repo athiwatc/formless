@@ -468,6 +468,8 @@ class Packaging(unittest.TestCase):
                 return json.dumps(metadata)
             if arguments[:2] == ["cargo", "build"]:
                 self.assertEqual(_cwd, repository)
+                self.assertEqual(arguments[arguments.index("-p") + 1], "formless-bin")
+                self.assertEqual(arguments[arguments.index("--features") + 1], "embedded-llm")
                 return json.dumps(dict(reason="compiler-artifact", target=dict(name="formless"), executable=str(binary)))
             if arguments == ["rustc", "--print", "target-list"]:
                 self.assertEqual(_cwd, desktop)
@@ -488,6 +490,7 @@ class Packaging(unittest.TestCase):
             def windows_build_pipe(_command, *, cwd, stdout, encoding=None, text=False):
                 self.assertEqual(cwd, desktop)
                 self.assertEqual(_command[_command.index("--manifest-path") + 1], "Cargo.toml")
+                self.assertEqual(_command[_command.index("--features") + 1], "gui")
                 output = json.dumps(artifact, ensure_ascii=False).encode("utf-8")
                 process.stdout = [output.decode(encoding or "cp1252") if encoding or text else output]
                 return popen.return_value

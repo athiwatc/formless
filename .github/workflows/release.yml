@@ -81,17 +81,17 @@ jobs:
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot before-tests
       - if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features formless-bin/embedded-llm
       - name: Windows release smoke tests
         if: runner.os == 'Windows'
         run: |
-          cargo test --locked -p formless-core --test windows_pipe
+          cargo test --locked -p formless-core --features embedded-llm --test windows_pipe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p formless-bin --bin formless cli_help_tests
+          cargo test --locked -p formless-bin --features embedded-llm --bin formless cli_help_tests
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - run: cargo build --workspace --release --locked --features formless-bin/embedded-llm --target ${{ matrix.target }}
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
@@ -112,7 +112,7 @@ jobs:
           # The man page, from the target binary (or a host build when the
           # runner can't run the target).
           "target/${{ matrix.target }}/release/formless" man > "$name/formless.1" \
-            || cargo run -q --release --locked --bin formless -- man > "$name/formless.1"
+            || cargo run -q --release --locked --features formless-bin/embedded-llm --bin formless -- man > "$name/formless.1"
           # Optional signing: when the repository provides an Apple Developer ID
           # certificate via the standard signing secrets, sign here before notarization.
           tar -czf "$name.tar.gz" "$name"
@@ -207,11 +207,11 @@ jobs:
             # Inline gemm's FP16 asm into feature-enabled kernels without raising the CPU baseline.
             test_profile=(--config 'profile.test.package.gemm-f16.opt-level=3')
           fi
-          cargo test --workspace --locked "${test_profile[@]}"
+          cargo test --workspace --locked --features formless-bin/embedded-llm "${test_profile[@]}"
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --release --locked --bin formless
+      - run: cargo build --release --locked --features formless-bin/embedded-llm --bin formless
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
