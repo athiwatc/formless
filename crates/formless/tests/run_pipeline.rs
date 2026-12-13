@@ -753,6 +753,140 @@ fn documented_environment_variables_run_headless_without_saved_setup() {
 }
 
 #[test]
+fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
+    check_plain_chat_approval("y folder", true);
+}
+
+#[test]
+fn shipped_plain_chat_persists_a_tool_denial_and_reports_it() {
+    check_plain_chat_approval("always deny", false);
+}
+
+fn check_plain_chat_approval(answer: &str, approved: bool) {
+    use formless_protocol::Request;
+    use formless_runtime::Capabilities;
+    use formless_tui::client::DaemonClient;
+    use std::io::{BufRead, BufReader};
+
+    let mut f = Fixture::new();
+    let folder = f.root.join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("one.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let store = Store::open(&f.paths.db_file()).unwrap();
+    let session = store
+        .create_session(Some("Plain approval fixture".into()))
+        .unwrap()
+        .id;
+    let spec = format!("fs:write:{}", file.canonicalize().unwrap().display());
+    let (tool, _) = store
+        .create_tool_version(
+            "plain_scope",
+            "Write fixture",
+            "{}",
+            "{}",
+            "function run(){return {};}",
+            &Capabilities::parse(std::slice::from_ref(&spec)).unwrap(),
+            32,
+            "user",
+        )
+        .unwrap();
+    drop(store);
+    f.start();
+    let mut command = f.command(&["chat", "--session", &session]);
+    command.stdin(Stdio::piped());
+    let mut child = Owned(Some(command.spawn().unwrap()));
+    let child_process = child.0.as_mut().unwrap();
+    let mut input = child_process.stdin.take().unwrap();
+    let output = child_process.stdout.take().unwrap();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let line = lines_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("waiting for {needle}: {error}"));
+            if line.contains(needle) {
+                break line;
+            }
+        }
+    };
+    wait_for("Formless, chat.");
+    let (client, events) = DaemonClient::connect(&f.paths).unwrap();
+    let response = |request: u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let formless_protocol::ServerMessage::Response {
+                id, error, result, ..
+            } = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                if id == request {
+                    assert!(error.is_none(), "{error:?}");
+                    break result.expect("daemon response");
+                }
+            }
+        }
+    };
+    // The first round trip also makes sure chat is subscribed before the Tool call.
+    let check_report = |input: &mut std::process::ChildStdin, expected_denials: u64| {
+        let status = response(client.send(Request::SecurityStatus));
+        assert_eq!(status["denials"], expected_denials);
+        writeln!(input, "/security").unwrap();
+        for line in formless_protocol::security_report(&status).lines() {
+            assert_eq!(wait_for(line), line);
+        }
+    };
+    check_report(&mut input, 0);
+    let request = client.send(Request::RunTool {
+        id: tool.id.clone(),
+        input: json!({}),
+        session_id: session,
+    });
+    wait_for("offers folder scope");
+    writeln!(input, "{answer}").unwrap();
+    let result = response(request);
+    assert_eq!(result["ok"], approved, "{result}");
+    wait_for(if approved { "Approved." } else { "Denied." });
+    let store = Store::open(&f.paths.db_file()).unwrap();
+    let grant = store.get_approval(&tool.id).unwrap();
+    let denials = store.list_denials().unwrap();
+    if approved {
+        assert!(denials.is_empty());
+        assert_eq!(
+            grant.unwrap().0.to_specs(),
+            [format!(
+                "fs:write:{}",
+                folder.canonicalize().unwrap().display()
+            )]
+        );
+    } else {
+        assert!(grant.is_none());
+        assert_eq!(denials.len(), 1);
+        assert_eq!(denials[0].capability, spec);
+        assert_eq!(denials[0].tool_name, "plain_scope");
+        assert_eq!(
+            store
+                .list_audit(Some("tool.deny_always"), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    drop(store);
+    check_report(&mut input, u64::from(!approved));
+    writeln!(input, "/quit").unwrap();
+}
+
+#[test]
 fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics() {
     let mut f = Fixture::new();
     let project = f.root.join("template-project");
