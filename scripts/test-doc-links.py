@@ -3,11 +3,12 @@
 import importlib.util
 from decimal import Decimal
 from email.message import Message
+from io import StringIO
 from pathlib import Path
 import os
 import re
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("doc_links", Path(__file__).with_name("check-doc-links.py"))
@@ -159,6 +160,106 @@ class LinkChecks(unittest.TestCase):
         error = links.HTTPError("https://example.test/not-printed", 429, "not printed", None, None)
         self.assertEqual(links.api_http_diagnostic("/releases?per_page=1", False, error),
                          "GitHub API check failed: HTTP 429 (endpoint=/releases, mode=anonymous)")
+
+    def test_public_quota_requires_unique_valid_headers_and_live_reset(self):
+        def check(code=403, limit="60", remaining="0", reset="1800000500", extra=None):
+            headers = Message()
+            for name, value in [("limit", limit), ("remaining", remaining), ("reset", reset)]:
+                if value is not None:
+                    headers["X-RateLimit-" + name] = value
+            if extra:
+                headers[extra] = "0"
+            error = links.HTTPError(links.API, code, "unused", headers, None)
+            with patch.object(links.time, "time", return_value=1800000000):
+                return links.anonymous_quota_exhausted(error)
+        self.assertTrue(check())
+        self.assertTrue(check(429))
+        for args in (dict(code=404), dict(code=500), dict(limit="5000"), dict(limit=None),
+                     dict(remaining="1"), dict(remaining="０"), dict(remaining=None),
+                     dict(reset=None), dict(reset="1799999999"), dict(reset="1800003601"),
+                     dict(reset="1800000500\n"), dict(extra="retry-after"),
+                     *(dict(extra="x-ratelimit-" + key) for key in ("limit", "remaining", "reset"))):
+            with self.subTest(args=args):
+                self.assertFalse(check(**args))
+
+    def test_only_confirmed_anonymous_quota_can_defer_not_scoped_or_missing(self):
+        for code, token in [(403, None), (429, None), (403, "fixture"), (404, None)]:
+            headers = Message()
+            headers["X-RateLimit-Limit"] = "60"
+            headers["X-RateLimit-Remaining"] = "0"
+            headers["X-RateLimit-Reset"] = "1800000500"
+            error = links.HTTPError(links.API, code, "unused", headers, None)
+            with self.subTest(code=code, token=token), patch.object(links, "build_opener") as opener, \
+                 patch.object(links.time, "time", return_value=1800000000):
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(ValueError) as caught:
+                    links.api_get("/actions/runs/1", token)
+                self.assertEqual(isinstance(caught.exception, links.AnonymousQuotaExhausted),
+                                 code in (403, 429) and not token)
+
+    push = {"GITHUB_REPOSITORY": "athiwatc/formless", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "a" * 40, "GITHUB_OUTPUT": "fixture",
+            "FORMLESS_DOCS_PUSH_BASE": "b" * 40}
+
+    def test_only_main_push_with_verified_parent_and_unchanged_evidence(self):
+        for override in (dict(GITHUB_EVENT_NAME="schedule"), dict(GITHUB_EVENT_NAME="workflow_dispatch"),
+                         dict(GITHUB_EVENT_NAME="pull_request"), dict(GITHUB_REF="refs/heads/test"),
+                         dict(GITHUB_REPOSITORY="other/formless"), dict(FORMLESS_DOCS_PUSH_BASE=""),
+                         dict(GITHUB_OUTPUT="")):
+            with self.subTest(override=override), patch.object(links.subprocess, "run") as run:
+                self.assertFalse(links.unchanged_evidence_push("lychee", {**self.push, **override}))
+                run.assert_not_called()
+        revisions = self.push["GITHUB_SHA"] + "\n" + self.push["FORMLESS_DOCS_PUSH_BASE"] + "\n"
+        for revs, changed, dumped, expected in [
+            (revisions.replace("b", "c"), "", "", False),
+            (revisions.replace("a", "d"), "", "", False),
+            (revisions, "scripts/check-doc-links.py\0", "", False),
+            (revisions, ".github/workflows/docs.yml\0", "", False),
+            (revisions, "docs/architecture.md\0", ROOT + "/actions/runs/42", False),
+            (revisions, "docs/architecture.md\0", ROOT + "/blob/6372d587/file.rs#L20", False),
+            (revisions, "docs/architecture.md\0", ROOT + "/pull/3", False),
+            (revisions, "docs/architecture.md\0", ROOT + "/issues/1", True),
+            (revisions, "docs/bad*.md\0", "", False),
+            (revisions, "src/file.rs\0", "", True),
+        ]:
+            with self.subTest(changed=changed, dumped=dumped), patch.object(
+                    links.subprocess, "run", side_effect=[SimpleNamespace(stdout=s)
+                                                         for s in (revs, changed, dumped)]) as run:
+                self.assertEqual(links.unchanged_evidence_push("lychee", self.push), expected)
+                if dumped:
+                    self.assertEqual(run.call_args.args[0],
+                                     ["lychee", "--dump", "--include-fragments", "./docs/architecture.md"])
+
+    def test_quota_deferral_counts_only_unchecked_urls_and_propagates_failures(self):
+        urls = [ROOT + "/actions/runs/42", ROOT + "/blob/6372d587/file.rs#L2", ROOT + "/issues/1",
+                ROOT + "/pull/3"]
+        issue = {"number": 1, "url": links.API + "/issues/1", "repository_url": links.API,
+                 "html_url": urls[2]}
+        for allowed, private, exit_code in [(True, issue, 7), (False, issue, 0), (True, {}, 0)]:
+            with self.subTest(allowed=allowed, private=private), \
+                 patch.dict(os.environ, {**self.push, "FORMLESS_LINK_GITHUB_TOKEN": "fixture"}, clear=True), \
+                 patch.object(links, "unchanged_evidence_push", return_value=allowed), \
+                 patch.object(links, "api_get", side_effect=[{"html_url": urls[0]},
+                              links.AnonymousQuotaExhausted("quota"), private]) as api, \
+                 patch.object(links.subprocess, "run", side_effect=[SimpleNamespace(stdout="\n".join(urls)),
+                              SimpleNamespace(returncode=exit_code)]) as run, \
+                 patch("builtins.open", mock_open()) as output, patch.object(links.sys, "stdout", StringIO()) as log, \
+                 patch.object(links.sys, "stderr", StringIO()):
+                if not allowed or not private:
+                    with self.assertRaises(ValueError):
+                        links.main(["script", "lychee", "README.md"])
+                    self.assertEqual(run.call_count, 1)
+                    output.assert_not_called()
+                    continue
+                self.assertEqual(links.main(["script", "lychee", "README.md"]), exit_code)
+                self.assertEqual([call.args[1] for call in api.call_args_list], [None, None, "fixture"])
+                self.assertEqual(run.call_count, 2)
+                self.assertNotIn("FORMLESS_LINK_GITHUB_TOKEN", run.call_args.kwargs["env"])
+                patterns = [arg for arg in run.call_args.args[0] if arg.startswith("^")]
+                self.assertEqual(patterns, ["^" + re.escape(url) + "$" for url in urls])
+                self.assertIn("Validated 2 exact repository GitHub URLs.", log.getvalue())
+                self.assertIn("Deferred: 2 historical evidence URLs NOT verified.", log.getvalue())
+                output().write.assert_any_call("deferred=2")
 
     def test_private_root(self):
         calls = []
@@ -351,6 +452,11 @@ class LinkChecks(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^[ \t]*issues:\s*(.*)$", workflow), ["read"])
         self.assertIn("    if: github.ref == 'refs/heads/main'\n", job)
         self.assertIn("          persist-credentials: false\n", job)
+        self.assertIn("          fetch-depth: 2\n", job)
+        self.assertIn("FORMLESS_DOCS_PUSH_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}", job)
+        self.assertIn("if: always() && steps.check.outputs.deferred != ''", job)
+        self.assertIn('echo "::warning::$note"', job)
+        self.assertIn('>> "$GITHUB_STEP_SUMMARY"', job)
         self.assertEqual(workflow.count("FORMLESS_LINK_GITHUB_TOKEN:"), 1)
         self.assertIn("          FORMLESS_LINK_GITHUB_TOKEN: ${{ github.token }}\n", job)
         self.assertIn('env -u FORMLESS_LINK_GITHUB_TOKEN "$binary" --version', job)

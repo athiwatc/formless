@@ -6,12 +6,32 @@ import os
 import re
 import subprocess
 import sys
+import time
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPOSITORY = "athiwatc/formless"
 API = "https://api.github.com/repos/" + REPOSITORY
+
+
+class AnonymousQuotaExhausted(ValueError):
+    """Only the public API's confirmed, time-bounded primary limit."""
+
+
+def anonymous_quota_exhausted(error):
+    h = error.headers
+    if (error.code not in (403, 429) or h is None or
+            h.get_all("x-ratelimit-limit") != ["60"] or
+            h.get_all("x-ratelimit-remaining") != ["0"] or
+            h.get_all("retry-after") is not None):
+        return False
+    reset = h.get_all("x-ratelimit-reset", [])
+    now = time.time()
+    return (len(reset) == 1 and isinstance(reset[0], str) and
+            re.fullmatch(r"[1-9][0-9]{9}", reset[0]) is not None and
+            now < int(reset[0]) <= now + 3600)
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -79,7 +99,10 @@ def api_get(endpoint, token):
         with build_opener(NoRedirects()).open(request, timeout=20) as response:
             return json.load(response)
     except HTTPError as error:
-        raise ValueError(api_http_diagnostic(endpoint, bool(token), error)) from None
+        message = api_http_diagnostic(endpoint, bool(token), error)
+        if not token and anonymous_quota_exhausted(error):
+            raise AnonymousQuotaExhausted(message) from None
+        raise ValueError(message) from None
     except (URLError, TimeoutError):
         raise ValueError("GitHub API check failed: network error") from None
 
@@ -211,6 +234,42 @@ def clean_environment():
     return env
 
 
+def dump_repository_urls(binary, sources, env):
+    dumped = subprocess.run([binary, "--dump", "--include-fragments", *sources], env=env,
+                            text=True, capture_output=True, check=True)
+    return sorted({line.strip() for line in dumped.stdout.splitlines()
+                   if is_repository_url(line.strip())})
+
+
+def unchanged_evidence_push(binary, env):
+    # A single reviewed main commit only. Re-scan touched Markdown with the
+    # same parser as the actual check. Never guess from old URL text or globs.
+    before = env.get("FORMLESS_DOCS_PUSH_BASE", "")
+    if (env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != "refs/heads/main" or
+            env.get("GITHUB_REPOSITORY") != REPOSITORY or not env.get("GITHUB_OUTPUT") or
+            not re.fullmatch(r"[0-9a-f]{40}", before)):
+        return False
+
+    def git(*args):
+        return subprocess.run(["git", *args], env=env, check=True, text=True,
+                              capture_output=True).stdout
+
+    if git("rev-parse", "HEAD", "HEAD^").splitlines() != [env.get("GITHUB_SHA"), before]:
+        return False
+    changed = git("diff", "--no-renames", "--name-only", "-z", before, "HEAD", "--").split("\0")
+    markdown = []
+    for path in changed:
+        if path in (".github/workflows/docs.yml", "scripts/check-doc-links.py", "scripts/test-doc-links.py"):
+            return False
+        if path.endswith(".md"):
+            if (not re.fullmatch(r"[A-Za-z0-9_./-]+", path) or
+                    Path(path).is_symlink() or not Path(path).is_file()):
+                return False
+            markdown.append("./" + path)
+    return not markdown or not any(public_repository_route(url)
+                                   for url in dump_repository_urls(binary, markdown, env))
+
+
 def main(argv):
     if len(argv) < 3:
         raise ValueError("usage: check-doc-links.py LYCHEE SOURCE...")
@@ -219,27 +278,39 @@ def main(argv):
     if not token:
         raise ValueError("missing scoped GitHub token")
     env = clean_environment()
-    dumped = subprocess.run([binary, "--dump", "--include-fragments", *sources], env=env,
-                            text=True, capture_output=True, check=True)
-    private_urls = sorted({line.strip() for line in dumped.stdout.splitlines()
-                           if is_repository_url(line.strip())})
+    private_urls = dump_repository_urls(binary, sources, env)
     cache = {}
     def get(endpoint):
         if endpoint not in cache:
             cache[endpoint] = api_get(endpoint, token)
         return cache[endpoint]
     public_cache = {}
+    deferred = 0
     def get_public(endpoint):
         if endpoint not in public_cache:
+            if deferred:
+                raise AnonymousQuotaExhausted("anonymous quota exhausted")
             public_cache[endpoint] = api_get(endpoint, None)
         return public_cache[endpoint]
     exclusions = []
     for url in private_urls:
         route = public_repository_route(url)
-        pattern = (validate_public_repository_url(url, route, get_public) if route
-                   else validate_repository_url(url, get))
+        try:
+            pattern = (validate_public_repository_url(url, route, get_public) if route
+                       else validate_repository_url(url, get))
+        except AnonymousQuotaExhausted as error:
+            if not route or (not deferred and not unchanged_evidence_push(binary, env)):
+                raise
+            if not deferred:
+                print(str(error), file=sys.stderr)
+            deferred += 1
+            pattern = "^" + re.escape(url) + "$"
         exclusions.extend(["--exclude", pattern])
-    print("Validated " + str(len(private_urls)) + " exact repository GitHub URLs.")
+    print("Validated " + str(len(private_urls) - deferred) + " exact repository GitHub URLs.")
+    if deferred:
+        print(f"Deferred: {deferred} historical evidence URLs NOT verified.")
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"deferred={deferred}", file=output)
     command = [binary, "--no-progress", "--include-fragments",
                "--accept", "200,206,429", "--max-retries", "2", "--timeout", "20",
                *exclusions, *sources]
