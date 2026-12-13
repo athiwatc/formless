@@ -212,6 +212,8 @@ fn fake_mcp_server() {
 #[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
 fn fake_mcp_descendant() {
     #[cfg(unix)]
+    // SAFETY: This isolated fixture uses the SIG_IGN sentinel for SIGTERM,
+    // not a Rust callback or a pointer to borrowed state.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
     }
@@ -310,6 +312,8 @@ fn process_is_running(pid: u32) -> bool {
             return false;
         }
     }
+    // SAFETY: The fixture supplies a process ID. Signal zero probes the PID
+    // without delivering a signal; both arguments are passed by value.
     let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -322,11 +326,15 @@ fn process_is_running(pid: u32) -> bool {
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const WAIT_OBJECT_0: u32 = 0;
+    // SAFETY: OpenProcess takes scalar arguments and returns an owned handle or null.
     let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
     if process.is_null() {
+        // SAFETY: Read this thread's error immediately after OpenProcess failed.
         return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
     }
+    // SAFETY: The non-null handle has SYNCHRONIZE access and stays open through the wait.
     let result = unsafe { WaitForSingleObject(process, 0) };
+    // SAFETY: This function owns the handle and closes it once after the wait.
     unsafe {
         CloseHandle(process);
     }
@@ -335,6 +343,8 @@ fn process_is_running(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn kill_process(pid: u32) {
+    // SAFETY: kill takes scalars. Cleanup relies on the positive PID recorded
+    // by the fixture still identifying that process.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
@@ -346,8 +356,11 @@ fn kill_process(pid: u32) {
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
 
     const PROCESS_TERMINATE: u32 = 0x0001;
+    // SAFETY: OpenProcess takes the fixture PID by value and returns an owned handle or null.
     let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
     if !process.is_null() {
+        // SAFETY: This handle has PROCESS_TERMINATE access. Keep it live for the
+        // request and close it exactly once, including when the request fails.
         unsafe {
             TerminateProcess(process, 1);
             CloseHandle(process);
@@ -440,9 +453,12 @@ async fn wait_for_child_pid(marker: &std::path::Path) -> i32 {
 
 #[cfg(unix)]
 fn child_process_is_alive(pid: i32) -> bool {
+    // SAFETY: On Linux and macOS, C's int kill(pid_t, int) uses a signed
+    // 32-bit PID, signal number and return value.
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
+    // SAFETY: The child wrote its PID to the marker. Signal zero only probes it.
     unsafe { kill(pid, 0) == 0 }
 }
 
