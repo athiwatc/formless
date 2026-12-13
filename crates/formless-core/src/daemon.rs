@@ -3777,7 +3777,17 @@ impl Daemon {
         self: &Arc<Self>,
         req: Request,
     ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + '_ {
-        Box::pin(self.handle_inner(req))
+        // Include pre-dispatch writes (notably routing), but only classify
+        // the failed request itself, never a later best-effort audit write.
+        use futures_util::TryFutureExt;
+        let coded_job = matches!(req, Request::RunJobNowWithCode { .. });
+        Box::pin(self.handle_inner(req)).map_err(move |error| {
+            if coded_job && crate::storage::is_storage_full_error(&error) {
+                let reason = RequestFailure::new(codes::STORAGE_FULL, error.to_string());
+                return error.context(reason);
+            }
+            error
+        })
     }
 
     async fn finish_restart_notes(self: &Arc<Self>) -> Result<()> {
@@ -6179,18 +6189,8 @@ impl Daemon {
                     .collect();
                 Ok(json!({"cron": cron, "next": next}))
             }
-            Request::RunJobNow { id } => {
-                let job = self
-                    .with_store(|st| st.get_job(&id))?
-                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
-                let status = self
-                    .fire_job(&job, "manual", 0)
-                    .await
-                    .unwrap_or_else(|e| e.to_string());
-                let _ = self.with_store(|st| st.audit("user", "job.run_now", &id));
-                self.broadcast(Event::JobsChanged);
-                Ok(json!({"id": id, "status": status}))
-            }
+            Request::RunJobNow { id } => self.run_job_now(&id, false).await,
+            Request::RunJobNowWithCode { id } => self.run_job_now(&id, true).await,
             Request::JobRuns { id, limit } => {
                 Ok(serde_json::to_value(self.with_reader(|st| {
                     let runs = st.job_runs(&id, limit.unwrap_or(20).clamp(1, 500))?;
@@ -17771,6 +17771,22 @@ impl Daemon {
     /// skipped (and audited) instead of piling up.
     const MAX_QUEUED_JOB_MESSAGES: usize = 5;
 
+    async fn run_job_now(self: &Arc<Self>, id: &str, code_storage_full: bool) -> Result<Value> {
+        let job = self
+            .with_store(|st| st.get_job(id))?
+            .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
+        let outcome = self.fire_job(&job, "manual", 0).await;
+        let _ = self.with_store(|st| st.audit("user", "job.run_now", id));
+        self.broadcast(Event::JobsChanged);
+        let status = match outcome {
+            Err(error) if code_storage_full && crate::storage::is_storage_full_error(&error) => {
+                return Err(error);
+            }
+            outcome => outcome.unwrap_or_else(|error| error.to_string()),
+        };
+        Ok(json!({"id": id, "status": status}))
+    }
+
     /// Fire one job (on schedule or by hand): its Session, the overlap
     /// policy, the history row. Returns the status line.
     async fn fire_job(
@@ -17792,12 +17808,9 @@ impl Daemon {
         if let Err(error) =
             self.with_store(|st| Self::validate_job_target(st, job.session_id.as_deref()))
         {
-            return Err(anyhow!(self.pause_job(
-                job,
-                "job.target_missing",
-                &error.to_string(),
-                Some(trigger),
-            )));
+            let notice =
+                self.pause_job(job, "job.target_missing", &error.to_string(), Some(trigger));
+            return Err(error.context(notice));
         }
         // This job's previous firing, in whichever Session it went to.
         let still_running = self
@@ -17839,12 +17852,13 @@ impl Daemon {
         let sid = match session {
             Ok(sid) => sid,
             Err(e) => {
-                return Err(anyhow!(self.pause_job(
+                let notice = self.pause_job(
                     job,
                     "job.delivery_failed",
                     &format!("could not create the job Session: {e}"),
                     Some(trigger),
-                )));
+                );
+                return Err(e.context(notice));
             }
         };
         // Overlap: the previous firing still queued or running.
@@ -17899,12 +17913,13 @@ impl Daemon {
             Err(e) => {
                 let _ = self
                     .with_store(|st| st.job_run_finish(&run_row, "failed", &e.to_string(), None));
-                return Err(anyhow!(self.pause_job(
+                let notice = self.pause_job(
                     job,
                     "job.delivery_failed",
                     &format!("prompt delivery failed: {e}"),
                     None,
-                )));
+                );
+                return Err(e.context(notice));
             }
         };
         let _ = self.with_store(|st| st.audit("daemon", "job.run", &job.id));

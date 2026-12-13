@@ -4619,6 +4619,11 @@ refresh a cache, nightly cleanup.
   firing exits 0 when its Run starts or its message is accepted into the
   Session queue; skipped, paused and error results exit 1 in both human and
   JSON modes.
+  Clients that see the `job_run_storage_full_code_v1` feature may opt into
+  `RunJobNowWithCode {id}`. It uses the same admission and normally returns
+  the same result, but reports storage-full refusal as `ok: false` with
+  `result: {"code":"storage_full"}` and the usual human-readable error.
+  `RunJobNow` and the CLI keep the existing `{id, status}` result.
 - **Delivery:** `deliver` (`AddJob`, `SetJobOptions`, `PatchJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,

@@ -45,6 +45,7 @@ pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
 pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
 pub const TOOL_DATA_METADATA_FEATURE: &str = "tool_data_metadata_v1";
+pub const JOB_RUN_STORAGE_FULL_CODE_FEATURE: &str = "job_run_storage_full_code_v1";
 pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,6 +636,7 @@ pub const FEATURES: &[&str] = &[
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     JOB_OPTIONS_PATCH_FEATURE,
     TOOL_DATA_METADATA_FEATURE,
+    JOB_RUN_STORAGE_FULL_CODE_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
     OLLAMA_PULL_JOBS_FEATURE,
@@ -4179,6 +4181,11 @@ pub enum Request {
     RunJobNow {
         id: String,
     },
+    /// RunJobNow with a coded failure if storage is full. Check
+    /// `JOB_RUN_STORAGE_FULL_CODE_FEATURE` before sending.
+    RunJobNowWithCode {
+        id: String,
+    },
     /// A job's latest firings (`Vec<JobRunInfo>`), newest first.
     JobRuns {
         id: String,
@@ -5258,6 +5265,7 @@ pub mod codes {
     pub const NOT_FOUND: &str = "not_found";
     pub const BUSY: &str = "busy";
     pub const BUDGET: &str = "budget";
+    pub const STORAGE_FULL: &str = "storage_full";
     pub const INVALID: &str = "invalid";
     pub const INTERNAL: &str = "internal";
 }
@@ -6226,6 +6234,21 @@ mod tests {
         assert_eq!(request["type"], "patch_job_options");
         assert!(serde_json::from_value::<PreviousRequest>(request).is_err());
         assert!(FEATURES.contains(&JOB_OPTIONS_PATCH_FEATURE));
+    }
+
+    #[test]
+    fn coded_job_run_is_an_opt_in_without_changing_legacy_wire_shape() {
+        use serde_json::{from_value, json, to_value};
+
+        let legacy = json!({"type": "run_job_now", "id": "job"});
+        let coded = json!({"type": "run_job_now_with_code", "id": "job"});
+        let request: Request = from_value(legacy.clone()).unwrap();
+        assert!(matches!(&request, Request::RunJobNow { id } if id == "job"));
+        assert_eq!(to_value(request).unwrap(), legacy);
+        let request: Request = from_value(coded.clone()).unwrap();
+        assert!(matches!(&request, Request::RunJobNowWithCode { id } if id == "job"));
+        assert_eq!(to_value(request).unwrap(), coded);
+        assert!(FEATURES.contains(&JOB_RUN_STORAGE_FULL_CODE_FEATURE));
     }
 
     #[test]
