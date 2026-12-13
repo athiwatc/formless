@@ -2836,19 +2836,115 @@ test('deferred enqueue removes an unchanged shared draft superseded by a failed 
   assert.equal(c.$('input').value, '');
 });
 
+test('both MCP spellings preserve raw arguments and stage an editable draft without submitting it', async () => {
+  const raw = '"a=b" title=\'two  words\' ""';
+  const text = 'MCP prompt from fixture:summary\n\n[user] Review the notes';
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return { text }; },
+    });
+    c.$('input').value = prefix + ' ' + raw;
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: raw }]);
+    assert.equal(c.$('input').value, text);
+    assert.equal(c.loadDraft('test-room', 'A'), text);
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('MCP commands retain an escaped final space without changing ordinary command trimming', async () => {
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return null; },
+      ALIASES: {}, COMMANDS: [{ name: 'local', run: arg => calls.push(arg) }],
+    });
+    c.$('input').value = '  ' + prefix + ' path=end\\ ';
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: 'path=end\\ ' }]);
+    c.$('input').value = '  /local trimmed   ';
+    await c.submit(false);
+    assert.equal(calls[1], 'trimmed');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('pending MCP previews never replace another Session, connection, edit or newer draft', async () => {
+  for (const change of [
+    c => { c.S.current = 'B'; },
+    c => { c.S.storageScope = 'next-room'; },
+    c => { c.S.channel = {}; },
+    c => { c.S.sessionLoad = { id: 'A', status: 'pending' }; },
+    c => { c.S.editMessageId = 'editing'; },
+    c => { c.$('input').value = 'local draft'; },
+    c => { c.saveDraft('A', 'draft in another tab'); },
+  ]) {
+    const gate = deferred();
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], { act: () => gate.promise });
+    c.$('input').value = '/prompt fixture:summary';
+    const pending = c.submit(false);
+    change(c);
+    const input = c.$('input').value, draft = c.loadDraft('test-room', 'A');
+    gate.resolve({ text: 'MCP prompt from fixture:summary\n\n[user] Hello' });
+    await pending;
+    assert.equal(c.$('input').value, input);
+    assert.equal(c.loadDraft('test-room', 'A'), draft);
+    assert.equal(c.loadDraft('test-room', 'B'), '');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
+test('switching away and back discards a pending MCP preview', async () => {
+  const gate = deferred();
+  const { c } = liveSetup({
+    act: async req => req.type === 'prepare_mcp_prompt' ? gate.promise : { messages: [], running: false },
+  });
+  vm.runInContext(['stageMcpPrompt', 'slash', 'submit'].map(fn).join('\n'), c);
+  c.$('input').value = '/mcp:fixture:review';
+  const pending = c.submit(false);
+  await c.openSession('B');
+  await c.openSession('A');
+  gate.resolve({ text: 'MCP prompt from fixture:review\n\n[user] Review the notes' });
+  await pending;
+  assert.equal(c.S.current, 'A');
+  assert.equal(c.$('input').value, '');
+  assert.equal(c.loadDraft('test-room', 'A'), '');
+  assert.equal(c.loadDraft('test-room', 'B'), '');
+  assert.equal(c.S.outbox.length, 0);
+});
+
+test('only the latest pending MCP preview can become the draft', async () => {
+  const first = deferred(), second = deferred();
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+    act: req => req.name === 'first' ? first.promise : second.promise,
+  });
+  c.$('input').value = '/prompt fixture:first';
+  const pending = c.submit(false);
+  c.$('input').value = '/mcp:fixture:second';
+  const latest = c.submit(false);
+  first.resolve({ text: 'First preview' });
+  await pending;
+  assert.equal(c.$('input').value, '');
+  second.resolve({ text: 'Second preview' });
+  await latest;
+  assert.equal(c.$('input').value, 'Second preview');
+  assert.equal(c.S.outbox.length, 0);
+});
+
 test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespace', async () => {
   const prompt = 'First line\r\n  preserve  these spaces\r\nLast line';
   const textareaPrompt = prompt.replace(/\r\n?/g, '\n');
   const prefs = memoryPrefs(), set = prefs.set.bind(prefs), calls = [];
   prefs.set = (key, value) => key.startsWith('draft:') ? false : set(key, value);
   const enqueueStarted = deferred(), enqueueGate = deferred();
-  const c = setup(['slash', 'submit'], {
+  const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
     prefs,
     crypto: { randomUUID: () => 'mcp-crlf-prompt' },
     askNotifyPermission() {}, closeMentions() {}, mentionsIn: () => [], renderOutbox() {},
     act: async request => {
       calls.push(request);
-      return request.type === 'get_mcp_prompt' ? { text: prompt } : null;
+      return request.type === 'prepare_mcp_prompt' ? { text: prompt } : null;
     },
     request: async request => {
       calls.push(request);
@@ -2871,15 +2967,19 @@ test('MCP CRLF prompts compare as textarea LF without losing meaningful whitespa
     await enqueueGate.promise;
     return enqueue(...args);
   };
+  await c.submit(false);
+  assert.deepEqual(calls.filter(request => request.type === 'prepare_mcp_prompt').map(request => request.raw_arguments), ['']);
+  assert.equal(input.value, textareaPrompt);
+  assert.equal(c.S.outbox.length, 0);
   const submitting = c.submit(false);
   await enqueueStarted.promise;
   assert.equal(input.value, textareaPrompt);
-  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), prompt);
+  assert.equal(c.S.unpersistedDrafts.get(fallbackKey), textareaPrompt);
   c.S.daemonOnline = false;
   c.S.channel = null;
   enqueueGate.resolve();
   await submitting;
-  assert.equal(calls.some(request => request.type === 'get_mcp_prompt'), true);
+  assert.equal(calls.some(request => request.type === 'prepare_mcp_prompt'), true);
   assert.equal(c.S.outbox[0].content, textareaPrompt.trim());
   assert.match(c.S.outbox[0].content, /  preserve  these spaces/);
   assert.equal(input.value, '');

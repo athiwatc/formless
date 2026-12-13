@@ -175,9 +175,16 @@ fn fake_mcp_server() {
             "prompts/list" => json!({"prompts": [
                 {"name": "review", "description": "Review a file", "arguments": [{"name": "path", "required": true}]}
             ]}),
-            "prompts/get" => json!({"messages": [
-                {"role": "user", "content": {"type": "text", "text": format!("Please review {}", msg["params"]["arguments"]["path"].as_str().unwrap_or("?"))}}
-            ]}),
+            "prompts/get" => {
+                std::fs::write(
+                    std::path::Path::new(&log).with_extension("prompt"),
+                    "prompts/get",
+                )
+                .unwrap();
+                json!({"messages": [
+                    {"role": "user", "content": {"type": "text", "text": format!("Please review {}", msg["params"]["arguments"]["path"].as_str().unwrap_or("?"))}}
+                ]})
+            }
             "notifications/cancelled" => {
                 let _ = std::fs::OpenOptions::new()
                     .create(true)
@@ -3644,7 +3651,8 @@ async fn mcp_resources_and_prompts() {
     use formless_protocol::Request;
     use std::sync::Arc;
     let paths = temp_paths("mcpres");
-    let (mcp, _) = fake_server(&paths);
+    let (mcp, log) = fake_server(&paths);
+    let prompt_log = log.with_extension("prompt");
     formless_core::Config {
         mcp,
         ..Default::default()
@@ -3701,6 +3709,33 @@ async fn mcp_resources_and_prompts() {
     );
     let prompts = daemon.handle(Request::ListMcpPrompts).await.unwrap();
     assert_eq!(prompts[0]["name"], "review");
+    let prepare = |raw: &str| Request::PrepareMcpPrompt {
+        server: "fake".into(),
+        name: "review".into(),
+        raw_arguments: raw.into(),
+    };
+    let missing = daemon.handle(prepare("")).await.unwrap_err().to_string();
+    assert!(
+        missing.contains("missing required MCP prompt arguments: path"),
+        "{missing}"
+    );
+    assert!(
+        !prompt_log.exists(),
+        "missing arguments must not request the prompt"
+    );
+    for (raw, value) in [
+        (r#""a=b""#, "a=b"),
+        (r#""""#, ""),
+        ("path='two  words'", "two  words"),
+    ] {
+        let preview = daemon.handle(prepare(raw)).await.unwrap();
+        assert_eq!(
+            preview["text"],
+            format!("MCP prompt from fake:review\n\n[user] Please review {value}")
+        );
+    }
+    assert_eq!(std::fs::read_to_string(prompt_log).unwrap(), "prompts/get");
+    // Existing structured callers keep their original, plain-text response.
     let text = daemon
         .handle(Request::GetMcpPrompt {
             server: "fake".into(),
@@ -3713,7 +3748,7 @@ async fn mcp_resources_and_prompts() {
         .await
         .unwrap();
     assert_eq!(text["text"], "Please review src/main.rs");
-    // `/mcp:fake:review lib.rs`: positional values fill declared arguments.
+    // Legacy positional values still fill declared arguments.
     let text = daemon
         .handle(Request::GetMcpPrompt {
             server: "fake".into(),

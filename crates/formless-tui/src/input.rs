@@ -1,6 +1,7 @@
 //! The chat input (SPEC §10.2): a small multi-line editor with readline
 //! keys, collapsed large pastes and per-Session history.
 
+use crate::text_history::CutIntent;
 use std::ops::Range;
 
 /// Pastes longer than this many lines (or `PASTE_COLLAPSE_CHARS` chars)
@@ -12,12 +13,16 @@ const PASTE_COLLAPSE_CHARS: usize = 1500;
 pub struct InputLine {
     /// Prompt-template/recalled message data has no slash-command authority.
     literal: bool,
+    /// Distinct from ordinary literal text, such as an edit or a history recall.
+    mcp_preview: bool,
+    /// A single next-key (wire mode, Run active) intent; never persisted.
+    pub(crate) mcp_submit: Option<(formless_protocol::SendMode, bool)>,
     pub(crate) project_review_pending: bool,
     text: String,
     history: crate::text_history::History<EditSnapshot>,
     ring: crate::text_history::KillRing,
     anchor: Option<usize>,
-    yank: Option<(usize, usize, usize, bool)>,
+    yank: Option<(usize, usize, usize, CutIntent)>,
     last_kill: bool,
     /// Retained older cuts are available only by explicit Alt+Y after a
     /// failed retention, so ordinary Yank cannot impersonate the latest cut.
@@ -34,7 +39,7 @@ pub struct InputLine {
     /// Display labels only. Undo can reuse a label from discarded history.
     paste_sequence: usize,
     /// Browsing history: (index into the history, the draft to restore).
-    browsing: Option<(usize, String, bool, bool)>,
+    browsing: Option<(usize, BrowsedDraft)>,
     /// Ctrl+R: the query and the history index it matched.
     search: Option<(String, Option<usize>)>,
 }
@@ -46,8 +51,17 @@ struct PasteSegment {
 }
 
 #[derive(Debug, Clone)]
+struct BrowsedDraft {
+    text: String,
+    literal: bool,
+    mcp_preview: bool,
+    project_review_pending: bool,
+}
+
+#[derive(Debug, Clone)]
 struct EditSnapshot {
     literal: bool,
+    mcp_preview: bool,
     project_review_pending: bool,
     text: String,
     cursor: usize,
@@ -112,6 +126,7 @@ impl InputLine {
     pub(crate) fn projection(&self) -> Self {
         Self {
             literal: self.literal,
+            mcp_preview: self.mcp_preview,
             project_review_pending: self.project_review_pending,
             text: self.text.clone(),
             cursor: self.cursor,
@@ -126,6 +141,7 @@ impl InputLine {
     fn snapshot(&self) -> EditSnapshot {
         EditSnapshot {
             literal: self.literal,
+            mcp_preview: self.mcp_preview,
             project_review_pending: self.project_review_pending,
             text: self.text.clone(),
             cursor: self.cursor,
@@ -135,9 +151,11 @@ impl InputLine {
         }
     }
     fn restore(&mut self, s: EditSnapshot) {
+        self.mcp_submit = None;
         self.visual_goal = None;
         self.logical_goal = None;
         self.literal = s.literal;
+        self.mcp_preview = s.mcp_preview;
         self.project_review_pending = s.project_review_pending;
         self.text = s.text;
         self.cursor = s.cursor;
@@ -150,6 +168,7 @@ impl InputLine {
         self.last_kill = false;
     }
     fn before_edit(&mut self, typing: bool) {
+        self.mcp_submit = None;
         self.visual_goal = None;
         self.logical_goal = None;
         self.history_notice = None;
@@ -242,6 +261,19 @@ impl InputLine {
         self.kill_range(r.start, r.end);
         self.anchor = None;
         Some(text)
+    }
+
+    // Called after the undo snapshot. A new answer replacing every byte of
+    // a preview is user text; partial edits and identical pastes are not.
+    fn remove_selection_for(&mut self, replacement: &str) {
+        if self.mcp_preview
+            && !replacement.is_empty()
+            && self.selection() == Some(0..self.text.len())
+            && self.expanded() != replacement
+        {
+            self.mcp_preview = false;
+        }
+        self.remove_selection();
     }
 
     fn remove_selection(&mut self) -> bool {
@@ -361,13 +393,27 @@ impl InputLine {
     /// Intent is part of the next editing snapshot; marking an expansion does
     /// not add a separate text edit or split one undo operation.
     pub(crate) fn set_literal(&mut self, literal: bool) {
+        self.mcp_submit = None;
         self.literal = literal;
+        // Vim put/dot and voice can reassert literal intent in-place.
+        // A replacement via set() still clears the previous draft's origin.
+        self.mcp_preview &= literal;
+    }
+
+    pub(crate) fn mark_mcp_preview(&mut self) {
+        self.mcp_submit = None;
+        self.literal = true;
+        self.mcp_preview = true;
+    }
+
+    pub(crate) fn is_mcp_preview(&self) -> bool {
+        self.mcp_preview
     }
 
     /// Replace the text, cursor at the end.
     pub fn set(&mut self, s: &str) {
         self.before_edit(false);
-        self.literal = false;
+        self.set_literal(false);
         self.project_review_pending = false;
         self.anchor = None;
         self.text = s.to_string();
@@ -426,8 +472,10 @@ impl InputLine {
 
     pub fn insert_char(&mut self, c: char) {
         self.before_edit(c != '\n' && self.selection().is_none());
-        self.remove_selection();
-        self.insert_raw(c.encode_utf8(&mut [0; 4]));
+        let mut bytes = [0; 4];
+        let text = c.encode_utf8(&mut bytes);
+        self.remove_selection_for(text);
+        self.insert_raw(text);
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -435,7 +483,7 @@ impl InputLine {
             return;
         }
         self.before_edit(false);
-        self.remove_selection();
+        self.remove_selection_for(s);
         self.insert_raw(s);
     }
 
@@ -449,7 +497,7 @@ impl InputLine {
             self.break_edit_group();
         }
         self.before_edit(true);
-        self.remove_selection();
+        self.remove_selection_for(text);
         self.insert_raw(text);
     }
 
@@ -556,8 +604,8 @@ impl InputLine {
             return;
         }
         self.before_edit(false);
-        self.remove_selection();
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.remove_selection_for(&s);
         let lines = s.lines().count();
         if lines > PASTE_COLLAPSE_LINES || s.chars().count() > PASTE_COLLAPSE_CHARS {
             self.paste_sequence += 1;
@@ -770,6 +818,22 @@ impl InputLine {
         range
     }
 
+    fn cut_intent(&self) -> CutIntent {
+        CutIntent {
+            literal: self.literal,
+            mcp_preview: self.mcp_preview,
+        }
+    }
+
+    fn record_yank(&mut self, start: usize, len: usize, index: usize, base: CutIntent) {
+        // Each cycle replaces the previous entry, not the surrounding draft.
+        let intent = base.joined(self.ring.intent(index));
+        self.literal = intent.literal;
+        self.mcp_preview = intent.mcp_preview;
+        // Track inserted bytes, not a cursor snapped across a neighboring cluster.
+        self.yank = Some((start, start + len, index, base));
+    }
+
     fn kill_range(&mut self, start: usize, end: usize) {
         if start == end {
             self.break_edit_group();
@@ -782,7 +846,7 @@ impl InputLine {
             self.expanded_range(start, end),
             prepend,
             consecutive,
-            self.literal,
+            self.cut_intent(),
         );
         self.remove(start, end);
         self.last_kill = retained;
@@ -805,13 +869,11 @@ impl InputLine {
         let Some(text) = self.ring.get(0).map(str::to_owned) else {
             return false;
         };
-        let base_literal = self.literal;
         self.before_edit(false);
-        self.remove_selection();
+        self.remove_selection_for(&text);
+        let base = self.cut_intent();
         let start = self.insert_raw(&text);
-        self.literal = base_literal || self.ring.literal(0);
-        // Track inserted bytes, not a cursor snapped across a neighboring cluster.
-        self.yank = Some((start, start + text.len(), 0, base_literal));
+        self.record_yank(start, text.len(), 0, base);
         true
     }
 
@@ -823,7 +885,7 @@ impl InputLine {
             self.cut_unavailable = false;
             return self.yank();
         }
-        let Some((start, end, index, base_literal)) = self.yank else {
+        let Some((start, end, index, base)) = self.yank else {
             return false;
         };
         let Some(text) = self.ring.get(index + 1).map(str::to_owned) else {
@@ -832,8 +894,7 @@ impl InputLine {
         self.before_edit(false);
         self.remove(start, end);
         let start = self.insert_raw(&text);
-        self.literal = base_literal || self.ring.literal(index + 1);
-        self.yank = Some((start, start + text.len(), index + 1, base_literal));
+        self.record_yank(start, text.len(), index + 1, base);
         true
     }
 
@@ -888,15 +949,17 @@ impl InputLine {
             self.browsing = None;
             return;
         }
-        let (idx, draft, literal, review) = match self.browsing.take() {
-            Some((i, _, _, _)) if history.get(i).is_none() => return,
-            Some((0, d, literal, review)) => (0, d, literal, review),
-            Some((i, d, literal, review)) => (i - 1, d, literal, review),
+        let (idx, draft) = match self.browsing.take() {
+            Some((i, _)) if history.get(i).is_none() => return,
+            Some((i, draft)) => (i.saturating_sub(1), draft),
             None => (
                 history.len() - 1,
-                self.expanded(),
-                self.literal,
-                self.project_review_pending,
+                BrowsedDraft {
+                    text: self.expanded(),
+                    literal: self.literal,
+                    mcp_preview: self.mcp_preview,
+                    project_review_pending: self.project_review_pending,
+                },
             ),
         };
         let Some(entry) = history.get(idx) else {
@@ -904,12 +967,12 @@ impl InputLine {
         };
         self.set(entry.as_ref());
         self.literal = true;
-        self.browsing = Some((idx, draft, literal, review));
+        self.browsing = Some((idx, draft));
     }
 
     /// Down back towards the draft.
     pub fn history_next(&mut self, history: &[impl AsRef<str>]) {
-        let Some((idx, draft, literal, review)) = self.browsing.take() else {
+        let Some((idx, draft)) = self.browsing.take() else {
             return;
         };
         if history.get(idx).is_none() {
@@ -918,11 +981,12 @@ impl InputLine {
         if let Some(next) = idx.checked_add(1).and_then(|i| history.get(i)) {
             self.set(next.as_ref());
             self.literal = true;
-            self.browsing = Some((idx + 1, draft, literal, review));
+            self.browsing = Some((idx + 1, draft));
         } else {
-            self.set(&draft);
-            self.literal = literal;
-            self.project_review_pending = review;
+            self.set(&draft.text);
+            self.literal = draft.literal;
+            self.mcp_preview = draft.mcp_preview;
+            self.project_review_pending = draft.project_review_pending;
         }
     }
 
@@ -982,6 +1046,7 @@ impl InputLine {
     /// index from its previous ordering. Enter cancels this invalidated search
     /// instead of accidentally submitting the draft as a new message.
     pub(crate) fn invalidate_history(&mut self) {
+        self.mcp_submit = None;
         self.browsing = None;
         if let Some((_, found)) = &mut self.search {
             *found = None;
@@ -1234,8 +1299,10 @@ mod tests {
     #[test]
     fn composer_joining_yank_cycle_preserves_neighboring_text() {
         let mut line = at("👩💻", "👩".len());
-        line.ring.kill("X".into(), false, false, false);
-        line.ring.kill("\u{200d}".into(), false, false, false);
+        line.ring
+            .kill("X".into(), false, false, CutIntent::default());
+        line.ring
+            .kill("\u{200d}".into(), false, false, CutIntent::default());
         assert!(line.yank());
         assert_eq!(line.expanded(), "👩‍💻");
         assert_eq!(line.cursor_byte(), "👩‍💻".len());
@@ -1952,6 +2019,36 @@ mod tests {
         assert_eq!(line, "END");
         assert!(line.cycle_yank());
         assert_eq!(&*line, old.as_str());
+    }
+
+    #[test]
+    fn mcp_prompt_yank_cycle_preserves_only_the_base_and_active_entry() {
+        let mut line = InputLine::from("Notes");
+        line.mark_mcp_preview();
+        line.kill_to_start();
+        line.set("Meeting");
+        line.set_literal(true);
+        line.kill_to_start();
+        line.set("Today: ");
+        assert!(line.yank());
+        assert_eq!(line, "Today: Meeting");
+        assert!(line.is_literal() && !line.is_mcp_preview());
+        assert!(line.cycle_yank());
+        assert_eq!(line, "Today: Notes");
+        assert!(line.is_literal() && line.is_mcp_preview());
+        assert!(line.cycle_yank());
+        assert_eq!(line, "Today: Meeting");
+        assert!(line.is_literal() && !line.is_mcp_preview());
+        assert!(line.undo());
+        assert_eq!(line, "Today: Notes");
+        assert!(line.is_mcp_preview() && line.mcp_submit.is_none());
+        line.set("Weather: ");
+        line.mark_mcp_preview();
+        assert!(line.yank());
+        assert!(line.cycle_yank());
+        assert!(line.cycle_yank());
+        assert_eq!(line, "Weather: Meeting");
+        assert!(line.is_literal() && line.is_mcp_preview());
     }
 
     #[test]

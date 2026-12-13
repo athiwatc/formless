@@ -180,9 +180,9 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/mcp catalog` | popular MCP servers you can add |
 | `/mcp add ID [key=value]` | add a server from the catalog |
 | `/mcp import [NAME]` | servers configured in Claude Desktop, Cursor or VS Code |
-| `/mcp: SERVER:PROMPT [ARGS]` | send an MCP prompt as your message |
+| `/mcp: SERVER:PROMPT [ARGS]` | review an MCP prompt; Enter or queue, then F4 to confirm |
 | `/prompts` | list MCP prompts |
-| `/prompt SERVER:NAME [KEY=VALUE …]` | insert an MCP prompt |
+| `/prompt SERVER:NAME [ARGS]` | review an MCP prompt; Enter or queue, then F4 to confirm |
 | `/skills [NAME]` | list Skills, or preview one |
 | `/skill: NAME [ARGS]` | load a Skill into this Session |
 | `/skills enable NAME` | enable a Skill |

@@ -3133,13 +3133,37 @@ None ship by default (principle 1).
   with the built-ins `list_mcp_resources {server?, query?}` and
   `read_mcp_resource {server, uri}` (server approval applies; large
   contents become an artifact with a preview; contents are labelled as
-  untrusted data). Prompts are for the user: `ListMcpPrompts` /
-  `GetMcpPrompt {server, name, arguments, positional?}`, surfaced as
-  `/prompts` and `/prompt SERVER:NAME key=value …` in the TUI and web,
-  which load the rendered prompt into the composer, and as slash commands
-  `/mcp:SERVER:PROMPT [ARG …] [key=value …]`, which send it as the user's
-  message. `positional` values fill the prompt's declared arguments in
-  order (named ones first); too many is an error that lists them.
+  untrusted data). Prompts are for the user. `ListMcpPrompts` lists choices and
+  `PrepareMcpPrompt {server, name, raw_arguments}` prepares an editable draft
+  for `/prompt SERVER:NAME` and `/mcp:SERVER:PROMPT`. Both clients send the
+  original argument string. Quoted values retain internal spaces, empty
+  quoted strings are valid, and quoting a whole `a=b` makes it positional.
+  Outside quotes, a backslash escapes whitespace, a quote, an equals sign,
+  or a backslash. In double quotes it escapes only a double quote or a
+  backslash; single-quoted text is literal. Other backslashes, including
+  a final unquoted backslash, are preserved. A leading pair before a UNC
+  `server\share` prefix stays doubled; `"\\*"` instead gives `\*`. Quote a
+  directory ending in a backslash as `path='C:\work\'` or `path="C:\work\\"`;
+  a single backslash before a double quote escapes the quote. Escaped
+  trailing spaces reach the parser. Terminal Enter preserves a final
+  backslash in a typed MCP prompt command or staged MCP preview; ordinary
+  drafts retain the backslash-newline shortcut. Shift+Enter inserts a newline.
+  Named arguments fill their declarations before positional arguments. The
+  daemon reports missing required names before requesting the prompt.
+  These untrusted drafts identify the server and prompt, preserve role
+  labels, and mark omitted non-text parts by type. Only the latest preview
+  enters the original Session's empty composer. Sending requires a separate
+  user action. In the TUI, Enter or a queue shortcut displays the proposed
+  action at the composer; only a separate F4 confirms it. Esc keeps the
+  draft. Queue sends immediately if the daemon is idle at admission;
+  otherwise it queues. If the TUI sees a different active/idle state at
+  F4 than when the action was armed, review again. Editing (including
+  Vim and external edits) retains the draft's origin, but editing or
+  switching Sessions cancels confirmation. To answer a question, select
+  the entire preview and replace it with new text; partial edits and
+  identical replacements remain previews. Private kill-ring entries
+  retain MCP origin when joined, yanked, or cycled.
+  The CLI and existing integrations retain `GetMcpPrompt`.
 - **Approval** (MCP tools are not sandboxed, so approval is the gate):
   each server is approved once on first use (the modal shows its command
   or URL; "Always" remembers it); then each tool is approved like a Tool,
