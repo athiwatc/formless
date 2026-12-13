@@ -455,6 +455,8 @@ enum Pending {
         session_id: String,
         at: String,
         lookup: Option<CallOrigin>,
+        /// A matching live Run transition outranks the subscribed snapshot.
+        run_event_seen: bool,
     },
     TopicCapability {
         epoch: u64,
@@ -6777,6 +6779,7 @@ impl App {
                             }) {
                                 continue;
                             }
+                            let mut result = result;
                             let session = result.get("session").cloned().and_then(|value| {
                                 serde_json::from_value::<SessionInfo>(value).ok()
                             });
@@ -6787,6 +6790,7 @@ impl App {
                                 session_id,
                                 at,
                                 lookup,
+                                run_event_seen,
                                 ..
                             } = &kind
                             {
@@ -6802,6 +6806,13 @@ impl App {
                                 if lookup.is_some() {
                                     self.open_call_session(found.clone(), at.clone());
                                     continue;
+                                }
+                                // A Run may have started before the client connected. Match
+                                // the Run flag used by the UI and by live_run restoration.
+                                if *run_event_seen {
+                                    result["running"] = self.running().into();
+                                } else if let Some(running) = result["running"].as_bool() {
+                                    self.set_session_running(session_id, running);
                                 }
                             }
                             if let Some(session) = session {
@@ -7489,6 +7500,31 @@ impl App {
             .is_some_and(|id| self.running_sessions.contains(id))
     }
 
+    fn set_session_running(&mut self, id: &str, running: bool) {
+        if running {
+            self.running_sessions.insert(id.to_owned());
+        } else {
+            self.running_sessions.remove(id);
+        }
+    }
+
+    fn observe_run_transition(&mut self, id: &str, running: bool) {
+        self.set_session_running(id, running);
+        for pending in self.pending.values_mut() {
+            if let Pending::ToolCallSession {
+                session_id,
+                lookup: None,
+                run_event_seen,
+                ..
+            } = pending
+            {
+                if session_id == id {
+                    *run_event_seen = true;
+                }
+            }
+        }
+    }
+
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
@@ -8153,7 +8189,7 @@ impl App {
                 }
             }
             Event::RunStarted { session_id, run_id } => {
-                self.running_sessions.insert(session_id.clone());
+                self.observe_run_transition(&session_id, true);
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -8179,7 +8215,7 @@ impl App {
                     return;
                 }
                 self.forecast.generation.clear();
-                self.running_sessions.remove(&session_id);
+                self.observe_run_transition(&session_id, false);
                 if self.is_current(&session_id) {
                     self.request_session_runs(&session_id);
                 }
@@ -8206,7 +8242,7 @@ impl App {
                 explained,
                 ..
             } => {
-                self.running_sessions.remove(&session_id);
+                self.observe_run_transition(&session_id, false);
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -19198,6 +19234,7 @@ impl App {
                 session_id: id.clone(),
                 at: call.created_at,
                 lookup: Some(origin),
+                run_event_seen: false,
             },
             Request::GetSession { id },
         );
@@ -19227,6 +19264,7 @@ impl App {
             session_id,
             at,
             lookup,
+            ..
         } = pending
         else {
             return false;
@@ -19280,6 +19318,7 @@ impl App {
                 session_id: id.clone(),
                 at,
                 lookup: None,
+                run_event_seen: false,
             },
             Request::GetSession { id },
         );
@@ -41635,6 +41674,121 @@ mod tests {
         }
     }
 
+    fn call_jump_run_snapshot(running: bool) -> serde_json::Value {
+        let mut result = call_jump_result("call_9");
+        result["running"] = running.into();
+        result["latest_run"] = serde_json::json!({"run_id":"recorded"});
+        result
+    }
+
+    #[test]
+    fn call_jump_restores_running_only_from_the_valid_subscribed_read() {
+        for active in [true, false] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            if !active {
+                app.running_sessions.insert("s1".into());
+            }
+            call_jump_reply(&mut app, &tx, lookup, Some(call_jump_run_snapshot(active)));
+            let load = call_jump_subscribed_read(&sent);
+            assert_ne!(
+                app.running(),
+                active,
+                "the existence check is not authoritative"
+            );
+            call_jump_reply(&mut app, &tx, load, Some(call_jump_run_snapshot(active)));
+            assert_eq!(app.running(), active);
+            assert_eq!(app.live_run, Some(("recorded".into(), !active)));
+            assert!(sent.try_recv().is_err());
+            app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+            let ordinary: RequestEnvelope =
+                serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            call_jump_reply(
+                &mut app,
+                &tx,
+                ordinary.id,
+                Some(call_jump_run_snapshot(!active)),
+            );
+            assert_eq!(
+                app.running(),
+                active,
+                "ordinary reads retain their prior behavior"
+            );
+        }
+    }
+
+    #[test]
+    fn call_jump_newer_matching_run_events_outrank_stale_running_flags() {
+        for case in [
+            "started",
+            "paused",
+            "finished",
+            "restarted",
+            "foreign",
+            "older_finish",
+        ] {
+            let (mut app, tx, sent, lookup) = off_page_call_jump();
+            let was_active = matches!(case, "paused" | "finished" | "restarted" | "foreign");
+            if was_active && case != "foreign" {
+                app.running_sessions.insert("s1".into());
+            }
+            call_jump_reply(
+                &mut app,
+                &tx,
+                lookup,
+                Some(call_jump_run_snapshot(was_active)),
+            );
+            let load = call_jump_subscribed_read(&sent);
+            let finished = || Event::RunFinished {
+                session_id: "s1".into(),
+                run_id: "recorded".into(),
+                status: "completed".into(),
+            };
+            match case {
+                "started" | "older_finish" | "restarted" => {
+                    if case == "restarted" {
+                        app.on_event(finished());
+                    }
+                    app.on_event(Event::RunStarted {
+                        session_id: "s1".into(),
+                        run_id: "new".into(),
+                    });
+                    if case == "older_finish" {
+                        app.on_event(finished());
+                    }
+                }
+                "finished" => app.on_event(finished()),
+                "paused" | "foreign" => app.on_event(Event::RunPaused {
+                    session_id: if case == "foreign" { "other" } else { "s1" }.into(),
+                    run_id: "recorded".into(),
+                    error: "paused".into(),
+                    explained: None,
+                }),
+                _ => unreachable!(),
+            }
+            call_jump_reply(
+                &mut app,
+                &tx,
+                load,
+                Some(call_jump_run_snapshot(was_active && case != "restarted")),
+            );
+            let active = matches!(case, "started" | "restarted" | "older_finish" | "foreign");
+            assert_eq!(app.running(), active, "{case}");
+            let run = if was_active && case != "restarted" {
+                "recorded"
+            } else {
+                "new"
+            };
+            assert_eq!(app.live_run, Some((run.into(), !active)), "{case}");
+            assert_eq!(app.call_focus.as_deref(), Some("call_9"));
+            assert!(sent.try_iter().all(|line| matches!(
+                serde_json::from_str::<RequestEnvelope>(&line)
+                    .unwrap()
+                    .request,
+                Request::RunMetrics { .. } | Request::ListSessionsPage { .. }
+            )));
+        }
+    }
+
     #[test]
     fn call_jump_disconnect_before_dispatch_does_not_switch_or_subscribe() {
         let (mut app, tx, sent, lookup) = off_page_call_jump();
@@ -41666,11 +41820,15 @@ mod tests {
                     app.switch_session("other".into());
                     app.switch_session("s1".into());
                 }
-                "mismatch" => result["session"]["id"] = "wrong".into(),
+                "mismatch" => {
+                    result["session"]["id"] = "wrong".into();
+                    result["running"] = true.into();
+                }
                 _ => unreachable!(),
             }
             call_jump_reply(&mut app, &tx, load, Some(result));
             assert!(app.call_focus.is_none() && !app.scroll_to_focus, "{case}");
+            assert!(!app.running(), "{case}");
             match case {
                 "view" => {
                     assert_eq!(app.view, View::Tools);
