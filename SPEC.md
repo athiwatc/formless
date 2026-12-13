@@ -3426,8 +3426,15 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
     sensitive.
   - `mcp`: `mcp.add` / `mcp.remove`.
   - `skills`: `skills.add` (a folder, git URL or zip, validated before
-    install and enabled because the approval was the review),
-    `skills.remove` and `skills.enable`.
+    install) leaves every version disabled. The user reviews the installed
+    body and files with `GetSkill` and enables it separately. The install approval
+    shows the source verbatim. Agent-proposed URLs must omit user information,
+    query parameters and fragments. Optional `subdir` must be null or a
+    displayable, secret-free relative directory (maximum 1024 bytes); empty
+    and `.` select the root. `skills.remove` removes a Skill, and `skills.enable`
+    accepts `enabled: false` to disable one. A disable and its user undo are
+    bound to that installation's ID and version. Old records without identity
+    cannot be undone; the user can inspect and explicitly toggle the current Skill.
   - `models`: `models.set` for the model keys (`provider.model`,
     effort, context tokens, fallback and routing lists).
   - `providers`: `providers.upsert` (the endpoint must answer before
@@ -6916,6 +6923,18 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Message links and Find:** the message menu copies
+  `#s=<session-id>&m=<seq>&i=<message-id>` without a pairing key or message
+  text, including for persisted system notes. A link to a replaced message
+  reports it unavailable, even if Edit & re-run reused the sequence. Existing
+  links without `i` still resolve by sequence. In a connected browser, the
+  link or a Session search result opens the destination, expands its Tool
+  details and briefly highlights the message. Find in Session (Ctrl/Cmd+F
+  or the Find control) searches the
+  rendered message text and Tool inputs/results, including unmounted rows.
+  Previous/Next moves between occurrences. Back dismisses the top dialog or
+  mobile Sessions or Activity drawer before returning to a previous Session or
+  view in this tab. Back and Forward skip deleted Sessions and dismissed dialogs.
   **Long transcripts:** the web client mounts a sliding window of 16 messages
   for Sessions with at least 64 messages. Scroll or use the earlier/later
   controls to move the window. Keyboard activation focuses the nearest
@@ -7797,6 +7816,7 @@ configuration interface): `FORMLESS_CLIPBOARD_CHILD_FIXTURE`,
 `FORMLESS_TEST_MAINTENANCE_CONFIG`, `FORMLESS_TEST_MAINTENANCE_DATA`,
 `FORMLESS_TEST_MAINTENANCE_ISOLATION`, `FORMLESS_TEST_MAINTENANCE_OPERATION`,
 `FORMLESS_TEST_OWNERSHIP_CONFIG`, `FORMLESS_TEST_OWNERSHIP_DATA`,
+`FORMLESS_TEST_RELEASE_CASE` (fixed loopback response for the CLI release check),
 `FORMLESS_TEST_PANIC_MARKER`, `FORMLESS_TEST_CONFIG_EDIT_ARGS` (JSON CLI
 arguments for the test-only config-edit subprocess, which uses a fake editor to
 verify unknown-key warnings), `FORMLESS_TEST_DOCTOR_ARGS` (JSON CLI arguments for

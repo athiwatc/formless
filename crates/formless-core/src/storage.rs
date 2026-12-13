@@ -9246,6 +9246,38 @@ impl Store {
             .ok())
     }
 
+    /// Names and even version numbers can recur after removal and reinstall.
+    pub(crate) fn skill_toggle_state(&self, name: &str) -> Result<Option<(String, i64, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,current_version,enabled FROM skills WHERE name=?1",
+                params![name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// Bind a reviewed disable or its user undo to the same installation.
+    /// The writer transaction keeps a replacement from racing the toggle.
+    pub(crate) fn set_reviewed_skill_enabled(
+        &self,
+        name: &str,
+        skill_id: &str,
+        version: i64,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.transaction(|st| {
+            if !st
+                .skill_toggle_state(name)?
+                .is_some_and(|(id, v, _)| id == skill_id && v == version)
+            {
+                return Ok(false);
+            }
+            st.set_skill_enabled(name, enabled)
+        })
+    }
+
     /// Enabling also restores a retired skill.
     pub fn set_skill_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
         Ok(self.ex(
