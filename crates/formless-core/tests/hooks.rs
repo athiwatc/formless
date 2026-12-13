@@ -93,6 +93,13 @@ async fn pre_and_post_hooks_around_tool_calls() {
             HookCfg {
                 event: "post_tool".into(),
                 tool: Some("echo".into()),
+                command: vec!["false".into()],
+                trusted: true,
+                ..Default::default()
+            },
+            HookCfg {
+                event: "post_tool".into(),
+                tool: Some("echo".into()),
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -140,6 +147,15 @@ async fn pre_and_post_hooks_around_tool_calls() {
     // post_tool sees the result.
     let r = call("echo", serde_json::json!({"v": "hi"})).await;
     assert!(r.contains("\"echo\":\"hi\""), "{r}");
+    let failures = store.list_audit(Some("hook.failed"), None, 20).unwrap();
+    let post = failures
+        .iter()
+        .filter_map(|entry| serde_json::from_str::<serde_json::Value>(&entry.detail).ok())
+        .find(|detail| detail["event"] == "post_tool")
+        .expect("failed post hook was audited");
+    assert_eq!(post["tool"], "echo");
+    assert_eq!(post["session_id"], sid);
+    assert_eq!(post["hook_index"], 3);
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(
         logged.contains("\"event\":\"post_tool\"") && logged.contains("echo"),
