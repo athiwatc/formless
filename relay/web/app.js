@@ -5488,10 +5488,7 @@
     if (pendingBodies.size) bodyFrame = requestAnimationFrame(drawNearMessages);
   }
   function clearRenderedMessages() {
-    if (historyRender.window) {
-      $("transcript").removeEventListener("scroll", historyRender.window.onScroll);
-      historyRender.window = null;
-    }
+    historyRender.window?.dispose();
     messageObserver?.disconnect();
     pendingBodies.clear();
     if (bodyFrame) cancelAnimationFrame(bodyFrame);
@@ -5524,6 +5521,7 @@
         if (!node.isConnected) refreshDiagrams(node);
         return;
       }
+      const revealFocus = node.observedMessage && !node.messageSignature && node.firstElementChild === document.activeElement;
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
@@ -5538,6 +5536,11 @@
       }
       node.messageSignature = signature;
       refreshDiagrams(node);
+      // Both Enter and the observer can replace the focused Show message button.
+      if (revealFocus && node.isConnected) {
+        node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+      }
     };
     const lazy = S.messages.length >= 64 && !viewportPrinting && typeof IntersectionObserver === "function";
     if (lazy && !node.observedMessage) {
@@ -5646,7 +5649,12 @@
   // Retain an overlapping portion so the reading anchor survives a shift.
   function historyWindow(box) {
     const count = S.messages.length, size = 16;
-    if (count < 64 || viewportPrinting) return { rows: S.messages };
+    if (count < 64) {
+      // Edit and re-run can shorten a Session without changing its ID.
+      historyRender.window?.dispose();
+      return { rows: S.messages };
+    }
+    if (viewportPrinting) return { rows: S.messages };
     let view = historyRender.window;
     if (!view || view.session !== S.current) {
       const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;
@@ -5705,17 +5713,37 @@
           }
         });
       };
+      view.dispose = () => {
+        box.removeEventListener("scroll", view.onScroll);
+        if (view.frame) cancelAnimationFrame(view.frame);
+        view.below.clear();
+        view.source = view.cache = null;
+        historyRender.window = null;
+      };
       box.addEventListener("scroll", view.onScroll, { passive: true });
     }
     if (S.follow) view.start = count - size;
     view.start = Math.min(view.start, count - size);
     // Off-window completions and corrections produce no DOM mutation. Keep
     // only references to the omitted records below the reader, never nodes.
+    const end = view.start + size, oldEnd = view.end ?? count;
     const previous = view.below;
-    view.below = new Map();
-    if (!S.follow && view.start + size < count) {
+    const changedData = view.source !== S.messages || view.count !== count || reading.changed;
+    const rebuild = changedData || (reading.pendingLive && !view.pendingLive);
+    view.pendingLive = reading.pendingLive;
+    if (changedData) view.cache = {};
+    view.source = S.messages;
+    view.count = count;
+    view.end = end;
+    // A geometry-only repaint does not need to walk the history. Moving
+    // the window changes just the records that cross its lower boundary.
+    if (rebuild) view.below = new Map();
+    else if (end === count) view.below.clear();
+    else for (let i = oldEnd; i < end; i++) view.below.delete(S.messages[i].id);
+    if (!S.follow && end < count) {
       const pending = [...reading.unseen.keys(), ...reading.deferred.keys()];
-      for (let i = view.start + size; i < count; i++) {
+      const until = rebuild ? count : oldEnd;
+      for (let i = end; i < until; i++) {
         const message = S.messages[i], row = rendered.get(message.id);
         const old = previous?.get(message.id) || row?.currentMessage;
         const changed = reading.changed && (!old || old.content !== message.content || old.meta !== message.meta);
@@ -5726,7 +5754,7 @@
     }
     view.before.style.height = (view.start * 96) + "px";
     view.after.style.height = ((count - view.start - size) * 96) + "px";
-    return { rows: S.messages.slice(view.start, view.start + size), start: view.start, before: view.start ? view.before : null,
+    return { rows: S.messages.slice(view.start, end), start: view.start, cache: view.cache, before: view.start ? view.before : null,
       after: view.start + size < count ? view.after : null };
   }
   function renderHistory({ newContent = false } = {}) {
@@ -5764,8 +5792,13 @@
         if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
         wanted.push(historyRender.banner);
       }
-      const lastUser = [...S.messages].reverse().find((m) => m.role === "user" && m.generated_by == null);
-      const lastAnswer = [...S.messages].reverse().find((m) => m.role === "assistant" && m.content);
+      const window = historyWindow(box), cache = window.cache || {};
+      if (!("lastUser" in cache)) {
+        const newest = [...S.messages].reverse();
+        cache.lastUser = newest.find((m) => m.role === "user" && m.generated_by == null);
+        cache.lastAnswer = newest.find((m) => m.role === "assistant" && m.content);
+      }
+      const { lastUser, lastAnswer } = cache;
       const active = new Set(), messageIds = new Set();
       // Recompute the display context on normal renders, including local
       // midnight and timezone changes, without touching stable turn nodes.
@@ -5790,11 +5823,16 @@
         // its real key so moving the window never detaches the focused row.
         let first = currentMessage;
         if (window.before && currentMessage === window.rows[0] && g !== "user") {
-          for (let i = window.start - 1; i >= 0; i--) {
-            const prior = S.messages[i];
+          let start = window.start;
+          const known = cache.leadingTurn;
+          while (start > 0) {
+            if (known && start >= known.start && start <= known.end) { start = known.start; break; }
+            const prior = S.messages[start - 1];
             if (speaker(prior.role === "user" && prior.generated_by != null ? "assistant" : prior.role) !== g) break;
-            first = prior;
+            start--;
           }
+          cache.leadingTurn = { start, end: window.start };
+          first = S.messages[start];
           when = first.created_at;
         }
         const key = g + ":" + first.id;
@@ -5827,7 +5865,6 @@
         return turn.items;
       };
       let currentMessage;
-      const window = historyWindow(box);
       if (window.before) wanted.push(window.before);
       for (const m of window.rows) {
         currentMessage = m;

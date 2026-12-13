@@ -182,6 +182,44 @@ def check_omitted_edit(page):
     assert_window(page)
 
 
+def check_placeholder_focus(page, observed):
+    page.reload()
+    page.evaluate("prepareFixture(); openFixtureHistory()")
+    page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+    row = page.locator('[data-message-id="fixture-485"]')
+    button = row.get_by_role("button", name="Show message", exact=True)
+    button.evaluate("node => node.focus({preventScroll:true})")
+    if observed:
+        row.evaluate("node => node.scrollIntoView()")
+    else:
+        page.keyboard.press("Enter")
+    row.locator(".md").wait_for(state="attached")
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    assert row.evaluate("node => document.activeElement === node"), "Focus left the revealed message"
+    assert_window(page)
+
+
+def check_retained_window(page):
+    page.reload()
+    page.evaluate("prepareFixture(); openFixtureHistory()")
+    keyboard_paging(page)
+    assert page.evaluate("fixtureShorten()"), "A shortened transcript retained the omitted history"
+    assert page.locator("#transcript .msg").count() == 10
+
+
+def check_geometry_cost(page):
+    page.reload()
+    page.evaluate("prepareFixture()")
+    cost = page.evaluate("fixtureGeometry()")
+    # Count indexed reads, not milliseconds: four paints move 16 boundary
+    # messages in total and must not re-scan a 10,000-row assistant/Tool turn.
+    assert cost["reads"] < 250 and cost["reused"], cost
+    assert cost["first"] == "large-1" and cost["below"] == 4984, cost
+    assert cost["changed"] == "large-5000", cost
+    assert page.locator("#jump").is_hidden()
+    assert_window(page)
+
+
 def keyboard_paging(page):
     for direction in ("earlier", "earlier", "later"):
         page.get_by_role("button", name=f"Show {direction} messages").press("Enter")
@@ -245,6 +283,42 @@ try:
           window.fixtureCorrect = (i, content = messages[i].content) =>
             event("message_complete", {message:{...messages[i], content}});
           window.fixturePainted = () => !eventPaint;
+          window.fixtureShorten = () => {
+            const view = historyRender.window;
+            if (!view.below.size) throw new Error("Expected an omitted range");
+            S.messages = S.messages.slice(0, 10);
+            renderHistory();
+            return !historyRender.window && view.below.size === 0 && !view.source && !view.cache;
+          };
+          window.fixtureGeometry = () => {
+            let reads = 0;
+            S.current = "large";
+            const source = Array.from({length:10000}, (_, i) => ({
+              ...messages[1], id:"large-" + i, seq:i, role:i === 0 ? "user" : i % 2 ? "assistant" : "tool",
+              content:"Sample " + i, meta:'{"name":"example"}'
+            }));
+            S.messages = new Proxy(source, {get(target, key) {
+              if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+              return target[key];
+            }});
+            renderHistory();
+            S.follow = false;
+            const view = historyRender.window;
+            view.start = 5000;
+            renderHistory();
+            const below = view.below;
+            reads = 0;
+            for (const delta of [0, 8, -8, 0]) {
+              view.start += delta;
+              renderHistory();
+            }
+            const first = () => $("transcript").querySelector("[data-turn-id]").dataset.turnId;
+            const cost = {reads, reused:view.below === below, below:view.below.size, first:first()};
+            // A real record change must invalidate the cached turn boundary.
+            source[4999] = {...source[4999], role:"user"};
+            renderHistory({newContent:true});
+            return {...cost, changed:first()};
+          };
           window.fixtureTall = () => {
             S.messages[484] = {...S.messages[484], content:"A tall sample paragraph. ".repeat(700)};
             renderHistory();
@@ -353,6 +427,10 @@ try:
         check_saved_passage(page)
         check_long_turn(page)
         check_omitted_edit(page)
+        check_placeholder_focus(page, observed=False)
+        check_placeholder_focus(page, observed=True)
+        check_retained_window(page)
+        check_geometry_cost(page)
         # An embedded browser without IntersectionObserver still bounds the
         # transcript. The mounted window builds eagerly and remains navigable.
         page.add_init_script("window.IntersectionObserver = undefined")
