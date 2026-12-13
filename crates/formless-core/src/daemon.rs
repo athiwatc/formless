@@ -3311,6 +3311,37 @@ impl Daemon {
         .await?
     }
 
+    fn update_job_options(
+        &self,
+        id: String,
+        overlap: Option<String>,
+        deliver: Option<serde_json::Value>,
+        patch_delivery: bool,
+    ) -> Result<serde_json::Value> {
+        check_overlap(overlap.as_deref())?;
+        let updated = self.with_store(|st| {
+            st.transaction(|st| {
+                let current = st
+                    .get_job(&id)?
+                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
+                let updated_delivery = if patch_delivery {
+                    deliver
+                        .as_ref()
+                        .map(|patch| patch_job_delivery(current.deliver.as_ref(), patch))
+                        .transpose()?
+                } else {
+                    deliver.clone()
+                };
+                st.set_job_options(&id, overlap.as_deref(), updated_delivery.as_ref())?;
+                st.get_job(&id)?
+                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))
+            })
+        })?;
+        let _ = self.with_store(|st| st.audit("user", "job.options", &id));
+        self.broadcast(Event::JobsChanged);
+        Ok(serde_json::to_value(updated)?)
+    }
+
     async fn handle_inner(self: &Arc<Self>, req: Request) -> Result<serde_json::Value> {
         if needs_restart_notes(&req) {
             self.finish_restart_notes().await?;
@@ -5672,19 +5703,12 @@ impl Daemon {
                 id,
                 overlap,
                 deliver,
-            } => {
-                check_overlap(overlap.as_deref())?;
-                self.with_store(|st| st.get_job(&id))?
-                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
-                self.with_store(|st| {
-                    st.set_job_options(&id, overlap.as_deref(), deliver.as_ref())
-                })?;
-                let _ = self.with_store(|st| st.audit("user", "job.options", &id));
-                self.broadcast(Event::JobsChanged);
-                Ok(serde_json::to_value(
-                    self.with_store(|st| st.get_job(&id))?,
-                )?)
-            }
+            } => self.update_job_options(id, overlap, deliver, false),
+            Request::PatchJobOptions {
+                id,
+                overlap,
+                deliver,
+            } => self.update_job_options(id, overlap, Some(deliver), true),
             Request::SetJobEnabled { id, enabled } => {
                 if !self.with_store(|st| st.set_job_enabled(&id, enabled))? {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
@@ -6159,6 +6183,7 @@ impl Daemon {
                     let definition = toolreg::registry_definition(info, version);
                     list.push(json!({
                         "name": server_tool_name,
+                        "off_no_longer_offered": !enabled,
                         "description": description.text,
                         "description_review": description,
                         "enabled": enabled,
@@ -6166,6 +6191,15 @@ impl Daemon {
                         "reachable_via_find_tools": findable_names.contains(&info.name),
                         "tokens": crate::storage::estimate_tokens(&definition.to_string()),
                     }));
+                }
+                // A preference can outlive even its registry entry. Use the live
+                // filter returned by the same listing, not the pre-await snapshot.
+                for missing in &disabled_tools {
+                    if !list.iter().any(|row| row["name"].as_str() == Some(missing)) {
+                        list.push(json!({"name":missing, "description":"", "enabled":false,
+                            "off_no_longer_offered":true, "listed_in_new_session_prefix":false,
+                            "reachable_via_find_tools":false, "tokens":0}));
+                    }
                 }
                 let enabled_tokens: usize = list
                     .iter()
@@ -6192,17 +6226,7 @@ impl Daemon {
                 tool,
                 enabled,
             } => {
-                let cfg = self.with_config_edit(|cfg| {
-                    let server = cfg.mcp.servers.get_mut(&name).with_context(|| {
-                        RequestFailure::not_found(format!("no MCP server '{name}'"))
-                    })?;
-                    server.disabled_tools.retain(|t| t != &tool);
-                    if !enabled {
-                        server.disabled_tools.push(tool.clone());
-                        server.disabled_tools.sort();
-                    }
-                    Ok(true)
-                })?;
+                let cfg = self.edit_mcp_tool_preference(&name, &tool, enabled).await?;
                 let action = if enabled {
                     "mcp.tool_enable"
                 } else {
@@ -6217,7 +6241,7 @@ impl Daemon {
                 let sync_result = self.sync_mcp_server(&cfg, &name).await;
                 let sync_pending = server_disabled || sync_result.is_err();
                 self.broadcast(Event::McpServersChanged);
-                let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
+                let mut result = json!({"name": name, "tool": tool, "enabled": enabled, "sync_pending":sync_pending});
                 if !enabled {
                     let affected_sessions = self.with_reader(|st| {
                         let Some(info) = crate::mcp::bound_registry_tool(st, &name, &tool)? else {
@@ -6237,7 +6261,6 @@ impl Daemon {
                         }
                         Ok(sessions)
                     })?;
-                    result["sync_pending"] = json!(sync_pending);
                     result["affected_sessions"] = json!(affected_sessions);
                 }
                 Ok(result)
@@ -16429,16 +16452,21 @@ impl Daemon {
             .send_message(sid.clone(), job.prompt.clone(), SendMode::Queue)
             .await
         {
-            Ok(_) => {
+            Ok(outcome) => {
                 let ahead = usize::from(busy) + queued;
                 self.job_pending
                     .lock()
                     .unwrap()
                     .insert(sid.clone(), (run_row, job.id.clone(), ahead));
-                if late.is_empty() {
-                    format!("started in session {sid}")
+                let disposition = if outcome["queued"].as_bool().unwrap_or(false) {
+                    "accepted"
                 } else {
-                    format!("started in session {sid} ({late})")
+                    "started"
+                };
+                if late.is_empty() {
+                    format!("{disposition} in session {sid}")
+                } else {
+                    format!("{disposition} in session {sid} ({late})")
                 }
             }
             Err(e) => {
@@ -17170,6 +17198,7 @@ impl Daemon {
                 .with_context(|| {
                     RequestFailure::not_found(format!("no tool named '{name}' (find_tools first)"))
                 })?;
+            self.check_mcp_registry_tool(&ver)?;
             if info.retired {
                 bail!("tool '{name}' is retired");
             }
@@ -18584,6 +18613,8 @@ impl Daemon {
                 Ok(None) => return Err(format!("no tool named '{name}'")),
                 Err(e) => return Err(e.to_string()),
             };
+            self.check_mcp_registry_tool(&ver)
+                .map_err(|e| e.to_string())?;
             if info.retired {
                 return Err(format!("tool '{name}' is retired"));
             }
@@ -20064,6 +20095,92 @@ impl Daemon {
         McpApproval::AskTool(detail)
     }
 
+    fn check_mcp_registry_tool(&self, version: &ToolVersionInfo) -> Result<()> {
+        if let Some((server, tool)) = version
+            .capabilities
+            .iter()
+            .find_map(|cap| cap.strip_prefix("mcp:"))
+            .zip(crate::mcp::server_tool_name(&version.code))
+        {
+            crate::mcp::check_tool_enabled(&self.config()?.mcp, server, tool)?;
+        }
+        Ok(())
+    }
+
+    async fn edit_mcp_tool_preference(
+        &self,
+        name: &str,
+        tool: &str,
+        enabled: bool,
+    ) -> Result<Config> {
+        let before = self.config()?;
+        let expected = before
+            .mcp
+            .servers
+            .get(name)
+            .with_context(|| RequestFailure::not_found(format!("no MCP server '{name}'")))?;
+        let was_off = expected.disabled_tools.iter().any(|t| t == tool);
+        let save = || {
+            self.with_config_edit(|cfg| {
+                let server = cfg.mcp.servers.get_mut(name).with_context(|| {
+                    RequestFailure::not_found(format!("no MCP server '{name}'"))
+                })?;
+                if !crate::mcp::same_connection_config(expected, server)
+                    || was_off != server.disabled_tools.iter().any(|t| t == tool)
+                {
+                    bail!("MCP server settings changed during validation; retry the toggle");
+                }
+                server.disabled_tools.retain(|t| t != tool);
+                if !enabled {
+                    server.disabled_tools.push(tool.to_string());
+                    server.disabled_tools.sort();
+                }
+                Ok(true)
+            })
+        };
+        // Retrying a saved switch or forgetting a missing name needs no discovery.
+        if was_off {
+            return save();
+        }
+        let offered: Result<_> = async {
+            let (conn, generation) = self
+                .mcp
+                .connection_with_generation(&self.paths, &before.mcp, name, Some(&|| self.config()))
+                .await?;
+            let tools = conn.list_tools().await?;
+            Ok((conn, generation, tools))
+        }
+        .await;
+        // ListMcpTools also displays active stored entries omitted by the server.
+        // Only an exact MCP-owned binding can stand in for an absent name, and
+        // only to turn it off (including when discovery is unavailable).
+        let can_disable_stored = || -> Result<bool> {
+            Ok(!enabled
+                && self
+                    .with_reader(|st| crate::mcp::bound_registry_tool(st, name, tool))?
+                    .is_some_and(|info| !info.retired))
+        };
+        match offered {
+            Ok((conn, generation, tools)) => {
+                if !tools.iter().any(|t| t.name == tool) && !can_disable_stored()? {
+                    bail!("MCP server '{name}' does not offer tool '{tool}'");
+                }
+                self.mcp
+                    .with_current_connection(name, generation, &conn, save)
+                    .context("MCP server changed during validation; retry the toggle")?
+            }
+            Err(error) => {
+                if can_disable_stored()? {
+                    return save();
+                }
+                Err(anyhow!(crate::mcp_catalog::redact_server_text(
+                    expected,
+                    &format!("{error:#}")
+                )))
+            }
+        }
+    }
+
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let (_, changed_config) = self.current_mcp_config().await?;
@@ -20108,6 +20225,7 @@ impl Daemon {
                 logged_in: http && crate::mcp_auth::has_login(&self.paths, name),
                 state: String::new(),
                 disabled_tools: s.disabled_tools.clone(),
+                missing_disabled_tools: self.mcp.missing_disabled_tools(name, s),
             });
             let info = out.last_mut().unwrap();
             info.state = mcp_state(info).to_string();
@@ -20987,6 +21105,31 @@ fn check_overlap(overlap: Option<&str>) -> Result<()> {
     }
 }
 
+fn patch_job_delivery(
+    current: Option<&serde_json::Value>,
+    patch: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let patch = patch
+        .as_object()
+        .context("job delivery patch must be an object")?;
+    let mut delivery = current
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if patch.is_empty() {
+        delivery.clear();
+    } else {
+        for (target, value) in patch {
+            if value.is_null() {
+                delivery.remove(target);
+            } else {
+                delivery.insert(target.clone(), value.clone());
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(delivery))
+}
+
 /// Would trusted folders/hosts in config approve this one spec?
 fn spec_trusted(sec: &crate::config::SecurityCfg, spec: &str) -> bool {
     Capabilities::parse(&[spec.to_string()])
@@ -21529,6 +21672,7 @@ mod mcp_state_tests {
             logged_in: false,
             state: String::new(),
             disabled_tools: Vec::new(),
+            missing_disabled_tools: Vec::new(),
         }
     }
 

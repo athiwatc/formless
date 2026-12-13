@@ -2145,6 +2145,7 @@
         if (chrome) revealViewportControl(focused, chrome, safeViewportBounds(), { partial: true });
       }
     }, { newContent: false, geometryChanged });
+    if (geometryChanged) S.navigation?.layoutChanged();
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
     // Session layout can settle before a resumed stream has a live block
@@ -10229,6 +10230,7 @@
       h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
+    if (tool.off_no_longer_offered === true) return "off, no longer offered (turn on to forget)";
     if (typeof tool.enabled !== "boolean") return "unknown";
     if (typeof tool.listed_in_new_session_prefix !== "boolean"
       || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
@@ -10309,6 +10311,7 @@
             }
             enabled = desired;
             if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            if (enabled && updated.sync_pending) note("Tool preference saved; server sync is pending.");
             refreshSettings();
             if (!body.isConnected) return;
             const fresh = await list();
@@ -14761,15 +14764,20 @@
         else history.pushState(state(position), "", location.pathname + location.search);
         replace = false;
       };
-      if (previous.activity && next.activity && (previous.view !== next.view || previous.session !== next.session)) {
-        // Activity floats above the tabs. Move its history layer with it so
-        // closing it by button or Back reveals the new tab, not another copy
-        // of the drawer. Browser state holds slot numbers, never the routes.
+      if (next.activity && (previous.view !== next.view || previous.session !== next.session)) {
+        // Activity floats above the tabs. Reuse an overlay slot only when
+        // its actual underlying route survives. A resize can turn a docked
+        // panel into a drawer just before navigation, with no such slot yet.
+        const prior = { ...previous, activity: false, dialogs: 0 };
         const underneath = { ...next, activity: false, dialogs: 0 };
-        for (let i = position - 1; i > 0 && trail[i].activity; i--) trail[i].dismissed = true;
-        if (position > 0) trail[position] = underneath;
-        else {
-          trail[0] = { ...previous, activity: false };
+        let index = position;
+        while (index > 0 && trail[index].activity &&
+               trail[index].session === prior.session && trail[index].view === prior.view) index--;
+        if (index < position && !trail[index].dismissed && equal(trail[index], prior)) {
+          for (let i = index + 1; i < position; i++) trail[i].dismissed = true;
+          trail[position] = underneath;
+        } else {
+          if (previous.activity) trail[position] = prior;
           push(underneath);
         }
       }
@@ -14844,7 +14852,12 @@
         changed();
       }
     });
-    return { changed, fragment() {
+    return { changed, layoutChanged() {
+      // Crossing the drawer breakpoint adds or consumes only the Activity
+      // layer. A required dialog retains its entry until explicitly closed.
+      if (!dialogStack.length && activityOpen() && trail[position] && trail[position].activity !== mobileActivity())
+        changed();
+    }, fragment() {
       fragmentEntry = true;
       changed();
       return position >= 0 ? state(position) : null;

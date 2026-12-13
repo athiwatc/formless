@@ -1431,19 +1431,63 @@ pub fn run_with_speech(paths: Paths, speak: bool) -> Result<()> {
     run_inner(paths, ChatStart::Recent, "plain mode", speak)
 }
 
-// Reject MCP syntax before a line can reach a pending prompt, template or
-// message. A double slash is an explicit literal, not an MCP command.
+// Reject unsupported built-ins before a line can reach a pending prompt,
+// template or message. A double slash is an explicit literal.
+fn plain_command_rejection(command: &str, reject_mcp_typos: bool) -> Option<&'static str> {
+    // Input still rejects MCP-like typos, but reply unescaping needs a command boundary.
+    if command
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/mcp"))
+        && (reject_mcp_typos
+            || command[4..]
+                .chars()
+                .next()
+                .is_none_or(|ch| ch == ':' || ch.is_whitespace()))
+    {
+        return Some(
+            "MCP commands are not available in plain mode; use the full TUI, web, or CLI.",
+        );
+    }
+    if command.starts_with("/skill:")
+        || matches!(
+            command.split_whitespace().next(),
+            Some("/remember" | "/forget" | "/jobs")
+        )
+    {
+        return Some("Plain mode cannot run /skill:NAME, /remember, /forget or /jobs. Use the full TUI instead.");
+    }
+    None
+}
+
 fn plain_prompt_for_line<'a>(
     prompts: &'a mut VecDeque<Prompt>,
     command: &str,
 ) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
-    if command
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/mcp"))
-    {
-        return Err("MCP commands are not available in plain mode; use the full TUI, web, or CLI.");
+    if let Some(reason) = plain_command_rejection(command, true) {
+        return Err(reason);
     }
     Ok(prompts.front_mut())
+}
+
+fn plain_literal_message(line: &str) -> &str {
+    line.strip_prefix('/')
+        .filter(|text| text.starts_with('/'))
+        .unwrap_or(line)
+}
+
+fn plain_question_reply(question: &Question, text: &str) -> QuestionAnswer {
+    // Only reserved commands need escaping in answers. Leave //server/share
+    // and other ordinary text alone; ///jobs can still answer "//jobs".
+    let mut command = text;
+    while command.starts_with("//") {
+        command = &command[1..];
+    }
+    let answer = if plain_command_rejection(command, false).is_some() {
+        plain_literal_message(text)
+    } else {
+        text
+    };
+    question.parse_reply(answer)
 }
 
 const PLAIN_MCP_HELP: &str = "Plain mode recognizes but cannot run /mcp, /mcp catalog, /mcp import, /mcp log, /mcp tools, /mcp tool and /mcp:SERVER:PROMPT. Use the full TUI, web, or CLI instead.";
@@ -1728,7 +1772,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                         say("Too many prompt replies await confirmation; wait before replying again.");
                         continue;
                     }
-                    let answer = questions[answers.len()].parse_reply(&text);
+                    let answer = plain_question_reply(&questions[answers.len()], &text);
                     answers.push(answer);
                     if answers.len() < questions.len() {
                         say(&question_text(
@@ -1876,7 +1920,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                 Err(error) => say(&format!("Security status: {error}")),
             },
             "/help" => {
-                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /security shows grants and denials, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
+                say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /security shows grants and denials, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Plain mode cannot run /skill:NAME, /remember, /forget or /jobs. Begin a message with // to send a literal leading slash.");
                 say(PLAIN_CONTROL_HELP);
                 say(PLAIN_MCP_HELP);
                 say("/speak reads the latest completed answer. To stop, use Esc then Enter or /speak stop.");
@@ -1984,10 +2028,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                 say(&format!("{name} is not a command here; /help lists them.{suggestion} To send it as a message, begin it with //."));
             }
             msg => {
-                let msg = msg
-                    .strip_prefix('/')
-                    .filter(|m| m.starts_with('/'))
-                    .unwrap_or(msg);
+                let msg = plain_literal_message(msg);
                 send_plain_text(&sends, &client, session.id.clone(), msg.to_string());
             }
         }
@@ -2086,6 +2127,108 @@ mod tests {
             "retry_at_ms": 0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn plain_job_skill_and_memory_commands_leave_pending_prompts_untouched() {
+        let mut prompts = VecDeque::new();
+        let commands = [
+            "/jobs",
+            "/jobs run example",
+            "/jobs\trun example",
+            "/skill:example args",
+            "/remember example",
+            "/forget example",
+        ];
+        for command in commands {
+            assert!(plain_prompt_for_line(&mut prompts, command).is_err());
+        }
+        prompts.push_back(Prompt::Approval {
+            id: "review".into(),
+            kind: ApprovalKind::Tool,
+            path_options: Vec::new(),
+        });
+        prompts.push_back(Prompt::Question {
+            id: "question".into(),
+            questions: vec![Question::single("Pick".into(), vec![])],
+            answers: Vec::new(),
+        });
+        for command in commands {
+            assert!(plain_prompt_for_line(&mut prompts, command).is_err());
+        }
+        assert!(matches!(plain_prompt_for_line(&mut prompts, "once"),
+            Ok(Some(Prompt::Approval { id, .. })) if id == "review"));
+        prompts.pop_front();
+        for command in commands {
+            assert!(plain_prompt_for_line(&mut prompts, command).is_err());
+        }
+        for answer in [
+            "my answer",
+            "/jobsworth",
+            "/remembered",
+            "/forgetful",
+            "/skillset",
+            "//jobs run example",
+        ] {
+            assert!(matches!(plain_prompt_for_line(&mut prompts, answer),
+                Ok(Some(Prompt::Question { id, answers, .. })) if id == "question" && answers.is_empty()));
+        }
+    }
+
+    #[test]
+    fn plain_escaped_commands_remain_literal_messages() {
+        let mut prompts = VecDeque::new();
+        for (input, expected) in [
+            ("//jobs run example", "/jobs run example"),
+            ("//skill:example", "/skill:example"),
+            ("//remember example", "/remember example"),
+            ("//forget example", "/forget example"),
+            ("//mcp log", "/mcp log"),
+            ("ordinary text", "ordinary text"),
+        ] {
+            assert!(matches!(
+                plain_prompt_for_line(&mut prompts, input),
+                Ok(None)
+            ));
+            assert_eq!(plain_literal_message(input), expected);
+        }
+    }
+
+    #[test]
+    fn plain_question_escapes_only_reserved_commands() {
+        let mut question = Question::single("Pick".into(), vec!["first".into(), "second".into()]);
+        for (input, expected) in [
+            ("//jobs", "/jobs"),
+            ("//jobs run example", "/jobs run example"),
+            ("///jobs", "//jobs"),
+            ("//skill:example", "/skill:example"),
+            ("//remember example", "/remember example"),
+            ("//forget example", "/forget example"),
+            ("//mcp log", "/mcp log"),
+            ("//McP:server:prompt", "/McP:server:prompt"),
+            ("//server/share", "//server/share"),
+            ("//mcp-server/share", "//mcp-server/share"),
+            ("//MCP/share", "//MCP/share"),
+            ("//mcpanything", "//mcpanything"),
+            ("//jobs/data", "//jobs/data"),
+            ("//jobsworth", "//jobsworth"),
+            ("my answer", "my answer"),
+        ] {
+            let answer = plain_question_reply(&question, input);
+            assert!(answer.selected.is_empty());
+            assert_eq!(answer.text.as_deref(), Some(expected));
+            assert_eq!(QuestionAnswer::summary_of(&[answer]), expected);
+        }
+        assert_eq!(
+            plain_question_reply(&question, "2"),
+            question.parse_reply("2")
+        );
+        question.multi_select = true;
+        assert_eq!(
+            plain_question_reply(&question, "1,2"),
+            question.parse_reply("1,2")
+        );
+        assert!(plain_approval_reply("review", ApprovalKind::Tool, &[], "//jobs").is_err());
     }
 
     #[test]

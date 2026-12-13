@@ -48,7 +48,8 @@ try:
             Object.assign(data.A[32], {role:"user", generated_by:"topic_kickoff", content:"inside generated instructions"});
             data.A[37].content=Array.from({length:120},(_,i)=>"Long paragraph "+i).join("\n\n");
             S.current="A"; S.messages=data.A; S.sessionLoad={id:"A",status:"loaded"};
-            request=async r=>r.type==="session_usage" ? {runs:0,total:{steps:0}} : {};
+            request=async r=>r.type==="session_usage" ? {runs:0,total:{steps:0}} :
+              r.type==="list_description_reviews" ? [] : {};
             act=async r=>r.type==="get_session" ? {session:S.sessions.find(s=>s.id===r.id),messages:data[r.id]} : null;
             window.showHits=(session="B")=>renderSearch([{session_id:session,session_name:session==="B"?"Second":"First",seq:5,snippet:"searchable",role:"tool"}],"searchable");
             window.fixtureModal=(title="Test modal")=>modal(title,"Body");
@@ -439,6 +440,41 @@ try:
         assert page.evaluate("history.state.position") == desktop
         page.locator("#notes-close").click()
         page.set_viewport_size(playwright.devices["Pixel 5"]["viewport"])
+        settle()
+
+        # A docked Activity can become a drawer when the window narrows.
+        # Keep both tabs underneath it, including the first mobile route.
+        wide = {"width": 1280, "height": 820}
+        narrow = playwright.devices["Pixel 5"]["viewport"]
+        page.set_viewport_size(wide)
+        settle()
+        start = page.evaluate("history.state.position")
+        page.locator("#notes-btn").click()
+        page.set_viewport_size(narrow)
+        page.wait_for_function("start => history.state.position === start + 1", arg=start)
+        page.locator('#tabs [data-view="proposals"]').click()
+        page.locator('#tabs [data-view="tools"]').click()
+        page.locator("#view-tools").wait_for()
+        assert page.locator("#notes-panel").is_visible()
+        page.go_back()
+        page.locator("#notes-panel").wait_for(state="hidden")
+        assert page.locator("#view-tools").is_visible()
+        for move, view in [(page.go_back, "proposals"), (page.go_back, "chat"),
+                           (page.go_forward, "proposals"), (page.go_forward, "tools")]:
+            move()
+            page.locator("#view-" + view).wait_for()
+            assert not page.locator("#notes-panel").is_visible()
+        # Widening consumes the overlay slot, not the current tab.
+        page.locator("#notes-btn").click()
+        page.set_viewport_size(wide)
+        page.wait_for_function("start => history.state.position === start + 2", arg=start)
+        page.go_back()
+        page.locator("#view-proposals").wait_for()
+        assert page.locator("#notes-panel").is_visible()
+        page.locator("#notes-close").click()
+        page.go_back()
+        page.locator("#view-chat").wait_for()
+        page.set_viewport_size(narrow)
         settle()
 
         # Activity follows a mobile tab switch. Close or Back must uncover
