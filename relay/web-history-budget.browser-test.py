@@ -96,6 +96,36 @@ def check_cold_diagram(page, vendor):
         assert not row.locator(".diagram-img").count()
 
 
+def check_live_diagrams(page, vendor):
+    # The last fence has no following blank line. Streaming leaves it as raw
+    # text; the first actual diagram is built by the committed assistant row.
+    for kind, connection in (("message_complete", "4g"), ("message_appended", "4g"),
+                             ("message_complete", "saveData"), ("message_appended", "3g")):
+        page.reload()
+        vendor.clear()
+        page.evaluate("""kind => {
+          prepareFixture(false); fixtureSwapDiagram(); reopenFixture("live", 500, kind);
+          fixtureStartRun(); fixtureUnrelatedDiagrams(); fixtureStreamDiagram();
+        }""", connection)
+        old = page.locator('[data-message-id="fixture-499"] .diagram-src')
+        old.wait_for(state="visible")
+        page.locator('[data-message-id="fixture-stale"] .diagram-src').wait_for(state="visible")
+        page.locator('[data-message-id="fixture-497"] .diagram-src').wait_for(state="visible")
+        page.wait_for_function('document.querySelector("#live .stream-tail")?.textContent.endsWith("```")')
+        assert not vendor and not page.locator("#live .diagram").count()
+        page.evaluate("kind => fixtureCommitDiagram(kind)", kind)
+        row = page.locator('[data-message-id="fixture-500"]')
+        if connection == "4g":
+            check_diagram_image(row)
+            assert len(vendor) == 1, vendor
+        else:
+            row.locator(".diagram-src").wait_for(state="visible")
+            assert not vendor, vendor
+        assert old.is_visible(), "A live reply must not opt old siblings into rendering"
+        assert_window(page)
+    print("Live final-fence diagrams: fast completion/append auto; slow and Save-Data source")
+
+
 def check_visible_disclosure(page):
     page.evaluate("fixtureFollow(); fixtureUpdateTool('First sample')")
     chip = page.locator('[data-message-id="fixture-499"] details.result')
@@ -340,6 +370,19 @@ try:
           };
           const event = (type, extra = {}) => onEvent({type, session_id:S.current, run_id:"sample", ...extra});
           window.fixtureStartRun = () => event("run_started");
+          window.fixtureUnrelatedDiagrams = () => {
+            // A historical correction and another Run's completion must not
+            // inherit the active Run's permission to load the renderer.
+            event("message_complete", {message:{...messages[497], content:messages[499].content}});
+            event("message_complete", {run_id:"previous", message:{...messages[499], id:"fixture-stale", seq:500}});
+          };
+          window.fixtureStreamDiagram = () => event("message_delta", {delta:messages[499].content});
+          window.fixtureCommitDiagram = type => {
+            const message = {...messages[499], id:"fixture-500", seq:501};
+            if (type === "message_appended") onEvent({type, session_id:S.current, message});
+            else event(type, {message});
+            event("run_finished", {status:"completed"});
+          };
           window.fixtureStream = () => event("message_delta", {delta:"Latest sample"});
           window.fixtureComplete = () => event("message_complete", {message:{
             ...S.messages[499], id:"fixture-500", seq:500, role:"assistant", content:"Latest sample"
@@ -501,6 +544,7 @@ try:
         page.evaluate("fixtureFollow()")
         page.wait_for_selector('[data-message-id="print-79"] .md', state="attached")
         keyboard_paging(page)
+        check_live_diagrams(page, vendor)
         # On an unrestricted connection the same mounted, distant diagram
         # should not even build its Markdown until it approaches the viewport.
         page.reload()

@@ -1710,6 +1710,7 @@
   let eventPaint = null, eventPaintEpoch = 0;
   function cancelEventRender() {
     eventPaintEpoch++;
+    S.liveReplyBodies = null;
     if (eventPaint) cancelAnimationFrame(eventPaint.frame);
     eventPaint = null;
   }
@@ -6209,6 +6210,7 @@
           open("system-note", m.created_at).push(messageBody(m, (n) => n.append(h("div", { class: "bubble" }, m.content))));
         } else {
           open("assistant", m.created_at).push(messageBody(m, (n, longHistory) => {
+            const justCompleted = S.liveReplyBodies?.delete(m);
             let served = null;
             try { served = JSON.parse(m.meta || "{}").model; } catch (_) {}
             if (served && served.name) n.append(h("div", { class: "muted sent-from", title: "The Session asked for " + (served.requested || "another model") }, "via " + served.name + " (" + (served.via || "fallback") + ")"));
@@ -6216,7 +6218,7 @@
             try { placeholder = JSON.parse(m.meta || "{}").placeholder === true; } catch (_) {}
             // An empty refusal/filter stop: the daemon's note, not the model's words.
             if (placeholder) n.append(h("div", { class: "muted stop-note" }, m.content));
-            else if (m.content) n.append(markdown(m.content, { deferColdDiagrams: longHistory }));
+            else if (m.content) n.append(markdown(m.content, { deferColdDiagrams: longHistory && !justCompleted }));
             const stopNote = assistantStopNote(m);
             if (stopNote) n.append(h("div", { class: "muted stop-note" }, stopNote));
             let calls = [];
@@ -6510,8 +6512,12 @@
     }
     return liveText;
   }
-  function appendLiveText(kind, delta) {
+  function appendLiveText(kind, delta, runId) {
     const state = currentLiveText(), key = kind === "streaming" ? "answer" : "thinking";
+    if (kind === "streaming") {
+      if (!S.streaming) S.streamingRun = S.sessionSnapshot ? null : runId;
+      else if (S.streamingRun !== runId) S.streamingRun = null;
+    }
     const source = key + "Source";
     // Only our append reducer supplies this proof. A snapshot/direct source
     // replacement invalidates it, without comparing growing prefixes per RAF.
@@ -6527,6 +6533,7 @@
   }
   function clearLiveText() {
     S.streaming = "";
+    S.streamingRun = null;
     S.thinking = "";
     Object.assign(liveText, { session: undefined, run: undefined, answer: {}, thinking: {}, answerSource: undefined, thinkingSource: undefined, expanded: false });
   }
@@ -10847,6 +10854,7 @@
     invalidateBranchSummary();
     ++sessionSeq; // invalidate a snapshot requested on the old connection
     S.sessionSnapshot = null;
+    S.liveReplyBodies = null;
     if (S.sessionLoad?.status === "pending" && S.sessionLoad.id === S.current) {
       S.sessionLoad = { id: S.current, status: "failed" };
     }
@@ -12369,19 +12377,34 @@
         if (here) { S.runTools = ev.changes; renderRunTools(); }
         break;
       case "message_appended":
-      case "message_complete":
+      case "message_complete": {
+        // A final fence may still be plain streaming text until this event.
+        // Appends have no run ID, so only match an actual streamed prefix.
+        const liveReply = here && S.view === "chat" && !S.sessionSnapshot && ev.message.role === "assistant" &&
+          S.liveRun?.id && !S.liveRun.ended && (ev.type === "message_complete"
+            ? ev.run_id === S.liveRun.id
+            : S.streamingRun === S.liveRun.id && S.streaming && ev.message.content?.startsWith(S.streaming));
+        const previous = liveReply && S.messages.at(-1);
         // A persisted assistant step (e.g. text before a Tool call) replaces
         // the live stream, so the next step starts fresh.
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
         if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
         if (here && reduceMessage(S.messages, ev)) {
+          // One first paint, tied to the actual new record, not its ID or
+          // the whole run. Carry it over a provisional replacement before paint.
+          if (liveReply && S.messages.at(-1) === ev.message && (previous?.id === ev.message.id
+            ? previous.seq === ev.message.seq && previous.content === ev.message.content && S.liveReplyBodies?.delete(previous)
+            : ev.message.seq > (previous?.seq ?? -1))) {
+            (S.liveReplyBodies ||= new WeakSet()).add(ev.message);
+          }
           S.messageMatches = null;
           scheduleEventRender({ history: true, newContent: true });
         }
         break;
+      }
       case "message_delta":
-        if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
+        if (here) { appendLiveText("streaming", ev.delta, ev.run_id); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
         break;
       case "provider_stalled":
         if (here) { if (!S.activity?.retryAt) setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
