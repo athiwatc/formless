@@ -1,11 +1,10 @@
 //! A mark belongs to an exact Session, not its transient position in a page.
 use formless_protocol::SessionInfo;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 struct Details {
     archived: bool,
     tags: Vec<String>,
-    event_during_page: Option<u64>,
 }
 
 impl From<&SessionInfo> for Details {
@@ -13,7 +12,6 @@ impl From<&SessionInfo> for Details {
         Self {
             archived: row.archived,
             tags: row.tags.clone(),
-            event_during_page: None,
         }
     }
 }
@@ -23,6 +21,12 @@ pub(super) struct Marks {
     // None retains the user's selection but requires explicit reselection.
     // A later page, restore, or new connection must not reauthorize it.
     rows: BTreeMap<String, Option<Details>>,
+    // Only conflicts in the displayed catalog. Clearing the selection is
+    // not evidence that a row's tags or archive state are up to date.
+    stale_rows: HashSet<String>,
+    // One snapshot per live row in the displayed list while a page is
+    // pending. Deselecting before the reply must not erase the observation.
+    page_updates: HashMap<String, (u64, Details)>,
     revision: u64,
     awaiting_catalog: bool,
     legacy_read: Option<(u64, u64)>,
@@ -50,7 +54,7 @@ impl Marks {
 
     pub(super) fn toggle(&mut self, row: &SessionInfo) -> bool {
         if self.rows.remove(&row.id).is_none() {
-            if self.awaiting_catalog {
+            if self.awaiting_catalog || self.stale_rows.contains(&row.id) {
                 return false;
             }
             self.legacy_read = None;
@@ -62,6 +66,8 @@ impl Marks {
 
     pub(super) fn disconnect(&mut self) {
         self.legacy_read = None;
+        self.stale_rows.clear();
+        self.page_updates.clear();
         self.awaiting_catalog = true;
         self.invalidate_prompt();
         for row in self.rows.values_mut() {
@@ -70,6 +76,8 @@ impl Marks {
     }
 
     pub(super) fn deleted(&mut self, id: &str) {
+        self.stale_rows.remove(id);
+        self.page_updates.remove(id);
         if let Some(row) = self.rows.get_mut(id) {
             if row.is_some() {
                 self.legacy_read = None;
@@ -79,12 +87,18 @@ impl Marks {
     }
 
     pub(super) fn update(&mut self, row: &SessionInfo, page: Option<u64>) {
+        self.stale_rows.remove(&row.id);
+        if let Some(generation) = page {
+            self.page_updates
+                .insert(row.id.clone(), (generation, row.into()));
+        } else {
+            self.page_updates.remove(&row.id);
+        }
         if let Some(Some(mark)) = self.rows.get_mut(&row.id) {
             if mark.archived != row.archived || mark.tags != row.tags {
                 self.legacy_read = None;
             }
             *mark = row.into();
-            mark.event_during_page = page;
         }
     }
 
@@ -96,28 +110,38 @@ impl Marks {
     }
 
     pub(super) fn accepts_legacy(&self, id: u64, generation: u64, page_loading: bool) -> bool {
-        self.is_empty() || (!page_loading && self.legacy_read == Some((id, generation)))
+        (self.is_empty() && self.stale_rows.is_empty())
+            || (!page_loading && self.legacy_read == Some((id, generation)))
     }
 
-    pub(super) fn catalog(&mut self, rows: &[SessionInfo], generation: u64, complete: bool) {
+    pub(super) fn catalog(
+        &mut self,
+        rows: &[SessionInfo],
+        generation: u64,
+        complete: bool,
+        append: bool,
+    ) {
         self.legacy_read = None;
         self.awaiting_catalog = false;
-        if self.is_empty() {
+        // An append retains older visible rows; only a replacement read
+        // or a live event supplies a new snapshot for those rows.
+        if !append {
+            self.stale_rows.clear();
+        }
+        let updates = std::mem::take(&mut self.page_updates);
+        if self.is_empty() && updates.is_empty() {
             return;
         }
         for row in rows {
-            let Some(slot) = self.rows.get_mut(&row.id) else {
-                continue;
-            };
-            let Some(mark) = slot else { continue };
             // Tags and archive changes don't advance Session.updated_at.
             // Conflicting live and in-flight page values have no safe order.
-            if mark.event_during_page == Some(generation)
-                && (mark.tags != row.tags || mark.archived != row.archived)
-            {
-                *slot = None;
-            } else {
-                *mark = row.into();
+            if updates.get(&row.id).is_some_and(|(g, live)| {
+                *g == generation && (live.tags != row.tags || live.archived != row.archived)
+            }) {
+                self.stale_rows.insert(row.id.clone());
+            }
+            if let Some(slot @ Some(_)) = self.rows.get_mut(&row.id) {
+                *slot = (!self.stale_rows.contains(&row.id)).then(|| row.into());
             }
         }
         if complete {
