@@ -217,7 +217,7 @@ async fn await_and_check_keep_original_sources_and_reject_other_sessions() {
             );
         }
         let meta =
-            Daemon::data_meta(&st, &session, &consumer, &call.id, name, false, None).unwrap();
+            Daemon::data_meta(&st, &session, &consumer, &call.id, name, false, None, None).unwrap();
         let message = st
             .append_message_meta(&session, "tool", &text, Some(meta))
             .unwrap();

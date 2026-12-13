@@ -4735,6 +4735,9 @@ pub enum Event {
     StepResolved {
         session_id: String,
         step_id: String,
+        /// The accepted action, or "interrupted" if no decision was received.
+        #[serde(default)]
+        outcome: String,
     },
     /// A Session's queue of messages waiting for the current Run changed
     /// (queued, sent, edited, removed or reordered).
