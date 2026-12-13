@@ -21,7 +21,7 @@ def run(root, hook, check, app=None):
             def expose(route):
                 source=(app or root/'web/app.js').read_text();end=source.rfind('\n})();');assert end>0
                 route.fulfill(status=200,content_type='text/javascript',body=source[:end]+hook+source[end:])
-            page.route('**/app.js',expose)
+            page.route('**/app.js*',expose)
             page.goto(f'http://127.0.0.1:{server.server_port}/')
             page.wait_for_function('!!window.__fixture')
             check(page)
@@ -52,9 +52,12 @@ def check(page):
         assert actual==value, ('payload must preserve all original tokens/whitespace',value,actual)
     sample=cases[0]
     for kind in ['call','result']:
-        data=page.evaluate('''({kind,text})=>{
+        data=page.evaluate('''async ({kind,text})=>{
           const chip=kind==='call'?__fixture.toolCallChip({function:{name:'inert_fixture',arguments:text}}):__fixture.toolResultChip(text);
-          chip.open=true;document.body.append(chip);
+          document.body.append(chip);
+          if(chip.querySelector('pre'))throw Error('closed payload was eagerly constructed');
+          const opened=new Promise(resolve=>chip.addEventListener('toggle',resolve,{once:true}));
+          chip.open=true;await opened;
           const result={text:chip.querySelector('pre').textContent,highlighted:!!chip.querySelector('pre span')};chip.remove();return result;
         }''',{'kind':kind,'text':sample})
         assert data['text']==sample and data['highlighted'],data

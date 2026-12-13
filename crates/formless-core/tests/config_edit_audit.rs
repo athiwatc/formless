@@ -30,6 +30,18 @@ fn fixture(env: &credential_env::EnvGuard) -> (Fixture, Arc<Daemon>) {
         },
     );
     cfg.save(&paths).unwrap();
+    // Offline toggles validate the tool against the last successful registry sync.
+    formless_core::mcp::sync_registry(
+        &Store::open(&paths.db_file()).unwrap(),
+        "disabled",
+        &[formless_core::mcp::McpTool {
+            name: "write".into(),
+            description: "Fixture writer".into(),
+            input_schema: json!({"type": "object"}),
+            annotations: json!({}),
+        }],
+    )
+    .unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
     (Fixture(paths), daemon)
 }

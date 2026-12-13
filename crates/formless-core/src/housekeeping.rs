@@ -8,10 +8,111 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::{Paths, Store};
 
+/// `doctor` warns when less than 1 GiB is available for writes.
+pub const STORAGE_FREE_SPACE_WARNING_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Pre-migration database copies kept by `gc` (newest first).
 const MIGRATION_BACKUPS_KEEP: usize = 2;
 /// Recovery points have independent retention from daily snapshots.
 pub const RESTORE_BACKUPS_KEEP: usize = 7;
+
+/// Available bytes for the current user on the volume containing `path`.
+pub fn available_space(path: &Path) -> std::io::Result<u64> {
+    let directory = existing_directory(path)?;
+    available_space_in(directory)
+}
+
+fn existing_directory(path: &Path) -> std::io::Result<&Path> {
+    let mut current = path;
+    loop {
+        match std::fs::metadata(current) {
+            Ok(metadata) if metadata.is_dir() => return Ok(current),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        current = current.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no existing parent directory for storage path",
+            )
+        })?;
+    }
+}
+
+#[cfg(unix)]
+fn available_space_in(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the CString and writable, aligned statvfs storage outlive the call.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful statvfs call initialized its output structure.
+    let stats = unsafe { stats.assume_init() };
+    let unit = if stats.f_frsize == 0 {
+        stats.f_bsize
+    } else {
+        stats.f_frsize
+    };
+    Ok((stats.f_bavail as u64).saturating_mul(unit as u64))
+}
+
+#[cfg(windows)]
+fn available_space_in(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    // SAFETY: the NUL-terminated path and writable output live through the
+    // call. Both unused output pointers are optional.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_space_in(_path: &Path) -> std::io::Result<u64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "available storage space is unsupported on this platform",
+    ))
+}
+
+/// Largest on-disk consumers that can guide safe cleanup.
+pub fn largest_consumers(paths: &Paths) -> Vec<(String, u64)> {
+    let disk = disk_bytes(paths, path_bytes);
+    let database = paths.db_file();
+    let mut wal_name = database.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let mut consumers = vec![
+        ("formless.db".to_string(), path_bytes(&database)),
+        ("-wal".to_string(), path_bytes(&PathBuf::from(wal_name))),
+        (
+            "artifacts".to_string(),
+            path_bytes(&paths.data_dir.join("artifacts")),
+        ),
+        (
+            "rotated logs".to_string(),
+            crate::logs::log_usage(paths).saturating_add(disk.mcp_logs),
+        ),
+        ("backups (including .bak files)".to_string(), disk.backups),
+    ];
+    consumers.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    consumers
+}
 
 /// Bytes in a file or (recursively) a folder; 0 when missing.
 pub fn path_bytes(p: &Path) -> u64 {
@@ -903,6 +1004,7 @@ pub fn process_usage(pid: u32) -> Value {
                 return json!({
                     "memory_bytes": rss.parse::<u64>().ok().map(|k| k * 1024),
                     "cpu_percent": cpu.parse::<f64>().ok(),
+                    "cpu_percent_semantics": process_cpu_semantics(),
                     "cpu_time": time,
                 });
             }
@@ -913,6 +1015,30 @@ pub fn process_usage(pid: u32) -> Value {
     {
         let _ = pid;
         json!({})
+    }
+}
+
+#[cfg(unix)]
+fn process_cpu_semantics() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "lifetime_average"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "decaying_average"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "best_effort"
+    }
+}
+
+pub fn cpu_percent_semantics_label(semantics: Option<&str>) -> &'static str {
+    match semantics {
+        Some("lifetime_average") => "lifetime average",
+        Some("decaying_average") => "decaying average",
+        _ => "best-effort",
     }
 }
 
@@ -935,6 +1061,36 @@ pub fn human_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_percent_semantics_labels_are_explicit_and_conservative() {
+        assert_eq!(
+            cpu_percent_semantics_label(Some("lifetime_average")),
+            "lifetime average"
+        );
+        assert_eq!(
+            cpu_percent_semantics_label(Some("decaying_average")),
+            "decaying average"
+        );
+        assert_eq!(
+            cpu_percent_semantics_label(Some("best_effort")),
+            "best-effort"
+        );
+        assert_eq!(cpu_percent_semantics_label(None), "best-effort");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_cpu_semantics_match_the_target_os() {
+        let expected = if cfg!(target_os = "linux") {
+            "lifetime_average"
+        } else if cfg!(target_os = "macos") {
+            "decaying_average"
+        } else {
+            "best_effort"
+        };
+        assert_eq!(process_cpu_semantics(), expected);
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

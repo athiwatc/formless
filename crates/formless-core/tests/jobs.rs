@@ -286,6 +286,47 @@ async fn plain_english_schedules_run_now_history_and_the_keep_alive_warning() {
     std::fs::remove_dir_all(paths.data_dir.parent().unwrap()).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_manual_job_is_accepted_before_its_run_starts() {
+    use formless_protocol::{Request, SendMode};
+    let env = credential_env::EnvGuard::isolated();
+    let (endpoint, requested, release, server) = held_provider(false).await;
+    let (paths, store, daemon) = job_daemon(&env, "jobs_queue", &endpoint);
+    let sid = store.create_session(None).unwrap().id;
+    daemon
+        .handle(Request::SendMessage {
+            session_id: sid.clone(),
+            content: "hold current Run".into(),
+            mode: SendMode::Send,
+            client_msg_id: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), requested)
+        .await
+        .expect("current Run never reached the held provider")
+        .unwrap();
+
+    let next = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let job = store
+        .create_job("queued prompt", Some(&sid), None, &next, true, "user")
+        .unwrap();
+    store.set_job_options(&job.id, Some("queue"), None).unwrap();
+    let result = daemon
+        .handle(Request::RunJobNow { id: job.id.clone() })
+        .await
+        .unwrap();
+    assert_eq!(result["status"], format!("accepted in session {sid}"));
+    assert_eq!(store.queued_count(&sid).unwrap(), 1);
+
+    store.clear_queued_messages(&sid).unwrap();
+    release.notify_one();
+    drain_daemon(daemon).await;
+    stop_provider(server).await;
+    drop(store);
+    std::fs::remove_dir_all(paths.data_dir.parent().unwrap()).unwrap();
+}
+
 /// A request-arrival handshake proves that the Run reached this local provider.
 /// The response is held until the test releases it after its in-flight checks.
 async fn held_provider(

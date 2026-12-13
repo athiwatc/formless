@@ -562,6 +562,13 @@ fn looks_like_natural_schedule(schedule: &str) -> bool {
         .unwrap_or_default()
         .trim_end_matches(',');
     let words: Vec<_> = schedule.split_whitespace().collect();
+    // The original grammar accepts both "on Monday" and compact day lists
+    // such as "Mon,Fri" even without an explicit clock time.
+    let day_start = if first == "on" {
+        words.get(1).copied().unwrap_or_default()
+    } else {
+        first
+    };
     let interval = matches!(
         words.as_slice(),
         [n, unit]
@@ -596,10 +603,11 @@ fn looks_like_natural_schedule(schedule: &str) -> bool {
                 | "weekend"
                 | "weekends"
         )
-        || parse_day(first).is_some()
-        || first
-            .split_once('-')
-            .is_some_and(|(a, _)| parse_day(a).is_some())
+        || day_start
+            .split([',', '-'])
+            .next()
+            .and_then(parse_day)
+            .is_some()
 }
 
 fn parse_day(token: &str) -> Option<u32> {

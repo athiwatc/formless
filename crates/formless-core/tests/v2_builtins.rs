@@ -5,8 +5,48 @@
 #[path = "support/env.rs"]
 mod credential_env;
 #[cfg(unix)]
-#[path = "support/unprivileged.rs"]
-mod unprivileged;
+mod unprivileged {
+    include!("support/unprivileged.rs");
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_guard_covers_launch_but_not_child_lifetime() {
+        fn assert_locked() {
+            assert!(matches!(
+                LAUNCH.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        }
+        // Hold both copies of cat on their stdin pipes until both launches return.
+        let (ready, started) = std::sync::mpsc::channel();
+        let workers = [(); 2].map(|_| {
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                let fixture = new_fixture();
+                let cat = || {
+                    assert_locked();
+                    Ok(PathBuf::from("/bin/cat"))
+                };
+                let child = copy_and_spawn(&fixture, cat, |command| {
+                    assert_locked();
+                    command
+                        .arg0("cat")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null());
+                });
+                ready.send((child, fixture)).unwrap();
+            })
+        });
+        drop(ready);
+        let mut pair = [(); 2].map(|_| started.recv_timeout(Duration::from_secs(5)).unwrap());
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        for (child, _) in &mut pair {
+            assert!(child.0.try_wait().unwrap().is_none());
+        }
+    }
+}
 
 use formless_core::daemon::Daemon;
 use formless_core::storage::Store;
