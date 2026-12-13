@@ -1,3 +1,6 @@
+//! This module uses OS calls to create an owner-only Windows pipe, detach the
+//! Unix daemon before exec, and compare Unix peer credentials with its owner.
+
 use anyhow::{anyhow, bail, Context, Result};
 use formless_protocol::*;
 use formless_runtime::LockExt as _;
@@ -1738,7 +1741,7 @@ pub struct Daemon {
     /// A prompt proposal is being generated (one at a time).
     pub(crate) proposing: Arc<AtomicBool>,
     /// Hook commands the user approved this daemon lifetime (SPEC §9.8).
-    hook_approvals: StdMutex<std::collections::HashSet<String>>,
+    hook_approvals: StdMutex<crate::hook_grants::HookGrants>,
     /// The opt-in localhost web UI, while running (SPEC §12).
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
@@ -4485,7 +4488,14 @@ impl Daemon {
                 tool_id,
                 capability,
             } => {
-                if !self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))? {
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals
+                        .locked()
+                        .revoke(&tool_id, capability.as_deref(), None)
+                } else {
+                    self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                };
+                if !revoked {
                     return Err(anyhow!("nothing to revoke"));
                 }
                 let what = format!("{tool_id} {}", capability.as_deref().unwrap_or("(all)"));
@@ -4580,24 +4590,31 @@ impl Daemon {
                 scope,
                 session_id,
             } => {
-                let revoked = match scope {
-                    ApprovalScope::Session => {
-                        let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
-                        revoke_in(
-                            &mut self.session_grants.locked(),
-                            &key,
-                            capability.as_deref(),
-                            |g| &mut g.0,
-                        )
-                    }
-                    ApprovalScope::Hour => revoke_in(
-                        &mut self.timed_grants.locked(),
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals.locked().revoke(
                         &tool_id,
                         capability.as_deref(),
-                        |g| &mut g.0,
-                    ),
-                    _ => {
-                        self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                        Some((scope, session_id.as_deref())),
+                    )
+                } else {
+                    match scope {
+                        ApprovalScope::Session => {
+                            let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
+                            revoke_in(
+                                &mut self.session_grants.locked(),
+                                &key,
+                                capability.as_deref(),
+                                |g| &mut g.0,
+                            )
+                        }
+                        ApprovalScope::Hour => revoke_in(
+                            &mut self.timed_grants.locked(),
+                            &tool_id,
+                            capability.as_deref(),
+                            |g| &mut g.0,
+                        ),
+                        _ => self
+                            .with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?,
                     }
                 };
                 if !revoked {
@@ -5642,24 +5659,24 @@ impl Daemon {
             }
             Request::McpServerLog { name, lines } => {
                 let cfg = self.config()?;
-                if !cfg.mcp.servers.contains_key(&name) {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no MCP server '{name}'"
-                    ))));
+                let server = cfg.mcp.servers.get(&name).with_context(|| {
+                    RequestFailure::not_found(format!("no MCP server '{name}'"))
+                })?;
+                if server.transport == "http" {
+                    return Ok(json!({"name":name, "file":null, "bytes":0, "lines":[],
+                        "message":"No stderr log (remote server)."}));
                 }
-                let file = crate::mcp_log::path(&self.paths, &name);
+                let file = crate::mcp_log::path(&self.paths, &name)?;
                 let log = file.clone();
+                let server = server.clone();
                 let lines = lines.unwrap_or(50).clamp(1, 1000);
-                let recent =
-                    tokio::task::spawn_blocking(move || crate::mcp_log::read_lines(&log, lines))
-                        .await?
-                        .unwrap_or_default();
-                let server = &cfg.mcp.servers[&name];
-                let tail = recent
-                    .iter()
-                    .map(|line| crate::mcp_catalog::redact_server_text(server, line))
-                    .collect::<Vec<_>>();
-                Ok(json!({"name": name, "file": file.display().to_string(), "lines": tail}))
+                let (bytes, tail) = tokio::task::spawn_blocking(move || {
+                    crate::mcp_log::read_lines(&log, lines, &server)
+                })
+                .await??;
+                Ok(
+                    json!({"name": name, "file": file.display().to_string(), "bytes":bytes, "lines": tail}),
+                )
             }
             Request::ListMcpTools { name } => {
                 let cfg = self.config()?;
@@ -7132,6 +7149,7 @@ impl Daemon {
     }
 
     async fn stop_one_session_work(&self, session_id: &str) -> Result<()> {
+        self.hook_approvals.locked().end_session(session_id);
         // Session-only approvals end with the Session (SPEC §10.3).
         self.session_grants
             .lock()
@@ -8217,7 +8235,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8230,18 +8248,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8286,13 +8317,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8392,26 +8423,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -8970,7 +9022,7 @@ impl Daemon {
             if let Some(policy) = &pipeline {
                 policy.options.project_context(&mut ctx)?;
             }
-            ctx
+            Arc::new(ctx)
         } else {
             self.session_context_with_policy(
                 session_id,
@@ -8996,6 +9048,7 @@ impl Daemon {
             &route_defs,
             &cfg,
         )?;
+        drop(route_context);
         let model = self.resolve_model_named(&requested_model, &cfg, provider.name(), complex)?;
         let routing_pick = target
             .routing_pick
@@ -9083,7 +9136,7 @@ impl Daemon {
                     policy.options.project_context(&mut ctx)?;
                 }
                 (
-                    ctx,
+                    Arc::new(ctx),
                     defs,
                     Some(sources),
                     first_message_seq,
@@ -9331,12 +9384,16 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(
-                    provider.settings(),
-                    &result.model_used,
-                    true,
-                    started,
-                ),
+                Ok(result) => {
+                    let model = provider.settings().resolve_alias(&result.model_used);
+                    self.with_store(|st| {
+                        st.record_successful_step(
+                            run_id,
+                            &model,
+                            started.elapsed().as_millis() as i64,
+                        )
+                    })?;
+                }
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
                         self.record_model_outcome(
@@ -9354,7 +9411,6 @@ impl Daemon {
 
             let mut result = match outcome {
                 Ok(r) => {
-                    let _ = self.with_store(|st| st.bump_run_steps(run_id));
                     if let Ok(mut usage) = self.usage_info(None, Some(run_id), &cfg) {
                         usage.context_used = r.usage.as_ref().map_or(0, |u| u.prompt_tokens as i64);
                         usage.context_tokens = i64::from(context_tokens);
@@ -10384,6 +10440,7 @@ impl Daemon {
                 });
             }
         }
+        let hooks = self.hook_approvals.locked().list();
         // Config trust still approves these, whatever the grant says.
         if let Ok(cfg) = self.config() {
             for g in &mut out {
@@ -10393,6 +10450,7 @@ impl Daemon {
         for grant in &mut out {
             grant.scope_warning = formless_protocol::net_scope::scope_warning(&grant.capability);
         }
+        out.extend(hooks);
         Ok(out)
     }
 
@@ -11217,9 +11275,7 @@ impl Daemon {
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
@@ -11230,7 +11286,12 @@ impl Daemon {
             payload["result"] = json!(r);
             payload["ok"] = json!(!r.starts_with("error:"));
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11240,6 +11301,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
@@ -11300,41 +11364,66 @@ impl Daemon {
             };
         }
         let Some((cmd, args)) = h.command.split_first() else {
-            return (true, String::new());
+            return (false, format!("{} hook has no configured action", h.event));
         };
-        let key = h.command.join(" ");
+        let key = serde_json::to_string(&h.command).expect("serializable hook argv");
+        let mut program = std::path::PathBuf::from(cmd);
         // With approvals off a hook command runs unasked like any Tool
-        // (logged); with them on, an untrusted one is asked about once.
+        // (logged); with them on, an untrusted one needs matching consent.
         if !h.trusted && !cfg.security.secure {
             let _ = self.with_store(|st| st.audit("approvals-off", "hook.run_unasked",
                 &format!("allow decision (approvals off): {key} (session {session_id}, run {run_id}, event {})", payload["event"].as_str().unwrap_or("hook"))));
-        } else if !h.trusted && !self.hook_approvals.locked().contains(&key) {
-            let (ok, _) = self
-                .ask_user_approval(
-                    session_id,
-                    run_id,
-                    "hook command",
-                    vec![format!("process:{cmd}")],
-                    format!(
-                        "Run hook command for {}: {key}",
-                        payload["event"].as_str().unwrap_or("hook")
-                    ),
-                    cancel,
-                )
-                .await;
-            if !ok {
-                if cancel.is_cancelled() {
-                    return (false, "interrupted".into());
+        } else if !h.trusted {
+            let (id, path) = match crate::hook_grants::identify(h).await {
+                Ok(identity) => identity,
+                Err(e) => return (false, format!("cannot identify hook executable {cmd}: {e}")),
+            };
+            program = path;
+            if !self.hook_approvals.locked().allows(&id, session_id) {
+                let (ok, scope) = self
+                    .ask_user_approval(
+                        session_id,
+                        run_id,
+                        "hook command",
+                        vec![format!("process:{cmd}")],
+                        format!(
+                            "Run hook command for {}: {key} (resolved to {program:?}). Always lasts until this daemon exits.",
+                            payload["event"].as_str().unwrap_or("hook")
+                        ),
+                        cancel,
+                    )
+                    .await;
+                if !ok {
+                    if cancel.is_cancelled() {
+                        return (false, "interrupted".into());
+                    }
+                    // Fail closed: an unapproved policy hook blocks its call.
+                    return (false, format!("hook command not approved: {key}"));
                 }
-                // Fail closed: an unapproved policy hook blocks its call.
-                return (false, format!("hook command not approved: {key}"));
+                if !cancel.is_cancelled() {
+                    // Consent can stay open while PATH or the executable changes.
+                    match crate::hook_grants::identify(h).await {
+                        Ok((current, _)) if current == id => {}
+                        _ => return (false, "hook executable changed during approval".into()),
+                    }
+                    self.hook_approvals.locked().remember(
+                        id,
+                        // Grant listings do not need the command's argument values.
+                        format!(
+                            "hook:{} {}",
+                            h.event,
+                            serde_json::to_string(cmd).expect("serializable program name")
+                        ),
+                        scope,
+                        session_id,
+                    );
+                }
             }
-            self.hook_approvals.locked().insert(key.clone());
         }
         if cancel.is_cancelled() {
             return (false, "interrupted".into());
         }
-        crate::hooks::run_command(cmd, args, payload, timeout).await
+        crate::hooks::run_resolved_command(cmd, &program, args, payload, timeout).await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
@@ -12282,6 +12371,7 @@ impl Daemon {
                     v.disabled = true;
                     v.trusted = false;
                     server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
+                    crate::mcp_log::remove(&self.paths, &k)?;
                     cfg.mcp.servers.insert(k, v);
                     count(&mut added, "mcp_servers");
                 } else {
@@ -14344,8 +14434,7 @@ impl Daemon {
         self.expire_uploads_locked(uploads, excluded_upload_id);
         let pending = self.with_store(|st| st.pending_attachment_inventory(session_id))?;
         let pending_bytes = pending.iter().try_fold(0u64, |total, attachment| {
-            let bytes = attachment["bytes"]
-                .as_u64()
+            let bytes = attachment_source_bytes(attachment)
                 .context("cannot determine pending attachment size")?;
             total
                 .checked_add(bytes)
@@ -14628,11 +14717,38 @@ impl Daemon {
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
-        match (part, bytes) {
-            (Some(p), _) => std::fs::rename(p, &path)?,
-            (None, Some(b)) => std::fs::write(&path, b)?,
-            (None, None) => bail!("nothing to store"),
-        }
+        // Direct, clipboard, inline @path and completed chunked uploads all
+        // pass through here before an artifact is registered or held.
+        let cleaned = if crate::photo_metadata::supported(&mime)
+            && self.config()?.daemon.strip_photo_metadata
+        {
+            let upload;
+            let source = if let Some(p) = part {
+                upload = crate::attachment_access::read_rooted_file(&dir, p, len)?;
+                anyhow::ensure!(upload.len() == len, "uploaded image size changed");
+                &upload[..]
+            } else {
+                bytes.context("nothing to store")?
+            };
+            crate::photo_metadata::strip(&mime, source)?
+        } else {
+            None
+        };
+        let source_len = len;
+        let len = if let Some(clean) = &cleaned {
+            std::fs::write(&path, clean)?;
+            if let Some(p) = part {
+                self.discard_artifact_path(p);
+            }
+            clean.len()
+        } else {
+            match (part, bytes) {
+                (Some(p), _) => std::fs::rename(p, &path)?,
+                (None, Some(b)) => std::fs::write(&path, b)?,
+                (None, None) => bail!("nothing to store"),
+            }
+            len
+        };
         let path_s = path.to_string_lossy().into_owned();
         let id = self.with_store(|st| {
             st.save_artifact(
@@ -14643,9 +14759,14 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        if cleaned.is_some() {
+            att["metadata_notice"] = json!(crate::photo_metadata::NOTICE);
+            att["source_bytes"] = json!(source_len);
+        }
         let warning =
             attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
-        let inline_warning = attachment_inline_warning(&mime, len as u64, &self.attachment_limits);
+        let inline_warning =
+            attachment_inline_warning(&mime, source_len as u64, &self.attachment_limits);
         if let Some(warning) = warning {
             att["warning"] = json!(warning);
         }
@@ -14657,6 +14778,10 @@ impl Daemon {
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
         let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if cleaned.is_some() {
+            result["metadata_notice"] = att["metadata_notice"].clone();
+            result["source_bytes"] = att["source_bytes"].clone();
+        }
         if let Some(warning) = warning {
             result["warning"] = json!(warning);
         }
@@ -17905,7 +18030,7 @@ impl Daemon {
         model: &str,
         context_tokens: u32,
         trigger_fraction: f64,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy(
             session_id,
             provider,
@@ -17924,7 +18049,7 @@ impl Daemon {
         context_tokens: u32,
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
-    ) -> Result<crate::storage::BuiltContext> {
+    ) -> Result<crate::storage::SharedContext> {
         self.session_context_with_policy_tracked(
             session_id,
             provider,
@@ -17945,7 +18070,7 @@ impl Daemon {
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<(
-        crate::storage::BuiltContext,
+        crate::storage::SharedContext,
         i64,
         Vec<crate::storage::SteerCandidate>,
     )> {
@@ -17960,26 +18085,37 @@ impl Daemon {
             .remove(session_id)
             .map(|(_, cache)| cache)
             .unwrap_or_default();
-        let built = self.with_store(|st| {
-            let mut built =
-                cache.build(st, session_id, &prompt, context_tokens, trigger_fraction)?;
-            if let Some(policy) = policy {
-                policy.project_context(&mut built.0)?;
-            }
-            let included_steer_candidates = cache.included_steer_candidates().to_vec();
-            let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
-            let key = crate::tokens::provider_key(provider.name(), provider.settings());
-            let estimated = crate::tokens::calibrated(
-                provider.prompt_tokens(&built.0, &defs, model),
-                st.token_ratio(&key, model)?,
-            );
-            let included_seq = cache.last_included_seq();
-            Ok((
-                cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
-                included_seq,
-                included_steer_candidates,
-            ))
-        });
+        let built = self
+            .with_store(|st| {
+                let built = cache.build_shared(
+                    st,
+                    session_id,
+                    &prompt,
+                    context_tokens,
+                    trigger_fraction,
+                    policy,
+                )?;
+                let included_steer_candidates = cache.included_steer_candidates().to_vec();
+                let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
+                let key = crate::tokens::provider_key(provider.name(), provider.settings());
+                Ok((
+                    built,
+                    defs,
+                    st.token_ratio(&key, model)?,
+                    included_steer_candidates,
+                ))
+            })
+            .map(|(built, defs, ratio, steer)| {
+                let estimated = crate::tokens::calibrated(
+                    provider.prompt_tokens(&built.0, &defs, model),
+                    ratio,
+                );
+                (
+                    cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
+                    cache.last_included_seq(),
+                    steer,
+                )
+            });
         if built.is_ok() {
             let mut contexts = self.contexts.lock().unwrap();
             contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
@@ -18000,7 +18136,7 @@ impl Daemon {
         window_source: &str,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
     ) -> Result<()> {
-        let (_ctx, needs, compact_up_to) = self.session_context_with_policy(
+        let (_, needs, compact_up_to) = self.session_context_with_policy(
             session_id,
             &provider,
             &model,
@@ -18074,14 +18210,10 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
-        let text = self.with_store(|st| {
-            let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
-            let msgs = st.list_messages(session_id)?;
-            Ok(compaction_text(
-                msgs.iter()
-                    .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
-            ))
-        })?;
+        let (previous, messages) =
+            self.with_reader(|st| st.compaction_slice(session_id, compact_up_to))?;
+        let text = compaction_text(messages.iter());
+        drop(messages);
         let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
         let configured_utility_model = provider_cfg
             .utility_model
@@ -18112,12 +18244,6 @@ impl Daemon {
         );
         let compact_provider = task_provider.resolved_dispatch(&cmodel);
         let main_provider = task_provider.resolved_dispatch(&main_model);
-        let previous = self.with_store(|st| {
-            Ok(st
-                .latest_checkpoint(session_id)?
-                .map(|(s, _)| s)
-                .unwrap_or_default())
-        })?;
         // Append, don't rewrite (§11): the earlier summary stays
         // byte-identical at the front of the system message, so the cached
         // prefix survives the compaction. Only when the accumulated summary
@@ -18726,6 +18852,8 @@ impl Daemon {
                 bail!("server already configured");
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // A newly added name may have a stale log from an older daemon.
+            crate::mcp_log::remove(&self.paths, name)?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -18747,6 +18875,10 @@ impl Daemon {
                 ))));
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // Legacy invalid names cannot own a managed log, but remain removable.
+            if crate::mcp_auth::server_name_is_safe(name) {
+                crate::mcp_log::remove(&self.paths, name)?;
+            }
             cfg.mcp.servers.remove(name);
             Ok(true)
         })?;
@@ -20005,12 +20137,14 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
         .stdout(log)
         .stderr(log_err);
     #[cfg(unix)]
+    // SAFETY: the child closure captures nothing and calls only setsid and,
+    // on failure, reads errno. It does not allocate or acquire a lock after fork.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
             // Detach into its own session so client exit (or our process
             // group teardown) never takes the daemon with it.
-            if libc_setsid() < 0 {
+            if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -20029,14 +20163,6 @@ fn spawn_daemon_child(paths: &Paths) -> Result<std::process::Child> {
     let child = cmd.spawn().context("spawn daemon")?;
     // Only the child that owns the profile may publish its PID.
     Ok(child)
-}
-
-#[cfg(unix)]
-fn libc_setsid() -> i32 {
-    extern "C" {
-        fn setsid() -> i32;
-    }
-    unsafe { setsid() }
 }
 
 /// The last `n` lines of the daemon log, for start-up errors.
@@ -20879,6 +21005,16 @@ pub fn attachment_limits() -> formless_protocol::AttachmentLimits {
         max_total_bytes: MAX_TOTAL_ATTACHMENT_BYTES,
         max_file_bytes: MAX_ATTACHMENT_BYTES as u64,
         inline_image_bytes: MAX_INLINE_IMAGE_BYTES as u64,
+    }
+}
+
+/// Stripping metadata may shrink a stored file. Charge the submitted size
+/// against the message budget even after a restart or a client switch.
+pub fn attachment_source_bytes(attachment: &Value) -> Option<u64> {
+    let stored = attachment["bytes"].as_u64()?;
+    match attachment.get("source_bytes") {
+        Some(source) => Some(stored.max(source.as_u64()?)),
+        None => Some(stored),
     }
 }
 
