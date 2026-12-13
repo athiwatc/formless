@@ -23,6 +23,8 @@ try:
         page = browser.new_page(**playwright.devices["Pixel 5"], permissions=["clipboard-read","clipboard-write"], service_workers="block")
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        diagrams = []
+        page.on("request", lambda request: diagrams.append(request.url) if "/vendor/mermaid.min.js" in request.url else None)
         page.set_default_timeout(6000)
         source = (root / "app.js").read_text()
         end = source.rindex("\n})();")
@@ -30,13 +32,16 @@ try:
           window.prepareLinks = () => {
             $("app").classList.remove("hidden"); $("pair").classList.add("hidden");
             S.storageScope="fixture"; S.daemonOnline=true; S.channel={}; S.local=true; S.view="chat";
-            S.sessions=[{id:"A",name:"First"},{id:"B",name:"Second"}];
+            S.sessions=[{id:"A",name:"First"},{id:"B",name:"Second"},{id:"C",name:"Third"}];
             const data = Object.fromEntries(S.sessions.map(s=>[s.id,Array.from({length:200},(_,seq)=>({
               id:s.id+"-"+seq,seq,role:seq===5 ? "tool" : seq===6 ? "system-note" : "assistant",
               content:seq===5 ? "one searchable payload" : seq===150 ? "a second searchable message" :
                 seq===85 ? "ข่าว" : seq===86 ? "ข้าว" : "Message "+seq,
               meta:seq===5 ? JSON.stringify({name:"fixture"}) : null
             }))]));
+            data.A[20].content="the build **passed** today";
+            data.A[21].content="the build passed again";
+            Object.assign(data.A[22], {role:"tool",content:'{"result":"done done"}',meta:'{"name":"fixture"}'});
             Object.assign(data.A[30], {role:"tool", content:"output line\n".repeat(400)+"lowerhit"});
             data.A[31].meta = JSON.stringify({tool_calls:[{function:{name:"fixture",
               arguments:JSON.stringify({items:Array(200).fill("padding"), end:"lowerhit lowerhit"}, null, 2)}}]});
@@ -58,6 +63,12 @@ try:
               onEvent({type:"message_complete", session_id:"A", message});
             };
 
+            window.fixtureRerun = () => {
+              data.A = data.A.map(m=>m.seq===5 ? {...m,id:"replacement+5&v=2",content:"Different answer"} : m);
+              onEvent({type:"messages_edited",session_id:"A"});
+            };
+            window.deleteSecond = () => onEvent({type:"session_deleted",id:"B"});
+            window.loaded = id => S.current === id && S.sessionLoad?.status === "loaded";
             window.fixtureRequired = () => { modal("Required decision", "Select explicitly.", {canDismiss:false}); };
             window.delaySession = () => {
               const normal = act;
@@ -82,6 +93,8 @@ try:
                 id:"A-"+seq, seq, role:"assistant", meta:filler,
                 content:seq === 5000 || seq === 5001 ? "Retained signal" : "Other text "+seq
               }));
+              source[5000].content = "Retained **signal**";
+              source[2000].content = "> ~~~mermaid\n> graph TD; A-->B\n> ~~~";
               data.A = source;
               S.messages = new Proxy(source, { get(target,key) {
                 if (typeof key==="string" && /^\d+$/.test(key)) reads++;
@@ -186,6 +199,23 @@ try:
         visible_hit("A-32")
         assert page.locator('[data-message-id="A-32"] details.generated-details[open]').count() == 1
         assert page.locator('[data-message-id="A-31"] details[open]').count() == 1, "do not reset another disclosure"
+        # Count rendered text, not Markdown delimiters or generated status.
+        query.fill("build passed")
+        visible_hit("A-20")
+        assert page.locator("#message-find-count").inner_text() == "1 of 2"
+        assert "".join(page.locator("mark.message-find-match").all_text_contents()) == "build passed"
+        query.press("Enter")
+        visible_hit("A-21")
+        assert page.locator("#message-find-count").inner_text() == "2 of 2"
+        query.fill("done")
+        for i in (1, 2):
+            visible_hit("A-22")
+            assert page.locator("#message-find-count").inner_text() == f"{i} of 2"
+            mark = page.locator("details.result > pre mark.message-find-match")
+            assert mark.count() == 1
+            assert mark.evaluate("m => m.previousSibling.textContent.includes('done')") == (i == 2)
+            if i == 1:
+                query.press("Enter")
         query.fill("ข้าว")
         assert page.locator("#message-find-count").inner_text() == "1 of 1", page.locator("#message-find-count").inner_text()
         page.wait_for_selector('[data-message-id="A-86"] mark.message-find-match')
@@ -202,7 +232,8 @@ try:
         page.evaluate("history.replaceState(history.state, '', '?fixture=1')")
         row.locator(".msg-menu").evaluate("el=>el.click()")
         page.get_by_role("menuitem", name="Copy link", exact=True).click()
-        assert page.evaluate("navigator.clipboard.readText()") == base + "#s=A&m=5"
+        original = page.evaluate("navigator.clipboard.readText()")
+        assert original == base + "#s=A&m=5&i=A-5"
         assert page.evaluate("fixtureRelay(true)") == base + "#s=A"
         assert set(page.evaluate("history.state")) == {"formlessNavigation", "position"}
         # Persisted system notes have a sequence, but no edit or fork action.
@@ -212,7 +243,7 @@ try:
         note.locator(".msg-menu").evaluate("el=>el.click()", timeout=2500)
         assert page.get_by_role("menuitem", name="Fork from here").count() == 0
         page.get_by_role("menuitem", name="Copy link", exact=True).click()
-        assert page.evaluate("navigator.clipboard.readText()") == base + "#s=A&m=6"
+        assert page.evaluate("navigator.clipboard.readText()") == base + "#s=A&m=6&i=A-6"
         page.get_by_role("button",name="Sessions",exact=True).click()
         page.evaluate("showHits('A')")
         page.locator("#search-results .hit").click()
@@ -325,6 +356,25 @@ try:
         page.go_back()
         page.locator("#view-chat").wait_for()
 
+        # A shared link must not retarget a replacement at the same sequence.
+        page.evaluate("fixtureRerun()")
+        page.wait_for_function("readyA()")
+        page.evaluate("url => location.href=url", original)
+        page.wait_for_function("document.getElementById('status-note').textContent === 'This message is unavailable in the Session.'")
+        assert page.locator(".message-target").count() == 0
+        page.evaluate("location.hash='s=A&m=5'")  # legacy sequence-only link
+        replacement = page.locator('[data-message-id="replacement+5&v=2"].message-target')
+        replacement.wait_for()
+        replacement.locator(".msg-menu").evaluate("el=>el.click()")
+        page.get_by_role("menuitem", name="Copy link", exact=True).click()
+        updated = page.evaluate("navigator.clipboard.readText()")
+        assert updated == base + "#s=A&m=5&i=replacement%2B5%26v%3D2"
+        page.evaluate("location.hash='s=B&m=150'")
+        page.wait_for_function("loaded('B')")
+        page.evaluate("url => location.href=url", updated)
+        replacement.wait_for()
+        assert page.evaluate("location.hash") == ""
+
         # Count actual array reads and metadata parses, not wall-clock time.
         # Repeated navigation between adjacent hits touches just the window.
         page.evaluate("largeHistory()")
@@ -340,6 +390,7 @@ try:
             cost = page.evaluate("findCounts()")
             assert cost["reads"] < 250 and cost["parses"] < 250, cost
         page.evaluate("doneCounts()")
+        assert not diagrams, "Find must not load Mermaid while scanning unmounted Markdown"
 
         # Same-array completion, metadata-only Tool edit, replacement snapshot
         # and Session switches must all discard earlier search results.
@@ -360,6 +411,59 @@ try:
         assert query.input_value() == ""
         query.fill("Retained signal")
         assert page.locator("#message-find-count").inner_text() == "No matches"
+        # Opening Activity is an overlay on a phone, not a route on desktop.
+        query.press("Escape")
+        step_b = page.evaluate("history.state.position")
+        page.locator("#notes-btn").click()
+        page.locator("#notes-panel").wait_for()
+        assert page.evaluate("history.state.position") == step_b + 1
+        page.evaluate("() => { fixtureModal(); }")
+        page.get_by_role("dialog", name="Test modal").wait_for()
+        page.go_back()
+        page.get_by_role("dialog", name="Test modal").wait_for(state="detached")
+        assert page.locator("#notes-panel").is_visible()
+        page.go_back()
+        page.locator("#notes-panel").wait_for(state="hidden")
+        assert page.evaluate("loaded('B') && document.activeElement.id === 'notes-btn'")
+        assert page.evaluate("history.state.position") == step_b
+        page.locator("#notes-btn").click()
+        page.locator("#notes-close").click()
+        page.wait_for_function("step => history.state.position === step", arg=step_b)
+        page.go_back()
+        page.wait_for_function("loaded('A')")
+        page.set_viewport_size({"width": 1280, "height": 820})
+        settle()
+        desktop = page.evaluate("history.state.position")
+        page.locator("#notes-btn").click()
+        page.locator("#notes-panel").wait_for()
+        assert page.evaluate("history.state.position") == desktop
+        page.locator("#notes-close").click()
+        page.set_viewport_size(playwright.devices["Pixel 5"]["viewport"])
+        settle()
+
+        # Forward must skip the already dismissed switcher, not return to A.
+        page.keyboard.press("Control+k")
+        picker = page.get_by_role("textbox", name="Find a Session")
+        picker.fill("Second")
+        picker.press("Enter")
+        page.wait_for_function("loaded('B')")
+        page.go_back()
+        page.wait_for_function("loaded('A')")
+        page.go_forward()
+        page.wait_for_function("loaded('B')")
+        assert not picker.count()
+        assert not page.locator("#notes-panel").is_visible()
+
+        # A → (switcher) → deleted B → C must be traversable both ways.
+        page.evaluate("location.hash='s=C&m=4'")
+        page.wait_for_function("loaded('C')")
+        page.evaluate("deleteSecond()")
+        for _ in range(2):
+            page.go_back()
+            page.wait_for_function("loaded('A')")
+            page.go_forward()
+            page.wait_for_function("loaded('C')")
+            assert not picker.count()
         assert not errors, errors
         print("PASS visible Tool inputs/results, cached Find, disclosure and Session links, saved reading, required dialog and rapid Back")
         browser.close()

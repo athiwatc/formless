@@ -2220,7 +2220,7 @@
   function messageDestination(fragment) {
     if (!fragment.s || !/^\d+$/.test(fragment.m || "")) return null;
     const seq = Number(fragment.m);
-    return Number.isSafeInteger(seq) ? { session: fragment.s, seq } : null;
+    return Number.isSafeInteger(seq) ? { session: fragment.s, seq, id: fragment.i } : null;
   }
 
   function clearMessageHighlight() {
@@ -2232,17 +2232,61 @@
     }
   }
 
-  function markMessageMatch(node, query, occurrence, terms) {
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    const chunks = [];
+  // Count and mark exactly the same fields. Include rendered inline text,
+  // not Markdown delimiters, generated Tool labels, summaries or controls.
+  // The DOM-only renderer never loads Mermaid or mounts offscreen rows.
+  let findMarkdown;
+  function messageFindText(m, node, chunks) {
     let text = "";
-    while (walker.nextNode()) {
-      const chunk = walker.currentNode;
-      if (chunk.parentElement.closest("button, summary .targs, .sr-only, .diagram-view, [aria-hidden=true]"))
-        continue;
-      chunks.push({ chunk, start: text.length });
-      text += chunk.data;
+    function field(raw, root) {
+      if (!root && (!raw || node)) return;
+      if (text) text += "\n";
+      if (!root) { text += raw; return; }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      while (walker.nextNode()) {
+        const chunk = walker.currentNode;
+        if (chunk.nodeType !== Node.TEXT_NODE) {
+          if (chunk.tagName === "BR") text += "\n";
+          continue;
+        }
+        if (chunk.parentElement.closest("[aria-hidden=true]")) continue;
+        chunks?.push({ chunk, start: text.length });
+        text += chunk.data;
+      }
     }
+    const body = m.content || "";
+    if (m.role === "tool") field(body, node?.querySelector("details.result > pre"));
+    else if (m.role === "user" || m.role === "system-note")
+      field(body, node?.querySelector(".bubble, .generated-details > pre"));
+    else {
+      let meta;
+      try { meta = JSON.parse(m.meta || "{}"); } catch (_) {}
+      if (meta?.placeholder === true) field(body, node?.querySelector(".stop-note"));
+      else if (body) {
+        // The common plain line and over-limit text need no detached DOM.
+        if (!node && (body.length > MD_FORMAT_CHARS ||
+            (!/[\r\n*_~\x60\[$\\<]/.test(body) && !startsBlock([body], 0)))) field(body);
+        else {
+          const bubble = node ? node.querySelector(".bubble")
+            : (findMarkdown ||= createClient({ document, Node }).markdown)(body);
+          for (const block of bubble.querySelectorAll("p, pre, .md-heading, .callout-title, th, td"))
+            field(null, block);
+        }
+      }
+      if (Array.isArray(meta?.tool_calls)) {
+        const chips = node?.querySelectorAll("details.tool-call");
+        for (const [i, call] of meta.tool_calls.entries()) {
+          field(call?.function?.name || "tool", chips?.[i]?.querySelector(".tname"));
+          field(call?.function?.arguments, chips?.[i]?.querySelector("pre"));
+        }
+      }
+    }
+    return text;
+  }
+
+  function markMessageMatch(node, query, occurrence, terms) {
+    const chunks = [];
+    const text = messageFindText(node.currentMessage, node, chunks);
     const haystack = foldMap(text, foldSearchCharacter),
       needle = foldMap(query, foldSearchCharacter).folded;
     if (!needle) return;
@@ -2278,7 +2322,10 @@
     if (S.view !== "chat") setView("chat");
     const index = target.index != null && S.messages[target.index]?.seq === target.seq
       ? target.index : S.messages.findIndex(m => m.seq === target.seq);
-    if (index < 0) {
+    // Edit & re-run can reuse an old sequence. Never silently retarget a
+    // copied link to another answer. Legacy links have only the sequence.
+    if (index < 0 || (target.id != null && S.messages[index].id !== target.id)) {
+      clearMessageHighlight();
       note("This message is unavailable in the Session.", true);
       return;
     }
@@ -2322,6 +2369,7 @@
       // before anchoring the outer transcript, not merely its parent row.
       const details = match.closest("details");
       if (details && !details.open) details.open = true;
+      match.closest(".diagram:not(.show-src)")?.querySelector(".lang > button")?.click();
       match.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
     }
     node.classList.add("message-target");
@@ -2352,15 +2400,9 @@
     let total = 0;
     if (needle)
       for (const [index, m] of S.messages.entries()) {
-        let calls = [];
-        try {
-          const parsed = JSON.parse(m.meta || "{}")?.tool_calls;
-          if (Array.isArray(parsed)) calls = parsed;
-        } catch (_) {}
-        const fields = [m.content, ...calls.flatMap(call => [call?.function?.name, call?.function?.arguments])];
         // Only the selected row needs an offset map. Count repeated matches
         // without making an object for every character in a large payload.
-        const text = fields.filter(Boolean).join("\n").replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
+        const text = messageFindText(m).replace(/[^\x00-\x7f]/gu, foldSearchCharacter).toLowerCase();
         const start = total;
         for (let offset = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length) total++;
         if (total > start) hits.push({ index, seq: m.seq, start, end: total });
@@ -5835,8 +5877,9 @@
       items.push(item("Copy", () => copy(text, "the message")));
       items.push(item("Copy as Markdown", () => copy(m.content, "as Markdown")));
     }
-    if (Number.isSafeInteger(m.seq)) items.push(item("Copy link", () =>
-      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) + "&m=" + m.seq, "message link")));
+    if (Number.isSafeInteger(m.seq) && m.id) items.push(item("Copy link", () =>
+      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) +
+        "&m=" + m.seq + "&i=" + encodeURIComponent(m.id), "message link")));
     for (const c of calls) {
       const f = c.function || {};
       items.push(item("Copy " + (f.name || "tool") + " input", () => copy(f.arguments || "", "the input")));
@@ -7648,6 +7691,7 @@
   function setActivityDrawer(open) {
     $("notes-panel").classList.toggle("hidden", !open);
     $("notes-btn").setAttribute("aria-expanded", String(open));
+    S.navigation?.changed();
     if (open) { S.unread = 0; renderStatus(); }
     (open ? $("notes-close") : $("notes-btn")).focus({ preventScroll: true });
   }
@@ -14658,14 +14702,17 @@
       scheduled = false,
       restoring = false;
     let returningTo = null, fragmentEntry = false;
+    const mobileActivity = () => getComputedStyle($("notes-panel")).position === "absolute";
+    const activityOpen = () => !$("notes-panel").classList.contains("hidden");
     const snapshot = () => ({
       session: S.current,
       view: S.view,
       drawer: $("sidebar").classList.contains("open") && getComputedStyle($("sidebar")).position === "absolute",
+      activity: activityOpen() && mobileActivity(),
       dialogs: dialogStack.filter(entry => entry.node.isConnected).length
     });
     const equal = (a, b) =>
-      a && a.session === b.session && a.view === b.view && a.drawer === b.drawer && a.dialogs === b.dialogs;
+      a && a.session === b.session && a.view === b.view && a.drawer === b.drawer && a.activity === b.activity && a.dialogs === b.dialogs;
     const state = i => ({ formlessNavigation: tag, position: i });
     const record = () => {
       scheduled = false;
@@ -14688,7 +14735,7 @@
       if (
         previous.session === next.session &&
         previous.view === next.view &&
-        (previous.dialogs > next.dialogs || (previous.drawer && !next.drawer))
+        (previous.dialogs > next.dialogs || (previous.drawer && !next.drawer) || (previous.activity && !next.activity))
       ) {
         let index = position - 1;
         while (
@@ -14696,10 +14743,11 @@
           !equal(trail[index], next) &&
           trail[index].session === next.session &&
           trail[index].view === next.view &&
-          (trail[index].dialogs || trail[index].drawer)
+          (trail[index].dialogs || trail[index].drawer || trail[index].activity)
         )
           index--;
         if (index >= 0 && equal(trail[index], next)) {
+          for (let i = index + 1; i <= position; i++) trail[i].dismissed = true;
           returningTo = index;
           history.go(index - position);
           return;
@@ -14727,7 +14775,30 @@
       if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
       const next = trail[event.state.position];
       if (!next) return;
+      const from = position;
       position = event.state.position;
+      const direction = Math.sign(position - from);
+      // A deleted Session or an already dismissed dialog cannot be restored.
+      // Traverse in the user's direction, without recording a replacement
+      // route that would send Back (or Forward) into the same entry again.
+      const stale = route => route.dismissed || route.dialogs > dialogStack.length ||
+        !S.sessions.some(s => s.id === route.session);
+      if (direction && stale(next)) {
+        returningTo = null;
+        let cursor = position + direction;
+        while (trail[cursor] && stale(trail[cursor])) cursor += direction;
+        if (trail[cursor]) history.go(cursor - position);
+        else if (direction > 0) {
+          // No live Forward destination. Leave the last real route selected.
+          returningTo = from;
+          history.go(from - position);
+        } else {
+          // Even the original Session is gone. This becomes the app root.
+          trail[0] = snapshot();
+          if (position) history.go(-position);
+        }
+        return;
+      }
       if (returningTo === position) {
         returningTo = null;
         changed();
@@ -14744,10 +14815,18 @@
         // openSession selects synchronously and guards its delayed response
         // with sessionSeq. Apply this entry's view and drawer now too: an
         // older response must never replay its route over a later Back.
-        if (S.current !== next.session && S.sessions.some(s => s.id === next.session))
-          void openSession(next.session, true);
+        if (next.session === S.current && next.view === S.view && direction < 0) {
+          for (let i = position + 1; i <= from; i++) {
+            const layer = trail[i];
+            if (layer.session === next.session && layer.view === next.view &&
+                (layer.dialogs > next.dialogs || (layer.drawer && !next.drawer) || (layer.activity && !next.activity)))
+              layer.dismissed = true;
+          }
+        }
+        if (S.current !== next.session) void openSession(next.session, true);
         if (next.view !== S.view) setView(next.view);
         setSidebar(next.drawer);
+        if (mobileActivity() && next.activity !== activityOpen()) setActivityDrawer(next.activity);
       } finally {
         restoring = false;
         changed();
