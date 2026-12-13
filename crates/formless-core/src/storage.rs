@@ -52,6 +52,26 @@ pub type GroupedUsage = (
 
 pub(crate) type ImportedChatMessage = (String, String, Option<String>);
 
+#[derive(Default)]
+pub(crate) struct ModuleCodeSnapshot {
+    pub entries: Vec<(String, String)>,
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UserModuleEdit<'a> {
+    Save(&'a ModuleInfo),
+    Recover(&'a ModuleInfo),
+}
+
+impl<'a> UserModuleEdit<'a> {
+    pub(crate) fn target(self) -> &'a ModuleInfo {
+        match self {
+            Self::Save(module) | Self::Recover(module) => module,
+        }
+    }
+}
+
 pub struct ImportedChat {
     pub(crate) name: String,
     pub(crate) messages: Vec<ImportedChatMessage>,
@@ -7244,7 +7264,46 @@ impl Store {
         code: &str,
         author: &str,
     ) -> Result<(ModuleInfo, i64)> {
-        self.transaction(|st| st.create_module_version_locked(name, description, code, author))
+        self.transaction(|st| {
+            st.create_module_version_locked(name, description, code, author, None)
+        })
+    }
+
+    /// A recovery is never resolved by name. A new module may reuse the old name.
+    pub(crate) fn module_for_recovery(&self, id: &str, expected: i64) -> Result<ModuleInfo> {
+        let module = self.module_info(id)?.context("module not found")?;
+        self.check_missing_module_source(&module, expected)?;
+        Ok(module)
+    }
+
+    fn check_missing_module_source(&self, module: &ModuleInfo, expected: i64) -> Result<()> {
+        anyhow::ensure!(!module.retired, "cannot recover a retired module");
+        anyhow::ensure!(
+            expected > 0
+                && module.current_version == expected
+                && self
+                    .selected_module_version(&module.id, expected)?
+                    .is_none(),
+            "module changed or current source is present; reopen it and try again"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn update_module_code(
+        &self,
+        edit: UserModuleEdit<'_>,
+        code: &str,
+    ) -> Result<(ModuleInfo, i64)> {
+        self.transaction(|st| {
+            let module = edit.target();
+            st.create_module_version_locked(
+                &module.name,
+                &module.description,
+                code,
+                "user",
+                Some(edit),
+            )
+        })
     }
 
     fn create_module_version_locked(
@@ -7253,36 +7312,47 @@ impl Store {
         description: &str,
         code: &str,
         author: &str,
+        edit: Option<UserModuleEdit<'_>>,
     ) -> Result<(ModuleInfo, i64)> {
-        let before = self
-            .get_module_by_name(name)?
-            .map(|(info, _)| info.description);
+        let existing = self.module_info_by_name(name)?;
+        if let Some(edit) = edit {
+            anyhow::ensure!(
+                existing
+                    .as_ref()
+                    .is_some_and(|info| info.id == edit.target().id),
+                "module changed while validating; reopen it and try again"
+            );
+        }
+        let before = existing.as_ref().map(|info| info.description.as_str());
         let screened = crate::descriptions::screen(description);
         let raw_description = description;
         let description = screened.text.as_str();
         let lower = name.to_lowercase();
-        let existing: Option<(String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT id, retired FROM modules WHERE name_lower=?1",
-                params![lower],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .ok();
         let t = now();
-        let (module_id, version) = match existing {
-            Some((_, 1)) => {
+        let (module_id, version) = match existing.as_ref() {
+            Some(info) if info.retired => {
                 return Err(anyhow::anyhow!(
                     "a retired module named '{name}' exists; restore or purge it first"
                 ))
             }
-            Some((mid, _)) => {
+            Some(info) => {
+                if let Some(UserModuleEdit::Recover(expected)) = edit {
+                    // The smoke check ran outside the writer. Recheck the exact
+                    // missing version under the same lock as the append.
+                    anyhow::ensure!(!code.trim().is_empty(), "replacement source is required");
+                    self.check_missing_module_source(info, expected.current_version)?;
+                } else {
+                    self.selected_module_version(&info.id, info.current_version)?
+                        .context(
+                            "current module source is missing; reopen the module to recover it",
+                        )?;
+                }
                 let v: i64 = self.conn.query_row(
-                    "SELECT COALESCE(MAX(version),0)+1 FROM module_versions WHERE module_id=?1",
-                    params![mid],
+                    "SELECT MAX(COALESCE(MAX(version),0),?2)+1 FROM module_versions WHERE module_id=?1",
+                    params![info.id, info.current_version],
                     |r| r.get(0),
                 )?;
-                (mid, v)
+                (info.id.clone(), v)
             }
             None => {
                 let mid = uuid::Uuid::new_v4().to_string();
@@ -7301,14 +7371,17 @@ impl Store {
             "UPDATE modules SET description=?2, current_version=?3, updated_at=?4 WHERE id=?1",
             params![module_id, description, version, t],
         )?;
-        self.record_description_review(
-            "module",
-            name,
-            version,
-            author,
-            before.as_deref(),
-            raw_description,
-        )?;
+        self.record_description_review("module", name, version, author, before, raw_description)?;
+        if let Some(UserModuleEdit::Recover(expected)) = edit {
+            self.audit(
+                "user",
+                "module.recover",
+                &format!(
+                    "{name}: missing v{} replaced by v{version}",
+                    expected.current_version
+                ),
+            )?;
+        }
         Ok((
             self.module_info(&module_id)?.context("module vanished")?,
             version,
@@ -7377,31 +7450,76 @@ impl Store {
         let lower = name.to_lowercase();
         let patterns = ["requiremodule", "modules.load"]
             .map(|function| ["\"", "'", "`"].map(|q| format!("{function}({q}{lower}{q}")));
-        let mut stmt = self.ps("SELECT t.name, v.code FROM tools AS t
-             LEFT JOIN tool_versions AS v ON v.tool_id=t.id AND v.version=t.current_version
-             WHERE t.retired=0 ORDER BY t.name_lower")?;
-        let tools = stmt.query_map([], |r| {
-            let name: String = r.get(0)?;
-            // Keep reporting a missing current version, even for a Tool
-            // that would not have matched the module reference.
-            let code: String = r
-                .get::<_, Option<String>>(1)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            Ok((name, code))
-        })?;
-        let mut out = Vec::new();
-        for tool in tools {
-            let (name, code) = tool?;
-            let code = code.to_lowercase();
-            if patterns
+        Ok(self
+            .scan_module_dependency_versions(false, |code| {
+                let code = code.to_lowercase();
+                patterns
+                    .iter()
+                    .flatten()
+                    .any(|pattern| code.contains(pattern))
+            })?
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect())
+    }
+
+    /// Saved Tool versions that require a module, sharing the inventory used
+    /// by `module_dependents`.
+    pub(crate) fn lifecycle_module_dependency_versions(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let lower = name.to_lowercase();
+        self.scan_module_dependency_versions(true, |code| {
+            crate::tools::code_dependencies(code)
+                .1
                 .iter()
-                .flatten()
-                .any(|pattern| code.contains(pattern))
-            {
-                out.push(name);
+                .any(|module| module.to_lowercase() == lower)
+        })
+    }
+
+    fn scan_module_dependency_versions(
+        &self,
+        include_history: bool,
+        references_module: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, i64)>> {
+        // Only lifecycle impact needs previous versions. Keep normal detail
+        // reads on the current-version index and preserve the missing-row
+        // error from their LEFT JOIN even for non-matching Tools.
+        let mut stmt = self.ps(if include_history {
+            "SELECT t.id, t.name, v.version, v.code
+             FROM tools AS t
+             JOIN tool_versions AS v ON v.tool_id=t.id
+             ORDER BY t.name_lower, v.version"
+        } else {
+            "SELECT t.id, t.name, v.version, v.code
+             FROM tools AS t
+             LEFT JOIN tool_versions AS v ON v.tool_id=t.id AND v.version=t.current_version
+             WHERE t.retired=0 ORDER BY t.name_lower"
+        })?;
+        let rows = stmt.query_map([], |row| {
+            let version = row
+                .get::<_, Option<i64>>(2)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let code = row
+                .get::<_, Option<String>>(3)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                version,
+                code,
+            ))
+        })?;
+        rows.filter_map(|row| match row {
+            Ok((id, tool, version, code)) if references_module(&code) => {
+                Some(Ok((id, tool, version)))
             }
-        }
-        Ok(out)
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
     }
 
     /// A module by id, or else by name.
@@ -7409,23 +7527,29 @@ impl Store {
         if let Some(m) = self.module_info(id_or_name)? {
             return Ok(Some(m));
         }
+        self.module_info_by_name(id_or_name)
+    }
+
+    fn module_info_by_name(&self, name: &str) -> Result<Option<ModuleInfo>> {
         // Metadata lookup must not materialize the current source when the
         // caller asks for summaries or another version by name.
         Ok(self.conn.query_row(
             "SELECT id,name,description,current_version,retired,created_at,updated_at FROM modules WHERE name_lower=?1",
-            [id_or_name.to_lowercase()],
+            [name.to_lowercase()],
             Self::module_row,
         ).optional()?)
     }
 
     /// Delete a module with all its versions.
     pub fn delete_module(&self, id: &str) -> Result<()> {
-        self.ex(
-            "DELETE FROM module_versions WHERE module_id=?1",
-            params![id],
-        )?;
-        self.ex("DELETE FROM modules WHERE id=?1", params![id])?;
-        Ok(())
+        self.transaction(|st| {
+            st.ex(
+                "DELETE FROM module_versions WHERE module_id=?1",
+                params![id],
+            )?;
+            st.ex("DELETE FROM modules WHERE id=?1", params![id])?;
+            Ok(())
+        })
     }
 
     pub fn list_modules(&self) -> Result<Vec<ModuleInfo>> {
@@ -7459,29 +7583,42 @@ impl Store {
     }
 
     pub fn list_module_code(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.module_code_snapshot(false)?.entries)
+    }
+
+    pub(crate) fn lifecycle_module_code(&self) -> Result<ModuleCodeSnapshot> {
+        // Preserve known dependencies for inspection even after an interrupted deletion.
+        self.module_code_snapshot(true)
+    }
+
+    fn module_code_snapshot(&self, allow_incomplete: bool) -> Result<ModuleCodeSnapshot> {
         let mut stmt = self.ps(
             "SELECT m.id,m.name,m.description,m.current_version,m.retired,m.created_at,m.updated_at,v.code
              FROM modules m LEFT JOIN module_versions v ON v.module_id=m.id AND v.version=m.current_version
              ORDER BY m.name_lower",
         )?;
         let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut out = ModuleCodeSnapshot::default();
         while let Some(row) = rows.next()? {
             // The former id-list read propagated id conversion failures, while
             // module_info skipped unreadable metadata. Keep those distinct.
             let _: String = row.get(0)?;
             let Ok(info) = Self::module_row(row) else {
+                // A definitively retired row needs no current-source coverage.
+                out.incomplete |= !matches!(row.get::<_, bool>(4), Ok(true));
                 continue;
             };
             if info.retired {
                 continue;
             }
-            // LEFT JOIN keeps a missing current version visible as an error,
-            // rather than silently omitting an otherwise readable live module.
             if matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null) {
+                if allow_incomplete {
+                    out.incomplete = true;
+                    continue;
+                }
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
-            out.push((info.name, row.get(7)?));
+            out.entries.push((info.name, row.get(7)?));
         }
         Ok(out)
     }
@@ -8469,6 +8606,73 @@ impl Store {
             )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Invocation edges with the caller version that produced the nested call.
+    pub fn lifecycle_nested_invocation_edges(&self) -> Result<Vec<(String, i64, String)>> {
+        let mut stmt = self.ps(
+            "SELECT DISTINCT parent.tool_id, parent.version, child.tool_id FROM invocations child
+             JOIN invocations parent ON parent.id=child.parent_id
+             ORDER BY parent.tool_id, parent.version, child.tool_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Recent Invocation counts, grouped by Tool id.
+    pub fn lifecycle_invocation_counts(&self, since: &str) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.ps(
+            "SELECT tool_id, COUNT(*) FROM invocations WHERE created_at>=?1 GROUP BY tool_id",
+        )?;
+        let rows = stmt.query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Loaded/pinned Tool rows across Sessions for lifecycle impact previews.
+    pub fn lifecycle_session_tools(
+        &self,
+    ) -> Result<Vec<(String, String, String, String, bool, bool)>> {
+        let mut stmt = self.ps("WITH membership AS (
+                 SELECT session_id, tool_id FROM session_tools
+                 UNION SELECT session_id, tool_id FROM invocations WHERE session_id IS NOT NULL
+             )
+             SELECT s.id, s.name, t.id, t.name,
+                    COALESCE(st.source!='unloaded', 1),
+                    st.pinned_def IS NOT NULL OR COALESCE(st.source='pinned', 0) OR t.user_pinned!=0
+             FROM membership m
+             JOIN sessions s ON s.id=m.session_id
+             JOIN tools t ON t.id=m.tool_id
+             LEFT JOIN session_tools st ON st.session_id=m.session_id AND st.tool_id=m.tool_id
+             WHERE s.deleted_at IS NULL
+             ORDER BY s.name COLLATE NOCASE, s.id, t.name_lower")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Aggregate Tool store metadata without reading or returning values.
+    pub fn lifecycle_store_namespaces(&self) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self.ps("SELECT namespace, COUNT(*),
+                    COALESCE(SUM(length(CAST(key AS BLOB))+length(CAST(value AS BLOB))),0)
+             FROM tool_kv GROUP BY namespace ORDER BY namespace")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every version of a Tool, oldest first, for lifecycle dependency previews.
+    pub fn lifecycle_tool_version_code(&self, id: &str) -> Result<Vec<(i64, String)>> {
+        let mut stmt =
+            self.ps("SELECT version, code FROM tool_versions WHERE tool_id=?1 ORDER BY version")?;
+        let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn purge_tool(&self, id: &str) -> Result<bool> {

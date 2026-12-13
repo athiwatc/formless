@@ -8636,6 +8636,8 @@
     const history = d.version_summaries?.length ? d.version_summaries : d.versions;
     const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
     const select = h("select", { "aria-label": owner.name + " source version" },
+      kind === "module" && d.current_source_missing
+        ? h("option", { value: "", selected: true, disabled: true }, "v" + owner.current_version + " (missing)") : [],
       history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
         "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
         (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
@@ -8652,7 +8654,7 @@
       pre.hidden = version === owner.current_version;
       if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
       const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
-      if (loaded && active()) action.replaceChildren(h("button", {
+      if (loaded && active() && !d.current_source_missing) action.replaceChildren(h("button", {
         type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
       }, "Roll back to v" + version));
     });
@@ -8671,28 +8673,40 @@
   }
   function moduleDetail(d) {
     const m = d.module;
-    const cur = d.versions.find((v) => v.version === m.current_version) || d.versions[d.versions.length - 1] || { code: "" };
+    const cur = d.versions.find((v) => v.version === m.current_version);
+    const missing = !cur && d.current_source_missing === true;
+    const recovery = missing && !m.retired && Number.isSafeInteger(m.current_version) && m.current_version > 0;
+    const editable = cur || recovery;
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, async (version) => {
-          if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
-        })),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, (version) => rollbackModule(m, version))),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
-    if (S.moduleEditing) {
+    if (!cur) box.append(h("p", { role: "alert" }, missing
+      ? "Current v" + m.current_version + " source is missing. Earlier versions are for reference only."
+      : "Current source not loaded. Reopen this module to edit."));
+    if (S.moduleEditing && editable) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
-      area.value = cur.code;
+      area.value = cur ? cur.code : "";
       box.append(area, h("div", { class: "detail-actions" },
         h("button", { class: "btn small primary", type: "button", onclick: async () => {
-          const r = await act({ type: "update_module_code", id: m.id, code: area.value });
+          if (S.moduleDetail !== d || !S.moduleEditing) return;
+          if (recovery && !area.value.trim()) return toast("Replacement source is required.", true);
+          const r = await act(recovery
+            ? { type: "recover_missing_module_source", id: m.id, expected_current_version: m.current_version, code: area.value }
+            : { type: "update_module_code", id: m.id, code: area.value });
           if (r) { toast("Saved " + m.name + " v" + r.version); openModule(m.id); }
-        } }, "Save as new version"),
+        } }, recovery ? "Save replacement as new version" : "Save as new version"),
         h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = false; renderTools(); } }, "Cancel")));
     } else {
-      box.append(h("pre", { class: "code" }, cur.code), h("div", { class: "detail-actions" },
-        h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } }, "Edit code"),
+      if (cur) box.append(h("pre", { class: "code" }, cur.code));
+      box.append(h("div", { class: "detail-actions" },
+        editable ? h("button", { class: "btn small", type: "button", onclick: () => { S.moduleEditing = true; renderTools(); } },
+          recovery ? "Replace missing source" : "Edit code") : null,
         h("button", { class: "btn small danger", type: "button", onclick: async () => {
-          const ok = await ask({ title: "Delete module " + m.name + "?", text: (d.used_by.length ? "It is loaded by " + d.used_by.join(", ") + "; they will fail. " : "") + "All its versions are deleted.", ok: "Delete", danger: true });
+          const impact = await registryImpact(m.id, "module", "delete");
+          if (!impact) return;
+          const ok = await ask({ title: "Delete module " + m.name + "?", text: impactText(impact) + "\nAll its versions are deleted.", ok: "Delete", danger: true });
           if (ok && (await act({ type: "delete_module", id: m.id }, "Deleted module " + m.name))) { S.moduleDetail = null; renderTools(); }
         } }, "Delete")));
     }
@@ -8913,9 +8927,9 @@
       editing ? null : h("button", { class: "btn small", type: "button", onclick: () => { S.editingCode = { toolId: t.id, code: current ? current.code : "", focusPending: true }; renderTools(); } }, "Edit code"),
       t.retired ? null : h("button", { class: "btn small", type: "button", onclick: () => tryTool(t, current) }, "Try it"),
       h("button", { class: "btn small", type: "button", onclick: () => act({ type: "run_optimiser", tool_id: t.id }, "Optimiser started for " + t.name) }, "Optimise"),
-      h("button", { class: "btn small", type: "button", onclick: () => retireTool(t, d) }, t.retired ? "Restore" : "Retire"),
+      h("button", { class: "btn small", type: "button", onclick: () => retireTool(t) }, t.retired ? "Restore" : "Retire"),
       t.current_version > 1 ? h("button", { class: "btn small", type: "button", onclick: () => rollbackTool(t, t.current_version - 1) }, "Roll back") : null,
-      t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => act({ type: "set_tool_disabled", id: t.id, disabled: !t.disabled }, (t.disabled ? "Switched on " : "Switched off ") + t.name) }, t.disabled ? "Switch on" : "Switch off"),
+      t.retired ? null : h("button", { class: "btn small", type: "button", title: "Switched off: hidden from the agent and uncallable; versions and metrics stay", onclick: () => setToolDisabled(t, !t.disabled) }, t.disabled ? "Switch on" : "Switch off"),
       h("button", { class: "btn small", type: "button", title: "Pinned Tools are listed to the agent in every Session (from its next listing)", onclick: () => act({ type: "set_tool_pinned", id: t.id, pinned: !t.pinned }, (t.pinned ? "Unpinned " : "Pinned ") + t.name) },
         t.pinned ? "Unpin" : "Pin (~" + (d.listing_tokens || 0) + " tokens/request)"),
       h("button", { class: "btn small", type: "button", onclick: () => exportTool(t) }, "Export"),
@@ -11306,9 +11320,56 @@
     renderComposer();
   }
 
-  function rollbackTool(t, version) {
-    ask({ title: "Roll back " + t.name + " to v" + version + "?", text: "Later Invocations use v" + version + "; every version is kept.", ok: "Roll back" })
-      .then((ok) => { if (ok) act({ type: "rollback_tool", id: t.id, version }, t.name + " rolled back to v" + version).then(() => selectTool(t.id, true)); });
+  async function registryImpact(id, target, action) {
+    const impact = await act({ type: "preview_registry_impact", id, target, action });
+    if (impact && impact.module_sources_incomplete) {
+      toast("Impact preview incomplete: current module source unavailable. No change made.", true);
+      return null;
+    }
+    return impact;
+  }
+  function impactText(impact) {
+    const lines = [impact.dependents.length ? impact.dependents.length + " Tools call this" : "Dependent Tools: none"];
+    for (const dependent of impact.dependents || []) {
+      const path = (dependent.paths || []).map((entry, pathIndex) => {
+        const edgeSources = ((dependent.path_provenance || [])[pathIndex] || []).map((sources, edgeIndex) =>
+          entry[edgeIndex] && entry[edgeIndex + 1] ? entry[edgeIndex] + "→" + entry[edgeIndex + 1] + ": " + sources.join("+") : "");
+        const provenance = edgeSources.filter(Boolean).join("; ");
+        return entry.join(" → ") + (provenance ? " [" + provenance + "]" : "");
+      }).join("; ");
+      const versions = (dependent.versions || []).map((version) => "v" + version).join(", ");
+      const provenance = (dependent.path_provenance || []).some((edges) => edges.length)
+        ? ""
+        : " · " + (dependent.derived_from || []).join(", ");
+      lines.push("• " + dependent.name + (versions ? " (" + versions + ")" : "") + (path ? " · " + path : "") + provenance);
+    }
+    lines.push("Affected Sessions: " + (impact.sessions || []).length);
+    for (const session of impact.sessions || []) {
+      lines.push("• " + session.name + " · listed: " + (session.listed_tools || []).join(", ") + " · pinned: " + (session.pinned_tools || []).join(", "));
+    }
+    const calls = impact.recent_invocations || [];
+    if (calls.length) lines.push("Retained Invocations (last 30 days): " + calls.map((entry) => entry.count + " " + entry.tool).join(", "));
+    for (const namespace of impact.store_namespaces || []) {
+      lines.push("Store " + namespace.name + ": " + namespace.key_count + " keys, " + namespace.bytes + " bytes" + (namespace.deleted ? " · deleted" : " · retained") + ((namespace.used_by || []).length ? " · used by " + namespace.used_by.join(", ") : ""));
+    }
+    return lines.join("\n");
+  }
+  async function rollbackModule(m, version) {
+    const impact = await registryImpact(m.id, "module", "rollback");
+    if (!impact) return;
+    if (impact.dependents.length) {
+      const ok = await ask({ title: "Roll back " + m.name + " to v" + version + "?", text: impactText(impact), ok: "Roll back" });
+      if (!ok) return;
+    } else {
+      toast(impactText(impact), false);
+    }
+    if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+  }
+  async function rollbackTool(t, version) {
+    const impact = await registryImpact(t.id, "tool", "rollback");
+    if (!impact) return;
+    const ok = await ask({ title: "Roll back " + t.name + " to v" + version + "?", text: impactText(impact) + "\nLater Invocations use v" + version + "; every version is kept.", ok: "Roll back" });
+    if (ok) act({ type: "rollback_tool", id: t.id, version }, t.name + " rolled back to v" + version).then(() => selectTool(t.id, true));
   }
   /** Names of Tools, each opening its detail. */
   function dependencyLinks(names) {
@@ -11317,17 +11378,39 @@
       if (t) selectTool(t.id);
     } }, n)]);
   }
-  /** Retire (warning first when other Tools call it) or restore. */
-  async function retireTool(t, d) {
-    if (!t.retired && d && d.used_by && d.used_by.length) {
-      const ok = await ask({ title: "Retire " + t.name + "?", text: "It is used by " + d.used_by.join(", ") + "; their calls to it will fail until it is restored.", ok: "Retire", danger: true });
-      if (!ok) return;
+  /** Retire (preview first) or restore. */
+  async function retireTool(t) {
+    if (!t.retired) {
+      const impact = await registryImpact(t.id, "tool", "retire");
+      if (!impact) return;
+      if (impact.dependents.length) {
+        const ok = await ask({ title: "Retire " + t.name + "?", text: impactText(impact), ok: "Retire", danger: true });
+        if (!ok) return;
+      } else {
+        toast(impactText(impact), false);
+      }
     }
     act({ type: t.retired ? "restore_tool" : "retire_tool", id: t.id }, (t.retired ? "Restored " : "Retired ") + t.name);
   }
+  async function setToolDisabled(t, disabled) {
+    if (!disabled) {
+      act({ type: "set_tool_disabled", id: t.id, disabled: false }, "Switched on " + t.name);
+      return;
+    }
+    const impact = await registryImpact(t.id, "tool", "disable");
+    if (!impact) return;
+    if (impact.dependents.length) {
+      const ok = await ask({ title: "Switch off " + t.name + "?", text: impactText(impact), ok: "Switch off", danger: true });
+      if (!ok) return;
+    } else {
+      toast(impactText(impact), false);
+    }
+    act({ type: "set_tool_disabled", id: t.id, disabled: true }, "Switched off " + t.name);
+  }
   async function purgeTool(t) {
-    const users = S.toolDetail && S.toolDetail.tool.id === t.id ? S.toolDetail.used_by || [] : [];
-    const typed = await ask({ title: "Purge " + t.name + " permanently?", inputKind: "machine", text: (users.length ? "It is used by " + users.join(", ") + "; their calls to it will fail. " : "") + "All versions, metrics, and history are deleted. Type the Tool name to confirm.", input: true, placeholder: t.name, ok: "Purge", danger: true });
+    const impact = await registryImpact(t.id, "tool", "purge");
+    if (!impact) return;
+    const typed = await ask({ title: "Purge " + t.name + " permanently?", inputKind: "machine", text: impactText(impact) + "\nAll versions, metrics, and history are deleted. Type the Tool name to confirm.", input: true, placeholder: t.name, ok: "Purge", danger: true });
     if (typed == null) return;
     if (typed.trim() !== t.name) { toast("Name did not match; nothing was purged.", true); return; }
     const r = await act({ type: "purge_tool", id: t.id }, "Purged " + t.name);
@@ -14587,7 +14670,7 @@
     { keys: ["k", "ArrowUp"], help: "previous Session or Tool", run: () => moveSelection(-1) },
     { keys: ["n"], help: "new Session", run: () => newSession() },
     { keys: ["a"], help: "show the pending approval or question", run: () => focusPending() },
-    { keys: ["x"], view: "tools", help: "retire / restore the selected Tool", run: () => { const t = selectedTool(); if (t) retireTool(t, S.toolDetail && S.toolDetail.tool.id === t.id ? S.toolDetail : null); } },
+    { keys: ["x"], view: "tools", help: "retire / restore the selected Tool", run: () => { const t = selectedTool(); if (t) retireTool(t); } },
     { keys: ["b"], view: "tools", help: "roll the selected Tool back one version", run: () => { const t = selectedTool(); if (t && t.current_version > 1) rollbackTool(t, t.current_version - 1); } },
     { keys: ["e"], view: "tools", help: "export the selected Tool", run: () => { const t = selectedTool(); if (t) exportTool(t); } },
     { keys: ["o"], view: "tools", help: "optimise the selected Tool", run: () => { const t = selectedTool(); if (t) act({ type: "run_optimiser", tool_id: t.id }, "Optimiser started for " + t.name); } },

@@ -122,6 +122,7 @@ impl Store {
             // Source selection doesn't need to scan dependent Tools.
             return Ok(Some(ModuleDetail {
                 module,
+                current_source_missing: false,
                 versions,
                 version_summaries: Vec::new(),
                 used_by: Vec::new(),
@@ -139,7 +140,14 @@ impl Store {
         };
         let mut used_by = self.module_dependents(&module.name)?;
         used_by.sort();
+        // Summaries omit all bodies. Only the absence of the current version
+        // from both the requested source and the saved inventory signals loss.
+        let current_source_missing = !versions.iter().any(|v| v.version == module.current_version)
+            && !version_summaries
+                .iter()
+                .any(|v| v.version == module.current_version);
         Ok(Some(ModuleDetail {
+            current_source_missing,
             description_review: crate::descriptions::screen(&module.description),
             description_reviews: self.description_reviews(
                 Some("module"),

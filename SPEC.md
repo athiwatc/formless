@@ -2349,6 +2349,31 @@ pattern (§4.4).
   Session). Retirement is instant and global (uncallable everywhere), data
   retained, restorable from the Tool browser. **Purge** (permanent deletion
   of code, history, and metric tallies) is user-only, from the TUI.
+- **Lifecycle impact preview:** `PreviewRegistryImpact` is a read-only daemon
+  request used before retire, purge, rollback, switch-off and module delete or
+  rollback. It reports direct and transitive dependent Tools (from literal code
+  references and recorded nested Invocations), including affected Tool
+  versions and per-edge provenance for each dependency path, Sessions that list
+  or pin the affected Tools, counts of retained Invocations from the last 30 days, and
+  affected Tool-store namespace key/byte totals. Module previews include saved
+  consumer versions; module-browser `used_by` remains the current active
+  consumer list. It never returns store keys or values;
+  purge marks only the target Tool's `tool:<id>` namespace for deletion, while
+  shared namespaces and other Tool data are retained. Only literal shared
+  namespace declarations can be attributed to Tools. The CLI, TUI and web
+  show this preview before the lifecycle request; dependent Tools require an
+  explicit second confirmation. `retire_tool` returns the preview with
+  `requires_confirmation` when dependent Tools exist and retires only after a
+  confirming call with the matching one-use token. The token is bound to the
+  Session, Tool and preview, expires after five minutes, and cannot be replaced
+  by setting `confirm=true` on the first call. Retirement reasons must contain
+  at least eight non-whitespace characters. The preview itself changes no
+  registry, Session or store state. If current module sources are unavailable,
+  the read-only preview marks known results `module_sources_incomplete`.
+  Clients warn instead of confirming, and the daemon refuses these changes.
+  Agent retirement clears pending confirmation and reports no module names.
+  Only explicit user recovery (§7.7) can replace a missing current source.
+  Reads, previews, ordinary edits, agent creation and imports never repair it.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 
@@ -2693,6 +2718,14 @@ pattern (§4.4).
   - **Editing:** `UpdateModuleCode` saves new code as a new version
     (author `user`) through the same syntax and load check as
     `create_module`. Module code needs no `run()`.
+  - **Missing source:** if the current version is absent, module detail flags
+    `current_source_missing`. A projection omitting source is not evidence of
+    loss. TUI and web mark the missing version and open an empty replacement
+    editor, never a previous body. Save uses `RecoverMissingModuleSource
+    {id, expected_current_version, code}`, not an ordinary edit. Nonblank
+    source must pass the same syntax and load checks. The writer rechecks
+    the active ID and exact absent version, then appends a new user version
+    and records `module.recover` atomically. A stale request is refused.
   - **Rollback:** `RollbackModule {id, version}` makes an earlier
     version's code current again, as a new version.
   - **Deleting:** `DeleteModule` removes the module and its versions
