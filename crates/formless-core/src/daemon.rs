@@ -1741,7 +1741,7 @@ pub struct Daemon {
     /// A prompt proposal is being generated (one at a time).
     pub(crate) proposing: Arc<AtomicBool>,
     /// Hook commands the user approved this daemon lifetime (SPEC §9.8).
-    hook_approvals: StdMutex<std::collections::HashSet<String>>,
+    hook_approvals: StdMutex<crate::hook_grants::HookGrants>,
     /// The opt-in localhost web UI, while running (SPEC §12).
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
@@ -4488,7 +4488,14 @@ impl Daemon {
                 tool_id,
                 capability,
             } => {
-                if !self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))? {
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals
+                        .locked()
+                        .revoke(&tool_id, capability.as_deref(), None)
+                } else {
+                    self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                };
+                if !revoked {
                     return Err(anyhow!("nothing to revoke"));
                 }
                 let what = format!("{tool_id} {}", capability.as_deref().unwrap_or("(all)"));
@@ -4583,24 +4590,31 @@ impl Daemon {
                 scope,
                 session_id,
             } => {
-                let revoked = match scope {
-                    ApprovalScope::Session => {
-                        let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
-                        revoke_in(
-                            &mut self.session_grants.locked(),
-                            &key,
-                            capability.as_deref(),
-                            |g| &mut g.0,
-                        )
-                    }
-                    ApprovalScope::Hour => revoke_in(
-                        &mut self.timed_grants.locked(),
+                let revoked = if tool_id.starts_with("hook:") {
+                    self.hook_approvals.locked().revoke(
                         &tool_id,
                         capability.as_deref(),
-                        |g| &mut g.0,
-                    ),
-                    _ => {
-                        self.with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?
+                        Some((scope, session_id.as_deref())),
+                    )
+                } else {
+                    match scope {
+                        ApprovalScope::Session => {
+                            let key = (session_id.clone().unwrap_or_default(), tool_id.clone());
+                            revoke_in(
+                                &mut self.session_grants.locked(),
+                                &key,
+                                capability.as_deref(),
+                                |g| &mut g.0,
+                            )
+                        }
+                        ApprovalScope::Hour => revoke_in(
+                            &mut self.timed_grants.locked(),
+                            &tool_id,
+                            capability.as_deref(),
+                            |g| &mut g.0,
+                        ),
+                        _ => self
+                            .with_store(|st| st.revoke_approval(&tool_id, capability.as_deref()))?,
                     }
                 };
                 if !revoked {
@@ -7135,6 +7149,7 @@ impl Daemon {
     }
 
     async fn stop_one_session_work(&self, session_id: &str) -> Result<()> {
+        self.hook_approvals.locked().end_session(session_id);
         // Session-only approvals end with the Session (SPEC §10.3).
         self.session_grants
             .lock()
@@ -8220,7 +8235,7 @@ impl Daemon {
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
-        if let Err(p) = std::panic::AssertUnwindSafe(
+        let final_status = match std::panic::AssertUnwindSafe(
             self.finish_run_tail(
                 &session_id,
                 &run_id,
@@ -8233,18 +8248,31 @@ impl Daemon {
         .catch_unwind()
         .await
         {
-            self.finish_tail_failed(&session_id, "Run finish", &p);
-            // An unwind before normal control release must not strand the
-            // Session. A newer Run's controls remain independently owned.
-            let mut runs = self.runs.locked();
-            if runs
-                .get(&session_id)
-                .is_some_and(|run| run.run_id == run_id)
-            {
-                runs.remove(&session_id);
+            Ok(status) => status,
+            Err(p) => {
+                self.finish_tail_failed(&session_id, "Run finish", &p);
+                // An unwind before normal control release must not strand the
+                // Session. A newer Run's controls remain independently owned.
+                let mut runs = self.runs.locked();
+                if runs
+                    .get(&session_id)
+                    .is_some_and(|run| run.run_id == run_id)
+                {
+                    runs.remove(&session_id);
+                }
+                final_status
             }
+        };
+        // The finished Run's hooks retain their order, but a waiting hook
+        // (including an approval prompt) cannot hold the Session queue.
+        let (_, hook_result) = tokio::join!(
+            self.start_next_queued_message(session_id.clone()),
+            std::panic::AssertUnwindSafe(self.run_end_hooks(&session_id, &run_id, final_status))
+                .catch_unwind(),
+        );
+        if let Err(p) = hook_result {
+            self.finish_tail_failed(&session_id, "run_end hooks", &p);
         }
-        self.start_next_queued_message(session_id).await;
     }
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
@@ -8289,13 +8317,13 @@ impl Daemon {
         }
     }
 
-    async fn finish_run_tail(
+    async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
         run_id: &str,
-        final_status: &str,
+        final_status: &'a str,
         pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
-    ) {
+    ) -> &'a str {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let publication = self.begin_run_publication(&session_id, &run_id);
@@ -8395,26 +8423,47 @@ impl Daemon {
         self.maybe_name_session(&session_id);
         self.maybe_auto_skill(&session_id, &run_id, final_status, pipeline);
         self.record_primary_task(&session_id, &run_id, final_status);
-        // run_end hooks (SPEC §9.8): automation, results only logged.
-        if let Ok(cfg) = self.config() {
-            let hooks: Vec<_> = cfg
-                .hooks
-                .iter()
-                .filter(|h| h.event == "run_end")
-                .cloned()
-                .collect();
-            if !hooks.is_empty() {
-                let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": final_status});
-                let cancel = CancellationToken::new();
-                for h in &hooks {
-                    let (ok, out) = self
-                        .run_hook(h, &payload, &session_id, &run_id, &cfg, &cancel)
-                        .await;
-                    if !ok {
-                        tracing::warn!("run_end hook failed: {out}");
-                    }
-                }
+        final_status
+    }
+
+    async fn run_end_hooks(self: &Arc<Self>, session_id: &str, run_id: &str, status: &str) {
+        let Ok(cfg) = self.config() else { return };
+        let payload = json!({"event": "run_end", "session_id": session_id, "run_id": run_id, "status": status});
+        let cancel = CancellationToken::new();
+        for (index, hook) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == "run_end")
+        {
+            let (ok, reason) = self
+                .run_hook(hook, &payload, session_id, run_id, &cfg, &cancel)
+                .await;
+            if !ok {
+                let diagnostic: String = crate::secrets::redact(&reason)
+                    .0
+                    .chars()
+                    .take(2000)
+                    .collect();
+                tracing::warn!(%run_id, hook_index = index, %diagnostic, "run_end hook failed");
+                self.audit_hook_failure(index, "run_end", session_id, run_id, None);
             }
+        }
+    }
+
+    fn audit_hook_failure(
+        &self,
+        index: usize,
+        event: &str,
+        session: &str,
+        run: &str,
+        tool: Option<&str>,
+    ) {
+        let detail = json!({"hook_index":index, "event":event, "session_id":session, "run_id":run, "tool":tool});
+        if let Err(error) =
+            self.with_store(|st| st.audit("hook", "hook.failed", &detail.to_string()))
+        {
+            tracing::warn!(%error, event, index, "could not audit hook failure");
         }
     }
 
@@ -10391,6 +10440,7 @@ impl Daemon {
                 });
             }
         }
+        let hooks = self.hook_approvals.locked().list();
         // Config trust still approves these, whatever the grant says.
         if let Ok(cfg) = self.config() {
             for g in &mut out {
@@ -10400,6 +10450,7 @@ impl Daemon {
         for grant in &mut out {
             grant.scope_warning = formless_protocol::net_scope::scope_warning(&grant.capability);
         }
+        out.extend(hooks);
         Ok(out)
     }
 
@@ -11224,9 +11275,7 @@ impl Daemon {
         cfg: &Config,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let hooks: Vec<&crate::config::HookCfg> =
-            cfg.hooks.iter().filter(|h| h.event == event).collect();
-        if hooks.is_empty() {
+        if !cfg.hooks.iter().any(|hook| hook.event == event) {
             return None;
         }
         let mut payload = json!({
@@ -11237,7 +11286,12 @@ impl Daemon {
             payload["result"] = json!(r);
             payload["ok"] = json!(!r.starts_with("error:"));
         }
-        for h in hooks {
+        for (index, h) in cfg
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.event == event)
+        {
             if cancel.is_cancelled() {
                 return Some("interrupted".into());
             }
@@ -11247,6 +11301,9 @@ impl Daemon {
             let (ok, out) = self
                 .run_hook(h, &payload, session_id, run_id, cfg, cancel)
                 .await;
+            if !ok {
+                self.audit_hook_failure(index, event, session_id, run_id, Some(tool));
+            }
             if event == "pre_tool" && !ok {
                 let _ = self.with_store(|st| st.audit("hook", "tool.denied_by_hook", tool));
                 return Some(if out.is_empty() {
@@ -11309,39 +11366,64 @@ impl Daemon {
         let Some((cmd, args)) = h.command.split_first() else {
             return (false, format!("{} hook has no configured action", h.event));
         };
-        let key = h.command.join(" ");
+        let key = serde_json::to_string(&h.command).expect("serializable hook argv");
+        let mut program = std::path::PathBuf::from(cmd);
         // With approvals off a hook command runs unasked like any Tool
-        // (logged); with them on, an untrusted one is asked about once.
+        // (logged); with them on, an untrusted one needs matching consent.
         if !h.trusted && !cfg.security.secure {
             let _ = self.with_store(|st| st.audit("approvals-off", "hook.run_unasked",
                 &format!("allow decision (approvals off): {key} (session {session_id}, run {run_id}, event {})", payload["event"].as_str().unwrap_or("hook"))));
-        } else if !h.trusted && !self.hook_approvals.locked().contains(&key) {
-            let (ok, _) = self
-                .ask_user_approval(
-                    session_id,
-                    run_id,
-                    "hook command",
-                    vec![format!("process:{cmd}")],
-                    format!(
-                        "Run hook command for {}: {key}",
-                        payload["event"].as_str().unwrap_or("hook")
-                    ),
-                    cancel,
-                )
-                .await;
-            if !ok {
-                if cancel.is_cancelled() {
-                    return (false, "interrupted".into());
+        } else if !h.trusted {
+            let (id, path) = match crate::hook_grants::identify(h).await {
+                Ok(identity) => identity,
+                Err(e) => return (false, format!("cannot identify hook executable {cmd}: {e}")),
+            };
+            program = path;
+            if !self.hook_approvals.locked().allows(&id, session_id) {
+                let (ok, scope) = self
+                    .ask_user_approval(
+                        session_id,
+                        run_id,
+                        "hook command",
+                        vec![format!("process:{cmd}")],
+                        format!(
+                            "Run hook command for {}: {key} (resolved to {program:?}). Always lasts until this daemon exits.",
+                            payload["event"].as_str().unwrap_or("hook")
+                        ),
+                        cancel,
+                    )
+                    .await;
+                if !ok {
+                    if cancel.is_cancelled() {
+                        return (false, "interrupted".into());
+                    }
+                    // Fail closed: an unapproved policy hook blocks its call.
+                    return (false, format!("hook command not approved: {key}"));
                 }
-                // Fail closed: an unapproved policy hook blocks its call.
-                return (false, format!("hook command not approved: {key}"));
+                if !cancel.is_cancelled() {
+                    // Consent can stay open while PATH or the executable changes.
+                    match crate::hook_grants::identify(h).await {
+                        Ok((current, _)) if current == id => {}
+                        _ => return (false, "hook executable changed during approval".into()),
+                    }
+                    self.hook_approvals.locked().remember(
+                        id,
+                        // Grant listings do not need the command's argument values.
+                        format!(
+                            "hook:{} {}",
+                            h.event,
+                            serde_json::to_string(cmd).expect("serializable program name")
+                        ),
+                        scope,
+                        session_id,
+                    );
+                }
             }
-            self.hook_approvals.locked().insert(key.clone());
         }
         if cancel.is_cancelled() {
             return (false, "interrupted".into());
         }
-        crate::hooks::run_command(cmd, args, payload, timeout).await
+        crate::hooks::run_resolved_command(cmd, &program, args, payload, timeout).await
     }
 
     /// After an empty `find_tools` in this Run, does the new Tool's
