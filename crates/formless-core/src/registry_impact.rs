@@ -40,7 +40,7 @@ pub(crate) fn preview(
     target: RegistryImpactTarget,
     action: RegistryImpactAction,
 ) -> Result<RegistryImpactPreview> {
-    let module_code = store.list_module_code()?;
+    let module_code = store.lifecycle_module_code()?;
     let modules = module_code
         .iter()
         .map(|(name, code)| (name.to_ascii_lowercase(), code.as_str()))

@@ -31,6 +31,54 @@ fn tool(store: &Store, name: &str, code: &str) -> formless_protocol::ToolInfo {
         .0
 }
 
+#[tokio::test]
+async fn tool_preview_keeps_loadable_module_dependencies_after_interrupted_deletion() {
+    let (root, paths) = fixture_paths("interrupted-module-deletion");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let target = tool(&store, "target", "function run() { return true; }");
+    let (orphan, _) = store
+        .create_module_version("abandoned", "fixture", "module.exports = 1;", "fixture")
+        .unwrap();
+    store
+        .create_module_version(
+            "wrapper",
+            "fixture",
+            "module.exports = () => tools.call('target', {});",
+            "fixture",
+        )
+        .unwrap();
+    let caller = tool(
+        &store,
+        "caller",
+        "function run() { return requireModule('wrapper')(); }",
+    );
+    rusqlite::Connection::open(paths.db_file())
+        .unwrap()
+        .execute(
+            "DELETE FROM module_versions WHERE module_id=?1",
+            [&orphan.id],
+        )
+        .unwrap();
+    assert!(store.list_module_code().is_err());
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths).unwrap());
+    let preview = daemon
+        .handle(Request::PreviewRegistryImpact {
+            id: target.id,
+            target: RegistryImpactTarget::Tool,
+            action: RegistryImpactAction::Retire,
+        })
+        .await
+        .unwrap();
+    let dependents = preview["dependents"].as_array().unwrap();
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0]["id"], caller.id);
+    assert!(store.find_module(&orphan.id).unwrap().is_some());
+    drop(daemon);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_without_mutation() {
     let (root, paths) = fixture_paths("tool");

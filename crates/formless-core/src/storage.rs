@@ -7494,6 +7494,15 @@ impl Store {
     }
 
     pub fn list_module_code(&self) -> Result<Vec<(String, String)>> {
+        self.module_code_snapshot(false)
+    }
+
+    pub(crate) fn lifecycle_module_code(&self) -> Result<Vec<(String, String)>> {
+        // An interrupted deletion can leave metadata but no loadable source.
+        self.module_code_snapshot(true)
+    }
+
+    fn module_code_snapshot(&self, skip_missing: bool) -> Result<Vec<(String, String)>> {
         let mut stmt = self.ps(
             "SELECT m.id,m.name,m.description,m.current_version,m.retired,m.created_at,m.updated_at,v.code
              FROM modules m LEFT JOIN module_versions v ON v.module_id=m.id AND v.version=m.current_version
@@ -7511,9 +7520,10 @@ impl Store {
             if info.retired {
                 continue;
             }
-            // LEFT JOIN keeps a missing current version visible as an error,
-            // rather than silently omitting an otherwise readable live module.
             if matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null) {
+                if skip_missing {
+                    continue;
+                }
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
             out.push((info.name, row.get(7)?));
