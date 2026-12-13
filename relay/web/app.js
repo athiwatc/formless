@@ -7689,12 +7689,18 @@
     if (activityToggle.getAttribute("aria-label") !== activityLabel) activityToggle.setAttribute("aria-label", activityLabel);
   }
 
-  function setActivityDrawer(open) {
-    $("notes-panel").classList.toggle("hidden", !open);
-    $("notes-btn").setAttribute("aria-expanded", String(open));
-    S.navigation?.changed();
+  function setActivityDrawer(open, { layout = false } = {}) {
+    const panel = $("notes-panel"), button = $("notes-btn");
+    const returnFocus = !open && panel.contains(document.activeElement);
+    panel.classList.toggle("hidden", !open);
+    button.setAttribute("aria-expanded", String(open));
+    if (layout) {
+      if (returnFocus) button.focus({ preventScroll: true });
+      return;
+    }
+    S.navigation?.activityChanged();
     if (open) { S.unread = 0; renderStatus(); }
-    (open ? $("notes-close") : $("notes-btn")).focus({ preventScroll: true });
+    (open ? $("notes-close") : button).focus({ preventScroll: true });
   }
 
   function renderNotes() {
@@ -14704,7 +14710,7 @@
       tag,
       scheduled = false,
       restoring = false;
-    let returningTo = null, fragmentEntry = false;
+    let returningTo = null, fragmentEntry = false, dockedOnly = false;
     const mobileActivity = () => getComputedStyle($("notes-panel")).position === "absolute";
     const activityOpen = () => !$("notes-panel").classList.contains("hidden");
     const snapshot = () => ({
@@ -14725,6 +14731,7 @@
       const next = snapshot();
       if (scope !== S.storageScope || position < 0) {
         scope = S.storageScope;
+        dockedOnly = false;
         tag = crypto.getRandomValues(new Uint32Array(2)).join("-");
         position = 0;
         trail = [next];
@@ -14765,20 +14772,20 @@
         replace = false;
       };
       if (next.activity && (previous.view !== next.view || previous.session !== next.session)) {
-        // Activity floats above the tabs. Reuse an overlay slot only when
-        // its actual underlying route survives. A resize can turn a docked
-        // panel into a drawer just before navigation, with no such slot yet.
-        const prior = { ...previous, activity: false, dialogs: 0 };
-        const underneath = { ...next, activity: false, dialogs: 0 };
+        // Activity can float above more than one route layer (Sessions,
+        // dialog). Retire that stack down to the actual bare route.
+        const bare = route => ({ ...route, drawer: false, activity: false, dialogs: 0 });
+        const layered = route => route.drawer || route.activity || route.dialogs;
         let index = position;
-        while (index > 0 && trail[index].activity &&
-               trail[index].session === prior.session && trail[index].view === prior.view) index--;
-        if (index < position && !trail[index].dismissed && equal(trail[index], prior)) {
+        while (index > 0 && layered(trail[index]) &&
+               trail[index].session === previous.session && trail[index].view === previous.view) index--;
+        if (index < position && !trail[index].dismissed && equal(trail[index], bare(previous))) {
           for (let i = index + 1; i < position; i++) trail[i].dismissed = true;
-          trail[position] = underneath;
+          trail[position] = bare(next);
         } else {
-          if (previous.activity) trail[position] = prior;
-          push(underneath);
+          // A docked panel may have become a drawer just before navigation.
+          if (layered(previous)) trail[position] = bare(previous);
+          push(bare(next));
         }
       }
       // Two dialogs can open within the same microtask. Keep one step per layer.
@@ -14852,11 +14859,24 @@
         changed();
       }
     });
-    return { changed, layoutChanged() {
-      // Crossing the drawer breakpoint adds or consumes only the Activity
-      // layer. A required dialog retains its entry until explicitly closed.
-      if (!dialogStack.length && activityOpen() && trail[position] && trail[position].activity !== mobileActivity())
+    return { changed, activityChanged() { dockedOnly = false; changed(); }, layoutChanged() {
+      // pushState would discard Forward. If the user has gone Back, keep
+      // a docked panel desktop-only rather than opening an unsolicited
+      // mobile drawer. An explicit toggle supersedes that preference.
+      const route = trail[position];
+      if (!route || (!dockedOnly && !activityOpen())) return;
+      const mobile = mobileActivity();
+      if (dockedOnly && !mobile) {
+        dockedOnly = false;
+        setActivityDrawer(true, { layout: true });
+      } else if (mobile && activityOpen() && !route.activity &&
+                 trail.slice(position + 1).some(entry => !entry.dismissed)) {
+        dockedOnly = true;
+        setActivityDrawer(false, { layout: true });
+      } else if (!dialogStack.length && activityOpen() && route.activity !== mobile) {
+        // Required dialogs keep their own entries until explicitly closed.
         changed();
+      }
     }, fragment() {
       fragmentEntry = true;
       changed();

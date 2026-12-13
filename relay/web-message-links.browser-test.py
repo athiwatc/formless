@@ -448,6 +448,9 @@ try:
         narrow = playwright.devices["Pixel 5"]["viewport"]
         page.set_viewport_size(wide)
         settle()
+        # Start at the end of the trail: the Forward case is tested below.
+        page.locator('#tabs [data-view="tools"]').click()
+        page.locator('#tabs [data-view="chat"]').click()
         start = page.evaluate("history.state.position")
         page.locator("#notes-btn").click()
         page.set_viewport_size(narrow)
@@ -498,6 +501,74 @@ try:
                 assert not page.locator("#notes-panel").is_visible()
                 assert page.evaluate("loaded('A')")
 
+        # Chat has a Sessions drawer at 780px; other tabs use the switcher.
+        # Resize either way without dropping a decision or resurrecting
+        # the old Session's layers after selecting a different Session.
+        tablet = {"width": 780, "height": 820}
+        activity = page.locator("#notes-panel")
+        sessions = page.locator("#sidebar.open")
+        for view, target in (("chat", "tools"), ("tools", "proposals"), ("proposals", "chat")):
+            page.set_viewport_size(tablet)
+            page.locator(f'#tabs [data-view="{view}"]').click()
+            page.locator("#notes-btn").click()
+            if view == "chat":
+                page.locator("#menu-btn").click()
+                sessions.wait_for()
+            drawers = page.evaluate("history.state.position")
+            for required in (False, True):
+                page.evaluate("() => { " + ("fixtureRequired()" if required else "fixtureModal()") + " }")
+                dialog = page.get_by_role("dialog", name="Required decision" if required else "Test modal")
+                for size in (wide, tablet):
+                    page.set_viewport_size(size)
+                    settle()
+                    assert dialog.evaluate("e => e.contains(document.activeElement) && document.getElementById('app').inert")
+                    assert page.evaluate("history.state.position") == drawers + 1
+                page.go_back()
+                if required:
+                    settle()
+                    assert dialog.evaluate("e => e.contains(document.activeElement)")
+                    dialog.get_by_role("button", name="Close").click()
+                dialog.wait_for(state="detached")
+                page.wait_for_function("step => history.state.position === step", arg=drawers)
+                assert activity.is_visible() and sessions.is_visible() == (view == "chat")
+            if view == "chat":
+                page.locator('[data-session-id="B"] .session-open').click()
+            else:
+                page.keyboard.press("Control+k")
+                switcher = page.get_by_role("textbox", name="Find a Session")
+                switcher.fill("Second")
+                drawers = page.evaluate("history.state.position")
+                switcher.press("Enter")
+            page.wait_for_function("loaded('B')")
+            assert activity.is_visible() and not sessions.count()
+            page.locator("#notes-close").click()
+            page.wait_for_function("step => history.state.position === step", arg=drawers)
+            for move, session, tab in ((page.go_back, "A", view), (page.go_forward, "B", "chat"), (page.go_back, "A", view)):
+                move()
+                page.wait_for_function("id => loaded(id)", arg=session)
+                page.locator("#view-" + tab).wait_for()
+                assert not sessions.count() and not activity.is_visible() and not page.get_by_role("dialog").count()
+
+            # A passive layout change must not push over the Forward tab.
+            page.set_viewport_size(wide)
+            settle()
+            page.locator("#notes-btn").click()
+            page.locator(f'#tabs [data-view="{target}"]').click()
+            page.go_back()
+            page.locator("#view-" + view).wait_for()
+            base_step = page.evaluate("history.state.position")
+            for size in (tablet, wide):
+                page.set_viewport_size(size)
+                settle()
+                assert activity.is_visible() == (size == wide)
+                assert page.evaluate("history.state.position") == base_step
+            page.go_forward()
+            page.locator("#view-" + target).wait_for()
+            assert activity.is_visible()
+            page.locator("#notes-close").click()
+        page.set_viewport_size(narrow)
+        settle()
+
         # Forward must skip the already dismissed switcher, not return to A.
         page.keyboard.press("Control+k")
         picker = page.get_by_role("textbox", name="Find a Session")
@@ -522,7 +593,7 @@ try:
             page.wait_for_function("loaded('C')")
             assert not picker.count()
         assert not errors, errors
-        print("PASS visible Tool inputs/results, cached Find, disclosure and Session links, saved reading, required dialog and rapid Back")
+        print("PASS visible Tool inputs/results, cached Find, Session links, saved reading, required dialog, responsive drawer stack and Back/Forward")
         browser.close()
 finally:
     server.shutdown()
