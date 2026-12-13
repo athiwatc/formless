@@ -377,13 +377,42 @@ fn resource_metadata_hint(header: &str) -> Option<String> {
     Some(rest.split(['"', ',']).next()?.trim().to_string())
 }
 
-fn get_json(client: &reqwest::blocking::Client, url: &str) -> Result<Value> {
+fn get_json(client: &reqwest::blocking::Client, url: &str) -> reqwest::Result<Value> {
     let resp = client
         .get(url)
         .header("accept", "application/json")
         .send()?
         .error_for_status()?;
-    Ok(resp.json()?)
+    resp.json()
+}
+
+/// Only a missing path document (HTTP 404) permits the MCP root fallback.
+/// A server hint is authoritative. Validate any returned document exactly once.
+fn protected_metadata(
+    endpoint: &reqwest::Url,
+    hint: Option<&str>,
+    mut fetch: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<Value> {
+    const MISSING: &str = "protected-resource metadata not found";
+    if let Some(url) = hint {
+        return fetch(url)?.context(MISSING);
+    }
+    // RFC 9728 §3.1: insert the well-known suffix before the path and query.
+    // Remove one terminating slash for lookup only, not for audience validation.
+    let root = format!(
+        "{}/.well-known/oauth-protected-resource",
+        endpoint.origin().ascii_serialization()
+    );
+    let path = endpoint.path().strip_suffix('/').unwrap_or(endpoint.path());
+    let mut target = format!("{root}{path}");
+    if let Some(query) = endpoint.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    match fetch(&target)? {
+        None if !path.is_empty() => fetch(&root)?.context(MISSING),
+        document => document.context(MISSING),
+    }
 }
 
 fn discovery_resource(metadata: &Value, endpoint: &reqwest::Url) -> Result<String> {
@@ -410,9 +439,13 @@ fn discover(client: &reqwest::blocking::Client, server_url: &str) -> Result<(Str
         .get("www-authenticate")
         .and_then(|v| v.to_str().ok())
         .and_then(resource_metadata_hint);
-    let origin = url.origin().ascii_serialization();
-    let pr_url = hint.unwrap_or_else(|| format!("{origin}/.well-known/oauth-protected-resource"));
-    let pr = get_json(client, &pr_url).context("fetch protected-resource metadata")?;
+    let pr = protected_metadata(&url, hint.as_deref(), |target| {
+        match get_json(client, target) {
+            Err(err) if err.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(None),
+            result => Ok(Some(result?)),
+        }
+    })
+    .context("fetch protected-resource metadata")?;
     let resource = discovery_resource(&pr, &url)?;
     let issuer = pr["authorization_servers"][0]
         .as_str()
@@ -677,6 +710,75 @@ mod resource_binding_tests {
         let legacy = json!({});
         assert!(profile_has_login(Some(&legacy), None));
         assert!(!profile_has_login(Some(&legacy), Some(endpoint)));
+    }
+
+    #[test]
+    fn path_metadata_keeps_query_and_original_resource() {
+        let url = "https://example.invalid:8443/team%20one/mcp/?view=read%2Bwrite&lang=en";
+        let endpoint = resource_url(url).unwrap();
+        let mut seen = Vec::new();
+        let doc = protected_metadata(&endpoint, None, |location| {
+            seen.push(location.to_owned());
+            Ok(Some(json!({"resource":url})))
+        })
+        .unwrap();
+        assert_eq!(discovery_resource(&doc, &endpoint).unwrap(), url);
+        assert_eq!(seen, ["https://example.invalid:8443/.well-known/oauth-protected-resource/team%20one/mcp?view=read%2Bwrite&lang=en"]);
+    }
+
+    #[test]
+    fn absent_path_metadata_tries_root_once_and_never_overrides_a_hint() {
+        let url = "https://example.invalid/team/mcp";
+        let endpoint = resource_url(url).unwrap();
+        let root = "https://example.invalid/.well-known/oauth-protected-resource";
+        let mut seen = Vec::new();
+        let doc = protected_metadata(&endpoint, None, |location| {
+            seen.push(location.to_owned());
+            Ok((location == root).then(|| json!({"resource":url})))
+        })
+        .unwrap();
+        assert_eq!(discovery_resource(&doc, &endpoint).unwrap(), url);
+        assert_eq!(seen, [format!("{root}/team/mcp"), root.to_string()]);
+
+        let hint = "https://example.invalid/metadata";
+        for (url, hint, only) in [
+            (url, Some(hint), hint),
+            ("https://example.invalid/", None, root),
+            (
+                "https://example.invalid/?lang=en",
+                None,
+                "https://example.invalid/.well-known/oauth-protected-resource?lang=en",
+            ),
+        ] {
+            seen.clear();
+            let endpoint = resource_url(url).unwrap();
+            assert!(protected_metadata(&endpoint, hint, |location| {
+                seen.push(location.to_owned());
+                Ok(None)
+            })
+            .is_err());
+            assert_eq!(seen, [only]);
+        }
+    }
+
+    #[test]
+    fn existing_or_failed_path_metadata_never_falls_back() {
+        let endpoint = resource_url("https://example.invalid/team/mcp").unwrap();
+        for result in [
+            Err(anyhow!("access denied")),
+            Err(anyhow!("invalid JSON")),
+            Ok(Some(json!({}))),
+            Ok(Some(json!({"resource":"https://example.invalid/"}))),
+        ] {
+            let mut first = Some(result);
+            let doc = protected_metadata(&endpoint, None, |_| {
+                first.take().expect("only the path document is consulted")
+            });
+            assert!(doc
+                .and_then(|doc| discovery_resource(&doc, &endpoint))
+                .is_err());
+            assert!(first.is_none());
+        }
     }
 
     #[test]
