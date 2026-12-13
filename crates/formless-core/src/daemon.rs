@@ -1829,7 +1829,7 @@ pub struct Daemon {
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
     // Only the previous daemon's handles are eligible for restart notes.
-    restart_handles: StdMutex<Vec<(String, String, String)>>,
+    restart_handles: Arc<tokio::sync::Mutex<Vec<(String, String, String)>>>,
     restart_notes_ready: AtomicBool,
     /// Serialize restore with purging a verified deletion generation.
     session_purge: tokio::sync::Mutex<()>,
@@ -1991,6 +1991,51 @@ pub struct Daemon {
     startup_phases: StdMutex<BTreeMap<&'static str, u64>>,
     // Last: store/readers and other owned state drop before kernel ownership.
     _ownership: crate::profile_lock::ProfileLock,
+}
+
+/// Only work which consumes, mutates or exports a transcript, or starts a
+/// Run against existing Session state, needs the interrupted-handle notices.
+/// Diagnostics and shutdown do not wait. Maintenance keeps its own idle guard.
+fn needs_restart_notes(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::ListSessions
+            | Request::GetTranscriptBarrier { .. }
+            | Request::GetSession { .. }
+            | Request::DeleteSession { .. }
+            | Request::ForkSession { .. }
+            | Request::CompareSessions { .. }
+            | Request::InspectBranchSummary { .. }
+            | Request::PrepareBranchSummary { .. }
+            | Request::CommitBranchSummary { .. }
+            | Request::SearchSessions { .. }
+            | Request::SearchSessionsWithScope { .. }
+            | Request::EditMessage { .. }
+            | Request::ForecastRun { .. }
+            | Request::ConfirmForecast { .. }
+            | Request::StartPipelineRun { .. }
+            | Request::SendMessage { .. }
+            | Request::SendOutboxMessage { .. }
+            | Request::SendReviewedMessage { .. }
+            | Request::SendReviewedSteer { .. }
+            | Request::RewindRun { .. }
+            | Request::RetryRun { .. }
+            | Request::ResumeRun { .. }
+            | Request::AbandonRun { .. }
+            | Request::LoadSkill { .. }
+            | Request::CompactSession { .. }
+            | Request::SuggestSessionName { .. }
+            | Request::ContextUsage { .. }
+            | Request::RunTool { .. }
+            | Request::ExportSession { .. }
+            | Request::ExportAll { sessions: true }
+            | Request::CompareModels { .. }
+            | Request::ProposeTopic { .. }
+            | Request::ApproveTopic { .. }
+            | Request::StartTopicWorkflow { .. }
+            | Request::RecoverTopic { .. }
+            | Request::RetryTopicFeature { .. }
+    )
 }
 
 fn record_startup_phase(
@@ -2170,7 +2215,7 @@ impl Daemon {
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
             restart_notes_ready: AtomicBool::new(restart_handles.is_empty()),
-            restart_handles: StdMutex::new(restart_handles),
+            restart_handles: Arc::new(tokio::sync::Mutex::new(restart_handles)),
             session_purge: tokio::sync::Mutex::new(()),
             backup_retry_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
@@ -3231,12 +3276,15 @@ impl Daemon {
         if self.restart_notes_ready.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Wait asynchronously before taking a blocking worker. Transfer the
+        // guard to that worker so caller cancellation cannot start a second
+        // writer. A failed commit leaves the captured batch available to retry.
+        let mut handles = self.restart_handles.clone().lock_owned().await;
+        if handles.is_empty() {
+            return Ok(());
+        }
         let daemon = self.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut handles = daemon.restart_handles.locked();
-            if handles.is_empty() {
-                return Ok(());
-            }
             let started = std::time::Instant::now();
             for session in handles.chunk_by(|a, b| a.0 == b.0) {
                 daemon.with_store(|st| st.write_restart_notes(session))?;
@@ -3250,7 +3298,7 @@ impl Daemon {
     }
 
     async fn handle_inner(self: &Arc<Self>, req: Request) -> Result<serde_json::Value> {
-        if !matches!(req, Request::Ping | Request::Status) {
+        if needs_restart_notes(&req) {
             self.finish_restart_notes().await?;
         }
         self.flush_routing()?;
@@ -16209,6 +16257,10 @@ impl Daemon {
         trigger: &str,
         missed: usize,
     ) -> Result<String> {
+        // Scheduled deliveries do not pass through the RPC dispatcher.
+        if job.session_id.is_some() {
+            self.finish_restart_notes().await?;
+        }
         let late = if missed > 0 {
             format!("ran late, {} firing(s) coalesced", missed + 1)
         } else {

@@ -4127,10 +4127,13 @@ Startup logs and the Status field `startup_phases_ms` report completed phases,
 including database open (which includes migration backup and steps), orphan recovery,
 expired-session cleanup, initial MCP sync and time to first accepted client.
 Restart notices and expired-session cleanup yield to the first connection,
-or start after a short grace period on unattended daemons. Session requests
-await recovery of interrupted handles. Each Session's notices and matching
-handle updates commit together. A restored or newly re-deleted Session keeps
-its undo window.
+or start after a short grace period on unattended daemons. Transcript reads,
+edits, Session deletion and work that uses existing Session history (including
+scheduled delivery) await interrupted-handle recovery. A failed notice write
+can be retried without gating diagnostics or shutdown. Maintenance retains its
+separate idle checks and can still report busy while handles are pending.
+Each Session's notices and matching handle updates commit together. A restored
+or newly re-deleted Session keeps its undo window.
 
 A failed migration leaves the last completed version
 and preserves existing rows. A small atomic receipt binds the failed database's

@@ -187,6 +187,93 @@ async fn first_ping_succeeds_while_all_expired_deletions_are_blocked() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_restart_note_allows_diagnostics_and_shutdown_then_retries_once() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!("fl-restart-{}", uuid::Uuid::new_v4()));
+    let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let id = {
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store.create_session(None).unwrap().id;
+        store.add_pending_handle("old", &id, "fixture").unwrap();
+        id
+    };
+    let daemon = Arc::new(Daemon::new_for_serving(paths.clone()).unwrap());
+    let fixture = rusqlite::Connection::open(paths.db_file()).unwrap();
+    fixture
+        .execute_batch(
+            "CREATE TRIGGER reject_restart BEFORE INSERT ON messages
+         WHEN NEW.role='system-note' BEGIN SELECT RAISE(ABORT, 'fixture restart failure'); END;",
+        )
+        .unwrap();
+    let transcript = || Request::GetSession { id: id.clone() };
+    let error = daemon.handle(transcript()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture restart failure"));
+    assert!(daemon
+        .with_reader(|st| st.list_messages(&id))
+        .unwrap()
+        .is_empty());
+
+    // Hold the recovery lock too: none of these requests should even queue
+    // behind restart work, regardless of whether the DB error is transient.
+    let gate = daemon.restart_handles.lock().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for request in [
+            Request::Ping,
+            Request::Status,
+            Request::GetSettings,
+            Request::ListTools,
+            Request::StorageUsage,
+        ] {
+            daemon.handle(request).await.unwrap();
+        }
+        // The independent maintenance-idle check still sees the pending
+        // handle. Do not weaken that guard to make a recovery action pass.
+        let busy = daemon
+            .handle(Request::Gc { dry_run: true })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            busy.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+        let reply = daemon.handle(Request::Shutdown).await.unwrap();
+        assert_eq!(reply["shutting_down"], true);
+        daemon.shutdown.cancelled().await;
+    })
+    .await
+    .expect("administration waited on restart recovery");
+    drop(gate);
+    drop(daemon);
+
+    fixture
+        .execute_batch("DROP TRIGGER reject_restart;")
+        .unwrap();
+    drop(fixture);
+    let daemon = Arc::new(Daemon::new_for_serving(paths).unwrap());
+    let (left, right) = tokio::join!(daemon.handle(transcript()), daemon.handle(transcript()));
+    left.unwrap();
+    right.unwrap();
+    assert_eq!(
+        daemon
+            .with_reader(|st| st.list_messages(&id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        daemon
+            .with_reader(|st| st.pending_handle("old"))
+            .unwrap()
+            .unwrap()
+            .1,
+        "interrupted"
+    );
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Compare the old serial-purge ordering with the production startup path
 /// against identical synthetic databases. Timings depend on the machine.
 #[tokio::test(flavor = "multi_thread")]
