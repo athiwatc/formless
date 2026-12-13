@@ -1227,10 +1227,10 @@ enum JobsAction {
         /// Deliver the answer as a desktop notification
         #[arg(long)]
         notify: bool,
-        /// Append the answer to this file
+        /// Append to a regular file (relative paths start in the CLI working directory)
         #[arg(long)]
         to_file: Option<String>,
-        /// POST the answer (JSON) to this URL
+        /// POST JSON to a public HTTPS URL (64 KiB maximum, no redirects)
         #[arg(long)]
         webhook: Option<String>,
         /// Print the created Job (including options and warning) as JSON
@@ -1255,7 +1255,7 @@ enum JobsAction {
     },
     /// Preview projected times for a recurring schedule
     #[command(
-        long_about = "Preview a recurring schedule (cron or supported plain English). Times are projected from the daemon's current local time. The preview leaves jobs unchanged and is not a guarantee of validation by jobs add or future execution."
+        long_about = "Preview a recurring schedule (cron or supported plain English). Times are projected from the daemon's current local time. Preview checks timing only. It leaves jobs unchanged and does not validate the prompt, Session or delivery targets. A successful preview does not guarantee that jobs add or a future run will succeed."
     )]
     Preview {
         /// Recurring schedule expression, quoted if it contains spaces
@@ -1276,6 +1276,10 @@ enum JobsAction {
         json: bool,
     },
     /// View or change a job's overlap policy and delivery targets
+    ///
+    /// A delivery edit must leave all targets valid or the whole edit is rejected.
+    /// When an older job runs, an invalid target is reported without skipping
+    /// the other valid targets.
     Options {
         /// Scheduled job ID
         id: String,
@@ -1288,13 +1292,13 @@ enum JobsAction {
         /// Disable desktop notification delivery
         #[arg(long)]
         no_notify: bool,
-        /// Set or replace the file delivery target
+        /// Set the file target (relative paths start in the CLI working directory)
         #[arg(long, conflicts_with = "clear_file")]
         to_file: Option<String>,
         /// Remove the file delivery target
         #[arg(long)]
         clear_file: bool,
-        /// Set or replace the webhook delivery target
+        /// Set a public HTTPS webhook (64 KiB JSON maximum, no redirects)
         #[arg(long, conflicts_with = "clear_webhook")]
         webhook: Option<String>,
         /// Remove the webhook delivery target
