@@ -74,6 +74,8 @@ fn create_private(path: &Path) -> Result<File> {
     };
     let security = crate::win_pipe::OwnerOnly::new()?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: wide ends in NUL and security owns the attributes and descriptor
+    // for the duration of CreateFileW. No template handle is supplied.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -89,6 +91,7 @@ fn create_private(path: &Path) -> Result<File> {
         handle != INVALID_HANDLE_VALUE,
         std::io::Error::last_os_error()
     );
+    // SAFETY: CreateFileW succeeded and handed us sole ownership of the handle.
     Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
@@ -242,6 +245,7 @@ mod tests {
         let existing = File::create(&shared).unwrap();
         let original_group = existing.metadata().unwrap().gid();
         // Exercise a different group where this fixture can set one.
+        // SAFETY: geteuid takes no arguments and only returns the effective UID.
         let alternate = if unsafe { libc::geteuid() } == 0 {
             if original_group == 65534 {
                 65533
@@ -252,6 +256,8 @@ mod tests {
             original_group
         };
         assert_eq!(
+            // SAFETY: existing owns the fixture descriptor. The sentinel UID
+            // preserves its owner while setting the selected group.
             unsafe { libc::fchown(existing.as_raw_fd(), !0 as libc::uid_t, alternate) },
             0
         );

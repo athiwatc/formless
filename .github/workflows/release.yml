@@ -51,18 +51,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: [self-hosted, macOS, ARM64]
-            main_os: macos-15
-            target: aarch64-apple-darwin
-            suffix: tar.gz
-          - os: [self-hosted, macOS, X64]
-            main_os: macos-15-intel
-            target: x86_64-apple-darwin
-            suffix: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            suffix: zip
+        # Keep the full CLI matrix for manual runs and version tags.
+        include: ${{ fromJSON((github.event_name != 'push' || github.ref != 'refs/heads/main')
+          && '[{"os":["self-hosted","macOS","ARM64"],"main_os":"macos-15","target":"aarch64-apple-darwin","suffix":"tar.gz"},{"os":["self-hosted","macOS","X64"],"main_os":"macos-15-intel","target":"x86_64-apple-darwin","suffix":"tar.gz"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"zip"}]'
+          || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":"zip"}]') }}
     runs-on: ${{ github.ref == 'refs/heads/main' && matrix.main_os || matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -89,17 +81,17 @@ jobs:
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot before-tests
       - if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features formless-bin/embedded-llm
       - name: Windows release smoke tests
         if: runner.os == 'Windows'
         run: |
-          cargo test --locked -p formless-core --test windows_pipe
+          cargo test --locked -p formless-core --features embedded-llm --test windows_pipe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p formless-bin --bin formless cli_help_tests
+          cargo test --locked -p formless-bin --features embedded-llm --bin formless cli_help_tests
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - run: cargo build --workspace --release --locked --features formless-bin/embedded-llm --target ${{ matrix.target }}
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
@@ -120,7 +112,7 @@ jobs:
           # The man page, from the target binary (or a host build when the
           # runner can't run the target).
           "target/${{ matrix.target }}/release/formless" man > "$name/formless.1" \
-            || cargo run -q --release --locked --bin formless -- man > "$name/formless.1"
+            || cargo run -q --release --locked --features formless-bin/embedded-llm --bin formless -- man > "$name/formless.1"
           # Optional signing: when the repository provides an Apple Developer ID
           # certificate via the standard signing secrets, sign here before notarization.
           tar -czf "$name.tar.gz" "$name"
@@ -215,11 +207,11 @@ jobs:
             # Inline gemm's FP16 asm into feature-enabled kernels without raising the CPU baseline.
             test_profile=(--config 'profile.test.package.gemm-f16.opt-level=3')
           fi
-          cargo test --workspace --locked "${test_profile[@]}"
+          cargo test --workspace --locked --features formless-bin/embedded-llm "${test_profile[@]}"
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
-      - run: cargo build --release --locked --bin formless
+      - run: cargo build --release --locked --features formless-bin/embedded-llm --bin formless
       - name: Storage after release build
         shell: bash
         run: bash scripts/ci-storage-budget.sh snapshot release-built
@@ -561,7 +553,7 @@ jobs:
             packaging-out/winget/*.yaml
           push-to-registry: false
           create-storage-record: false
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         id: release
         with:
           body_path: release-notes.md
@@ -734,27 +726,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            cli-artifact: formless-aarch64-apple-darwin
-            archive: tar.gz
-            installer: dmg
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            cli-artifact: formless-x86_64-apple-darwin
-            archive: tar.gz
-            installer: dmg
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            cli-artifact: formless-linux
-            archive: tar.gz
-            installer: deb
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            cli-artifact: formless-x86_64-pc-windows-msvc
-            archive: zip
-            installer: exe
+        # A manual draft can exercise the Mac packages without blocking main.
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os":"macos-15","target":"aarch64-apple-darwin","cli-artifact":"formless-aarch64-apple-darwin","archive":"tar.gz","installer":"dmg"},{"os":"macos-15-intel","target":"x86_64-apple-darwin","cli-artifact":"formless-x86_64-apple-darwin","archive":"tar.gz","installer":"dmg"},{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","cli-artifact":"formless-linux","archive":"tar.gz","installer":"deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","cli-artifact":"formless-x86_64-pc-windows-msvc","archive":"zip","installer":"exe"}]'
+          || '[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","cli-artifact":"formless-linux","archive":"tar.gz","installer":"deb"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","cli-artifact":"formless-x86_64-pc-windows-msvc","archive":"zip","installer":"exe"}]') }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_INCREMENTAL: "0"
@@ -820,7 +795,7 @@ jobs:
         working-directory: assets
         run: sha256sum "formless-$RELEASE_ID-sbom.cdx.json" > "formless-$RELEASE_ID-sbom.cdx.json.sha256"
       - name: Verify release assets and checksums
-        run: python3 scripts/check-release-assets.py "$RELEASE_ID" main assets
+        run: python3 scripts/check-release-assets.py "$RELEASE_ID" main assets ${{ github.event_name == 'push' && '--without-macos' || '' }}
       - name: Attest main release assets
         if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -831,12 +806,12 @@ jobs:
       - name: Tag the built commit without moving existing tags
         if: github.event_name == 'push'
         run: git push origin "HEAD:refs/tags/$RELEASE_ID"
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && format('dry-run-{0}-{1}', github.run_id, github.run_attempt) || env.RELEASE_ID }}
           target_commitish: ${{ github.sha }}
           name: ${{ github.event_name == 'workflow_dispatch' && format('Formless dry-run ({0})', github.sha) || format('Formless main ({0})', github.sha) }}
-          body: ${{ github.event_name == 'workflow_dispatch' && 'Draft dry-run; generated notes are for inspection only.' || 'Unsigned preview build from main. Desktop installers are not notarized or native-acceptance tested.' }}
+          body: ${{ github.event_name == 'workflow_dispatch' && 'Draft dry-run; generated notes are for inspection only.' || 'Unsigned Linux and Windows preview build from main. Desktop installers are not notarized or native-acceptance tested.' }}
           prerelease: true
           draft: ${{ github.event_name == 'workflow_dispatch' }}
           generate_release_notes: ${{ github.event_name == 'workflow_dispatch' }}
@@ -849,6 +824,6 @@ jobs:
             assets/formless_*.deb
             assets/formless-*.rpm
             assets/formless-*-sbom.cdx.json
-            assets/formless-desktop-*.dmg
+            ${{ github.event_name == 'workflow_dispatch' && 'assets/formless-desktop-*.dmg' || '' }}
             assets/formless-desktop-*.exe
             assets/*.sha256

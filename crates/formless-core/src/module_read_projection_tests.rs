@@ -75,7 +75,10 @@ async fn module_read_projection_preserves_valid_output_and_narrows_only_unreques
             "implementation_js":versions.iter().find(|v|v.0==want).unwrap().1,"required_by":dependents});
         assert_eq!(actual, expected);
         let full = daemon
-            .handle_inner(Request::GetModule { id: id.clone() })
+            .handle_inner(Request::GetModule {
+                id: id.clone(),
+                versions: RegistryVersions::All,
+            })
             .await
             .unwrap();
         assert!(

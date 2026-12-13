@@ -32,6 +32,7 @@ impl Fixture {
             .args(args)
             .env("FORMLESS_DATA_DIR", &self.paths.data_dir)
             .env("FORMLESS_CONFIG_DIR", &self.paths.config_dir)
+            .env("FORMLESS_RELAY_SECRET", "synthetic-pairing-secret")
             .env("FORMLESS_MODEL", "environment-model")
             .env("FORMLESS_SECURE", "1")
             .output()

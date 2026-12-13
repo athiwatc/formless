@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { b64u } from "./push.mjs";
@@ -180,7 +180,9 @@ test("bounds orphan database sweeps during repeated rejections at a subscribed-r
     VAPID_PUBLIC_KEY: publicKey,
     VAPID_PRIVATE_JWK: JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey)),
     VAPID_SUBJECT: "mailto:private-fixture@example.invalid",
-    FORMLESS_RELAY_TEST_DATABASE_DIRECTORY: directory,
+    // The relay resolves the storage parent before scanning. The OS temp
+    // directory may be an alias (for example, /var on macOS).
+    FORMLESS_RELAY_TEST_DATABASE_DIRECTORY: realpathSync(directory),
     FORMLESS_RELAY_TEST_SCAN_LOG: scans,
   };
   relay = await server({

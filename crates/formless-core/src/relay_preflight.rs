@@ -23,8 +23,10 @@ impl std::fmt::Display for PushStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayPreflight {
+    /// Use the origin we checked for both dialing and the browser pairing link.
+    pub websocket_origin: String,
     pub push: PushStatus,
 }
 
@@ -40,6 +42,7 @@ pub fn preflight_relay(base_url: &str) -> Result<RelayPreflight> {
     {
         bail!("relay URL must be a ws:// or wss:// origin without credentials, path, query, or fragment");
     }
+    let websocket_origin = health_url.origin().ascii_serialization();
     health_url
         .set_scheme(if health_url.scheme() == "wss" {
             "https"
@@ -91,7 +94,10 @@ pub fn preflight_relay(base_url: &str) -> Result<RelayPreflight> {
         Some("misconfigured") => PushStatus::Misconfigured,
         _ => bail!("relay /health omitted a recognized push status"),
     };
-    Ok(RelayPreflight { push })
+    Ok(RelayPreflight {
+        websocket_origin,
+        push,
+    })
 }
 
 #[cfg(test)]

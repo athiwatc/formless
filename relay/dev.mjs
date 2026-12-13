@@ -19,7 +19,7 @@ import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, readdirSync, rmSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -28,7 +28,7 @@ import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
 import { RoomBudget } from "./room-budget.mjs";
-import worker, { RelayRoom, SECURITY_HEADERS } from "./worker.js";
+import worker, { RelayRoom, SECURITY_HEADERS, WEB_ASSETS } from "./worker.js";
 
 // Plain ws:// to this machine is allowed here only: production pages may
 // connect to their own origin alone (#907).
@@ -83,11 +83,21 @@ function roomDatabase(room) {
 const webRoot = fileURLToPath(new URL("./web/", import.meta.url));
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
+export async function webAssetsRevision(root = webRoot) {
+  const stats = await Promise.all(WEB_ASSETS.map(async (path) => {
+    const file = join(root, path === "/" ? "index.html" : path.slice(1));
+    const info = await stat(file, { bigint: true });
+    return `${path}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.ino}`;
+  }));
+  return stats.join("\0");
+}
+
 // The Worker's environment: the process's VAPID keys and PUSH_HOSTS, an
 // explicitly enabled loopback-only push fixture, and the static assets.
 const env = {
   ...process.env,
   ALLOW_LOCAL_PUSH: allowLocalPush ? "1" : "0",
+  WEB_ASSETS_REVISION: webAssetsRevision,
   ASSETS: {
     async fetch(request) {
       const path = new URL(request.url).pathname;
@@ -438,7 +448,9 @@ async function handleHttp(req, res) {
   // Everything else is the Worker's: /health, /push/key and the assets.
   const response = await worker.fetch(new Request("http://localhost" + req.url, { method: req.method, headers: req.headers }), env);
   const headers = Object.fromEntries(response.headers);
-  if (headers["content-security-policy"]) headers["content-security-policy"] = DEV_CSP;
+  if (host === "127.0.0.1" && process.env.NODE_ENV !== "production" && headers["content-security-policy"]) {
+    headers["content-security-policy"] = DEV_CSP;
+  }
   res.writeHead(response.status, headers);
   res.end(Buffer.from(await response.arrayBuffer()));
 }

@@ -31,6 +31,7 @@ impl Fixture {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let paths = Paths::from_dirs(root.join("data/p"), root.join("config/p")).unwrap();
+        store_fixture_secret(&paths);
         Self { root, paths }
     }
 
@@ -150,7 +151,6 @@ fn failed_explicit_preflight_with_rotate_preserves_config_and_pairing_secret() {
     config.relay.enabled = true;
     config.relay.url = "wss://configured.example".into();
     config.save(&fixture.paths).unwrap();
-    store_fixture_secret(&fixture.paths);
     let config_before = std::fs::read(fixture.paths.config_file()).unwrap();
     let secret_before = std::fs::read(fixture.paths.relay_secret_file()).unwrap();
     let (url, health) = health_fixture("503 Service Unavailable", r#"{"ok":false}"#);
@@ -171,19 +171,72 @@ fn failed_explicit_preflight_with_rotate_preserves_config_and_pairing_secret() {
 }
 
 #[test]
+fn incompatible_or_malformed_health_cannot_reconfigure_or_rotate() {
+    let fixture = Fixture::new();
+    Config::default().save(&fixture.paths).unwrap();
+    let before = std::fs::read(fixture.paths.config_file()).unwrap();
+    let secret = std::fs::read(fixture.paths.relay_secret_file()).unwrap();
+    for body in [
+        "malformed",
+        r#"{"ok":true,"service":"formless-relay","version":1,"mux":1,"push":"ok"}"#,
+        r#"{"ok":true,"service":"formless-relay","version":2,"mux":0,"push":"ok"}"#,
+        r#"{"ok":true,"service":"formless-relay","version":2,"mux":1,"push":"unknown"}"#,
+    ] {
+        let (url, health) = health_fixture("200 OK", body);
+        let output = fixture.run(&["relay", "enable", "--url", &url, "--rotate"]);
+        health.join().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("relay preflight failed"));
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read(fixture.paths.config_file()).unwrap(), before);
+        assert_eq!(
+            std::fs::read(fixture.paths.relay_secret_file()).unwrap(),
+            secret
+        );
+    }
+}
+
+#[test]
+fn relay_diagnostics_and_invalid_config_leave_profile_files_alone() {
+    let fixture = Fixture::new();
+    let config = fixture.paths.config_file();
+    let secret = std::fs::read(fixture.paths.relay_secret_file()).unwrap();
+    assert!(!config.exists());
+    let status = fixture.run(&["relay", "status", "--json"]);
+    assert!(status.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(report["enabled"], false);
+    assert_eq!(report["paired"], true);
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("synthetic-pairing-secret"));
+    assert!(!config.exists());
+
+    for text in ["[relay", "[relay]\nurl = 'https://example.invalid'\n"] {
+        std::fs::write(&config, text).unwrap();
+        let output = fixture.run(&["relay", "enable", "--rotate"]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(
+            std::fs::read(fixture.paths.relay_secret_file()).unwrap(),
+            secret
+        );
+    }
+}
+
+#[test]
 fn successful_off_preflight_warns_and_saves_the_requested_url() {
     let fixture = Fixture::new();
     let mut config = Config::default();
     config.relay.url = "wss://configured.example".into();
     config.save(&fixture.paths).unwrap();
-    store_fixture_secret(&fixture.paths);
     let secret_before = std::fs::read(fixture.paths.relay_secret_file()).unwrap();
     let (url, health) = health_fixture(
         "200 OK",
         r#"{"ok":true,"service":"formless-relay","version":2,"mux":1,"push":"off"}"#,
     );
 
-    let output = fixture.run(&["relay", "enable", "--url", &url]);
+    let supplied = format!("  {}/  ", url.to_uppercase());
+    let output = fixture.run(&["relay", "enable", "--url", &supplied]);
     health.join().unwrap();
 
     assert!(
@@ -193,6 +246,11 @@ fn successful_off_preflight_warns_and_saves_the_requested_url() {
     );
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("warning: relay push notifications are not configured"));
+    let browser = format!(
+        "{}/#k=synthetic-pairing-secret",
+        url.replacen("ws:", "http:", 1)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&browser));
     let persisted = Config::load_file_only(&fixture.paths).unwrap();
     assert!(persisted.relay.enabled);
     assert_eq!(persisted.relay.url, url);

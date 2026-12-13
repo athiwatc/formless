@@ -1,7 +1,10 @@
 FROM node:24-bookworm-slim
 
 WORKDIR /app
-COPY --chown=node:node relay/ ./relay/
+# Include only runtime files; local Wrangler state and tooling stay outside.
+COPY --chown=node:node relay/package.json relay/worker.js relay/dev.mjs relay/dev-errors.mjs relay/dev-storage.mjs relay/persistent-storage.mjs ./relay/
+COPY --chown=node:node relay/room-budget.mjs relay/push.mjs relay/daemon-claim.mjs ./relay/
+COPY --chown=node:node relay/web/ ./relay/web/
 RUN mkdir -p /data && chown node:node /data
 
 ENV NODE_ENV=production

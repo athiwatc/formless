@@ -281,20 +281,33 @@ warning, not a blocker for relay use.
 
 ### Cloudflare Worker
 
-The checked-in `wrangler.toml` uses the account's `workers.dev` subdomain by
-default; it has no account-specific route. Authenticate Wrangler once, create
-VAPID secrets as described below, then deploy from the repository root:
+The default Worker uses your account’s `workers.dev` subdomain. It does not
+claim a custom domain. Run these setup commands once from the repository root;
+`npm ci` installs the locked Wrangler version. If you have not yet registered
+a `workers.dev` subdomain, choose one for your account during setup.
 
 ```sh
-npx wrangler login
-npx wrangler secret bulk --config relay/wrangler.toml "$HOME/formless-relay-secrets.json"
-npx wrangler deploy --config relay/wrangler.toml
+(cd relay && npm ci && npm audit && npx --no-install wrangler login)
 ```
 
-Wrangler prints the generated `https://<worker>.<account>.workers.dev` URL;
-use its `wss://` origin with `formless relay enable --url`. To attach a
-Cloudflare-managed custom domain instead, pass `--domain relay.example.com`
-to the same deploy command. No source edits are required for either route.
+Deploy from the repository root:
+
+```sh
+(cd relay && npx --no-install wrangler deploy)
+```
+
+To configure notifications on the same deployment, append
+`--secrets-file "$HOME/formless-relay-secrets.json"` to `wrangler deploy`
+inside the parentheses, using the JSON created below. To add or retain a
+custom domain, include `--domain relay.example.com` on **each** deployment,
+substituting a hostname in your Cloudflare zone. No source edits are needed.
+Use the chosen origin, for example
+`formless relay enable --url wss://<worker>.<account>.workers.dev`.
+
+The Durable Object binding and migration live in `relay/wrangler.toml`.
+The Worker uses ES modules. The nested `web/package.json` keeps the browser
+script importable as CommonJS by the Node rendering tests; `web/.assetsignore`
+excludes that Node metadata from deployed static assets.
 
 ### Node container behind a TLS reverse proxy
 
@@ -330,39 +343,38 @@ Caddy handles WebSocket upgrades. Do not expose the container's plain HTTP
 port publicly; configure Formless with
 `formless relay enable --url wss://relay.example.com`.
 
-### VAPID secrets for notifications
+### Notifications (Web Push)
 
-Push is optional, but a self-hosted relay needs its own VAPID key pair. Keep
-the private JWK secret and do not reuse a pair from another relay. Generate a
-private env file for the Node container with:
+Optional. Without VAPID keys, `/push/key` answers 404 and `/health` reports
+push as `off`. Generate **one pair per relay**. Keep it for future deployments;
+changing the key pair invalidates existing push registrations.
+
+For a Node container, prepare a private env file before the `docker run`
+above. Replace the example address with your contact information. Omit
+`--env-file` when running without push.
 
 ```sh
 umask 077
 node relay/vapid-keys.mjs > "$HOME/formless-relay.env"
 printf 'VAPID_SUBJECT=mailto:relay-admin@example.com\n' >> "$HOME/formless-relay.env"
-chmod 600 "$HOME/formless-relay.env"
 ```
 
-For Cloudflare, create a JSON secret file:
+For a Cloudflare Worker, generate a JSON file instead:
 
 ```sh
 umask 077
 node relay/vapid-keys.mjs --json > "$HOME/formless-relay-secrets.json"
 ```
 
-Add `"VAPID_SUBJECT": "mailto:relay-admin@example.com"` to that JSON object, then
-use `wrangler secret bulk` as shown above and delete the local file. The
-subject must be a `mailto:` or `https:` URL. Keep both local secret files out
-of version control. Set `PUSH_HOSTS` only when a trusted push service needs an
-additional, narrowly scoped hostname; local HTTP push endpoints are disabled
-unless the loopback-only development flag is explicitly used.
-
-### Notifications (Web Push)
-
-Optional. Without keys, `/push/key` answers 404 and `/health` reports push as
-`off`. The Node env file and Cloudflare secret bulk setup above provide the
-two keys from one generated pair. Do not generate a new pair between setting
-the public and private values.
+Add `"VAPID_SUBJECT": "mailto:relay-admin@example.com"` to the JSON object
+using your own `mailto:` or `https:` contact, then deploy with
+`--secrets-file` as shown above. To set the keys separately on an existing
+Worker, pipe `node vapid-keys.mjs --public FILE` and
+`node vapid-keys.mjs --private FILE` from the relay directory into
+`npx --no-install wrangler secret put VAPID_PUBLIC_KEY` and
+`npx --no-install wrangler secret put VAPID_PRIVATE_JWK`, respectively.
+Use the same JSON file for both. Keep secrets outside version control.
+Only enter bare values, not the `NAME=` prefixes, in Wrangler prompts.
 
 Browsers opt in from Settings → This browser. The room keeps their
 subscriptions (at most 10). Pushes carry no payload at all, so the relay

@@ -7,6 +7,8 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { server } from "./test-bounded-wire.mjs";
+import worker from "./worker.js";
 
 const script = fileURLToPath(new URL("./dev.mjs", import.meta.url));
 function run(args) {
@@ -88,4 +90,22 @@ test("unavailable persistent storage fails before the relay can report healthy",
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("production Node relay keeps the Worker health contract and page policy", async t => {
+  const relay = await server({ env: {
+    NODE_ENV: "production", VAPID_PUBLIC_KEY: "", VAPID_PRIVATE_JWK: "",
+  } });
+  t.after(() => relay.close());
+  const origin = new URL(relay.base.replace(/^ws:/, "http:")).origin;
+  const health = await fetch(origin + "/health");
+  const workerHealth = await worker.fetch(new Request("https://relay.example.invalid/health"), {});
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), await workerHealth.json());
+  const page = await fetch(origin + "/");
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("content-security-policy"), workerHealth.headers.get("content-security-policy"));
+  const build = page.headers.get("x-formless-build-id");
+  assert.match(build, /^[a-f0-9]{64}$/);
+  assert.ok((await page.text()).includes("app.js?v=" + build));
 });
