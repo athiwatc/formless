@@ -3421,8 +3421,12 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
     install) leaves every version disabled. The user reviews the installed
     body and files with `GetSkill` and enables it separately. The install approval
     shows the source verbatim. Agent-proposed URLs must omit user information,
-    query parameters and fragments. `skills.remove`
-    removes a Skill, and `skills.enable` accepts `enabled: false` to disable one.
+    query parameters and fragments. Optional `subdir` must be null or a
+    displayable, secret-free relative directory (maximum 1024 bytes); empty
+    and `.` select the root. `skills.remove` removes a Skill, and `skills.enable`
+    accepts `enabled: false` to disable one. A disable and its user undo are
+    bound to that installation's ID and version. Old records without identity
+    cannot be undone; the user can inspect and explicitly toggle the current Skill.
   - `models`: `models.set` for the model keys (`provider.model`,
     effort, context tokens, fallback and routing lists).
   - `providers`: `providers.upsert` (the endpoint must answer before

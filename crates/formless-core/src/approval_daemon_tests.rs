@@ -5,9 +5,19 @@ use axum::response::IntoResponse;
 
 struct Fixture(std::path::PathBuf);
 impl Fixture {
-    fn daemon(_env: &crate::credential_env::EnvGuard, base: &str) -> (Self, Arc<Daemon>) {
+    fn daemon(env: &crate::credential_env::EnvGuard, base: &str) -> (Self, Arc<Daemon>) {
+        Self::in_profile(env, base, "default")
+    }
+    fn in_profile(
+        _env: &crate::credential_env::EnvGuard,
+        base: &str,
+        profile: &str,
+    ) -> (Self, Arc<Daemon>) {
         let dir = std::env::temp_dir().join(format!("fl-call-evidence-{}", uuid::Uuid::new_v4()));
         let paths = Paths::from_dirs(dir.join("data"), dir.join("config")).unwrap();
+        let paths = paths.named(profile).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
         let mut cfg = Config::default();
         cfg.provider.base_url = base.into();
         cfg.provider.model = "private-model".into();
@@ -947,8 +957,8 @@ async fn concurrent_pending_completion_and_abandonment_cannot_strand_the_last_ow
 
 #[tokio::test]
 async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
-    let _env = crate::credential_env::EnvGuard::isolated();
-    let (fixture, daemon) = Fixture::daemon(&_env, "http://127.0.0.1:1");
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (fixture, daemon) = Fixture::in_profile(&env, "http://127.0.0.1:1", "work");
     let source = fixture.0.join("review-fixture");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("SKILL.md"),
@@ -982,6 +992,27 @@ async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
     .unwrap_err();
     assert!(!refused.to_string().contains("private=fixture"));
     assert!(refused.to_string().contains("query parameters"));
+    let invalid = json!({"source":source, "subdir": {"unexpected": true}});
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        daemon.harness_call(
+            &session,
+            &run,
+            "fixture-tool",
+            "skills.add",
+            &invalid,
+            "fixture",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("a malformed subdirectory must be rejected before approval")
+    .unwrap_err();
+    assert!(refused.to_string().contains("subdir"));
+    assert!(daemon
+        .with_store(|st| st.harness_changes(1))
+        .unwrap()
+        .is_empty());
     let install = json!({"source":source});
     let added = approve_skill_change(
         &daemon,
@@ -994,10 +1025,9 @@ async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
     )
     .await;
     assert_eq!(added["result"]["enabled"], false);
-    assert!(added["result"]["next"]
-        .as_str()
-        .unwrap()
-        .contains("skills show"));
+    let hint = added["result"]["next"].as_str().unwrap();
+    assert!(hint.contains("formless --profile work skills show review-fixture"));
+    assert!(hint.contains("formless --profile work skills enable review-fixture"));
     let action = daemon
         .harness_call(
             &session,
@@ -1011,6 +1041,12 @@ async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
         .await
         .unwrap_err();
     assert!(action.to_string().contains("user review"));
+    assert!(action
+        .to_string()
+        .contains("formless --profile work skills show NAME"));
+    assert!(action
+        .to_string()
+        .contains("formless --profile work skills enable NAME"));
     let review = daemon
         .handle(Request::GetSkill { name: name.into() })
         .await
@@ -1063,6 +1099,16 @@ async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
             .enabled
     );
 
+    let old_disable = approve_skill_change(
+        &daemon,
+        &session,
+        &run,
+        &cancel,
+        "skills.enable",
+        json!({"name":name,"enabled":false}),
+        &mut events,
+    )
+    .await;
     let updated = approve_skill_change(
         &daemon,
         &session,
@@ -1075,6 +1121,37 @@ async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
     .await;
     assert_eq!(updated["result"]["version"], 2);
     assert_eq!(updated["result"]["enabled"], false);
+    let old_id = old_disable["change_id"].as_str().unwrap();
+    let legacy_id = daemon
+        .with_store(|st| {
+            st.record_harness_change(
+                "skills.enable",
+                name,
+                &json!(true),
+                &json!({"name":name,"enabled":false}),
+                "fixture-tool",
+                "legacy disable",
+            )
+        })
+        .unwrap();
+    for (id, reason) in [
+        (old_id, "installation changed"),
+        (legacy_id.as_str(), "lacks Skill identity"),
+    ] {
+        let err = daemon
+            .handle(Request::UndoHarnessChange {
+                id: Some(id.into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason));
+        let current = daemon
+            .handle(Request::GetSkill { name: name.into() })
+            .await
+            .unwrap();
+        assert_eq!(current["skill"]["version"], 2);
+        assert_eq!(current["skill"]["enabled"], false);
+    }
 }
 
 #[tokio::test]
@@ -1082,9 +1159,11 @@ async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_star
     let env = crate::credential_env::EnvGuard::isolated();
     let (fixture, daemon) = Fixture::daemon(&env, "http://127.0.0.1:1");
     let name = "locally-reviewed";
-    let folder = fixture.0.join(name);
-    std::fs::create_dir(&folder).unwrap();
-    let source = folder.to_str().unwrap();
+    let library = fixture.0.join("library");
+    let subdir = "guides/locally-reviewed";
+    let folder = library.join(subdir);
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = library.to_str().unwrap();
     let write = |body: &str| {
         std::fs::write(
             folder.join("SKILL.md"),
@@ -1095,7 +1174,7 @@ async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_star
     write("Original note.");
     let installed = daemon
         .handle(Request::AddSkill {
-            source: source.into(),
+            source: folder.to_str().unwrap().into(),
             subdir: None,
             git_ref: None,
         })
@@ -1127,7 +1206,7 @@ async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_star
         .unwrap();
     let mut events = subscribe(&daemon);
     let cancel = CancellationToken::new();
-    let args = json!({"source": source});
+    let args = json!({"source": source, "subdir": subdir});
     let deny = async {
         let Event::ApprovalRequested {
             approval_id,
@@ -1138,6 +1217,7 @@ async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_star
             panic!("missing Skill install approval")
         };
         assert!(detail.contains(source));
+        assert!(detail.contains(subdir));
         daemon
             .handle(Request::ApprovalDecision {
                 approval_id,
@@ -1183,6 +1263,10 @@ async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_star
     )
     .await;
     assert_eq!(added["result"]["enabled"], false);
+    assert!(added["result"]["next"]
+        .as_str()
+        .unwrap()
+        .contains("formless skills show locally-reviewed"));
     let updated = review().await.unwrap();
     assert_eq!(updated["skill"]["version"], 2);
     assert_eq!(updated["skill"]["author"], "agent");
@@ -1194,7 +1278,10 @@ async fn user_skill_survives_a_denied_agent_update_and_approved_replacement_star
         .contains("Replacement note."));
     let changes = daemon.with_store(|st| st.harness_changes(10)).unwrap();
     assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0]["after"]["source"], source);
+    assert_eq!(
+        changes[0]["after"],
+        json!({"source":source, "subdir":subdir})
+    );
     assert_eq!(review().await.unwrap()["skill"]["enabled"], false);
     enable().await.unwrap();
     assert_eq!(review().await.unwrap()["skill"]["enabled"], true);
@@ -1237,6 +1324,54 @@ async fn approve_skill_change(
         decide
     );
     result.unwrap()
+}
+
+#[test]
+fn reviewed_skill_toggle_does_not_follow_a_reinstalled_name_and_version() {
+    let st = Store::open_in_memory().unwrap();
+    let install = || {
+        st.add_skill_version("fixture", "reference", 1, "unused", "local", "user", false)
+            .unwrap()
+    };
+    install();
+    let (old_id, version, _) = st.skill_toggle_state("fixture").unwrap().unwrap();
+    st.remove_skill("fixture").unwrap();
+    install();
+    let (current_id, current_version, _) = st.skill_toggle_state("fixture").unwrap().unwrap();
+    assert_eq!(current_version, version);
+    assert_ne!(current_id, old_id);
+    assert!(!st
+        .set_reviewed_skill_enabled("fixture", &old_id, version, true)
+        .unwrap());
+    assert!(!st.get_skill("fixture").unwrap().unwrap().enabled);
+    assert!(st.set_skill_enabled("fixture", true).unwrap());
+    assert!(st.get_skill("fixture").unwrap().unwrap().enabled);
+}
+
+#[test]
+fn agent_skill_subdir_is_bounded_displayable_and_relative() {
+    use crate::skills::agent_subdir;
+    for root in [Value::Null, json!(""), json!(".")] {
+        assert_eq!(agent_subdir(&root).unwrap(), None);
+    }
+    assert_eq!(
+        agent_subdir(&json!("notes/示例")).unwrap(),
+        Some("notes/示例")
+    );
+    for value in [
+        json!({"extra":true}),
+        json!(false),
+        json!(["example"]),
+        json!("not\na folder"),
+        json!("/example"),
+        json!(r"C:\example"),
+        json!(r"\example"),
+        json!("../example"),
+        json!("x".repeat(1025)),
+        json!("sk-proj-synthetic-fixture"),
+    ] {
+        assert!(agent_subdir(&value).is_err());
+    }
 }
 
 #[test]

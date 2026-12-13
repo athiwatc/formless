@@ -609,6 +609,31 @@ pub(crate) fn validate_agent_source(source: &str) -> Result<()> {
     Ok(())
 }
 
+/// The optional directory in an agent install must be safe to display and
+/// journal as-is. Missing, null and the root spellings select the source root.
+pub(crate) fn agent_subdir(value: &serde_json::Value) -> Result<Option<&str>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let subdir = value
+        .as_str()
+        .context("Skill subdir must be a string or null")?;
+    if matches!(subdir, "" | ".") {
+        return Ok(None);
+    }
+    if subdir.len() > 1024
+        || subdir.trim().is_empty()
+        || subdir.chars().any(char::is_control)
+        || subdir.starts_with(['/', '\\'])
+        || subdir.contains(':')
+        || subdir.split(['/', '\\']).any(|part| part == "..")
+        || crate::secrets::scan(subdir).is_some()
+    {
+        bail!("Skill subdir must be a displayable relative directory without secrets");
+    }
+    Ok(Some(subdir))
+}
+
 // Normalize only recognized URI schemes for Git's transport lookup. Legacy
 // git@ and .git spellings still delegate validation/policy to Git itself.
 fn git_source(source: &str) -> Option<std::borrow::Cow<'_, str>> {
