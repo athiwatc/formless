@@ -2676,7 +2676,8 @@ impl Store {
     /// An extra connection for reads only (the database must already be
     /// migrated). WAL lets it read while the main connection writes.
     pub fn open_reader(file: &Path) -> Result<Self> {
-        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
         register_utf8_bytes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
@@ -5429,11 +5430,64 @@ impl Store {
         Ok(())
     }
 
+    /// A Run verdict applies to its completed primary task only. Compute it
+    /// inside the same write transaction as either the insert or the feedback,
+    /// so the order in which the two arrive does not change the result.
+    fn completed_primary_outcome(&self, session_id: &str, run_id: &str) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT CASE WHEN rating='bad' THEN 'rated_bad'
+                         WHEN followup IN ('edited','corrected') THEN followup
+                         ELSE 'completed' END
+             FROM runs WHERE id=?1 AND session_id=?2",
+            params![run_id, session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn sync_primary_feedback(&self, session_id: &str, run_id: &str) -> Result<()> {
+        let outcome = self.completed_primary_outcome(session_id, run_id)?;
+        // Child tasks have their own nonempty hash and independent verdict.
+        self.ex(
+            "UPDATE task_stats SET outcome=?3
+             WHERE run_id=?1 AND session_id=?2 AND task_hash=''
+               AND outcome IN ('completed','edited','corrected','rated_bad') AND outcome<>?3",
+            params![run_id, session_id, outcome],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_primary_task_with_id(
+        &self,
+        id: &str,
+        role: &str,
+        model: &str,
+        session_id: &str,
+        run_id: &str,
+        ms: i64,
+        tokens: i64,
+        turns: i64,
+        outcome: &str,
+    ) -> Result<()> {
+        self.transaction(|st| {
+            let verdict;
+            let outcome = if outcome == "completed" {
+                verdict = st.completed_primary_outcome(session_id, run_id)?;
+                &verdict
+            } else {
+                outcome
+            };
+            st.record_task_with_id(
+                id, role, model, session_id, run_id, "", ms, tokens, turns, outcome,
+            )
+        })
+    }
+
     /// The same task started again in the same Run: the earlier result was
     /// not good enough, so it no longer counts as good.
     pub fn mark_task_respawned(&self, role: &str, run_id: &str, task_hash: &str) -> Result<()> {
         self.ex(
-            "UPDATE task_stats SET outcome='respawned' WHERE role=?1 AND run_id=?2 AND task_hash=?3 AND outcome='completed'",
+            "UPDATE task_stats SET outcome='respawned' WHERE role=?1 AND run_id=?2 AND task_hash=?3 AND task_hash<>'' AND outcome='completed'",
             params![role, run_id, task_hash],
         )?;
         Ok(())
@@ -5528,19 +5582,21 @@ impl Store {
     /// goal: `edited` (the user edited and re-ran) or `corrected` (the next
     /// message reads like "that's wrong"). The first follow-up wins.
     pub fn mark_last_run_followup(&self, session_id: &str, followup: &str) -> Result<()> {
-        self.ex(
-            "UPDATE runs SET followup=?2 WHERE id=(SELECT id FROM runs WHERE session_id=?1
-               ORDER BY created_at DESC, rowid DESC LIMIT 1) AND followup=''",
-            params![session_id, followup],
-        )?;
-        // A primary role's task that the user corrected was not good
-        // (SPEC §4.6).
-        self.ex(
-            "UPDATE task_stats SET outcome=?2 WHERE run_id=(SELECT id FROM runs WHERE session_id=?1
-               ORDER BY created_at DESC, rowid DESC LIMIT 1) AND outcome='completed'",
-            params![session_id, followup],
-        )?;
-        Ok(())
+        self.transaction(|st| {
+            let changed: Option<String> = st
+                .conn
+                .query_row(
+                    "UPDATE runs SET followup=?2 WHERE id=(SELECT id FROM runs WHERE session_id=?1
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1) AND followup='' RETURNING id",
+                    params![session_id, followup],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(run_id) = changed {
+                st.sync_primary_feedback(session_id, &run_id)?;
+            }
+            Ok(())
+        })
     }
 
     /// Record what `path` held before a Run first changed it: `existed`
@@ -5878,7 +5934,11 @@ impl Store {
     /// Rate a Session's latest finished Run (or `run_id`): "good", "bad"
     /// or "" to clear, with an optional comment. A bad rating counts as
     /// the `rated_bad` outcome for Run metrics and the primary role's
-    /// routing stats (SPEC §8.7, §4.6). Returns the rated Run's id.
+    /// routing stats (SPEC §8.7, §4.6). Running, paused and resumed Runs
+    /// cannot receive a new rating, but an existing legacy rating on one may
+    /// be cleared. Default selection also considers newer unfinished Runs
+    /// with existing ratings; new ratings there are rejected instead of
+    /// falling through to an older finished Run. Returns the selected Run's id.
     pub fn rate_run(
         &self,
         session_id: &str,
@@ -5886,46 +5946,48 @@ impl Store {
         rating: &str,
         comment: Option<&str>,
     ) -> Result<Option<String>> {
-        use rusqlite::OptionalExtension;
-        let run_id: Option<String> = match run_id {
-            Some(r) => Some(r.to_string()),
-            None => self
+        self.transaction(|st| {
+            let prior: Option<(String, bool)> = st
                 .conn
                 .query_row(
-                    "SELECT id FROM runs WHERE session_id=?1 AND status!='running'
-                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    params![session_id],
-                    |r| r.get(0),
+                    "SELECT id, rating='bad' FROM runs WHERE session_id=?2
+                   AND id=COALESCE(?1, (SELECT id FROM runs WHERE session_id=?2
+                       AND (status NOT IN ('running','paused','resumed') OR rating<>'')
+                       ORDER BY created_at DESC, rowid DESC LIMIT 1))",
+                    params![run_id, session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?,
-        };
-        let Some(run_id) = run_id else {
-            return Ok(None);
-        };
-        let n = self.ex(
-            "UPDATE runs SET rating=?3, rating_comment=?4 WHERE id=?1 AND session_id=?2",
-            params![
-                run_id,
-                session_id,
-                rating,
-                comment.filter(|c| !c.trim().is_empty())
-            ],
-        )?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if rating == "bad" {
-            self.ex(
-                "UPDATE task_stats SET outcome='rated_bad' WHERE run_id=?1 AND outcome='completed'",
-                params![run_id],
+                .optional()?;
+            let Some((run_id, was_bad)) = prior else {
+                return Ok(None);
+            };
+            let changed = st.ex(
+                "UPDATE runs SET rating=?3, rating_comment=?4
+                 WHERE id=?1 AND session_id=?2
+                   AND (status NOT IN ('running','paused','resumed')
+                     OR (?3='' AND rating<>''))",
+                params![
+                    run_id,
+                    session_id,
+                    rating,
+                    comment.filter(|c| !c.trim().is_empty())
+                ],
             )?;
-        } else {
-            self.ex(
-                "UPDATE task_stats SET outcome='completed' WHERE run_id=?1 AND outcome='rated_bad'",
-                params![run_id],
-            )?;
-        }
-        Ok(Some(run_id))
+            if changed == 0 {
+                return Ok(None);
+            }
+            st.sync_primary_feedback(session_id, &run_id)?;
+            if was_bad && rating != "bad" {
+                // Older versions also changed completed child rows to rated_bad.
+                // Undo only that legacy transition, not native child outcomes.
+                st.ex(
+                    "UPDATE task_stats SET outcome='completed'
+                     WHERE run_id=?1 AND session_id=?2 AND task_hash<>'' AND outcome='rated_bad'",
+                    params![run_id, session_id],
+                )?;
+            }
+            Ok(Some(run_id))
+        })
     }
 
     /// Per-Run metrics, newest first.
@@ -13236,6 +13298,328 @@ mod recent_failure_order_tests {
             assert_eq!(version, 1);
             assert_eq!(input, r#"{"text":"ไทย 日本語"}"#);
             assert_eq!(error, "ผิดพลาด\n詳細");
+        }
+    }
+}
+
+#[cfg(test)]
+mod primary_task_rating_tests {
+    use super::*;
+
+    fn primary_outcome(store: &Store, run_id: &str) -> String {
+        store
+            .conn
+            .query_row(
+                "SELECT outcome FROM task_stats WHERE run_id=?1 AND task_hash=''",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn record_primary(store: &Store, session_id: &str, run_id: &str, id: &str) {
+        store
+            .record_primary_task_with_id(
+                id,
+                "worker",
+                "model",
+                session_id,
+                run_id,
+                1,
+                1,
+                1,
+                "completed",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn run_feedback_and_child_respawns_are_isolated_even_for_the_same_role() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        let other = st.create_run(&sid).unwrap();
+        st.set_run_status(&other, "completed").unwrap();
+        record_primary(&st, &sid, &other, "unrelated");
+        let run = st.create_run(&sid).unwrap();
+        st.set_run_status(&run, "completed").unwrap();
+        let child_hash = "91e4b953ab1cd201";
+        st.record_task_with_id(
+            "child",
+            "worker",
+            "model",
+            &sid,
+            &run,
+            child_hash,
+            1,
+            1,
+            1,
+            "completed",
+        )
+        .unwrap();
+        record_primary(&st, &sid, &run, "primary");
+        let child_outcome = || {
+            st.conn
+                .query_row(
+                    "SELECT outcome FROM task_stats WHERE id='child'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+
+        st.mark_task_respawned("worker", &run, "").unwrap();
+        assert_eq!(primary_outcome(&st, &run), "completed");
+        st.rate_run(&sid, None, "bad", None).unwrap();
+        assert_eq!(primary_outcome(&st, &run), "rated_bad");
+        assert_eq!(child_outcome(), "completed");
+        st.mark_last_run_followup(&sid, "edited").unwrap();
+        st.mark_last_run_followup(&sid, "corrected").unwrap();
+        st.rate_run(&sid, Some(&run), "", None).unwrap();
+        assert_eq!(primary_outcome(&st, &run), "edited", "first follow-up wins");
+        assert_eq!(child_outcome(), "completed");
+
+        st.mark_task_respawned("worker", &run, child_hash).unwrap();
+        assert_eq!(child_outcome(), "respawned");
+        assert_eq!(primary_outcome(&st, &run), "edited");
+        st.rate_run(&sid, None, "good", None).unwrap();
+        assert_eq!(primary_outcome(&st, &run), "edited");
+        assert_eq!(child_outcome(), "respawned");
+        assert_eq!(primary_outcome(&st, &other), "completed");
+    }
+
+    #[test]
+    fn clearing_or_replacing_legacy_bad_rating_repairs_only_its_completed_children() {
+        for replacement in ["", "good"] {
+            let st = Store::open_in_memory().unwrap();
+            let sid = st.create_session(None).unwrap().id;
+            let other_sid = st.create_session(None).unwrap().id;
+            let run = st.create_run(&sid).unwrap();
+            st.set_run_status(&run, "completed").unwrap();
+            let other = st.create_run(&sid).unwrap();
+            st.set_run_status(&other, "completed").unwrap();
+            record_primary(&st, &sid, &run, "primary");
+
+            // Shape left by the old Run-wide downvote, followed by a correction.
+            st.ex(
+                "UPDATE runs SET rating='bad', followup='corrected' WHERE id=?1",
+                [&run],
+            )
+            .unwrap();
+            st.ex(
+                "UPDATE task_stats SET outcome='rated_bad' WHERE id='primary'",
+                [],
+            )
+            .unwrap();
+            let child = |id: &str, session: &str, parent: &str, outcome: &str| {
+                st.record_task_with_id(
+                    id,
+                    "worker",
+                    "model",
+                    session,
+                    parent,
+                    "child-hash",
+                    1,
+                    1,
+                    1,
+                    outcome,
+                )
+                .unwrap();
+            };
+            child("legacy", &sid, &run, "rated_bad");
+            child("other-run", &sid, &other, "rated_bad");
+            child("other-session", &other_sid, &run, "rated_bad");
+            let unchanged = [
+                "completed",
+                "respawned",
+                "failed",
+                "limit",
+                "edited",
+                "corrected",
+            ];
+            for outcome in unchanged {
+                child(outcome, &sid, &run, outcome);
+            }
+            let outcome = |id: &str| {
+                st.conn
+                    .query_row("SELECT outcome FROM task_stats WHERE id=?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .unwrap()
+            };
+            st.rate_run(&sid, Some(&run), "bad", None).unwrap();
+            assert_eq!(outcome("legacy"), "rated_bad");
+            st.rate_run(&sid, Some(&run), replacement, None).unwrap();
+            assert_eq!(outcome("legacy"), "completed");
+            assert_eq!(outcome("primary"), "corrected");
+            assert_eq!(outcome("other-session"), "rated_bad");
+            for expected in unchanged {
+                assert_eq!(outcome(expected), expected);
+            }
+
+            // An unrelated legacy row without a bad Run verdict is not rewritten.
+            assert_eq!(outcome("other-run"), "rated_bad");
+            st.rate_run(&sid, Some(&other), replacement, None).unwrap();
+            assert_eq!(outcome("other-run"), "rated_bad");
+            st.rate_run(&sid, Some(&run), "bad", None).unwrap();
+            assert_eq!(outcome("primary"), "rated_bad");
+            assert_eq!(
+                outcome("legacy"),
+                "completed",
+                "new downvotes exclude children"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_task_update_failure_rolls_back_run_feedback_and_allows_retry() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        let run = st.create_run(&sid).unwrap();
+        st.set_run_status(&run, "completed").unwrap();
+        record_primary(&st, &sid, &run, "primary");
+        st.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_feedback BEFORE UPDATE ON task_stats
+             BEGIN SELECT RAISE(ABORT,'fixture update failure'); END;",
+            )
+            .unwrap();
+        assert!(st.rate_run(&sid, None, "bad", Some("fixture")).is_err());
+        st.transaction(|nested| {
+            assert!(nested.mark_last_run_followup(&sid, "edited").is_err());
+            Ok(())
+        })
+        .unwrap();
+        let unchanged: bool = st
+            .conn
+            .query_row(
+                "SELECT rating='' AND rating_comment IS NULL AND followup='' FROM runs WHERE id=?1",
+                params![run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
+        assert_eq!(primary_outcome(&st, &run), "completed");
+        st.conn
+            .execute_batch("DROP TRIGGER reject_feedback")
+            .unwrap();
+        st.mark_last_run_followup(&sid, "corrected").unwrap();
+        assert_eq!(primary_outcome(&st, &run), "corrected");
+    }
+
+    #[test]
+    fn late_primary_task_insertion_and_unrating_preserve_corrections() {
+        for correction_first in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            let session_id = store.create_session(None).unwrap().id;
+            let run_id = store.create_run(&session_id).unwrap();
+            store.set_run_status(&run_id, "completed").unwrap();
+            if correction_first {
+                store
+                    .mark_last_run_followup(&session_id, "corrected")
+                    .unwrap();
+            }
+            store
+                .rate_run(&session_id, Some(&run_id), "bad", None)
+                .unwrap();
+            if !correction_first {
+                store.mark_last_run_followup(&session_id, "edited").unwrap();
+            }
+            record_primary(&store, &session_id, &run_id, "task");
+            assert_eq!(primary_outcome(&store, &run_id), "rated_bad");
+
+            store
+                .rate_run(&session_id, Some(&run_id), "", None)
+                .unwrap();
+            assert_eq!(
+                primary_outcome(&store, &run_id),
+                if correction_first {
+                    "corrected"
+                } else {
+                    "edited"
+                }
+            );
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let session_id = store.create_session(None).unwrap().id;
+        let run_id = store.create_run(&session_id).unwrap();
+        store.set_run_status(&run_id, "completed").unwrap();
+        store
+            .rate_run(&session_id, Some(&run_id), "bad", None)
+            .unwrap();
+        record_primary(&store, &session_id, &run_id, "task");
+        store
+            .mark_last_run_followup(&session_id, "corrected")
+            .unwrap();
+        assert_eq!(primary_outcome(&store, &run_id), "rated_bad");
+        store
+            .rate_run(&session_id, Some(&run_id), "", None)
+            .unwrap();
+        assert_eq!(primary_outcome(&store, &run_id), "corrected");
+    }
+
+    #[test]
+    fn inserted_primary_task_preserves_both_feedback_orders_for_each_correction() {
+        for followup in ["edited", "corrected"] {
+            for correction_first in [true, false] {
+                let store = Store::open_in_memory().unwrap();
+                let session_id = store.create_session(None).unwrap().id;
+                let run_id = store.create_run(&session_id).unwrap();
+                store.set_run_status(&run_id, "completed").unwrap();
+                record_primary(&store, &session_id, &run_id, "task");
+
+                if correction_first {
+                    store.mark_last_run_followup(&session_id, followup).unwrap();
+                    assert_eq!(primary_outcome(&store, &run_id), followup);
+                    store
+                        .rate_run(&session_id, Some(&run_id), "bad", None)
+                        .unwrap();
+                } else {
+                    store
+                        .rate_run(&session_id, Some(&run_id), "bad", None)
+                        .unwrap();
+                    store.mark_last_run_followup(&session_id, followup).unwrap();
+                }
+
+                let run_outcome = store.run_metric(&run_id).unwrap().unwrap().outcome;
+                assert_eq!(run_outcome, "rated_bad");
+                assert_eq!(primary_outcome(&store, &run_id), run_outcome);
+
+                store
+                    .rate_run(&session_id, Some(&run_id), "", None)
+                    .unwrap();
+                assert_eq!(
+                    store.run_metric(&run_id).unwrap().unwrap().outcome,
+                    followup
+                );
+                assert_eq!(primary_outcome(&store, &run_id), followup);
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_rating_before_primary_task_insertion_restores_unrated_outcome() {
+        for (followup, expected) in [
+            ("", "completed"),
+            ("edited", "edited"),
+            ("corrected", "corrected"),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let session_id = store.create_session(None).unwrap().id;
+            let run_id = store.create_run(&session_id).unwrap();
+            store.set_run_status(&run_id, "completed").unwrap();
+            if !followup.is_empty() {
+                store.mark_last_run_followup(&session_id, followup).unwrap();
+            }
+            store
+                .rate_run(&session_id, Some(&run_id), "bad", None)
+                .unwrap();
+            store
+                .rate_run(&session_id, Some(&run_id), "", None)
+                .unwrap();
+            record_primary(&store, &session_id, &run_id, "task");
+
+            assert_eq!(primary_outcome(&store, &run_id), expected);
         }
     }
 }
