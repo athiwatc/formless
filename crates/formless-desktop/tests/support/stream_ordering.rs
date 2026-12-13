@@ -371,7 +371,8 @@ async fn exercise_step_handoff(
         .iter()
         .all(|event| event["step_id"].as_str() != Some(step.as_str())));
     drop(client);
-    drop(observer);
+    // Keep one subscriber through handoff. Losing the last client instead
+    // pauses the Run and retires the pending Step (run_control_acceptance).
     let restored = if future_reader {
         Client::start_future_attempts_for_validation(fixture.endpoint.clone())
     } else {
@@ -386,6 +387,7 @@ async fn exercise_step_handoff(
     until(&restored,"step-restored-client-inventory",|update| {
         matches!(step_inventory(&update),Some(formless_desktop::steps::Inventory::Snapshot(s)) if s.prompts.len()==1 && s.prompts[0].step_id==step)
     }).await;
+    drop(observer);
     let mut observer = Observer::connect(&fixture.endpoint, &fixture.session).await;
     let after = snapshot(&mut observer, &fixture.session).await;
     assert_eq!(after["step_mode"], true);
