@@ -246,6 +246,14 @@ fn is_running(pid: u32) -> bool {
 fn is_running(_: u32) -> bool {
     false
 }
+fn assert_descendant_stopped(pid: u32) {
+    // Group termination is asynchronous. Only the direct child can be waited on.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while is_running(pid) {
+        assert!(Instant::now() < deadline, "group member {pid} survived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 fn assert_reaped(pid: u32) {
     assert!(!is_running(pid), "owned fixture child is still running");
     #[cfg(unix)]
@@ -341,10 +349,7 @@ fn run_and_spawn_deadlines_terminate_the_group_and_preserve_timeout_status() {
             "deadline did not bound fixture runtime"
         );
         assert_reaped(f.pid("parent.pid"));
-        assert!(
-            !is_running(f.pid("child.pid")),
-            "a timed-out group member survived"
-        );
+        assert_descendant_stopped(f.pid("child.pid"));
     }
 }
 
@@ -479,10 +484,7 @@ fn normal_leader_exit_closes_background_group_pipes_before_reaping() {
     assert_eq!(value["status"]["code"], 0);
     assert_eq!(value["status"]["timed_out"], false);
     assert_reaped(f.pid("parent.pid"));
-    assert!(
-        !is_running(f.pid("child.pid")),
-        "an exited leader left a running background group member"
-    );
+    assert_descendant_stopped(f.pid("child.pid"));
 }
 
 #[test]
