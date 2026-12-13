@@ -58,6 +58,7 @@ mod session_marks;
 mod session_rename;
 mod session_ui;
 mod settings;
+mod switcher;
 mod tab_view;
 mod text;
 mod text_history;
@@ -445,6 +446,7 @@ enum Pending {
         instruction: String,
     },
     ListSessions,
+    SwitcherPage,
     SessionListPage {
         generation: u64,
         append: bool,
@@ -2456,6 +2458,7 @@ struct App {
     on_start: String,
     /// The Ctrl+K Session switcher: (query, selected row).
     switcher: Option<(String, usize)>,
+    switcher_catalog: Option<switcher::Catalog>,
     switcher_page_rows: std::cell::Cell<usize>,
     rollback_page_rows: std::cell::Cell<usize>,
     rollback_visible_version: std::cell::Cell<Option<i64>>,
@@ -2967,6 +2970,7 @@ impl App {
             approval_explain: false,
             quit_confirm: false,
             switcher: None,
+            switcher_catalog: None,
             switcher_page_rows: std::cell::Cell::new(10),
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
@@ -3078,6 +3082,7 @@ impl App {
 
     /// Initial connection and reconnect both refresh connection-specific state.
     fn attach_daemon(&mut self, client: DaemonClient, inbox: mpsc::Receiver<ServerMessage>) {
+        self.retire_switcher_catalog();
         self.release_marked_input();
         self.marked.disconnect();
         if self
@@ -3159,6 +3164,7 @@ impl App {
     /// The daemon went away (restart, crash): keep everything on screen,
     /// show "reconnecting…" and try again every 2 s (SPEC §10.5).
     fn daemon_lost(&mut self) {
+        self.retire_switcher_catalog();
         self.release_marked_input();
         self.marked.disconnect();
         if self
@@ -3936,6 +3942,10 @@ impl App {
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
+            if matches!(kind, Pending::SwitcherPage) {
+                self.switcher_page(None);
+                continue;
+            }
             if self.stale_call_jump(&kind) {
                 continue;
             }
@@ -4255,6 +4265,12 @@ impl App {
                     let Some(kind) = self.pending.remove(&id) else {
                         continue;
                     };
+                    if matches!(kind, Pending::SwitcherPage) && (lost || !ok || result.is_none()) {
+                        if !lost {
+                            self.switcher_page(None);
+                        }
+                        continue;
+                    }
                     if matches!(&kind, Pending::ToolCallSession { .. }) {
                         if lost || self.stale_call_jump(&kind) {
                             continue;
@@ -4657,6 +4673,7 @@ impl App {
                             }
                         }
                         Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
+                        Pending::SwitcherPage => self.switcher_page(Some(result)),
                         Pending::SessionListPage { generation, append } => {
                             if generation == self.session_page_generation {
                                 match serde_json::from_value::<SessionListPage>(result) {
@@ -6899,6 +6916,7 @@ impl App {
         if lost {
             self.daemon_lost();
         }
+        self.check_switcher_context();
     }
 
     /// `/queue [edit|rm|up|down N]`: the messages waiting for this Run.
@@ -7538,6 +7556,9 @@ impl App {
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
+        if !self.is_current(&id) {
+            self.retire_switcher_catalog();
+        }
         self.retire_call_jumps(|_, _| true);
         self.voice.reset();
         let next_session = self
@@ -8911,6 +8932,7 @@ impl App {
                 ));
             }
             Event::SessionUpdated { session } => {
+                self.switcher_change(&session.id, (!session.archived).then_some(&session));
                 self.marked.update(
                     &session,
                     self.session_page_loading
@@ -8941,6 +8963,7 @@ impl App {
                 }
             }
             Event::SessionDeleted { id } => {
+                self.switcher_change(&id, None);
                 self.marked.deleted(&id);
                 if self.is_current(&id)
                     || self
@@ -10079,6 +10102,9 @@ impl App {
 
     /// Switch view and fetch what it shows.
     fn open_view(&mut self, view: View) {
+        if view != self.view {
+            self.retire_switcher_catalog();
+        }
         self.source_serial = self.source_serial.wrapping_add(1);
         self.settings_download_armed = false;
         self.search_serial = self.search_serial.wrapping_add(1);
@@ -12388,7 +12414,7 @@ impl App {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.editor.is_none()
         {
-            self.switcher = Some((String::new(), 0));
+            self.open_switcher();
             return;
         }
         if self.switcher.is_some() {
@@ -15061,6 +15087,7 @@ impl App {
         if let Some((query, selected)) = &mut self.switcher {
             query.push_str(&single_line_query_paste(text));
             *selected = 0;
+            self.pin_switcher_row(None);
             return;
         }
         if self.rollback_pick.is_some() || self.forecast.modal.is_some() || self.quit_confirm {
@@ -16935,14 +16962,15 @@ fn is_error_note(note: &str) -> bool {
 const TOAST_SECS: u64 = 6;
 
 /// One bounded switcher row; matching/scoring stays in `switcher_matches`.
-fn switcher_session_line(
-    session: &SessionInfo,
+fn switcher_session_line<'a>(
+    session: impl Into<switcher::Row<'a>>,
     query: &str,
     width: usize,
     selected: bool,
     color: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Line<'static> {
+    let session = session.into();
     let clip = |value: &str, width| {
         if width == 0 {
             String::new()
@@ -16953,9 +16981,8 @@ fn switcher_session_line(
     let tag_parts: Vec<_> = session.tags.iter().map(|tag| format!("#{tag}")).collect();
     let tags = tag_parts.join(" ");
     let tag_only = !query.trim().is_empty()
-        && formless_core::fuzzy::fuzzy_match(query, &session.name).is_none()
-        && formless_core::fuzzy::fuzzy_match(query, session.preview.as_deref().unwrap_or(""))
-            .is_none();
+        && formless_core::fuzzy::fuzzy_match(query, session.name).is_none()
+        && formless_core::fuzzy::fuzzy_match(query, session.preview.unwrap_or("")).is_none();
     let priority = if tag_only {
         formless_core::fuzzy::fuzzy_match(query, &tags)
             .and_then(|(_, positions)| positions.first().copied())
@@ -16993,7 +17020,7 @@ fn switcher_session_line(
     let name_budget = available
         .saturating_sub(tag_budget + if tag_budget > 0 { 2 } else { 0 })
         .min(40);
-    let name = clip(&session.name, name_budget);
+    let name = clip(session.name, name_budget);
     let tags = clip(&tags, tag_budget);
     let tag_text = if tags.is_empty() {
         String::new()
@@ -17003,10 +17030,9 @@ fn switcher_session_line(
     let used = text::width(&marker) + text::width(&name) + text::width(&tag_text);
     let metadata = format!(
         "  {}{}",
-        ui::relative_time(&session.updated_at, now),
+        ui::relative_time(session.updated_at, now),
         session
             .preview
-            .as_deref()
             .map(|preview| format!(" · “{preview}”"))
             .unwrap_or_default()
     );
@@ -17031,7 +17057,8 @@ fn draw_switcher(f: &mut Frame, app: &App, query: &str, sel: usize) {
     let matches = app.switcher_matches(query);
     let rows = (area.height as usize).saturating_sub(8).clamp(1, 12);
     app.switcher_page_rows.set(rows);
-    let sel = sel.min(matches.len().saturating_sub(1));
+    let choice = app.switcher_position(&matches, sel);
+    let sel = choice.unwrap_or_default();
     let start = sel.saturating_sub(rows - 1);
     let mut lines = vec![Line::from(vec![
         Span::styled("Session  ", ui::dim(app.color)),
@@ -17041,15 +17068,22 @@ fn draw_switcher(f: &mut Frame, app: &App, query: &str, sel: usize) {
     let w = 90.min(area.width.saturating_sub(2)).max(1);
     for (k, &i) in matches.iter().enumerate().skip(start).take(rows) {
         lines.push(switcher_session_line(
-            &app.sessions[i],
+            app.switcher_row(i),
             query,
             w.saturating_sub(2) as usize,
-            k == sel,
+            Some(k) == choice,
             app.color,
             now,
         ));
     }
-    if matches.is_empty() {
+    if choice.is_none() {
+        lines.push(Line::styled(
+            "  Selection unavailable · move to choose again",
+            ui::dim(app.color),
+        ));
+    } else if let Some(status) = app.switcher_status() {
+        lines.push(Line::styled(format!("  {status}"), ui::dim(app.color)));
+    } else if matches.is_empty() {
         lines.push(Line::styled(
             "  no match · Ctrl+N starts a Session with this name",
             ui::dim(app.color),
@@ -17058,7 +17092,11 @@ fn draw_switcher(f: &mut Frame, app: &App, query: &str, sel: usize) {
     lines.push(Line::styled(
         format!(
             "{}/{} · Enter switch · Ctrl+N new Session named this · Esc close",
-            if matches.is_empty() { 0 } else { sel + 1 },
+            if matches.is_empty() || choice.is_none() {
+                0
+            } else {
+                sel + 1
+            },
             matches.len()
         ),
         ui::dim(app.color),
@@ -19432,23 +19470,18 @@ impl App {
     /// Sessions matching the switcher's query, best first (newest first
     /// with no query): fuzzy on name, tags and the last message.
     fn switcher_matches(&self, query: &str) -> Vec<usize> {
-        let mut scored: Vec<(i64, usize)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.archived)
-            .filter_map(|(i, s)| {
-                let fields = [
-                    s.name.clone(),
-                    s.tags
-                        .iter()
-                        .map(|t| format!("#{t}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    s.preview.clone().unwrap_or_default(),
-                ];
-                fields
+        let mut scored: Vec<(i64, usize)> = (0..self.switcher_count())
+            .filter(|&i| self.switcher_catalog.is_some() || !self.sessions[i].archived)
+            .filter_map(|i| {
+                let s = self.switcher_row(i);
+                let tags = s
+                    .tags
                     .iter()
+                    .map(|t| format!("#{t}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                [s.name, tags.as_str(), s.preview.unwrap_or_default()]
+                    .into_iter()
                     .enumerate()
                     .filter_map(|(k, f)| {
                         // The name counts most, then tags, then the preview.
@@ -19461,9 +19494,9 @@ impl App {
             .collect();
         if query.trim().is_empty() {
             scored.sort_by(|a, b| {
-                self.sessions[b.1]
+                self.switcher_row(b.1)
                     .updated_at
-                    .cmp(&self.sessions[a.1].updated_at)
+                    .cmp(self.switcher_row(a.1).updated_at)
             });
         } else {
             scored.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -19474,36 +19507,48 @@ impl App {
     /// Ctrl+K switcher keys: type to filter, ↑/↓, Enter switches, Ctrl+N
     /// starts a Session named after the query, Esc closes.
     fn switcher_key(&mut self, key: KeyEvent) {
+        self.check_switcher_context();
         let Some((query, sel)) = self.switcher.clone() else {
             return;
         };
         let matches = self.switcher_matches(&query);
+        let choice = self.switcher_position(&matches, sel);
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         match key.code {
-            KeyCode::Esc => self.switcher = None,
+            KeyCode::Esc => self.close_switcher(),
             KeyCode::Char('n') if ctrl => {
                 let name = Some(query.trim().to_string()).filter(|q| !q.is_empty());
-                self.switcher = None;
+                self.close_switcher();
                 self.request(Pending::CreateSession, Request::CreateSession { name });
             }
             KeyCode::Enter => {
-                self.switcher = None;
-                if let Some(&i) = matches.get(sel.min(matches.len().saturating_sub(1))) {
-                    let id = self.sessions[i].id.clone();
+                let Some(choice) = choice else {
+                    return;
+                };
+                if let Some(&i) = matches.get(choice) {
+                    let id = self.switcher_row(i).id.to_owned();
+                    self.close_switcher();
                     self.switch_session(id.clone());
                     self.request(Pending::GetSession, Request::GetSession { id });
                     self.view = View::Chat;
+                } else if self.switcher_status().is_none() {
+                    self.close_switcher();
                 }
             }
             _ => {
                 let mut query = query;
                 if let Some(changed) = query::edit(&mut query, &key) {
                     if changed {
+                        self.pin_switcher_row(None);
                         self.switcher = Some((query, 0));
                     }
-                } else if let Some(selected) =
-                    query::navigate(&key, sel, matches.len(), self.switcher_page_rows.get())
-                {
+                } else if let Some(selected) = query::navigate(
+                    &key,
+                    choice.unwrap_or(sel),
+                    matches.len(),
+                    self.switcher_page_rows.get(),
+                ) {
+                    self.pin_switcher_row(matches.get(selected).copied());
                     self.switcher = Some((query, selected));
                 }
             }
@@ -26870,6 +26915,7 @@ mod tests {
             approval_explain: false,
             quit_confirm: false,
             switcher: None,
+            switcher_catalog: None,
             switcher_page_rows: std::cell::Cell::new(10),
             rollback_page_rows: std::cell::Cell::new(10),
             rollback_visible_version: std::cell::Cell::new(None),
