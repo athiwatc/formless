@@ -1078,7 +1078,7 @@
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
-      "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
+      "step mode: pause before top-level Tool calls only": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น",
       "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
@@ -1881,7 +1881,7 @@
     if (view === "tools") { refreshTools(); refreshModules(); }
     if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
     if (view === "proposals") refreshProposals();
-    if (view === "approvals") refreshApprovals();
+    if (view === "approvals") { refreshApprovals(); refreshDenialOverview(); }
     if (view === "settings") refreshSettings();
     renderChrome();
     renderView();
@@ -2420,8 +2420,12 @@
       ok: "Run comparison",
     }))) return;
     if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
-    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null, ack_notice: true });
+    if (r) {
+      note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish");
+      if (r.comparison_id) note("Read these results with: formless sessions comparison " + r.comparison_id);
+      refreshSessions();
+    }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -2625,7 +2629,8 @@
         const s = row.session;
         const running = S.running.has(s.id);
         const paused = !running && s.last_run_status === "paused";
-        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused"].filter(Boolean).join(", ");
+        const comparison = s.forked_from && (s.tags || []).find(t => t.startsWith("comparison:cmp1:"));
+        const state = [s.pinned && "Pinned", running && "Running", paused && "Paused", comparison && "Comparison"].filter(Boolean).join(", ");
         const stateId = "session-state-" + s.id;
         const menu = h("button", {
           class: "icon-btn menu", type: "button", "aria-label": "Session actions", "aria-haspopup": "menu",
@@ -2644,6 +2649,7 @@
           running ? h("span", { class: "running", title: "running", "aria-hidden": "true" })
             : paused ? h("span", { class: "state", title: "paused", "aria-hidden": "true" }, "⏸") : null,
           h("span", { class: "name", title: s.name, style: "padding-inline-start:" + (row.depth * 0.75) + "rem" }, s.pinned ? "★ " : null, row.depth ? "↳ " : null, s.name,
+            comparison ? h("span", { class: "muted", title: "formless sessions comparison " + comparison.slice("comparison:".length) }, " · Comparison") : null,
             row.note ? h("span", { class: "muted lineage", title: row.note }, " · " + row.note) : null,
             s.preview ? h("span", { class: "preview", title: s.preview }, s.preview) : null),
           h("span", { class: "when", "data-updated-at": s.updated_at,
@@ -7302,6 +7308,7 @@
               scopePicker(req, c))),
         req.detail && !req.tool_id ? null : h("li", null, h("span", { class: "tag" }, "memory " + req.memory_mb + " MB"))),
       req.code ? h("details", { class: "chip" }, h("summary", null, "Code (first lines)"), h("pre", { class: "diff" }, approvalText(req.code))) : null,
+      req.tool_id && Number.isSafeInteger(req.version) && req.version > 0 ? approvalSource(req) : null,
       h("p", { class: "muted" }, tr(promo
         ? "The new version replaces the current one; rollback stays available."
         : "Approve lasts for this Tool until its capabilities widen. Allow once covers this call only."))));
@@ -7682,7 +7689,9 @@
       try { await rememberApprovalHelp(); }
       catch (error) { note("Could not save the approval help preference (" + error.message + ")", true); }
     }
-    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : ""));
+    const denialHint = !approved && rememberDenial && req.tool_id && req.kind !== "promotion"
+      ? ". To undo, open Approvals → Remembered denials and choose Forget." : "";
+    note((approved ? "approved " : "denied ") + (req.kind === "promotion" ? "promotion of " : "") + req.tool_name + (scope === "once" ? " once" : scope === "session" ? " for this Session" : scope === "hour" ? " for an hour" : "") + denialHint);
     if (!S.approvals.length && isRunning()) setActivity("waiting for model");
     renderApproval();
     renderStatus();
@@ -7834,6 +7843,47 @@
     renderApprovals();
     return true;
   }
+  let denialOverviewSeq = 0;
+  async function refreshDenialOverview() {
+    const seq = ++denialOverviewSeq;
+    if (!$("denial-overview").open || S.view !== "approvals") return;
+    const scope = S.storageScope, socket = S.ws;
+    const current = () => seq === denialOverviewSeq && S.ws === socket && S.storageScope === scope
+      && S.view === "approvals" && $("denial-overview").open;
+    const list = $("remembered-denials"), overview = $("security-overview");
+    list.textContent = "Loading…";
+    overview.textContent = "Loading…";
+    const [denials, security] = await Promise.allSettled([request({ type: "list_denials" }), request({ type: "security_status" })]);
+    if (!current()) return;
+    if (security.status === "fulfilled") {
+      overview.textContent = security.value.report || JSON.stringify(security.value, null, 2);
+    } else {
+      overview.textContent = "Security overview unavailable.";
+    }
+    if (denials.status !== "fulfilled" || !Array.isArray(denials.value)) {
+      list.textContent = "Remembered denials unavailable.";
+      return;
+    }
+    list.replaceChildren();
+    if (!denials.value.length) list.textContent = "No remembered denials.";
+    for (const row of denials.value) {
+      list.append(h("div", { class: "actions" },
+        h("code", {}, row.capability),
+        h("span", { class: "muted" }, row.tool_name),
+        h("button", { type: "button", class: "btn small", onclick: async () => {
+          if (!current()) return;
+          if (!await ask({ title: "Forget remembered denial?", body: h("p", {}, row.capability), ok: "Forget" })) return;
+          if (!current()) return;
+          try {
+            await request({ type: "forget_denial", capability: row.capability });
+          } catch (error) {
+            if (current()) toast("Could not confirm removal: " + error.message, true);
+          }
+          if (current()) await refreshDenialOverview();
+        } }, "Forget")));
+    }
+  }
+  $("denial-overview").addEventListener("toggle", refreshDenialOverview);
   const grantKey = (g) => [g.tool_id, g.capability, g.scope, g.session_id || ""].join("|");
   function shownGrants() {
     const fam = $("approvals-family").value;
@@ -7936,10 +7986,73 @@
   $("revoke-selected").onclick = () => revokeGrants(shownGrants().filter((g) => S.grantsSelected.has(grantKey(g))));
   $("revoke-all").onclick = () => revokeGrants(shownGrants());
 
+  // Older daemons ignore the selector. Never present their latest source as
+  // the requested historical version, especially in a pending approval.
+  async function loadRegistrySource(kind, id, version, pre, active) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const valid = () => S.channel === channel && S.ws === ws && S.conn === conn && pre.isConnected && active();
+    if (!valid()) return false;
+    pre.textContent = "Loading v" + version + "…";
+    try {
+      const result = await request({ type: "get_" + kind, id, versions: { version } });
+      if (!valid()) return false;
+      const selected = result?.[kind]?.id === id && Array.isArray(result.versions) &&
+        result.versions.find((v) => v.version === version);
+      if (typeof selected?.code !== "string") throw new Error("No source returned for v" + version + ".");
+      pre.textContent = approvalText(selected.code);
+      return true;
+    } catch (e) {
+      if (valid()) pre.textContent = approvalText(e.message || e);
+      return false;
+    }
+  }
+  function approvalSource(req) {
+    const pre = h("pre", { class: "diff" });
+    let pending = false;
+    const details = h("details", { class: "chip", ontoggle: async () => {
+      if (!details.open || pending) return;
+      pending = true;
+      pending = await loadRegistrySource("tool", req.tool_id, req.version, pre, () => S.approvals[0] === req);
+    } }, h("summary", null, "Full code v" + req.version), pre);
+    return details;
+  }
+  function registryHistory(kind, d, rollback) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const owner = d[kind];
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
+    const select = h("select", { "aria-label": owner.name + " source version" },
+      history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
+        "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
+        (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
+        (v.size_bytes == null ? "" : " · " + uiFormat(v.size_bytes) + " B"))));
+    const action = h("div", { class: "detail-actions" });
+    let sequence = 0;
+    select.addEventListener("change", async () => {
+      const step = ++sequence, version = Number(select.value);
+      const active = () => step === sequence && select.isConnected &&
+        S.channel === channel && S.ws === ws && S.conn === conn &&
+        (kind === "module" ? S.moduleDetail === d : S.toolDetail === d && S.selectedTool === owner.id);
+      action.replaceChildren();
+      pre.textContent = "";
+      pre.hidden = version === owner.current_version;
+      if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
+      const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
+      if (loaded && active()) action.replaceChildren(h("button", {
+        type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
+      }, "Roll back to v" + version));
+    });
+    return h("div", { class: "versions" }, select, pre, action);
+  }
+
   // ----------------------------------------------------- modules (§7.7)
+  let moduleSeq = 0;
   async function openModule(id) {
+    const seq = ++moduleSeq, channel = S.channel, ws = S.ws, conn = S.conn;
     S.moduleEditing = false;
-    S.moduleDetail = id ? await act({ type: "get_module", id }) : null;
+    const detail = id ? await act({ type: "get_module", id, versions: "history" }) : null;
+    if (seq !== moduleSeq || channel !== S.channel || ws !== S.ws || conn !== S.conn) return;
+    S.moduleDetail = detail;
     renderTools();
   }
   function moduleDetail(d) {
@@ -7948,12 +8061,9 @@
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-          v.version === m.current_version
-            ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-            : h("button", { class: "version", type: "button", title: "Make v" + v.version + "'s code current again (as a new version)", onclick: async () => {
-              if (await act({ type: "rollback_module", id: m.id, version: v.version }, "Rolled " + m.name + " back to v" + v.version + "'s code")) openModule(m.id);
-            } }, "v" + v.version + " " + v.author)))),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, async (version) => {
+          if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+        })),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
     if (S.moduleEditing) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
@@ -8099,10 +8209,11 @@
     const channel = S.channel, ws = S.ws, conn = S.conn;
     const valid = () => {
       const d = S.toolDetail;
-      const idx = d && d.versions.findIndex((v) => v.version === to);
+      const history = d?.version_summaries?.length ? d.version_summaries : d?.versions;
+      const idx = history?.findIndex((v) => v.version === to);
       return S.channel === channel && S.ws === ws && S.conn === conn &&
         S.selectedTool === id && d && d.tool.id === id && d.tool.current_version === to &&
-        idx > 0 && d.versions[idx - 1].version === from;
+        idx > 0 && history[idx - 1].version === from;
     };
     const pre = h("pre", { class: "diff" }, "Open to load changes.");
     const details = h("details", { class: "chip" }, h("summary", null, "Changes v" + from + " → v" + to), pre);
@@ -8142,10 +8253,7 @@
     box.append(h("h3", null, toolLabel(t)), h("p", { class: "muted", style: "margin:0" }, t.description), descriptionReviewCard(d.description_review, d.description_reviews));
     box.append(h("dl", { class: "kv" },
       h("dt", null, "Status"), h("dd", null, h("span", { class: "status-pill " + (t.disabled ? "mid" : t.needs_attention ? "bad" : t.retired ? "" : "good") }, t.disabled ? "switched off" : t.needs_attention ? "needs attention" : t.retired ? "retired" : "active")),
-      h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-        v.version === t.current_version
-          ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-          : h("button", { class: "version", type: "button", title: "Roll back to v" + v.version, onclick: () => rollbackTool(t, v.version) }, "v" + v.version + " " + v.author)))),
+      h("dt", null, "Versions"), h("dd", null, registryHistory("tool", d, (version) => rollbackTool(t, version))),
       h("dt", null, "Tags"), h("dd", null, h("input", { class: "tags-input", type: "text", value: (t.tags || []).join(" "), placeholder: "git web …", "aria-label": "Tags, separated by spaces", title: "Enter saves",
         onkeydown: (e) => { if (e.key === "Enter") act({ type: "set_tool_tags", id: t.id, tags: e.target.value.split(/[\s,]+/).filter(Boolean) }, "Tags saved"); } })),
       h("dt", null, "Uses"), h("dd", null, dependencyLinks(d.uses), (d.modules || []).length ? h("span", { class: "muted" }, (d.uses || []).length ? " · modules " : "modules ", d.modules.join(", ")) : null, !(d.uses || []).length && !(d.modules || []).length ? h("span", { class: "muted" }, "nothing") : null),
@@ -8179,10 +8287,11 @@
         h("div", { class: "muted" }, "input"), h("pre", null, pretty(d.example.input)),
         h("div", { class: "muted" }, "output"), h("pre", null, pretty(d.example.output))));
     }
-    const idx = d.versions.findIndex((v) => v.version === t.current_version);
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const idx = history.findIndex((v) => v.version === t.current_version);
     if (idx > 0) {
       // What the current version changed (optimiser promotion or agent edit).
-      const from = d.versions[idx - 1].version;
+      const from = history[idx - 1].version;
       box.append(toolVersionChanges(t.id, from, t.current_version));
     }
     const editing = S.editingCode && S.editingCode.toolId === t.id;
@@ -8489,6 +8598,10 @@
     return value;
   }
 
+  function mcpLoginVisible(server) {
+    return server.transport === "http" && server.state === "auth needed";
+  }
+
   function renderSettings() {
     const box = $("settings");
     const focused = document.activeElement;
@@ -8565,7 +8678,7 @@
           h("td", { class: "num" }, m.tool_count + " tools" + (m.disabled_tools && m.disabled_tools.length ? " (" + m.disabled_tools.length + " off)" : "")),
           h("td", null,
             h("button", { class: "btn small", type: "button", onclick: () => act({ type: "restart_mcp_server", name: m.name }, "Restarted " + m.name).then(refreshSettings) }, "Restart"),
-            m.state === "auth needed" ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
+            mcpLoginVisible(m) ? h("button", { class: "btn small", type: "button", onclick: () => note("log in from a terminal: formless mcp login " + m.name) }, "Login") : null,
             m.transport === "stdio" ? h("button", { class: "btn small", type: "button", onclick: () => showMcpLog(m.name) }, "Log") : null,
             m.disabled ? null : h("button", { class: "btn small", type: "button", onclick: () => showMcpTools(m.name) }, "Tools"),
             h("button", { class: "btn small danger", type: "button", onclick: async () => {
@@ -9475,10 +9588,12 @@
     const v = await act({ type: "status" });
     if (!v) return;
     const r = v.resources || {};
+    const cpuSemantics = r.cpu_percent_semantics === "lifetime_average" ? "lifetime average" :
+      r.cpu_percent_semantics === "decaying_average" ? "decaying average" : "best-effort";
     const rows = [
       ["daemon", "pid " + v.pid + " · " + v.version],
       ["uptime", r.uptime_secs != null ? daemonUptime(r.uptime_secs) : "?"],
-      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · cpu " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
+      ["memory", r.memory_bytes != null ? humanBytes(r.memory_bytes) + " · CPU " + cpuSemantics + " " + (r.cpu_percent != null ? uiFixed(r.cpu_percent, 1) : "?") + "%" : "n/a"],
       ["database", humanBytes(r.db_bytes) + " · artifacts " + humanBytes(r.artifacts_bytes)],
       ["work", v.sessions + " Sessions · " + (v.running_sessions || []).length + " running Runs · " + r.running_invocations + " pending Invocations"],
     ];
@@ -9500,7 +9615,11 @@
   async function showMcpLog(name) {
     const trigger = document.activeElement;
     const r = await act({ type: "mcp_server_log", name, lines: 200 });
-    if (r) modal("MCP " + name + " log", h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : "(no output yet)"), { trigger });
+    if (!r) return;
+    const metadata = r.file ? r.file + (Number.isFinite(r.bytes) ? " (" + r.bytes + " bytes)" : "") : "";
+    modal("MCP " + name + " log", h("div", null,
+      metadata ? h("p", { class: "muted" }, metadata) : null,
+      h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : r.message || "(no output yet)")), { trigger });
   }
   function mcpToolAccessLabel(tool) {
     if (typeof tool.enabled !== "boolean") return "unknown";
@@ -10056,7 +10175,7 @@
     S.toolDetailError = null;
     renderView();
     if (!quiet && S.editingCode && S.editingCode.toolId !== id) S.editingCode = null;
-    const d = await act({ type: "get_tool", id }, null, undefined, () => selectTool(id, true));
+    const d = await act({ type: "get_tool", id, versions: "history" }, null, undefined, () => selectTool(id, true));
     if (seq !== toolSeq || S.selectedTool !== id) return;
     if (d) S.toolDetail = d;
     else S.toolDetailError = id;
@@ -10229,10 +10348,12 @@
     S.others = [];
     request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
       .then((r) => {
+        if (seq !== sessionSeq || S.current !== id) return;
         // The client list can arrive before this reply: drop ourselves now.
         S.conn = r && r.conn;
         S.others = (S.others || []).filter((c) => c.conn !== S.conn);
         renderStatus();
+        if (r?.comparison_ack_v1) return request({ type: "watch_comparison_notices", session_id: id });
       }).catch(() => {});
     prefs.set(sessionStorageKey(S.storageScope), id);
     S.editMessageId = editingMessageId || null;
@@ -10710,9 +10831,9 @@
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
     { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
-    { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
+    { name: "step", group: "Run control", desc: "step mode: pause before top-level Tool calls only", run: async () => {
       S.stepMode = !S.stepMode;
-      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
+      if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused" : "step mode off");
     } },
     { name: "files", group: "Run control", desc: "the files the last Run changed, with diffs", run: () => showRunFiles() },
     { name: "rewind", args: "[PATH]", group: "Run control", desc: "put the last Run's file changes back (one file, or all)", run: async (arg) => {
@@ -11624,14 +11745,45 @@
         return;
       case "comparison_ready":
         if (here) {
+          // Remember only recently presented IDs across connection changes.
+          // A lost ACK must trigger a new receipt, not a second dialog.
+          const id = ev.ack_required && ev.comparison_id;
+          const seen = S.presentedComparisons ||= new Set();
+          const acknowledge = () => {
+            if (!id) return;
+            seen.add(id);
+            if (seen.size > 128) seen.delete(seen.values().next().value);
+            request({ type: "ack_comparison_notice", comparison_id: id }).catch(() => {});
+          };
+          if (id && seen.has(id)) { acknowledge(); break; }
+          if (ev.error) { note(ev.error, true); acknowledge(); break; }
           const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
+          const channel = S.channel, conn = S.conn;
+          const stillHere = () => S.current === ev.session_id && S.channel === channel && S.conn === conn;
+          // An adopted report can be displayed on one of its own forks.
+          // Never offer to delete the active Session or keep a missing fork.
+          const canClean = ev.results.length > 1 && ev.results.every(r => r.session_id && r.session_id !== ev.session_id && r.status !== "unavailable");
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
-            h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
+            r.status !== "unavailable" && r.session_id ? h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session") : null,
+            canClean ? h("button", { class: "btn small", type: "button", onclick: async (e) => {
+              const dialog = e.currentTarget.closest(".backdrop");
+              if (!stillHere()) return;
+              const others = ev.results.filter(other => other.session_id !== r.session_id && other.session_id !== ev.session_id);
+              const ok = await ask({title: "Keep " + modelLabel(r) + " and delete other forks?", text: others.map(modelLabel).join(", "), ok:"Delete other forks", danger:true});
+              if (!ok || !stillHere()) return;
+              closeDialog(dialog);
+              for (const other of others) {
+                if (!stillHere()) return;
+                if (!await act({type:"delete_session", id:other.session_id})) return;
+              }
+              await refreshSessions();
+            } }, "Keep this fork and delete the others") : null));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
+          acknowledge();
         }
         break;
       case "step_pending":

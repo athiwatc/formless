@@ -5,7 +5,7 @@ mod plain_cli_fixture_workers;
 #[path = "support/unix_fixture_io.rs"]
 mod unix_fixture_io;
 use formless_core::Paths;
-use formless_protocol::{Request, RequestEnvelope};
+use formless_protocol::{RegistryVersions, Request, RequestEnvelope};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -270,7 +270,7 @@ impl Fixture {
                             detail_tool("tool-no-newline", "reader-no-newline", 2),
                             detail_tool("tool-missing-current", "reader-missing", 99)
                         ]),
-                        Request::GetTool { id } if tool_details => detail_report(id),
+                        Request::GetTool { id, .. } if tool_details => detail_report(id),
                         Request::ListToolMetrics { since: None } if tool_details => {
                             tool_success_rate_rows()
                         }
@@ -462,7 +462,8 @@ impl Fixture {
                             "fixture usage read failure".into(),
                         ))
                         .unwrap()
-                    } else if matches!(&envelope.request,Request::GetModule{id} if id=="missing") {
+                    } else if matches!(&envelope.request,Request::GetModule{id,..} if id=="missing")
+                    {
                         serde_json::to_value(formless_protocol::ServerMessage::err_code(
                             envelope.id,
                             formless_protocol::codes::NOT_FOUND,
@@ -796,13 +797,22 @@ fn shipped_module_reports_preserve_json_exact_source_and_read_only_requests() {
                 }
                 assert!(!text.contains("// source"));
             }
+            let expected = if json {
+                RegistryVersions::All
+            } else {
+                RegistryVersions::Summaries
+            };
             assert!(
-                matches!(&fixture.requests.lock().unwrap()[..],[Request::GetModule{id}] if id==selector)
+                matches!(&fixture.requests.lock().unwrap()[..],[Request::GetModule{id,versions}] if id==selector && *versions==expected)
             );
         }
     }
     for (version, expected) in [("1", "// source 日本語\n"), ("2", "// source ไทย")] {
+        fixture.requests.lock().unwrap().clear();
         let out = fixture.run(&["modules", "show", "full-module-id", "--version", version]);
+        assert!(
+            matches!(&fixture.requests.lock().unwrap()[..], [Request::GetModule{versions: RegistryVersions::Version(v), ..}] if *v == version.parse::<i64>().unwrap())
+        );
         assert!(
             out.status.success(),
             "{}",
@@ -2046,13 +2056,30 @@ fn shipped_tool_detail_source_mode_is_exact_and_human_history_is_readable() {
         assert_eq!(out.stdout, expected.as_bytes());
         assert!(matches!(
             &fixture.requests.lock().unwrap()[..],
-            [Request::ListTools, Request::GetTool { .. }]
+            [
+                Request::ListTools,
+                Request::GetTool {
+                    versions: RegistryVersions::Current,
+                    ..
+                }
+            ]
         ));
     }
     let missing = fixture.run(&["tools", "show", "reader-missing", "--code"]);
     assert_eq!(missing.status.code(), Some(2));
     assert!(missing.stdout.is_empty());
+    fixture.requests.lock().unwrap().clear();
     let human = fixture.run(&["tools", "show", "reader"]);
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [
+            Request::ListTools,
+            Request::GetTool {
+                versions: RegistryVersions::History,
+                ..
+            }
+        ]
+    ));
     assert!(human.status.success());
     let text = String::from_utf8(human.stdout).unwrap();
     for expected in [
@@ -2071,7 +2098,18 @@ fn shipped_tool_detail_source_mode_is_exact_and_human_history_is_readable() {
     ] {
         assert!(!text.contains(private));
     }
+    fixture.requests.lock().unwrap().clear();
     let json = fixture.run(&["tools", "show", "reader", "--json"]);
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [
+            Request::ListTools,
+            Request::GetTool {
+                versions: RegistryVersions::All,
+                ..
+            }
+        ]
+    ));
     assert!(json.status.success());
     let expected: formless_protocol::ToolDetail =
         serde_json::from_value(detail_report("tool-newline")).unwrap();

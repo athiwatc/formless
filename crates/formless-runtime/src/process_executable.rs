@@ -104,6 +104,7 @@ fn candidate(raw: PathBuf) -> Option<Program> {
         let bytes = std::ffi::CString::new(raw.as_os_str().as_bytes()).ok()?;
         // Check effective-user execute access, including ACLs, so a non-executable
         // earlier PATH entry does not hide the actual later executable.
+        // SAFETY: bytes is a live NUL-terminated path. The directory and flags are valid POSIX constants.
         if unsafe { libc::faccessat(libc::AT_FDCWD, bytes.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
             != 0
         {
@@ -137,11 +138,13 @@ fn default_path() -> Result<OsString, String> {
     use std::os::unix::ffi::OsStringExt;
     // POSIX execvp's platform default, rather than accidentally inheriting the
     // parent's PATH after an explicit child env_remove("PATH").
+    // SAFETY: POSIX permits a null output pointer with size zero to query the required size.
     let len = unsafe { libc::confstr(libc::_CS_PATH, std::ptr::null_mut(), 0) };
     if len == 0 {
         return Err("cannot establish the native default executable PATH".into());
     }
     let mut bytes = vec![0u8; len];
+    // SAFETY: The buffer owns bytes.len() writable bytes and lives through this call.
     let written = unsafe { libc::confstr(libc::_CS_PATH, bytes.as_mut_ptr().cast(), bytes.len()) };
     if written == 0 || written > bytes.len() {
         return Err("cannot read the native default executable PATH".into());

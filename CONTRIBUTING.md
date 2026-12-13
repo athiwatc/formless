@@ -6,20 +6,26 @@ the shared implementation and in `SPEC.md`, not only in a client.
 
 ## Rust version and build expectations
 
-The workspace uses Rust 2021 but does not declare a `rust-version` or promise
-an MSRV. CI uses stable; using stable locally matches CI but does not establish
-a lower-bound compatibility promise.
+The Rust 2021 workspace pins Rust 1.100.1 in [rust-toolchain.toml](rust-toolchain.toml).
+With rustup, run `rustc --version` at the repository root to check the selected
+compiler. This is a build pin, not a minimum supported Rust version (MSRV).
+
+The standalone desktop crate pins Rust 1.100.0 to match its reviewed compiler
+notices. Run desktop Cargo commands **from `crates/formless-desktop`**:
+`--manifest-path` alone does not change rustup's toolchain selection. When
+upgrading that pin, refresh the notice manifest and the desktop CI and
+release toolchains together.
 
 There is no project build-time target. Full builds and tests vary with the
-platform and Cargo cache. Developer builds use heuristic Session names by default. To build the release
-naming path with Candle and tokenizers, run
+platform and Cargo cache. Developer builds use heuristic Session names by
+default. To build the release naming path with Candle and tokenizers, run
 `cargo build -p formless-bin --features embedded-llm --locked`. The separate
 `crates/formless-desktop` crate is outside the workspace; see
 `.github/workflows/desktop.yml` when changing it.
 
 ## Local checks
 
-Rust stable, Cargo, a C compiler, and the platform build dependencies used by
+The pinned Rust toolchain, a C compiler, and the build dependencies used by
 CI are required. Linux builds need `pkg-config` and D-Bus development headers.
 Node 24 is used for relay tests.
 
@@ -33,8 +39,9 @@ The script runs the shared CI formatting, Clippy, relay tests, wire
 conformance, documentation-link, and locked workspace test commands. It is not
 all of CI. The CI workflow additionally runs:
 
-- A Linux/macOS workspace build-and-test matrix and a separate Windows daemon
-  and console smoke job.
+- Linux workspace tests with the shipping naming feature, a separate
+  model-free core build and test, and Windows daemon and console tests.
+  Manual dispatch also runs macOS workspace checks.
 - Pi extension tests, relay test-inventory validation, and Linux Chromium and
   loopback-push browser regressions.
 - Offline documentation/tooling suites and Linux AUR, Debian, and RPM
@@ -42,8 +49,8 @@ all of CI. The CI workflow additionally runs:
 - A release workspace build and smoke checks for the binary and generated
   assets.
 
-A separate desktop workflow tests the desktop crate on macOS, Linux, and
-Windows when relevant paths change. See
+A separate desktop workflow tests the desktop crate on Linux and Windows
+when relevant paths change. Manual dispatch adds macOS. See
 [the CI workflow](.github/workflows/ci.yml) and
 [desktop workflow](.github/workflows/desktop.yml) for the full matrix.
 
@@ -54,8 +61,9 @@ cargo test -p formless-protocol --locked
 cargo test -p formless-core --test setting_docs --locked
 ```
 
-To exercise embedded naming specifically, run
-`cargo test -p formless-core --features embedded-llm --lib namer::tests --locked`.
+To exercise the release feature through the CLI and the core together, run
+`cargo test --locked --workspace --features formless-bin/embedded-llm --test naming_features`.
+The enabled test uses a tiny, synthetic model and does not download weights.
 
 ### Terminal layout snapshots
 

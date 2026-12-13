@@ -85,9 +85,9 @@ jobs:
       - name: Windows release smoke tests
         if: runner.os == 'Windows'
         run: |
-          cargo test --locked -p formless-core --test windows_pipe
+          cargo test --locked -p formless-core --features embedded-llm --test windows_pipe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p formless-bin --bin formless cli_help_tests
+          cargo test --locked -p formless-bin --features embedded-llm --bin formless cli_help_tests
       - name: Reclaim completed workspace test artifacts
         shell: bash
         run: bash scripts/ci-storage-budget.sh clean-debug
@@ -112,7 +112,7 @@ jobs:
           # The man page, from the target binary (or a host build when the
           # runner can't run the target).
           "target/${{ matrix.target }}/release/formless" man > "$name/formless.1" \
-            || cargo run -q --release --locked --bin formless -- man > "$name/formless.1"
+            || cargo run -q --release --locked --features formless-bin/embedded-llm --bin formless -- man > "$name/formless.1"
           # Optional signing: when the repository provides an Apple Developer ID
           # certificate via the standard signing secrets, sign here before notarization.
           tar -czf "$name.tar.gz" "$name"

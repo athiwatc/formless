@@ -6,6 +6,7 @@
 |---|---|
 | A Rust stable toolchain (`rustup` recommended) — **source builds only** | the app is one Rust workspace, edition 2021 |
 | A C compiler (`cc` / `clang` / `gcc`) — **source builds only** | the QuickJS sandbox (`rquickjs`) is compiled from source |
+| `pkg-config` and the D-Bus development headers — **Linux source builds only** | On Debian or Ubuntu, install `build-essential`, `pkg-config` and `libdbus-1-dev` so the compiler can build QuickJS and find D-Bus. |
 | A model endpoint that **supports tool calling** | Formless supports OpenAI-compatible Chat Completions or Responses, and native Anthropic Messages. The Anthropic preset selects Messages. Other built-in presets and custom OpenAI-compatible URLs start with Chat Completions. |
 | A real terminal | the default client is a full-screen TUI |
 
@@ -34,10 +35,14 @@ you need a provider API key or a local model endpoint.
 
 ```bash
 git clone https://github.com/athiwatc/formless && cd formless
-cargo build --release -p formless-bin --features embedded-llm  # binary at ./target/release/formless
+cargo build --release --locked -p formless-bin --features embedded-llm  # ./target/release/formless
 ```
 
-`cargo run` (debug) and `cargo test --workspace` work the same way if you are working on the code. You can also `cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin`.
+For development, `cargo run` and `cargo test --workspace` use first-words
+Session titles by default, even with cached model files. To install the CLI
+with the same naming support as a release, run
+`cargo install --git https://github.com/athiwatc/formless --locked --features embedded-llm formless-bin`.
+This enables inference, not automatic model downloads.
 
 **Linux packages.** The installer supports checksum-verified x86_64 and ARM64 archives. Each release also has a `.deb` (`sudo apt install ./formless_<version>_amd64.deb`) and an `.rpm` (`sudo dnf install ./formless-<version>.x86_64.rpm`); Arch users can install `formless-bin` from the AUR once it is published.
 
