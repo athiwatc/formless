@@ -79,7 +79,7 @@ pub(crate) fn preview(
             let mut module_paths = VecDeque::from([vec![module.name.clone()]]);
             let mut visited_modules = HashSet::from([module.name.to_lowercase()]);
             while let Some(path) = module_paths.pop_front() {
-                for (tool_id, tool_name, version, _, _) in
+                for (tool_id, tool_name, version) in
                     store.lifecycle_module_dependency_versions(&path[0])?
                 {
                     let mut tool_path = vec![tool_name.clone()];

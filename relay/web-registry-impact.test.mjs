@@ -79,3 +79,48 @@ test('cancelling the impact acknowledgment leaves the Tool unchanged', async () 
   await operation;
   assert.deepEqual(f.events, ['preview:start', 'preview:ready', 'acknowledgment']);
 });
+
+test('projected module history reviews the selected version before rollback', async () => {
+  const detail = {
+    module: { id: 'target', name: 'target', current_version: 3 },
+    versions: [{ version: 3, code: 'current body' }],
+    version_summaries: [1, 2, 3].map(version => ({ version })),
+    used_by: [],
+  };
+  const events = [];
+  let rollback;
+  let acknowledged = false;
+  const context = vm.createContext({
+    S: { moduleEditing: false },
+    h: () => ({ append() {} }),
+    descriptionReviewCard: () => null,
+    registryHistory: (kind, projection, onRollback) => {
+      assert.equal(kind, 'module');
+      assert.equal(projection, detail);
+      rollback = onRollback;
+    },
+    registryImpact: async (id, kind, action) => {
+      events.push([id, kind, action]);
+      return impact();
+    },
+    ask: async options => {
+      events.push(options.title);
+      assert.match(options.text, /1 Tools call this/);
+      assert.match(options.text, /consumer \(v1, v3\)/);
+      return acknowledged;
+    },
+    act: async request => {
+      events.push([request.type, request.id, request.version]);
+      return true;
+    },
+    openModule: id => events.push(['reload', id]),
+  });
+  vm.runInContext([fn('impactText'), fn('rollbackModule', true), fn('moduleDetail')].join('\n'), context);
+  context.moduleDetail(detail);
+  const review = [['target', 'module', 'rollback'], 'Roll back target to v1?'];
+  await rollback(1);
+  assert.deepEqual(events, review);
+  acknowledged = true;
+  await rollback(1);
+  assert.deepEqual(events, [...review, ...review, ['rollback_module', 'target', 1], ['reload', 'target']]);
+});

@@ -461,12 +461,12 @@ pub fn retire_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": RETIRE_TOOL,
-            "description": "Retire a Tool: instantly uncallable everywhere, data retained, restorable by the user. If the result reports dependents and requires_confirmation, inspect the impact and call again with confirm=true, the returned confirmation_token, and a meaningful reason.",
+            "description": "Retire a Tool immediately for everyone. The user can restore it; data is retained. If requires_confirmation is true, review the impact and call again with confirm=true and the returned confirmation_token.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "reason": {"type": "string"},
+                    "reason": {"type": "string", "description": "At least 8 non-whitespace characters on every call."},
                     "confirm": {"type": "boolean", "default": false, "description": "Confirm retirement after reviewing an impact result that requires_confirmation."},
                     "confirmation_token": {"type": "string", "description": "One-use token returned by the prior impact preview; required when confirming a Tool with dependents."}
                 },

@@ -886,6 +886,7 @@ async fn priced_comparison_refuses_before_real_forks_messages_runs_or_provider_c
     let recorded = st.recorded_forecasts().unwrap();
     let error = d
         .handle(Request::CompareModels {
+            ack_notice: false,
             session_id: sid.clone(),
             models: vec!["model".into(), "another".into()],
             prompt: Some("task".into()),

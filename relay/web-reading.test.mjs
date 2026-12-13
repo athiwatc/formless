@@ -1,3 +1,4 @@
+import createClient from './web/app.js';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -219,7 +220,11 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   Object.assign(c.reading, { session: "long", saved: new Map(), anchor: null });
   box.scrollHeight = 30000;
   c.historyRender = { session: null, turns: new Map(), live: null, welcome: null, banner: null, loadNotice: null };
+  c.historyWindow = () => ({rows:c.S.messages});
   c.rendered = new Map();
+  c.messageObserver = null;
+  c.pendingBodies = new Set();
+  c.clearRenderedMessages = () => c.rendered.clear();
   c.WHO = { "system-note": "System note", assistant: "Assistant", user: "User" };
   c.h = fake;
   c.welcome = () => fake("div");
@@ -317,6 +322,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.branchSummaryEvent = () => {};
   c.scheduleForecast = () => {};
   c.notifyFor = () => {};
+  c.reduceMessage = createClient().reduceMessage;
   c.commitReadingStream = () => {};
   c.scheduleEventRender = () => {};
   c.forecastRevision = 0;
