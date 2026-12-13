@@ -48,6 +48,7 @@ function historyPaginationHarness(requestFn, connection = {}) {
     toast: message => toasts.push(message),
     note: message => notes.push(message),
     renderHistory() {},
+    historyRender: {},
     TRANSCRIPT_PAGE_SIZE: 100,
   });
   vm.runInContext("let sessionSeq = 1;", context);
@@ -170,42 +171,31 @@ test("metadata-only transcript edits still fetch full rows and update existing m
   assert.equal(renders, 1);
 });
 
-test("older-page rendering leaves viewport restoration to transcript anchoring", async () => {
-  const calls = [];
-  const box = { scrollTop: 72 };
-  const context = vm.createContext({
-    S: {
-      historyHasOlder: true,
-      historyLoadingOlder: false,
-      current: "session",
-      sessionLoad: { status: "loaded" },
-      messages: [{ id: "m3", seq: 3 }],
-      channel: {},
-      ws: { readyState: 1 },
-      local: true,
-    },
-    $: () => box,
-    request: async request => {
-      calls.push(request);
-      return { messages: [{ id: "m2", seq: 2 }], history_has_older: false };
-    },
-    TRANSCRIPT_PAGE_SIZE: 100,
-    renderHistory: () => { box.scrollTop = 172; },
-    toast() {},
-    note() {},
+test("older-page prepends keep the reader's visible rows mounted for scroll anchoring", async () => {
+  const rows = first => Array.from({ length: 100 }, (_, offset) => {
+    const seq = first + offset;
+    return { id: `m${seq}`, seq };
   });
-  vm.runInContext("let sessionSeq = 1;", context);
-  vm.runInContext([
-    extract("olderSessionPageOptions"),
-    extract("mergeMessagePage"),
-    extract("loadSessionPage", "async function"),
-    extract("loadOlderMessages", "async function"),
-  ].join("\n"), context);
+  let reply;
+  const { context, calls } = historyPaginationHarness(() => new Promise(resolve => { reply = resolve; }), {
+    messages: rows(101),
+  });
+  const view = { session: "session", start: 8 };
+  context.historyRender.window = view;
+  const visible = () => Array.from(context.S.messages.slice(view.start, view.start + 16), m => m.id);
+  const loading = context.loadOlderMessages();
+  view.start = 0; // The reader reached the top while the page request was pending.
+  const anchoredRows = visible();
+  let renderedRows;
+  context.renderHistory = () => { renderedRows = visible(); };
+  reply({ messages: rows(1), history_has_older: false, history_revision: 0 });
+  await loading;
 
-  await context.loadOlderMessages();
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ type: "get_session_page", id: "session", before_seq: 3, limit: 100 }]);
-  assert.deepEqual(Array.from(context.S.messages, message => message.seq), [2, 3]);
-  assert.equal(box.scrollTop, 172);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    type: "get_session_page", id: "session", before_seq: 101, limit: 100, known_revision: 0,
+  }]);
+  assert.equal(context.S.messages[0].seq, 1);
+  assert.deepEqual(renderedRows, anchoredRows);
   assert.equal(context.S.historyHasOlder, false);
 });
 

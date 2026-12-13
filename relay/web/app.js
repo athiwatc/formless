@@ -11548,7 +11548,10 @@
         S.historyHasOlder = false;
         return;
       }
+      const view = historyRender.window;
+      const firstMounted = view?.session === id ? S.messages[view.start] : null;
       S.messages = mergeMessagePage(S.messages, result.messages);
+      if (firstMounted) view.start = S.messages.findIndex(message => message.id === firstMounted.id);
       S.historyHasOlder = result.history_has_older === true;
       renderHistory();
     } finally {
