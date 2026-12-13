@@ -2495,8 +2495,9 @@ struct App {
     /// bulk action waiting for its typed input (tags, or "delete").
     marked: session_marks::Marks,
     bulk: Option<(BulkAction, Vec<String>)>,
-    // Marked tag/delete prompts borrow the composer, never chat's undo stack.
-    marked_chat: Option<Box<input::InputLine>>,
+    // Marked tag/delete prompts borrow the composer, never chat's undo
+    // stack, Vim repeat or private register.
+    marked_chat: Option<Box<(input::InputLine, vim::Vim)>>,
     modules: Vec<ModuleInfo>,
     /// The module opened with `/module NAME` (SPEC §7.7).
     module_detail: Option<ModuleDetail>,
@@ -7538,7 +7539,7 @@ impl App {
         let already_current = self.current.as_deref() == Some(id.as_str());
         self.search_serial = self.search_serial.wrapping_add(1);
         self.cancel_rename();
-        self.vim_input.reset();
+        self.reset_composer_vim();
         if self.current.as_deref() != Some(&id) {
             self.invalidate_forget();
             // A late preview must not reappear after switching away and back.
@@ -8298,7 +8299,7 @@ impl App {
                     // Changed elsewhere (the web Settings): apply here too.
                     self.multi_pane = cfg.tui.multi_pane;
                     if self.vim_mode != cfg.tui.vim_mode {
-                        self.vim_input.reset();
+                        self.reset_composer_vim();
                         if let Some(editor) = &mut self.editor {
                             editor.vim.reset();
                         }
@@ -10395,7 +10396,7 @@ impl App {
             }
             "vim" | "vim on" | "vim off" => {
                 self.vim_mode = match cmd { "vim on" => true, "vim off" => false, _ => !self.vim_mode };
-                self.vim_input.reset();
+                self.reset_composer_vim();
                 if let Some(editor) = &mut self.editor { editor.vim.reset(); }
                 self.save_setting("tui.vim_mode", serde_json::json!(self.vim_mode));
                 self.notes.push(format!("Vim editing {} · Insert Esc enters Normal · /help lists editing keys", if self.vim_mode {"on"} else {"off"}));
@@ -18611,11 +18612,22 @@ impl App {
                 if self.is_current(owner))
     }
 
+    // A Session switch or Vim setting change must still reset the chat
+    // editor even if a marked prompt temporarily owns the input.
+    fn reset_composer_vim(&mut self) {
+        self.vim_input.reset();
+        if let Some((_, vim)) = self.marked_chat.as_deref_mut() {
+            vim.reset();
+        }
+    }
+
     fn release_marked_input(&mut self) {
         let owned = self.owns_marked_input();
         if let Some(chat) = self.marked_chat.take() {
             if owned {
-                self.input = *chat;
+                (self.input, self.vim_input) = *chat;
+            } else {
+                self.vim_input.reset();
             }
         }
     }
@@ -18681,7 +18693,10 @@ impl App {
                     self.notes.push("Finish the current input before tagging or deleting marked Sessions. Draft and marks kept.".into());
                     return;
                 }
-                self.marked_chat = Some(Box::new(std::mem::take(&mut self.input)));
+                self.marked_chat = Some(Box::new((
+                    std::mem::take(&mut self.input),
+                    std::mem::take(&mut self.vim_input),
+                )));
                 if code == KeyCode::Char('d') {
                     self.confirm_session_delete(BulkAction::MarkedDelete(revision, owner), ids);
                 } else {
@@ -39857,6 +39872,127 @@ mod tests {
             assert!(history_key(&mut app.input, undo));
             assert_eq!(app.input.expanded(), "delete");
             assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn marked_vim_tag_keeps_chat_repeat_and_register_on_submit_or_cancel() {
+        for finish in ["enter", "insert enter", "escape", "stale"] {
+            let (mut app, sent) = mark_with_chat_vim("chat");
+            app.key(key(KeyCode::Char('t')));
+            assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+            for c in "work".chars() {
+                app.key(key(KeyCode::Char(c)));
+            }
+            if finish != "insert enter" {
+                app.key(key(KeyCode::Esc));
+                app.key(key(KeyCode::Char('Y')));
+            }
+            if finish == "stale" {
+                app.on_event(Event::SessionDeleted { id: "s0".into() });
+            }
+            app.key(key(if finish == "escape" {
+                KeyCode::Esc
+            } else {
+                KeyCode::Enter
+            }));
+            let requests = marked_requests(&sent);
+            if matches!(finish, "escape" | "stale") {
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(requests.len(), 2);
+                for request in requests {
+                    let Request::SetSessionTags { id, tags } = request else {
+                        panic!("expected a tag request");
+                    };
+                    assert_eq!(tags, [if id == "s0" { "first" } else { "second" }, "work"]);
+                }
+            }
+            assert!(app.bulk.is_none() && app.input.is_empty());
+            assert_eq!(app.vim_input.mode, vim::Mode::Normal);
+            app.key(key(KeyCode::Char('.')));
+            assert_eq!(app.input.expanded(), "chat");
+            app.ctrl_c();
+            app.key(key(KeyCode::Char('p')));
+            assert_eq!(app.input.expanded().trim(), "chat");
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
+    fn mark_with_chat_vim(text: &str) -> (App, std::sync::mpsc::Receiver<String>) {
+        let (mut app, sent) = mark_across_pages();
+        app.vim_mode = true;
+        app.view = View::Chat;
+        for c in text.chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Esc));
+        app.key(key(KeyCode::Char('Y')));
+        app.ctrl_c();
+        assert!(app.input.is_empty());
+        app.view = View::Sessions;
+        (app, sent)
+    }
+
+    #[test]
+    fn marked_vim_delete_needs_fresh_text_not_chat_repeat_or_register() {
+        let (mut app, sent) = mark_with_chat_vim("delete");
+        app.key(key(KeyCode::Char('d')));
+        assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+        app.key(key(KeyCode::Esc));
+        for c in ['.', 'p'] {
+            app.key(key(KeyCode::Char(c)));
+            assert!(app.input.is_empty());
+        }
+        app.key(key(KeyCode::Enter));
+        assert!(app.bulk.is_some() && sent.try_recv().is_err());
+        for c in "idelete".chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Enter));
+        let mut ids = marked_requests(&sent)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::DeleteSession { id } => Some(id),
+                Request::ListSessionsPage { .. } | Request::ListSessions => None,
+                _ => panic!("unexpected bulk request"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["s0", "s1"]);
+        assert!(app.bulk.is_none() && app.input.is_empty());
+    }
+
+    #[test]
+    fn marked_vim_reset_also_clears_parked_chat_history() {
+        for switch in [false, true] {
+            let (mut app, sent) = mark_with_chat_vim("chat");
+            app.key(key(KeyCode::Char('t')));
+            for c in "work".chars() {
+                app.key(key(KeyCode::Char(c)));
+            }
+            if switch {
+                app.switch_session("s0".into());
+            } else {
+                app.reset_composer_vim();
+            }
+            assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+            app.key(key(KeyCode::Esc));
+            app.key(key(KeyCode::Esc));
+            assert!(app.bulk.is_none() && app.input.is_empty());
+            if !switch {
+                // Only an unchanged Session restores the parked chat.
+                assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+                app.key(key(KeyCode::Esc));
+            }
+            assert_eq!(app.vim_input.mode, vim::Mode::Normal);
+            app.key(key(KeyCode::Char('.')));
+            app.key(key(KeyCode::Char('p')));
+            assert!(app.input.is_empty());
+            assert!(!marked_requests(&sent).iter().any(|r| matches!(
+                r,
+                Request::DeleteSession { .. } | Request::SetSessionTags { .. }
+            )));
         }
     }
 
