@@ -147,7 +147,7 @@ def run(app):
                 assert end > 0
                 route.fulfill(content_type='text/javascript', body=source[:end] + HOOK + source[end:])
 
-            page.route('**/app.js', expose)
+            page.route('**/app.js*', expose)
             page.goto(f'http://127.0.0.1:{server.server_port}/')
             page.wait_for_function('!!window.__fixture')
             check(page)

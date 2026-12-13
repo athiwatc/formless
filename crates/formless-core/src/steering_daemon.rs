@@ -1,7 +1,11 @@
 //! Steering is accepted against a live Run and consumed only by a context that
 //! actually reached its provider-request boundary. Wake-ups carry no authority.
 use super::*;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU8};
+
+const RUN_STORAGE_ACTIVE: u8 = 0;
+const RUN_STORAGE_PAUSED: u8 = 1;
+const RUN_STORAGE_TERMINAL: u8 = 2;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SteeringOutcome {
@@ -14,6 +18,7 @@ pub(super) struct RunSteering {
     accepted: AtomicI64,
     consumed: AtomicI64,
     accepting: AtomicBool,
+    storage_lifecycle: AtomicU8,
 }
 
 impl Default for RunSteering {
@@ -22,6 +27,7 @@ impl Default for RunSteering {
             accepted: AtomicI64::new(0),
             consumed: AtomicI64::new(0),
             accepting: AtomicBool::new(true),
+            storage_lifecycle: AtomicU8::new(RUN_STORAGE_ACTIVE),
         }
     }
 }
@@ -32,6 +38,25 @@ impl RunSteering {
     }
     pub(super) fn accepted(&self, seq: i64) {
         self.accepted.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    pub(super) fn mark_storage_full(&self) -> bool {
+        match self.storage_lifecycle.compare_exchange(
+            RUN_STORAGE_ACTIVE,
+            RUN_STORAGE_PAUSED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) | Err(RUN_STORAGE_PAUSED) => true,
+            Err(RUN_STORAGE_TERMINAL) => false,
+            Err(state) => unreachable!("invalid Run storage lifecycle {state}"),
+        }
+    }
+
+    pub(super) fn finish_terminal(&self) -> bool {
+        self.storage_lifecycle
+            .swap(RUN_STORAGE_TERMINAL, Ordering::SeqCst)
+            == RUN_STORAGE_PAUSED
     }
 }
 

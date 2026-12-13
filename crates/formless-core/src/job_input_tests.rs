@@ -253,8 +253,21 @@ fn explicit_clock_times_override_daypart_defaults() {
 
 #[test]
 fn comma_separated_weekday_abbreviations_are_classified_as_natural() {
-    assert_eq!(to_cron("Mon, Fri").unwrap(), "0 0 * * 1,5");
-    assert_eq!(to_cron("Mon, Fri at 9am").unwrap(), "0 9 * * 1,5");
+    for (schedule, expected) in [
+        ("Mon, Fri", "0 0 * * 1,5"),
+        ("Mon,Fri", "0 0 * * 1,5"),
+        ("Monday,Wednesday,Friday", "0 0 * * 1,3,5"),
+        ("Sun,Sat morning", "0 9 * * 0,6"),
+        ("on Monday", "0 0 * * 1"),
+        ("on Monday morning", "0 9 * * 1"),
+        ("on Mon,Fri", "0 0 * * 1,5"),
+        ("Mon, Fri at 9am", "0 9 * * 1,5"),
+    ] {
+        assert_eq!(to_cron(schedule).unwrap(), expected, "{schedule}");
+    }
+    for invalid in ["on", "on Blursday", "Mon,Blursday", "on Mon,8", "Mon,-Fri"] {
+        assert!(to_cron(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[test]

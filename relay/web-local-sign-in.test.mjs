@@ -36,7 +36,7 @@ test('a local listener shutdown leaves the offline workspace open and schedules 
     S, URL, location: { origin: 'http://127.0.0.1:4040', protocol: 'http:' }, WebSocket: class {},
     LOCAL_PROTOCOL: 'formless-local-v1',
     localSession: () => 'inert-fixture-marker', validLocalSession: () => true,
-    clearTimeout() {}, clearLiveState() {}, activateStorageScope() {},
+    clearTimeout() {}, clearPullTracking() {}, clearLiveState() {}, activateStorageScope() {},
     renderAll() { workspaceUpdates++; },
     showPair() { signInPrompts++; },
     scheduleReconnect() { retries++; },

@@ -3,6 +3,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
+import { localePolicy } from './test-web-render.mjs';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 function fn(name, prefix = '') {
@@ -11,9 +12,10 @@ function fn(name, prefix = '') {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
 
-const context = vm.createContext({});
+const context = vm.createContext({ uiLocaleTag: () => 'en' });
+vm.runInContext(localePolicy, context);
 vm.runInContext(
-  ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n'),
+  ['uiLocale', 'uiFormat', 'mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n'),
   context,
 );
 
@@ -29,20 +31,22 @@ test('MCP tool view distinguishes the fresh prefix from find_tools reachability'
     reachable_via_find_tools: true,
   }), 'find_tools');
   assert.equal(context.mcpToolAccessLabel({ enabled: true }), 'unknown');
+  assert.equal(context.mcpToolAccessLabel({ enabled: false, off_no_longer_offered: true }),
+    'off, no longer offered (turn on to forget)');
   assert.equal(context.mcpToolAccessLabel({
     enabled: false,
     listed_in_new_session_prefix: true,
     reachable_via_find_tools: true,
   }), 'fresh Session', 'a saved off preference does not change access before sync');
   assert.equal(context.mcpToolCostSummary({
-    enabled_tokens: 21,
+    enabled_tokens: 1234567,
     find_tools_tokens: 34,
     tools: [{
       enabled: true,
       listed_in_new_session_prefix: true,
       reachable_via_find_tools: true,
     }],
-  }), 'Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix.');
+  }), 'Fresh Session MCP prefix: ~1,234,567 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix.');
   assert.equal(context.mcpToolCostSummary({
     enabled_tokens: 21,
     find_tools_tokens: 34,
@@ -65,8 +69,10 @@ test('MCP tool view distinguishes the fresh prefix from find_tools reachability'
 test('MCP modal serializes toggles and refreshes in place without reopening after dismissal', async () => {
   const pending = [];
   const dialogs = [];
+  const notes = [];
   let open = false;
   const client = vm.createContext({
+    uiLocaleTag: () => 'en',
     document: { activeElement: {} },
     h(tag, props, ...children) {
       return {
@@ -81,11 +87,12 @@ test('MCP modal serializes toggles and refreshes in place without reopening afte
     },
     descriptionReviewCard() {},
     modal(_title, body) { dialogs.push(body); open = true; },
-    note() {},
+    note(message) { notes.push(message); },
     refreshSettings() {},
   });
+  vm.runInContext(localePolicy, client);
   vm.runInContext(
-    ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n')
+    ['uiLocale', 'uiFormat', 'mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n')
       + '\n' + fn('showMcpTools', 'async '),
     client,
   );
@@ -133,15 +140,25 @@ test('MCP modal serializes toggles and refreshes in place without reopening afte
   assert.equal(updatedFirst.checked, false);
   assert.equal(updatedSecond.checked, true);
 
-  updatedSecond.checked = false;
-  const dismissedToggle = updatedSecond.onchange();
+  updatedFirst.checked = true;
+  const pendingEnable = updatedFirst.onchange();
+  respond('set_mcp_tool_enabled', { enabled: true, sync_pending: true });
+  await setImmediate();
+  assert.equal(notes.at(-1), 'Tool preference saved; server sync is pending.');
+  respond('list_mcp_tools', listing(true));
+  await pendingEnable;
+  const [latestFirst, latestSecond] = boxes(dialogs[0]);
+  assert.equal(latestFirst.checked, true);
+
+  latestSecond.checked = false;
+  const dismissedToggle = latestSecond.onchange();
   respond('set_mcp_tool_enabled', disableResult);
   await setImmediate();
   open = false;
   respond('list_mcp_tools', listing(true));
   await dismissedToggle;
   assert.equal(dialogs.length, 1);
-  assert.equal(boxes(dialogs[0])[0], updatedFirst, 'ignore a refresh result after dismissal');
+  assert.equal(boxes(dialogs[0])[0], latestFirst, 'ignore a refresh result after dismissal');
 });
 
 test('disabling an MCP tool reports each pinned Session and compaction timing', () => {

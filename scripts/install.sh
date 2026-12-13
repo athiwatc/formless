@@ -207,11 +207,12 @@ if [ "${FORMLESS_FROM_SOURCE:-0}" = "1" ]; then
   here="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd || true)"
   if [ -n "$here" ] && [ -f "$here/crates/formless/Cargo.toml" ] && [ -z "${FORMLESS_VERSION:-}" ]; then
     echo "building this checkout: $here"
-    cargo install --path "$here/crates/formless" --locked --root "$PREFIX"
+    cargo install --path "$here/crates/formless" --locked --features embedded-llm --root "$PREFIX"
   elif [ -n "$version" ]; then
-    cargo install --git "$REPO" --tag "$version" --locked --root "$PREFIX" formless-bin
+    # Older tags expose the same feature only on the core dependency.
+    cargo install --git "$REPO" --tag "$version" --locked --features formless-core/embedded-llm --root "$PREFIX" formless-bin
   else
-    cargo install --git "$REPO" --locked --root "$PREFIX" formless-bin
+    cargo install --git "$REPO" --locked --features embedded-llm --root "$PREFIX" formless-bin
   fi
   printf 'installed: %s/bin/formless\n' "$PREFIX"
   install_optional_man_page

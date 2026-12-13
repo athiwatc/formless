@@ -45,7 +45,7 @@ try:
             for font in [16,32]:
                 page=browser.new_page(viewport={'width':width,'height':1400})
                 page.set_default_timeout(5000)
-                page.route('**/app.js',expose)
+                page.route('**/app.js*',expose)
                 page.goto(f'http://127.0.0.1:{server.server_port}/')
                 page.wait_for_function('!!window.__headings1559')
                 title=page.locator('#session-title').evaluate('el=>el.outerHTML')

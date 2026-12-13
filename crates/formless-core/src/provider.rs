@@ -17,7 +17,7 @@ use crate::Paths;
 /// bootstrap prompt and the optimiser so they never drift apart.
 macro_rules! host_api_doc {
     () => {
-        "Tool code is plain JavaScript defining `function run(input) { ... }` (or `async function run`) returning the output value. On failure, throw an Error: a returned {error: ...} is counted as a failure unless output_schema declares an error property, and swallowing errors hides broken Tools from measurement. Host API (declare the required Capabilities for privileged effects; data options take encoding \"utf8\" (default) or \"base64\" for binary): fetch(url, {method, headers, body, bodyEncoding, encoding}) -> {status, ok, url, headers, body, text(), json()} (scope is checked on every redirect and configured connection and total deadlines apply); fetchChunks(url, opts, size, cb) streams the body in chunks and returns status; fs.read(path, {encoding}), fs.write(path, data, {encoding}), fs.append(path, data, {encoding}), fs.exists(path), fs.stat(path) -> {type, size, modified_ms, readonly?} or null, fs.list(dir, {details}) -> names or [{name, type, size}], fs.mkdir(path), fs.remove(path, {recursive}), fs.rename(from, to), fs.readChunks(path, size, cb, {encoding}), fs.readLines(path, cb); env.get(key); process.run(cmd, argsArray, {cwd, env, stdin, stdinEncoding, encoding, timeout_ms}) -> {code, signal, stdout, stderr, timed_out, killed, truncated, stdout_cap_truncated, stderr_cap_truncated} (no shell; optional timeout kills its group; timeoutMs is an alias; the cap flags report only per-stream capture loss); process.spawn(cmd, argsArray, opts) takes the same options and returns a handle: read(size) -> {stream, data, eof} with stdout/stderr distinguishable, wait()/kill() -> {code, signal, timed_out, killed, truncated}, close(). Read chunks and emit them while work runs; wait discards unread output (truncated: true). Always wait or close in finally; handles cannot outlive this Invocation; tools.call(name, input) -> Promise of the Tool's output (always await it; several in Promise.all run in parallel, and a Tool that returns with a call still pending fails); clipboard.read(), clipboard.write(text); notify(title, body) or notifications.send(title, body) with the notify Capability; harness.read() (providers, roles, MCP servers, skills, settings; never keys) and harness.call(op, args, reason) for mcp.add/remove, skills.add/remove/enable, models.set, providers.upsert/remove (no keys; upsert takes base_url or a preset: openai, anthropic, openrouter, gemini, groq, ollama, lmstudio), roles.upsert/delete, config.set: each change is shown to the user with your reason and needs their approval; store.get(key, {ns}), store.set(key, jsonValue, {ns}), store.delete(key, {ns}), store.list(prefix, {ns}) persist small state between Invocations (\"store\" = this Tool's own, \"store:<ns>\" = a shared namespace; 64 KB per value); llm.complete(prompt, {system, model, role, schema}) -> text without schema, or a parsed JSON value validated against schema; agents.run(task, {system, model, role}) -> text (in both calls a nonempty role takes precedence over model and selects a configured Role's provider and model); Unprivileged helpers include requireModule(name) / modules.load(name), modules.list(); emit(chunk) streams large output to an artifact; progress(fraction, label) shows how far long work has got (fraction 0..1 or null); console.log/info/warn/error, sleep(ms), setTimeout/clearTimeout/setInterval/clearInterval (real timers; run() may await them), cryptoRandom(), randomBytes(n) -> base64 of exactly n bytes. sleep(ms) and randomBytes(n) require finite non-negative safe-integer numbers; invalid inputs and requests above tools.max_sleep_secs/tools.max_random_bytes throw instead of coercing or clamping. QuickJS provides standard JavaScript built-ins such as JSON. Write other helpers such as URL parsing, hashing and format conversion in JavaScript modules."
+        "Tool code is plain JavaScript defining `function run(input) { ... }` (or `async function run`) returning the output value. On failure, throw an Error: a returned {error: ...} is counted as a failure unless output_schema declares an error property, and swallowing errors hides broken Tools from measurement. Host API (declare the required Capabilities for privileged effects; data options take encoding \"utf8\" (default) or \"base64\" for binary): fetch(url, {method, headers, body, bodyEncoding, encoding}) -> {status, ok, url, headers, body, text(), json()} (scope is checked on every redirect and configured connection and total deadlines apply); fetchChunks(url, opts, size, cb) streams the body in chunks and returns status; fs.read(path, {encoding}), fs.write(path, data, {encoding}), fs.append(path, data, {encoding}), fs.exists(path), fs.stat(path) -> {type, size, modified_ms, readonly?} or null, fs.list(dir, {details}) -> names or [{name, type, size}], fs.mkdir(path), fs.remove(path, {recursive}), fs.rename(from, to), fs.readChunks(path, size, cb, {encoding}), fs.readLines(path, cb); env.get(key); process.run(cmd, argsArray, {cwd, env, stdin, stdinEncoding, encoding, timeout_ms}) -> {code, signal, stdout, stderr, timed_out, killed, truncated, stdout_cap_truncated, stderr_cap_truncated} (no shell; optional timeout kills its group; timeoutMs is an alias; the cap flags report only per-stream capture loss); process.spawn(cmd, argsArray, opts) takes the same options and returns a handle: read(size) -> {stream, data, eof} with stdout/stderr distinguishable, wait()/kill() -> {code, signal, timed_out, killed, truncated}, close(). Read chunks and emit them while work runs; wait discards unread output (truncated: true). Always wait or close in finally; handles cannot outlive this Invocation; tools.call(name, input) -> Promise of the Tool's output (always await it; several in Promise.all run in parallel, and a Tool that returns with a call still pending fails); clipboard.read(), clipboard.write(text); notify(title, body) or notifications.send(title, body) with the notify Capability; harness.read() (providers, roles, MCP servers, skills, settings; never keys) and harness.call(op, args, reason) for mcp.add/remove, skills.add/remove and skills.enable with enabled=false (installed Skills wait for the user to review and enable them), models.set, providers.upsert/remove (no keys; upsert takes base_url or a preset: openai, anthropic, openrouter, gemini, groq, ollama, lmstudio), roles.upsert/delete, config.set: each change is shown to the user with your reason and needs their approval; store.get(key, {ns}), store.set(key, jsonValue, {ns}), store.delete(key, {ns}), store.list(prefix, {ns}) persist small state between Invocations (\"store\" = this Tool's own, \"store:<ns>\" = a shared namespace; 64 KB per value); llm.complete(prompt, {system, model, role, schema}) -> text without schema, or a parsed JSON value validated against schema; agents.run(task, {system, model, role}) -> text (in both calls a nonempty role takes precedence over model and selects a configured Role's provider and model); Unprivileged helpers include requireModule(name) / modules.load(name), modules.list(); emit(chunk) streams large output to an artifact; progress(fraction, label) shows how far long work has got (fraction 0..1 or null); console.log/info/warn/error, sleep(ms), setTimeout/clearTimeout/setInterval/clearInterval (real timers; run() may await them), cryptoRandom(), randomBytes(n) -> base64 of exactly n bytes. sleep(ms) and randomBytes(n) require finite non-negative safe-integer numbers; invalid inputs and requests above tools.max_sleep_secs/tools.max_random_bytes throw instead of coercing or clamping. QuickJS provides standard JavaScript built-ins such as JSON. Write other helpers such as URL parsing, hashing and format conversion in JavaScript modules."
     };
 }
 pub(crate) use host_api_doc;
@@ -1699,6 +1699,32 @@ impl Provider {
         &self.cfg
     }
 
+    pub(crate) async fn endpoint_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response> {
+        let mut auth = AuthRecovery::default();
+        let (response, _) = self
+            .send_authenticated(
+                |credential| {
+                    let request = apply_headers(
+                        self.http.request(method.clone(), url),
+                        &self.cfg,
+                        credential,
+                    );
+                    match body {
+                        Some(body) => request.json(body),
+                        None => request,
+                    }
+                },
+                &mut auth,
+            )
+            .await?;
+        Ok(response)
+    }
+
     /// A provider with a fixed key on a shared HTTP client (named
     /// providers, SPEC §4.5).
     pub fn with_key(cfg: ProviderCfg, api_key: String, http: reqwest::Client) -> Self {
@@ -2651,6 +2677,11 @@ impl Provider {
                     };
                     if !self.accepts_attachment(mime,model) {
                         return Err("the selected model/API does not accept this attachment natively; artifact reference retained".into());
+                    }
+                    if a["source_bytes"].as_u64().is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
+                        && crate::daemon::is_raster_image(mime)
+                    {
+                        return Err("image source exceeds the 8 MiB inline limit; artifact reference retained".into());
                     }
                     let bytes=frozen.sources.get(&attachment_identity(a))
                         .ok_or_else(||"the request's source-attachment prefix is exhausted".to_string())?
@@ -4709,7 +4740,7 @@ fn encoded_image(
     limits.max_alloc = Some(MAX_NATIVE_DECODED_BYTES);
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), actual);
     reader.limits(limits.clone());
-    let decoder = reader
+    let mut decoder = reader
         .into_decoder()
         .map_err(|_| "the image cannot be decoded within the image resource limits".to_string())?;
     let (width, height) = decoder.dimensions();
@@ -4726,10 +4757,20 @@ fn encoded_image(
         return Ok(url.clone());
     }
 
+    // Re-encoding a thumbnail drops the orientation tag. Apply it to the
+    // reduced pixels; unscaled images keep their original orientation tag.
+    let orientation = if max_px > 0 && width.max(height) > max_px {
+        decoder
+            .orientation()
+            .map_err(|_| "the image orientation could not be read".to_string())?
+    } else {
+        image::metadata::Orientation::NoTransforms
+    };
     let (bytes, mime) = match image::DynamicImage::from_decoder(decoder) {
         Ok(img) if max_px > 0 && img.width().max(img.height()) > max_px => {
             let (width, height) = resized_image_dimensions(img.width(), img.height(), max_px);
-            let small = img.thumbnail_exact(width, height);
+            let mut small = img.thumbnail_exact(width, height);
+            small.apply_orientation(orientation);
             let mut out = Vec::new();
             // PNG keeps transparency; anything else becomes JPEG.
             let (format, mime) = if small.color().has_alpha() {
@@ -5445,17 +5486,8 @@ fn retry_after_at(
     headers: &reqwest::header::HeaderMap,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if let Some(v) = header("retry-after") {
-        if let Ok(secs) = v.trim().parse::<f64>() {
-            if let Some(wait) = retry_seconds(secs) {
-                return Some(wait);
-            }
-        }
-        if let Ok(at) = chrono::DateTime::parse_from_rfc2822(v.trim()) {
-            let wait = at.signed_duration_since(now);
-            return Some(wait.to_std().unwrap_or_default());
-        }
+    if let Some(wait) = retry_after_header(headers, now) {
+        return Some(wait);
     }
     headers
         .iter()
@@ -5469,6 +5501,22 @@ fn retry_after_at(
             parse_reset_duration(raw)
         })
         .max()
+}
+
+pub(crate) fn retry_after_header(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<f64>() {
+        return retry_seconds(seconds);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(at.signed_duration_since(now).to_std().unwrap_or_default())
 }
 
 // Finite negatives retain the zero-wait behavior. Non-finite or overflowing

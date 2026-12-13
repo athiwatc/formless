@@ -13,12 +13,21 @@ use std::{
     process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
 use unix_fixture_io::FixtureStream;
+#[derive(Clone, Copy, Debug)]
+enum StepReply {
+    Confirm,
+    Reject,
+    WrongLimit,
+    Incomplete,
+    StaleThenDisconnect,
+}
 struct Fixture {
+    exchanges: mpsc::Receiver<Vec<&'static str>>,
     root: tempfile::TempDir,
     paths: Paths,
     session: formless_protocol::SessionInfo,
@@ -27,12 +36,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        Self::with_step_limit_rejection(false)
+        Self::with_step_reply(StepReply::Confirm)
     }
-    fn rejecting_step_limit() -> Self {
-        Self::with_step_limit_rejection(true)
-    }
-    fn with_step_limit_rejection(reject_step_limit: bool) -> Self {
+    fn with_step_reply(reply: StepReply) -> Self {
         let root = tempfile::Builder::new()
             .prefix("fl-qh-")
             .tempdir_in("/tmp")
@@ -66,6 +72,7 @@ impl Fixture {
         let stopped = stop.clone();
         let exported = session.clone();
         let emitted = events.clone();
+        let (completed, exchanges) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let mut peers = Vec::new();
             while !stopped.load(Ordering::SeqCst) {
@@ -74,8 +81,14 @@ impl Fixture {
                         let stopped = stopped.clone();
                         let session = exported.clone();
                         let events = emitted.clone();
+                        let completed = completed.clone();
                         peers.push(std::thread::spawn(move || {
-                            serve_peer(stream, stopped, session, events, reject_step_limit)
+                            let mut trace = Vec::new();
+                            serve_peer(stream, stopped, session, events, reply, &mut trace);
+                            // Report after EOF, not just after sending the limit reply.
+                            if !trace.is_empty() {
+                                let _ = completed.send(trace);
+                            }
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -89,6 +102,7 @@ impl Fixture {
             }
         });
         Self {
+            exchanges,
             root,
             paths,
             session,
@@ -102,7 +116,7 @@ impl Fixture {
         quiet: bool,
         file: bool,
         existing_session: bool,
-        max_steps: Option<u32>,
+        step_setup: Option<(u32, bool)>,
     ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_formless"));
         command.env_clear();
@@ -124,8 +138,11 @@ impl Fixture {
         if existing_session {
             command.args(["--session", &self.session.id]);
         }
-        if let Some(max_steps) = max_steps {
+        if let Some((max_steps, pipeline)) = step_setup {
             command.arg("--max-steps").arg(max_steps.to_string());
+            if pipeline {
+                command.args(["--max-usd", "0"]);
+            }
         }
         if quiet {
             command.arg("--quiet");
@@ -187,8 +204,11 @@ fn serve_peer(
     stop: Arc<AtomicBool>,
     session: formless_protocol::SessionInfo,
     events: Vec<Event>,
-    reject_step_limit: bool,
+    reply: StepReply,
+    trace: &mut Vec<&'static str>,
 ) {
+    let writer =
+        matches!(reply, StepReply::StaleThenDisconnect).then(|| stream.try_clone().unwrap());
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut stream =
         FixtureStream::new(stream, stop.clone(), deadline, Duration::from_millis(50)).unwrap();
@@ -227,20 +247,65 @@ fn serve_peer(
                     continue;
                 }
                 Request::Subscribe { .. } => json!({}),
-                Request::SetStepLimit { .. } if reject_step_limit => {
-                    frame(
-                        &mut stream,
-                        ServerMessage::err(request.id, "fixture rejected --max-steps".into()),
-                    );
-                    return;
+                Request::SetStepLimit {
+                    session_id,
+                    max_steps,
+                } => {
+                    assert_eq!(session_id, session.id);
+                    trace.push("limit");
+                    let confirmed = json!({
+                        "max_steps": max_steps.filter(|n| *n > 0),
+                        "active_run": max_steps == Some(0),
+                    });
+                    match reply {
+                        StepReply::Confirm => confirmed,
+                        StepReply::Reject => {
+                            frame(
+                                &mut stream,
+                                ServerMessage::err(
+                                    request.id,
+                                    "fixture rejected --max-steps".into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        StepReply::WrongLimit => json!({"max_steps":99,"active_run":false}),
+                        StepReply::Incomplete => json!({"active_run":false}),
+                        StepReply::StaleThenDisconnect => {
+                            frame(&mut stream, ServerMessage::ok(request.id - 1, confirmed));
+                            // End replies but drain requests to observe any premature launch.
+                            writer
+                                .as_ref()
+                                .unwrap()
+                                .shutdown(std::net::Shutdown::Write)
+                                .unwrap();
+                            continue;
+                        }
+                    }
                 }
-                Request::SetStepLimit { .. } => json!({}),
                 Request::SendMessage { session_id, .. } => {
                     assert_eq!(session_id, session.id);
+                    trace.push("send");
+                    json!({"queued":true})
+                }
+                Request::StartPipelineRun {
+                    session_id,
+                    options,
+                    ..
+                } => {
+                    assert_eq!(session_id, session.id);
+                    assert_eq!(options.max_usd, Some(0.0));
+                    trace.push("pipeline");
                     json!({"queued":true})
                 }
                 other => panic!("unexpected private headless request: {other:?}"),
             };
+            // Drain premature launches without writing to a disconnected peer.
+            if !matches!(reply, StepReply::Confirm)
+                && matches!(trace.last().copied(), Some("send" | "pipeline"))
+            {
+                continue;
+            }
             if send {
                 for event in &events {
                     frame(&mut stream, ServerMessage::Event(event.clone()));
@@ -314,12 +379,57 @@ fn rejected_session_creation_finishes_the_headless_run() {
 
 #[test]
 fn rejected_max_steps_is_reported_before_the_headless_run_continues() {
-    let fixture = Fixture::rejecting_step_limit();
-    let output = fixture.run("text", false, false, true, Some(1));
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("fixture rejected --max-steps"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    for pipeline in [false, true] {
+        for reply in [
+            StepReply::Reject,
+            StepReply::WrongLimit,
+            StepReply::Incomplete,
+            StepReply::StaleThenDisconnect,
+        ] {
+            let fixture = Fixture::with_step_reply(reply);
+            let path = fixture.root.path().join("answer.txt");
+            std::fs::write(&path, b"unchanged").unwrap();
+            let limit = if matches!(reply, StepReply::Incomplete) {
+                0
+            } else {
+                1
+            };
+            let output = fixture.run("text", false, true, true, Some((limit, pipeline)));
+            assert_eq!(output.status.code(), Some(2), "{reply:?}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("--max-steps"), "{reply:?}: {error}");
+            if matches!(reply, StepReply::Reject) {
+                assert!(error.contains("fixture rejected --max-steps"), "{error}");
+            }
+            assert!(output.stdout.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+            assert_eq!(
+                fixture
+                    .exchanges
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap(),
+                ["limit"],
+                "{reply:?}, pipeline={pipeline}",
+            );
+        }
+    }
+}
+
+#[test]
+fn confirmed_max_steps_and_explicit_clear_preserve_launch_mode() {
+    for (pipeline, launch) in [(false, "send"), (true, "pipeline")] {
+        for limit in [1, 0] {
+            let fixture = Fixture::new();
+            let output = fixture.run("text", false, false, true, Some((limit, pipeline)));
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("queued"));
+            assert_eq!(
+                fixture
+                    .exchanges
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap(),
+                ["limit", launch],
+            );
+        }
+    }
 }
