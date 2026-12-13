@@ -255,6 +255,341 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+
+#[tokio::test]
+async fn storage_full_pipeline_gate_precedes_message_and_attachment_side_effects() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d().clone();
+    let other_session = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let run = store.create_run(&session.id)?;
+            Ok((session.id, run))
+        })
+        .unwrap();
+    let attachment = json!({
+        "id": "storage-full-attachment",
+        "path": "attached.txt",
+        "name": "attached.txt",
+        "mime": "text/plain",
+        "bytes": 12,
+    });
+    daemon
+        .with_store(|store| store.add_pending_attachment(&f.session, &attachment))
+        .unwrap();
+    let before = daemon
+        .with_reader(|store| {
+            Ok((
+                store.list_messages(&f.session)?.len(),
+                store.pending_attachment_inventory(&f.session)?,
+                store.last_run(&f.session)?,
+            ))
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (steer_tx, _) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        other_session.0.clone(),
+        RunCtl {
+            run_id: other_session.1.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, Some((&other_session.0, &other_session.1)));
+    let error = daemon
+        .handle(Request::StartPipelineRun {
+            session_id: f.session.clone(),
+            content: "must not be saved".into(),
+            options: RunOptions::default(),
+            client_msg_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+    let after = daemon
+        .with_reader(|store| {
+            Ok((
+                store.list_messages(&f.session)?.len(),
+                store.pending_attachment_inventory(&f.session)?,
+                store.last_run(&f.session)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after, before);
+    daemon.runs.locked().remove(&other_session.0);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_messages_retry_after_storage_recovery() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d().clone();
+    let (other_session, recovery_session) = daemon
+        .with_store(|store| {
+            let other = store.create_session(None)?;
+            let recovery = store.create_session(None)?;
+            store.enqueue_message(&f.session, "first queued during storage outage")?;
+            store.enqueue_message(&other.id, "second queued during storage outage")?;
+            Ok((other.id, recovery.id))
+        })
+        .unwrap();
+    let page_count = daemon
+        .with_store(|store| store.limit_to_current_page_count_for_test())
+        .unwrap();
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, None);
+    daemon.run_due_jobs().await;
+    assert!(daemon.storage_full.locked().is_some());
+    daemon
+        .with_store(|store| store.set_max_page_count_for_test(page_count + 32))
+        .unwrap();
+
+    f.queue(Reply::text("recovery trigger"));
+    f.queue(Reply::text("first queued message"));
+    f.queue(Reply::text("second queued message"));
+    let recovery = daemon
+        .handle(Request::StartPipelineRun {
+            session_id: recovery_session.clone(),
+            content: "trigger storage recovery".into(),
+            options: RunOptions::default(),
+            client_msg_id: None,
+        })
+        .await
+        .unwrap();
+    let recovery_run = recovery["run_id"].as_str().unwrap().to_string();
+    assert!(daemon.storage_full.locked().is_none());
+
+    daemon.run_due_jobs().await;
+
+    assert!(daemon
+        .with_reader(|store| store.list_queued_messages(&f.session))
+        .unwrap()
+        .is_empty());
+    assert!(daemon
+        .with_reader(|store| store.list_queued_messages(&other_session))
+        .unwrap()
+        .is_empty());
+    for session in [&f.session, &other_session, &recovery_session] {
+        let run_id = daemon
+            .with_reader(|store| store.last_run(session))
+            .unwrap()
+            .unwrap()
+            .0;
+        let status = f.settled(&run_id).await;
+        assert_eq!(status, "completed");
+        if session == &recovery_session {
+            assert_eq!(run_id, recovery_run);
+        }
+    }
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_job_storage_full_code_preserves_legacy_reply() {
+    async fn rpc(daemon: &Arc<Daemon>, request: Request) -> ServerMessage {
+        let (client, server) = tokio::io::duplex(4096);
+        let connection = OwnedTask::new(tokio::spawn(daemon.clone().handle_conn(server)));
+        let mut client = BufReader::new(client);
+        let frame = serde_json::to_string(&RequestEnvelope {
+            id: 1,
+            protocol: PROTOCOL_VERSION,
+            request,
+        })
+        .unwrap();
+        client
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = read_frame(&mut client, 4096)
+                    .await
+                    .unwrap()
+                    .expect("missing reply");
+                let message = serde_json::from_str(&line).unwrap();
+                if matches!(message, ServerMessage::Response { id: 1, .. }) {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        connection.join().await;
+        reply
+    }
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d();
+    let job = daemon
+        .with_store(|st| {
+            st.create_job(
+                "record only",
+                Some(&f.session),
+                None,
+                &(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                true,
+                "user",
+            )
+        })
+        .unwrap();
+    let page_count = daemon
+        .with_store(|st| st.limit_to_current_page_count_for_test())
+        .unwrap();
+    let error = daemon.with_store(|st| st.probe_write()).unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+    let text = "disk full or storage quota exceeded; free space or increase the quota, then retry";
+    let legacy = rpc(daemon, Request::RunJobNow { id: job.id.clone() }).await;
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap(),
+        json!({"kind": "response", "id": 1, "ok": true, "result": {"id": job.id, "status": text}})
+    );
+    let coded_request = || Request::RunJobNowWithCode { id: job.id.clone() };
+    let missing = rpc(
+        daemon,
+        Request::RunJobNowWithCode {
+            id: "missing".into(),
+        },
+    )
+    .await;
+    assert_eq!(missing.error_code(), Some(codes::NOT_FOUND));
+    let coded = rpc(daemon, coded_request()).await;
+    assert_eq!(coded.error_code(), Some(codes::STORAGE_FULL));
+    assert_eq!(
+        serde_json::to_value(coded).unwrap(),
+        json!({"kind": "response", "id": 1, "ok": false, "result": {"code": "storage_full"}, "error": text})
+    );
+    assert!(daemon.storage_full.locked().is_some());
+    assert_eq!(f.count(), 0);
+    assert!(daemon
+        .with_reader(|st| st.job_runs(&job.id, 20))
+        .unwrap()
+        .is_empty());
+    assert!(daemon
+        .with_reader(|st| st.last_run(&f.session))
+        .unwrap()
+        .is_none());
+
+    daemon
+        .with_store(|st| st.set_max_page_count_for_test(page_count + 32))
+        .unwrap();
+    f.queue(Reply {
+        hold: true,
+        ..Reply::text("recorded")
+    });
+    let recovered = rpc(daemon, coded_request()).await;
+    assert_eq!(
+        serde_json::to_value(recovered).unwrap(),
+        json!({"kind": "response", "id": 1, "ok": true, "result": {
+            "id": job.id, "status": format!("started in session {}", f.session)
+        }})
+    );
+    assert!(daemon.storage_full.locked().is_none());
+    f.release.add_permits(1);
+    let run = daemon
+        .with_reader(|st| st.last_run(&f.session))
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(f.settled(&run).await, "completed");
+    assert_eq!(f.count(), 1);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_job_coded_first_write_refusals_and_accepted_audit_failure() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    for target in ["routing_tasks", "sessions", "messages", "audit"] {
+        let f = Fixture::new(&env).await;
+        let daemon = f.d();
+        let job = daemon
+            .with_store(|st| {
+                let job = st.create_job(
+                    "record only",
+                    (target != "sessions").then_some(f.session.as_str()),
+                    None,
+                    &(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    true,
+                    "user",
+                )?;
+                st.fail_job_insert_for_test(target)?;
+                Ok(job)
+            })
+            .unwrap();
+        if target == "routing_tasks" {
+            let task = crate::routing_task_observation::Task::with_recorder(
+                "fixture",
+                None,
+                daemon.routing_recorder.clone(),
+            )
+            .unwrap();
+            task.finish(crate::routing_task_observation::TaskOutcome::Completed);
+        }
+        if target == "audit" {
+            f.queue(Reply {
+                hold: true,
+                ..Reply::text("recorded")
+            });
+        }
+        assert!(daemon.storage_full.locked().is_none());
+        let result = daemon
+            .handle(Request::RunJobNowWithCode { id: job.id.clone() })
+            .await;
+        assert!(daemon.storage_full.locked().is_some(), "{target}");
+        if target == "audit" {
+            // The prompt was admitted before the best-effort audit failed.
+            assert_eq!(
+                result.unwrap()["status"],
+                format!("started in session {}", f.session)
+            );
+            assert!(daemon
+                .with_reader(|st| st.last_run(&f.session))
+                .unwrap()
+                .is_some());
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error_reply(1, &error).error_code(),
+                Some(codes::STORAGE_FULL),
+                "{target}: {error:#}"
+            );
+            assert_eq!(f.count(), 0);
+            let history = daemon.with_reader(|st| st.job_runs(&job.id, 10)).unwrap();
+            let saved = daemon
+                .with_reader(|st| st.get_job(&job.id))
+                .unwrap()
+                .unwrap();
+            if target == "routing_tasks" {
+                assert!(history.is_empty());
+                assert!(saved.enabled);
+                assert!(!daemon
+                    .routing_recorder
+                    .try_take()
+                    .unwrap()
+                    .receipts
+                    .is_empty());
+            } else {
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].status, "failed");
+                assert!(!saved.enabled);
+                assert_eq!(saved.last_status, error.to_string());
+                assert!(saved.last_status.starts_with("paused: "));
+                assert_eq!(saved.next_run, job.next_run);
+            }
+        }
+        f.shutdown().await;
+    }
+}
+
 fn schema_options() -> RunOptions {
     RunOptions {
         system: Some("one-Run-only ไทย private instructions".into()),
@@ -1322,4 +1657,121 @@ async fn pipeline_approval_summary_spawn_retains_policy_and_cannot_escape_the_or
         );
         f.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_completion() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let (run, owner) = f.manual(1.0);
+    let mut cfg = f.d().config().unwrap();
+    cfg.tools.pending_threshold_secs = 0;
+    cfg.hooks.push(crate::config::HookCfg {
+        event: "post_tool".into(),
+        tool: Some("held_reader".into()),
+        run_tool: Some("after_reader".into()),
+        ..Default::default()
+    });
+    f.d()
+        .with_store(|st| {
+            let caps = Capabilities::parse(&["llm".into()]).unwrap();
+            for name in ["held_reader", "after_reader"] {
+                let (tool, _) = st.create_tool_version(
+                    name,
+                    "Fixture",
+                    "{}",
+                    "{}",
+                    "function run(){return llm.complete('private fixture');}",
+                    &caps,
+                    64,
+                    "user",
+                )?;
+                st.set_approval(&tool.id, &caps, 64)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for output in ["error: worker result", "hook result"] {
+        let mut reply = Reply::text(output);
+        reply.hold = true;
+        f.queue(reply);
+    }
+    let (tx, mut records) = mpsc::unbounded_channel();
+    let task = crate::routing_task_observation::Task::new(
+        "pending-hook",
+        None,
+        Arc::new(move |event| {
+            if let crate::routing_task_observation::Event::Closed(record) = event {
+                tx.send(record).unwrap();
+            }
+        }),
+    )
+    .unwrap();
+    let call = ToolCall {
+        id: "fixture".into(),
+        name: "held_reader".into(),
+        arguments: "{}".into(),
+    };
+    let (answer, failed) = crate::routing_task_observation::scope(
+        Some(task.clone()),
+        f.d().dispatch_call(
+            &f.session,
+            &run,
+            &call,
+            &cfg,
+            &Arc::new(AtomicBool::new(false)),
+            &CancellationToken::new(),
+            &HashMap::new(),
+        ),
+    )
+    .await;
+    assert!(!failed);
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["status"], "pending");
+    tokio::time::timeout(Duration::from_secs(5), f.entered.notified())
+        .await
+        .unwrap();
+    drop(owner);
+    f.d()
+        .with_store(|st| st.set_run_status(&run, "completed"))
+        .unwrap();
+    f.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), f.entered.notified())
+        .await
+        .expect("the hook can still call the pipeline provider after the worker completes");
+    f.d()
+        .forget_pending(answer["invocation_id"].as_str().unwrap());
+    assert!(
+        !f.d().nothing_in_flight(),
+        "the held hook prevents idle shutdown without a Run or handle"
+    );
+    f.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.d().nothing_in_flight() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.d().pipeline_policies.locked().lookup(&run).is_none());
+    task.finish(crate::routing_task_observation::TaskOutcome::Completed);
+    let record = records.try_recv().unwrap();
+    assert_eq!(record.id, task.id());
+    assert_eq!(
+        record.expected_calls, 2,
+        "both worker and hook belong to the original task"
+    );
+    // The task has drained, so there cannot be a second callback racing
+    // the assertion. Inspect the real hook input, not just its call count.
+    let rows = f.d().with_reader(|st| st.run_invocations(&run)).unwrap();
+    let mut callbacks = rows.iter().filter(|(name, _, _)| name == "after_reader");
+    let (_, input, status) = callbacks.next().unwrap();
+    assert!(callbacks.next().is_none());
+    assert_eq!(status, "success");
+    let payload: Value = serde_json::from_str(input).unwrap();
+    assert_eq!(payload["event"], "post_tool");
+    assert_eq!(payload["tool"], "held_reader");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["result"], "error: worker result");
+    f.shutdown().await;
 }

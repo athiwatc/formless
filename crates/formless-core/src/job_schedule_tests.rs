@@ -99,7 +99,7 @@ fn job_enable_preserves_future_one_shot_and_rejects_expired_or_completed() {
     let after = store.get_job(&job.id).unwrap().unwrap();
     assert!(!after.enabled && after.approved == before.approved);
     assert_eq!(after.next_run, before.next_run);
-    store.job_ran(&job.id, "completed", None).unwrap();
+    store.job_ran(&job, "completed", None).unwrap();
     assert!(store
         .set_job_enabled_at(&job.id, true, time(10, 23, 12))
         .unwrap_err()

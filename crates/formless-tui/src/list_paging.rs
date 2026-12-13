@@ -272,3 +272,228 @@ mod tests {
         assert_eq!(app.tool_idx, 7);
     }
 }
+
+#[cfg(test)]
+mod session_list_page_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn session(n: usize) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("session-{n:03}"),
+            "name": format!("Session {n:03}"),
+            "created_at": "2026-01-01",
+            "updated_at": "2026-01-01",
+            "pinned": false,
+            "archived": false,
+            "tags": []
+        }))
+        .unwrap()
+    }
+
+    fn reply(
+        tx: &mpsc::Sender<ServerMessage>,
+        id: u64,
+        sessions: Vec<SessionInfo>,
+        total: i64,
+        next_cursor: Option<&str>,
+    ) {
+        tx.send(ServerMessage::Response {
+            id,
+            ok: true,
+            result: Some(
+                serde_json::to_value(SessionListPage {
+                    sessions,
+                    total,
+                    next_cursor: next_cursor.map(str::to_owned),
+                    resume_id: None,
+                })
+                .unwrap(),
+            ),
+            error: None,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn latest_outside_a_pinned_first_page_is_opened_without_scanning_more_pages() {
+        for (mode, reconnect) in [
+            ("last", false),
+            ("last", true),
+            ("picker", false),
+            ("new", false),
+        ] {
+            let mut app = crate::tests::test_app();
+            app.current = None;
+            app.on_start = mode.into();
+            if reconnect {
+                app.offline = Some((Instant::now(), Instant::now()));
+            }
+            let (client, sent) = DaemonClient::recording();
+            let (tx, rx) = mpsc::channel();
+            app.client = Some(client);
+            app.inbox = Some(rx);
+            app.refresh_session_list();
+            let req: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let mut pinned = session(0);
+            pinned.pinned = true;
+            tx.send(ServerMessage::ok(
+                req.id,
+                serde_json::json!({
+                    "sessions": [pinned], "total": 2, "next_cursor": "opaque", "resume_id": "latest"
+                }),
+            ))
+            .unwrap();
+            app.drain_daemon();
+            let requests: Vec<_> = sent
+                .try_iter()
+                .map(|s| serde_json::from_str::<RequestEnvelope>(&s).unwrap().request)
+                .collect();
+            assert!(!requests
+                .iter()
+                .any(|r| matches!(r, Request::ListSessionsPage { .. } | Request::ListSessions)));
+            if mode == "new" {
+                assert!(app.current.is_none());
+                assert!(requests
+                    .iter()
+                    .any(|r| matches!(r, Request::CreateSession { .. })));
+            } else {
+                assert_eq!(app.current.as_deref(), Some("latest"));
+                assert!(requests
+                    .iter()
+                    .any(|r| matches!(r,Request::GetSession{id} if id=="latest")));
+                assert_eq!(app.reconnect_request.is_some(), reconnect);
+                if mode == "picker" {
+                    assert!(app.view == View::Sessions);
+                }
+            }
+            assert_eq!(app.sessions.len(), 1);
+            assert_eq!(app.session_page_cursor.as_deref(), Some("opaque"));
+        }
+    }
+
+    #[test]
+    fn only_the_matching_page_timeout_releases_the_loading_flag() {
+        let mut app = crate::tests::test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.refresh_session_list();
+        app.refresh_session_list();
+        let first: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let second: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let late = Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1);
+        app.pending_since.insert(first.id, late);
+        app.expire_pending();
+        assert!(app.session_page_loading);
+        app.pending_since.insert(second.id, late);
+        app.expire_pending();
+        assert!(!app.session_page_loading);
+    }
+
+    #[test]
+    fn session_list_starts_with_a_bounded_page_and_loads_more_at_the_end() {
+        let mut app = crate::tests::test_app();
+        app.current = Some("current".into());
+        app.view = View::Sessions;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+
+        app.refresh_session_list();
+        let first: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            first.request,
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: None
+            }
+        ));
+        reply(
+            &tx,
+            first.id,
+            (0..200).map(session).collect(),
+            250,
+            Some("cursor-1"),
+        );
+        app.drain_daemon();
+        assert_eq!(app.sessions.len(), 200);
+        assert_eq!(app.session_page_total, 250);
+
+        app.list_nav_key(&crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let next: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            next.request,
+            Request::ListSessionsPage {
+                cursor: Some(ref cursor),
+                ..
+            } if cursor == "cursor-1"
+        ));
+        reply(&tx, next.id, (200..250).map(session).collect(), 250, None);
+        app.drain_daemon();
+        assert_eq!(app.sessions.len(), 250);
+        assert_eq!(app.sessions.last().unwrap().id, "session-249");
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn empty_local_search_loads_more_and_old_daemons_fall_back_to_legacy_list() {
+        let mut app = crate::tests::test_app();
+        app.current = Some("current".into());
+        app.view = View::Sessions;
+        app.sessions = (0..200).map(session).collect();
+        app.session_page_cursor = Some("cursor-1".into());
+        app.session_page_total = 300;
+        app.session_filter.query = "not on this page".into();
+        let (client, sent) = DaemonClient::recording();
+        let (_tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+        app.list_filter_key(&crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('/'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let next: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(next.request, Request::ListSessionsPage { .. }));
+
+        let mut old = crate::tests::test_app();
+        old.current = Some("current".into());
+        let (old_client, old_sent) = DaemonClient::recording();
+        let (old_tx, old_rx) = mpsc::channel();
+        old.client = Some(old_client);
+        old.inbox = Some(old_rx);
+        old.refresh_session_list();
+        let unsupported: RequestEnvelope =
+            serde_json::from_str(&old_sent.try_recv().unwrap()).unwrap();
+        old_tx
+            .send(ServerMessage::err_code(
+                unsupported.id,
+                codes::UNSUPPORTED,
+                "unsupported: request".into(),
+            ))
+            .unwrap();
+        old.drain_daemon();
+        let legacy: RequestEnvelope = serde_json::from_str(&old_sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(legacy.request, Request::ListSessions));
+        old_tx
+            .send(ServerMessage::ok(
+                legacy.id,
+                serde_json::json!([session(1)]),
+            ))
+            .unwrap();
+        old.drain_daemon();
+        assert_eq!(old.sessions.len(), 1);
+        assert!(old.session_page_cursor.is_none());
+        old.view = View::Sessions;
+        old.list_nav_key(&crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::End,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(old_sent.try_recv().is_err());
+    }
+}

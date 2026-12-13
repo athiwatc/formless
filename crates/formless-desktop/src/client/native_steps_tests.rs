@@ -304,6 +304,7 @@ fn lifecycle_retires_unsent_step_reads_and_writes_but_preserves_sent_receipts() 
         e.receive(ServerMessage::Event(Event::StepResolved {
             session_id: "s".into(),
             step_id: "p".into(),
+            outcome: "continue".into(),
         }))
         .unwrap();
         if phase == 2 {

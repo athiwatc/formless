@@ -238,6 +238,11 @@ pub enum Update {
         destination: Destination,
         notice: String,
     },
+    JobSchedulePreview {
+        prompt: String,
+        schedule: String,
+        result: Result<Value, String>,
+    },
 }
 
 pub enum Command {
@@ -250,6 +255,10 @@ pub enum Command {
         destination: Destination,
         request: Request,
         label: String,
+    },
+    PreviewJobSchedule {
+        prompt: String,
+        schedule: String,
     },
     StageAttachments(attachments::Operation),
     UndoDelete(uuid::Uuid),
@@ -860,6 +869,10 @@ enum Pending {
         undo: bool,
         run_job: bool,
         add: Option<(String, String)>,
+    },
+    JobSchedulePreview {
+        prompt: String,
+        schedule: String,
     },
     Attachment(Box<attachments::Work>),
     RunReconcile(Box<run_actions::Recovery>),
@@ -2339,6 +2352,22 @@ impl Engine {
                     });
                 }
             }
+            Command::PreviewJobSchedule { prompt, schedule } => {
+                if self.ready {
+                    self.request(
+                        Request::PreviewSchedule {
+                            schedule: schedule.clone(),
+                        },
+                        Pending::JobSchedulePreview { prompt, schedule },
+                    );
+                } else {
+                    self.updates.push(Update::JobSchedulePreview {
+                        prompt,
+                        schedule,
+                        result: Err("Not connected; nothing was sent.".into()),
+                    });
+                }
+            }
             Command::Refresh => {
                 self.recover_run_actions();
                 self.stream_reload();
@@ -2783,6 +2812,20 @@ impl Engine {
                     // restores bounded read-only identities after reconnect;
                     // neither a preview nor an event authorizes a decision.
                     self.updates.push(Update::Notice(format!("Step review requested for Session {}. Review the complete arguments using Review Step; oversized or unsupported prompts require Formless TUI.",questions::preview(session_id,200))));
+                }
+                if let Event::StepResolved {
+                    session_id,
+                    outcome,
+                    ..
+                } = &event
+                {
+                    if outcome == "interrupted"
+                        && Some(session_id.as_str()) == self.active.as_deref()
+                    {
+                        self.updates.push(Update::Notice(
+                            "Run interrupted before the pending call was decided.".into(),
+                        ));
+                    }
                 }
                 if matches!(
                     event,
@@ -3497,6 +3540,13 @@ impl Engine {
                     self.invalidate_page(destination);
                 }
             }
+            Pending::JobSchedulePreview { prompt, schedule } => {
+                self.updates.push(Update::JobSchedulePreview {
+                    prompt,
+                    schedule,
+                    result,
+                });
+            }
             Pending::Page {
                 destination,
                 refresh_after,
@@ -3770,14 +3820,19 @@ impl<R: AsyncBufRead + Unpin> Frames<R> {
             self.partial.extend_from_slice(&bytes[..len]);
             self.reader.consume(len);
             if end.is_some() {
-                let message = serde_json::from_slice(&self.partial).map_err(|e| {
+                let message = serde_json::from_slice(&self.partial);
+                let skip =
+                    message.is_err() && formless_protocol::is_unknown_event_frame(&self.partial);
+                self.partial.clear();
+                if skip {
+                    continue;
+                }
+                return message.map(Some).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("Unrecognized daemon frame: {e}"),
                     )
                 });
-                self.partial.clear();
-                return message.map(Some);
             }
         }
     }
@@ -4469,6 +4524,7 @@ mod tests {
             .receive(ServerMessage::Event(Event::StepResolved {
                 session_id: "a".into(),
                 step_id: "step".into(),
+                outcome: "continue".into(),
             }))
             .unwrap();
         respond(
@@ -6065,6 +6121,37 @@ mod tests {
     }
 
     #[test]
+    fn job_schedule_preview_is_read_only_until_the_user_confirms() {
+        let mut engine = ready();
+        engine.command(Command::PreviewJobSchedule {
+            prompt: "synthetic task".into(),
+            schedule: "weekly".into(),
+        });
+        let request = engine.outgoing.pop_front().unwrap();
+        assert!(
+            matches!(request.request, Request::PreviewSchedule { schedule } if schedule == "weekly")
+        );
+        respond(
+            &mut engine,
+            request.id,
+            json!({
+                "schedule":"weekly",
+                "cron":"0 0 * * 1",
+                "assumptions":["weekly defaults to Monday"],
+                "next":["2027-01-04T00:00:00Z"]
+            }),
+        );
+        assert!(matches!(
+            engine.updates.last(),
+            Some(Update::JobSchedulePreview { prompt, schedule, result: Ok(value) })
+                if prompt == "synthetic task"
+                    && schedule == "weekly"
+                    && value["assumptions"][0] == "weekly defaults to Monday"
+        ));
+        assert!(engine.outgoing.is_empty(), "preview must not add a Job");
+    }
+
+    #[test]
     fn management_reports_receipts_and_refreshes_only_the_current_destination() {
         for (success, current) in [
             (true, Destination::Skills),
@@ -6414,6 +6501,56 @@ mod tests {
         ));
         drop(writer);
         assert!(frames.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_optional_events_do_not_drop_the_next_reply() {
+        let wire = concat!(
+            "{\"kind\":\"event\",\"type\":\"future_progress\",\"progress\":{\"value\":30}}\n",
+            "{\"kind\":\"event\",\"type\":\"future_status\"}\n",
+            "{\"kind\":\"response\",\"id\":7,\"ok\":true,\"result\":{\"subscribed\":true}}\n",
+            "{\"kind\":\"event\",\"type\":\"approval_help_seen\"}\n",
+            "{\"kind\":\"response\",\"id\":8,\"ok\":false,\"error\":\"permission denied\"}\n",
+        );
+        let mut frames = Frames::new(BufReader::with_capacity(23, wire.as_bytes()));
+        assert!(matches!(
+            frames.next().await.unwrap(),
+            Some(ServerMessage::Response { id: 7, ok: true, result: Some(result), .. })
+                if result == json!({"subscribed": true})
+        ));
+        assert!(matches!(
+            frames.next().await.unwrap(),
+            Some(ServerMessage::Event(Event::ApprovalHelpSeen))
+        ));
+        assert!(matches!(
+            frames.next().await.unwrap(),
+            Some(ServerMessage::Response { id: 8, ok: false, error: Some(error), .. })
+                if error == "permission denied"
+        ));
+        assert!(frames.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn required_and_malformed_frames_still_fail_validation() {
+        for invalid in [
+            r#"{"kind":"response","id":7}"#,
+            r#"{"kind":"response","type":"future_progress","id":7}"#,
+            r#"{"kind":"future_reply","type":"future_progress"}"#,
+            r#"{"kind":"event","type":"approval_requested"}"#,
+            r#"{"kind":"event","type":"main_chat_backend_changed","backend":{"kind":"future_backend"}}"#,
+            r#"{"kind":"event","type":null}"#,
+            r#"{"kind":"event","type":""}"#,
+            r#"{"kind":"event","type":"future_progress","type":"future_status"}"#,
+            r#"{"kind":"event","kind":"response","type":"future_progress"}"#,
+            r#"["event","future_progress"]"#,
+            r#"{"kind":"event","type":"future_progress","progress":}"#,
+        ] {
+            let wire = format!("{invalid}\n");
+            let mut frames = Frames::new(BufReader::new(wire.as_bytes()));
+            let error = frames.next().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{invalid}");
+            assert!(error.to_string().starts_with("Unrecognized daemon frame:"));
+        }
     }
 
     #[tokio::test]

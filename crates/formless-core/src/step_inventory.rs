@@ -2,15 +2,19 @@
 use super::*;
 use formless_protocol::{PendingStep, PendingSteps, MAX_PENDING_STEPS, STEP_PREVIEW_BYTES};
 
+/// A direct mode change is not another client decision: the Session flag has
+/// already been cleared, and may have been re-enabled before the receiver runs.
+pub(super) enum Reply {
+    Decision(String, Option<String>),
+    ModeOff,
+}
+
 pub(super) struct Waiter {
     pub prompt: PendingStep,
-    pub decision: tokio::sync::oneshot::Sender<(String, Option<String>)>,
+    pub decision: tokio::sync::oneshot::Sender<Reply>,
 }
 impl Waiter {
-    pub(super) fn new(
-        prompt: &Event,
-        decision: tokio::sync::oneshot::Sender<(String, Option<String>)>,
-    ) -> Self {
+    pub(super) fn new(prompt: &Event, decision: tokio::sync::oneshot::Sender<Reply>) -> Self {
         let Event::StepPending {
             session_id,
             run_id,
@@ -50,6 +54,7 @@ pub(super) struct Waiting<'a> {
     pub daemon: &'a Daemon,
     pub session: &'a str,
     pub id: &'a str,
+    pub outcome: String,
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -57,11 +62,33 @@ impl Drop for Waiting<'_> {
         self.daemon.broadcast(Event::StepResolved {
             session_id: self.session.into(),
             step_id: self.id.into(),
+            outcome: self.outcome.clone(),
         });
     }
 }
 
 impl Daemon {
+    pub(super) fn set_step_mode(&self, session_id: &str, on: bool) {
+        // Same admission order as step_gate: a waiter cannot be registered
+        // between changing the mode and detaching the existing prompts.
+        let detached = {
+            let mut mode = self.step_sessions.locked();
+            if on {
+                mode.insert(session_id.to_owned());
+                return;
+            }
+            mode.remove(session_id);
+            self.step_waiters
+                .locked()
+                .extract_if(|_, waiter| waiter.prompt.session_id == session_id)
+                .map(|(_, waiter)| waiter)
+                .collect::<Vec<_>>()
+        };
+        for waiter in detached {
+            let _ = waiter.decision.send(Reply::ModeOff);
+        }
+    }
+
     pub(super) fn disable_step_mode_if_idle(&self, session_id: &str) -> Result<Value> {
         if session_id.is_empty()
             || session_id.len() > 256
@@ -123,7 +150,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     struct Fixture {
         daemon: Arc<Daemon>,
         session: String,
@@ -161,7 +188,14 @@ mod tests {
         fn start(
             &self,
             cancel: CancellationToken,
-        ) -> tokio::task::JoinHandle<Result<(Vec<ToolCall>, HashSet<String>)>> {
+        ) -> tokio::task::JoinHandle<
+            Result<(
+                Vec<ToolCall>,
+                HashSet<String>,
+                HashMap<String, String>,
+                bool,
+            )>,
+        > {
             self.daemon
                 .step_sessions
                 .locked()
@@ -174,10 +208,10 @@ mod tests {
                     name: "fixture-read".into(),
                     arguments: "{\"value\":1}".into(),
                 }];
-                let skipped = daemon
+                let (skipped, decisions, interrupted) = daemon
                     .step_gate(&session, "fixture-run", &mut calls, &cancel)
                     .await?;
-                Ok((calls, skipped))
+                Ok((calls, skipped, decisions, interrupted))
             })
         }
     }
@@ -405,9 +439,11 @@ mod tests {
             .pending_steps_snapshot(&f.session)
             .prompts
             .is_empty());
-        let (calls, skipped) = task.await.unwrap().unwrap();
+        let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
         assert_eq!(calls[0].arguments, "{\"value\":2}");
         assert!(skipped.is_empty());
+        assert_eq!(decisions.get("call").map(String::as_str), Some("edit"));
+        assert!(!interrupted);
         assert!(f
             .daemon
             .handle(Request::StepDecision {
@@ -434,9 +470,11 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (calls, skipped) = task.await.unwrap().unwrap();
+            let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
             assert_eq!(calls[0].arguments, "{\"value\":1}");
             assert_eq!(skipped.contains("call"), action == "skip");
+            assert_eq!(decisions.get("call").map(String::as_str), Some(action));
+            assert!(!interrupted);
             assert_eq!(
                 f.daemon.step_sessions.locked().contains(&f.session),
                 action != "all"
@@ -449,6 +487,86 @@ mod tests {
             assert!(matches!(
                 resolved(&mut events).await,
                 Some(ServerMessage::Event(Event::StepResolved { .. }))
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn explicit_step_off_releases_only_its_session_and_preserves_reenable() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut events = f.subscribe();
+        let task = f.start(CancellationToken::new());
+        let id = pending(&mut events).await;
+        let set = |session: &str, on| Request::SetStepMode {
+            session_id: session.into(),
+            on,
+        };
+        f.daemon.handle(set(&f.other, false)).await.unwrap();
+        assert_eq!(
+            f.daemon.pending_steps_snapshot(&f.session).prompts[0].step_id,
+            id
+        );
+        f.daemon.handle(set(&f.session, false)).await.unwrap();
+        assert!(f
+            .daemon
+            .pending_steps_snapshot(&f.session)
+            .prompts
+            .is_empty());
+        assert!(!f.daemon.step_sessions.locked().contains(&f.session));
+        // On this current-thread runtime, re-enable before the woken gate runs.
+        f.daemon.handle(set(&f.session, true)).await.unwrap();
+        let (calls, skipped, decisions, interrupted) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), task)
+                .await
+                .expect("Step off must release the waiter")
+                .unwrap()
+                .unwrap();
+        assert_eq!(calls[0].arguments, r#"{"value":1}"#);
+        assert!(skipped.is_empty() && !interrupted);
+        assert_eq!(decisions.get("call").map(String::as_str), Some("all"));
+        assert!(f.daemon.step_sessions.locked().contains(&f.session));
+        assert!(matches!(
+            resolved(&mut events).await,
+            Some(ServerMessage::Event(Event::StepResolved { step_id, outcome, .. }))
+                if step_id == id && outcome == "all"
+        ));
+        assert!(crate::daemon::is_control(&Request::StepDecision {
+            step_id: id,
+            action: "continue".into(),
+            arguments: None,
+        }));
+        assert!(!crate::daemon::is_control(
+            &Request::DisableStepModeIfIdle {
+                session_id: f.session.clone(),
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepted_step_decisions_win_when_cancellation_is_also_ready() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut events = f.subscribe();
+        for _ in 0..16 {
+            let cancel = CancellationToken::new();
+            let task = f.start(cancel.clone());
+            let id = pending(&mut events).await;
+            f.daemon
+                .handle(Request::StepDecision {
+                    step_id: id,
+                    action: "continue".into(),
+                    arguments: None,
+                })
+                .await
+                .unwrap();
+            cancel.cancel();
+            let (_, _, decisions, interrupted) = task.await.unwrap().unwrap();
+            assert_eq!(decisions.get("call").map(String::as_str), Some("continue"));
+            assert!(!interrupted);
+            assert!(matches!(
+                resolved(&mut events).await,
+                Some(ServerMessage::Event(Event::StepResolved { outcome, .. }))
+                    if outcome == "continue"
             ));
         }
     }

@@ -154,6 +154,27 @@ fn every_visible_command_and_argument_has_informative_help() {
 }
 
 #[test]
+fn max_steps_help_defines_main_loop_counting_and_exclusions() {
+    let command = command_tree();
+    let run = command.find_subcommand("run").unwrap();
+    let help = run
+        .get_arguments()
+        .find(|arg| arg.get_id() == "max_steps")
+        .unwrap()
+        .get_help()
+        .unwrap()
+        .to_string();
+    for term in [
+        "completed main-loop turns",
+        "Retries",
+        "sub-agent turns",
+        "Tool-side model completions",
+    ] {
+        assert!(help.contains(term), "missing {term:?} in {help:?}");
+    }
+}
+
+#[test]
 fn every_visible_path_renders_short_and_long_help_without_running_commands() {
     let mut count = 0;
     check_rendered_help(&command_tree(), &["formless".into()], &mut count);
@@ -172,6 +193,66 @@ fn every_visible_path_renders_short_and_long_help_without_running_commands() {
         };
         assert_eq!(error.kind(), ErrorKind::DisplayVersion);
         assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
+fn lifecycle_commands_accept_force_and_json_flags() {
+    for args in [
+        vec![
+            "formless", "tools", "disable", "target", "--force", "--json",
+        ],
+        vec!["formless", "tools", "retire", "target", "--force", "--json"],
+        vec![
+            "formless", "tools", "rollback", "target", "--to", "1", "--force", "--json",
+        ],
+        vec!["formless", "tools", "purge", "target", "--force", "--json"],
+    ] {
+        assert!(
+            super::Cli::try_parse_from(args.iter()).is_ok(),
+            "{}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn lifecycle_json_output_is_valid_script_document() {
+    let impact: super::RegistryImpactPreview = serde_json::from_value(serde_json::json!({
+        "target":"module", "action":"delete", "id":"m", "name":"text_utils",
+        "dependents":[{"id":"t", "name":"consumer", "versions":[1,3],
+            "paths":[["consumer", "text_utils"]],
+            "path_provenance":[[["code_reference"]]], "derived_from":["code_reference"]}],
+        "sessions":[], "recent_invocations":[], "store_namespaces":[]
+    }))
+    .unwrap();
+    let output =
+        super::lifecycle_json_output(Some(&impact), &serde_json::json!({"deleted":"text_utils"}))
+            .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        parsed["impact"]["dependents"][0]["versions"],
+        serde_json::json!([1, 3])
+    );
+    assert_eq!(
+        parsed["impact"]["dependents"][0]["path_provenance"][0][0][0],
+        "code_reference"
+    );
+    assert_eq!(parsed["result"]["deleted"], "text_utils");
+    assert!(parsed["impact"].get("module_sources_incomplete").is_none());
+}
+
+#[test]
+fn incomplete_registry_preview_stops_text_and_json_before_confirmation() {
+    let preview: super::RegistryImpactPreview = serde_json::from_value(serde_json::json!({
+        "target":"tool", "action":"retire", "id":"t", "name":"target",
+        "dependents":[], "sessions":[], "recent_invocations":[], "store_namespaces":[],
+        "module_sources_incomplete":true
+    }))
+    .unwrap();
+    for json in [false, true] {
+        let error = super::print_registry_impact(&preview, json).unwrap_err();
+        assert!(error.to_string().contains("Impact preview incomplete"));
     }
 }
 
@@ -1068,4 +1149,48 @@ fn bundled_docs_text_conflicts_with_url_and_keys_modes() {
             .expect("modes must conflict");
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
+}
+
+#[test]
+fn job_schedule_defaults_are_echoed_before_confirmation_and_editing_is_parseable() {
+    let preview = serde_json::json!({
+        "cron": "0 0 * * 1",
+        "assumptions": ["weekly defaults to Monday", "no time specified; using 00:00"],
+        "next": ["2026-12-07T00:00:00Z"]
+    });
+    let mut input = std::io::Cursor::new(b"y\n".as_slice());
+    let mut output = Vec::new();
+    assert!(
+        super::confirm_schedule_preview("weekly", &preview, false, &mut input, &mut output)
+            .unwrap()
+    );
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.find("Schedule: weekly").unwrap() < output.find("Store this schedule?").unwrap()
+    );
+    assert!(output.contains("Cron: 0 0 * * 1"));
+    assert!(output.contains("Assumption: weekly defaults to Monday"));
+    assert!(output.contains("next: 2026-12-07T00:00:00Z"));
+
+    let cli = super::Cli::try_parse_from([
+        "formless",
+        "jobs",
+        "edit-schedule",
+        "job-id",
+        "every weekday at 9am",
+        "--yes",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.cmd,
+        Some(super::Cmd::Jobs {
+            action: super::JobsAction::EditSchedule { id, yes: true, .. }
+        }) if id == "job-id"
+    ));
+
+    let mut empty = std::io::Cursor::new(b"".as_slice());
+    let mut output = Vec::new();
+    assert!(
+        super::confirm_schedule_preview("weekly", &preview, true, &mut empty, &mut output).unwrap()
+    );
 }

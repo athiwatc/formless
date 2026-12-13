@@ -1,6 +1,9 @@
 //! Read-only Session presentation. Rows retain their original Session index so
 //! painting, selection, clicks and bulk actions all address the same identity.
-use crate::text;
+use crate::{
+    i18n::{money, number, Money},
+    text,
+};
 use formless_protocol::SessionInfo;
 use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
@@ -118,17 +121,36 @@ pub(crate) fn name_cell(name: &str, depth: usize, width: usize) -> String {
 }
 
 pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<String, String> {
-    if let Some(session) = sessions.iter().find(|s| s.id == query) {
-        return Ok(session.id.clone());
+    resolve_names(sessions.iter().map(|s| (&s.id, &s.name)), query)
+}
+
+pub(super) fn resolve_names<'a>(
+    names: impl IntoIterator<Item = (&'a String, &'a String)>,
+    query: &str,
+) -> Result<String, String> {
+    let folded = query.to_lowercase();
+    let mut candidate = None;
+    let mut ambiguous = false;
+    for (id, name) in names {
+        if query.is_empty() {
+            break;
+        }
+        if id == query {
+            return Ok(id.clone());
+        }
+        if id.starts_with(query) || name.to_lowercase() == folded {
+            // Keep looking: a later full ID outranks even an ambiguous name.
+            ambiguous |= candidate.replace(id).is_some();
+        }
     }
-    let matching: Vec<_> = sessions
-        .iter()
-        .filter(|s| !query.is_empty() && (s.id.starts_with(query) || s.name == query))
-        .collect();
-    match matching.as_slice() {
-        [session] => Ok(session.id.clone()),
-        [] => Err(format!("No Session matches {query:?}; refresh /sessions and use a Session ID. Model comparison is /compare-models.")),
-        _ => Err(format!("Ambiguous Session {query:?}; use its full Session ID.")),
+    // A UUID is an identity, never a fallback name or a prefix of a longer ID.
+    if uuid::Uuid::try_parse(query).is_ok() {
+        return Err("No Session has that full ID; refresh /sessions and check the ID.".into());
+    }
+    match candidate {
+        Some(_) if ambiguous => Err(format!("Ambiguous Session {query:?}; use its full Session ID.")),
+        Some(id) => Ok(id.clone()),
+        None => Err(format!("No Session matches {query:?}; refresh /sessions and use a Session ID. Model comparison is /compare-models.")),
     }
 }
 
@@ -160,27 +182,27 @@ pub fn comparison_lines(comparison: &formless_protocol::SessionComparison) -> Ve
         lines.push(format!("  {}", usage.scope));
         lines.push(format!(
             "  Recorded: {} input / {} output tokens · {} cached / {} cache-write · {} requests",
-            usage.recorded_prompt_tokens,
-            usage.recorded_completion_tokens,
-            usage.recorded_cached_tokens,
-            usage.recorded_cache_write_tokens,
+            number(usage.recorded_prompt_tokens),
+            number(usage.recorded_completion_tokens),
+            number(usage.recorded_cached_tokens),
+            number(usage.recorded_cache_write_tokens),
             usage.requests
         ));
-        lines.push(format!("  Usage coverage: {} · {} unallocated requests ({} input / {} output) · {} unknown Runs", if usage.usage_complete { "complete" } else { "incomplete; missing usage is not zero" }, usage.unallocated_requests, usage.unallocated_prompt_tokens, usage.unallocated_completion_tokens, usage.unknown_runs));
+        lines.push(format!("  Usage coverage: {} · {} unallocated requests ({} input / {} output) · {} unknown Runs", if usage.usage_complete { "complete" } else { "incomplete; missing usage is not zero" }, usage.unallocated_requests, number(usage.unallocated_prompt_tokens), number(usage.unallocated_completion_tokens), usage.unknown_runs));
         lines.push(match usage.cost {
-            Some(cost) => format!("  Recorded branch cost: ${cost:.6}"),
+            Some(cost) => format!("  Recorded branch cost: {}", money(cost, Money::Report)),
             None => format!(
-                "  Total cost: unknown · priced allocated subtotal only: ${:.6}",
-                usage.priced_cost_subtotal
+                "  Total cost: unknown · priced allocated subtotal only: {}",
+                money(usage.priced_cost_subtotal, Money::Report)
             ),
         });
         if let Some([low, high]) = usage.known_records_cost_range {
-            lines.push(format!("  Observed priced rows allocation range only: ${low:.6}–${high:.6}; excludes missing usage and unpriced rows"));
+            lines.push(format!("  Observed priced rows allocation range only: {}–{}; excludes missing usage and unpriced rows", money(low, Money::Report), money(high, Money::Report)));
         }
         if usage.unallocated_requests > 0 {
             lines.push(format!(
-                "  Unallocated priced subtotal only: ${:.6}",
-                usage.unallocated_priced_cost_subtotal
+                "  Unallocated priced subtotal only: {}",
+                money(usage.unallocated_priced_cost_subtotal, Money::Report)
             ));
         }
         if usage.estimated_requests > 0 {
@@ -362,6 +384,18 @@ pub(crate) fn comparison_fixture() -> formless_protocol::SessionComparison {
 
 #[cfg(test)]
 mod comparison_tests {
+    #[test]
+    fn recorded_and_unallocated_token_counts_use_the_display_locale() {
+        let mut comparison = super::comparison_fixture();
+        comparison.left.usage.recorded_prompt_tokens = 1_234_567;
+        comparison.left.usage.unallocated_completion_tokens = 2_345;
+        crate::i18n::with_system_locale("de-DE", || {
+            let lines = super::comparison_lines(&comparison).join("\n");
+            assert!(lines.contains("1.234.567 input / 8 output tokens"));
+            assert!(lines.contains("9 input / 2.345 output"));
+        });
+    }
+
     #[test]
     fn metadata_only_changes_remain_visible_as_quoted_data() {
         let mut comparison = super::comparison_fixture();

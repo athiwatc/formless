@@ -1,4 +1,5 @@
 use super::*;
+use formless_protocol::Request;
 
 pub(super) fn secondary(destination: Destination, row: &crate::pages::Row) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(&row.detail).ok()?;
@@ -189,6 +190,42 @@ impl Shell {
         match request {
             Ok(request) => {
                 self.resource_error = None;
+                if destination == Destination::Jobs {
+                    let Request::AddJob {
+                        prompt,
+                        cron: Some(schedule),
+                        ..
+                    } = request
+                    else {
+                        self.resource_error = Some("A recurring schedule is required.".into());
+                        cx.notify();
+                        return;
+                    };
+                    if self
+                        .resource_job_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.matches(&prompt, &schedule))
+                    {
+                        self.resource_job_preview = None;
+                        self.client_request(
+                            ClientCommand::Manage {
+                                destination,
+                                request: crate::manage::add_job(&prompt, &schedule).unwrap(),
+                                label: label.into(),
+                            },
+                            cx,
+                        );
+                    } else {
+                        self.resource_job_preview = None;
+                        self.resource_result = None;
+                        self.client_request(
+                            ClientCommand::PreviewJobSchedule { prompt, schedule },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.client_request(
                     ClientCommand::Manage {
                         destination,
@@ -211,6 +248,12 @@ impl Shell {
     ) -> AnyElement {
         let destination = self.destination;
         let mut body = v_flex().w_full().min_w_0().gap_2();
+        let prompt_text = self.resource_input.read(cx).value();
+        let schedule_text = self.resource_schedule.read(cx).value();
+        let job_preview = self
+            .resource_job_preview
+            .as_ref()
+            .filter(|preview| preview.matches(&prompt_text, &schedule_text));
         if crate::manage::list_request(destination).is_none() {
             return body.into_any_element();
         }
@@ -324,6 +367,13 @@ impl Shell {
                         "New skills install disabled for review.",
                     ));
                 }
+                let add = if destination == Destination::Jobs && job_preview.is_some() {
+                    "Confirm schedule"
+                } else if destination == Destination::Jobs {
+                    "Preview schedule"
+                } else {
+                    add
+                };
                 body = body.child(
                     div()
                         .id("resource-add-anchor")
@@ -342,6 +392,21 @@ impl Shell {
                                 })),
                         ),
                 );
+                if let Some(preview) = job_preview {
+                    body = body
+                        .child(readable("resource-schedule-preview", preview.details()))
+                        .child(
+                            Button::new("resource-schedule-preview-cancel")
+                                .small()
+                                .label("Cancel preview")
+                                .accessibility_label("Cancel schedule confirmation")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.resource_job_preview = None;
+                                    this.resource_result = None;
+                                    cx.notify();
+                                })),
+                        );
+                }
                 if let Some(error) = &self.resource_error {
                     body = body.child(readable("resource-validation-error", error.clone()));
                 }
