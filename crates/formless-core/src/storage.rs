@@ -5648,7 +5648,7 @@ impl Store {
                     session_id: r.get(2)?,
                     trigger: r.get(3)?,
                     status: r.get(4)?,
-                    detail: crate::jobs::receipt_detail(r.get(5)?),
+                    detail: crate::jobs::receipt_detail(r.get(5)?, false),
                     cost: r.get(6)?,
                     started_at: r.get(7)?,
                     finished_at: r.get(8)?,
@@ -11155,7 +11155,7 @@ impl Store {
                 let action: String = r.get(1)?;
                 let detail = r.get(2)?;
                 let detail = if action == "job.deliver" {
-                    crate::jobs::receipt_detail(detail)
+                    crate::jobs::receipt_detail(detail, true)
                 } else {
                     detail
                 };
@@ -11207,7 +11207,7 @@ impl Store {
         for row in rows {
             let mut entry = row?;
             if entry.action == "job.deliver" {
-                entry.detail = crate::jobs::receipt_detail(entry.detail);
+                entry.detail = crate::jobs::receipt_detail(entry.detail, true);
             }
             if filter_enabled {
                 let searchable = search_normalize(&format!(

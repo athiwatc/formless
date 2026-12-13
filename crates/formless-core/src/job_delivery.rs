@@ -40,21 +40,56 @@ fn webhook_url(raw: &str) -> Result<reqwest::Url> {
 
 /// Older receipts embedded the full URL and repeated it in HTTP errors. Preserve
 /// earlier target results, and rebuild the webhook suffix from its host only.
-pub(crate) fn receipt_detail(detail: String) -> String {
-    for marker in ["posted to ", "webhook "] {
-        let Some((prefix, rest)) = detail.split_once(marker) else {
-            continue;
-        };
-        let Some(target) = rest.split_whitespace().next() else {
-            continue;
-        };
-        if target.contains("://") {
+pub(crate) fn receipt_detail(detail: String, audit: bool) -> String {
+    // Only job.deliver audit records prepend "<job id>: ". Earlier outcomes
+    // contain free text (including filenames), not fixed-length fields.
+    let mut receipt = detail
+        .split_once(": ")
+        .filter(|(id, _)| audit && !id.contains(char::is_whitespace))
+        .map_or(detail.as_str(), |(_, rest)| rest);
+    let first = receipt.split("; ").next().unwrap_or_default();
+    let coalesced = first
+        .strip_prefix("ran late, ")
+        .and_then(|s| s.strip_suffix(" firing(s) coalesced"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let has_earlier_outcome = coalesced
+        || (first.starts_with("writing ") && first.contains(" failed: "))
+        || [
+            "notified; ",
+            "notify failed: ",
+            "appended to ",
+            "ran late; ",
+        ]
+        .iter()
+        .any(|prefix| receipt.starts_with(prefix));
+    // The webhook is always last. Stop at its first matching boundary;
+    // never copy any of the diagnostic that follows it.
+    loop {
+        let (segment, next) = receipt.split_once("; ").unwrap_or((receipt, ""));
+        for marker in ["posted to ", "webhook "] {
+            let Some(rest) = segment.strip_prefix(marker) else {
+                continue;
+            };
+            let Some(target) = rest.split_whitespace().next() else {
+                continue;
+            };
+            if !target.contains("://") {
+                continue;
+            }
+            if marker == "webhook " && !rest.contains(" answered ") && !rest.contains(" failed:") {
+                continue;
+            }
             let host = reqwest::Url::parse(target)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned))
                 .unwrap_or_else(|| "[redacted]".into());
+            let prefix = &detail[..detail.len() - receipt.len()];
             return format!("{prefix}{marker}{host}");
         }
+        if !has_earlier_outcome || next.is_empty() {
+            break;
+        }
+        receipt = next;
     }
     detail
 }
@@ -266,12 +301,72 @@ mod tests {
     fn historic_receipts_discard_url_secrets_and_repeated_error_details() {
         let src = "job1: notified; webhook https://example.org/private?key=secret failed: request to https://example.org/private?key=secret";
         assert_eq!(
-            receipt_detail(src.into()),
+            receipt_detail(src.into(), true),
             "job1: notified; webhook example.org"
         );
         assert_eq!(
-            receipt_detail("posted to hooks.example.org".into()),
+            receipt_detail("posted to hooks.example.org".into(), false),
             "posted to hooks.example.org"
+        );
+    }
+
+    #[test]
+    fn historical_webhook_is_a_delivery_segment_not_an_incidental_word() {
+        for (original, expected) in [
+            ("ran late, 3 firing(s) coalesced; notified; posted to https://hooks.example.invalid/report", "ran late, 3 firing(s) coalesced; notified; posted to hooks.example.invalid"),
+            ("notified; appended to /reports/posted to team.md; posted to https://hooks.example.invalid/report", "notified; appended to /reports/posted to team.md; posted to hooks.example.invalid"),
+            ("notify failed: webhook notification unavailable; webhook https://hooks.example.invalid/review answered 404 Not Found", "notify failed: webhook notification unavailable; webhook hooks.example.invalid"),
+            ("writing /reports/webhook report.md failed: offline; webhook https://hooks.example.invalid/review failed: request to https://hooks.example.invalid/review", "writing /reports/webhook report.md failed: offline; webhook hooks.example.invalid"),
+        ] {
+            assert_eq!(receipt_detail(original.into(), false), expected);
+        }
+        for note in [
+            "notified; posted to hooks.example.invalid",
+            "webhook hooks.example.invalid failed: HTTP 404",
+            "paused: webhook https://docs.example.invalid/help",
+            "webhook https://docs.example.invalid/help is documented here",
+            "writing notes; posted to https://docs.example.invalid/help",
+            "ran late, missed the meeting; posted to https://docs.example.invalid/help",
+            "see notes; posted to https://docs.example.invalid/help",
+        ] {
+            assert_eq!(receipt_detail(note.into(), false), note);
+        }
+    }
+
+    #[test]
+    fn legacy_delivery_views_redact_before_filtering_and_leave_other_actions_alone() {
+        let store = Store::open_in_memory().unwrap();
+        let job = store
+            .create_job("fixture", None, None, "", true, "user")
+            .unwrap();
+        let record = "appended to /reports/webhook note.md; webhook https://hooks.example.invalid/monthly-report failed: request to https://hooks.example.invalid/monthly-report";
+        let expected = "appended to /reports/webhook note.md; webhook hooks.example.invalid";
+        store
+            .job_run_start(&job.id, None, "scheduled", "completed", record)
+            .unwrap();
+        assert_eq!(store.job_runs(&job.id, 1).unwrap()[0].detail, expected);
+        let audit = format!("{}: {record}", job.id);
+        store.audit("daemon", "job.deliver", &audit).unwrap();
+        let shown = format!("{}: {expected}", job.id);
+        assert_eq!(
+            store.recent_audit(Some("job.deliver"), 1).unwrap()[0].2,
+            shown
+        );
+        assert_eq!(
+            store
+                .list_audit(Some("hooks.example.invalid"), None, 1)
+                .unwrap()[0]
+                .detail,
+            shown
+        );
+        assert!(store
+            .list_audit(Some("monthly-report"), None, 1)
+            .unwrap()
+            .is_empty());
+        store.audit("user", "unrelated", &audit).unwrap();
+        assert_eq!(
+            store.list_audit(Some("monthly-report"), None, 1).unwrap()[0].detail,
+            audit
         );
     }
 
