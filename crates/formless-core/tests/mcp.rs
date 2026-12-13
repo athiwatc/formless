@@ -981,6 +981,44 @@ async fn timed_out_mcp_call_is_classified_and_healthy_server_still_syncs() {
 }
 
 #[tokio::test]
+async fn mcp_switch_allows_admitted_echo_but_denies_new_calls_on_stale_snapshots() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-switch");
+    let (on, _) = fake_server(&paths);
+    let manager = Manager::default();
+    manager.reconcile_config(&on).await;
+    let first = manager.connection(&paths, &on, "fake").await.unwrap();
+    // On this single-threaded runtime the reader cannot dispatch a reply until we yield.
+    let pending = manager.call(&paths, &on, "fake", "echo", json!({"text":"admitted"}));
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+
+    let mut off = on.clone();
+    off.servers
+        .get_mut("fake")
+        .unwrap()
+        .disabled_tools
+        .push("echo".into());
+    assert!(!manager.reconcile_config(&off).await);
+    assert_eq!(call_result(&pending.await.unwrap()).unwrap(), "admitted");
+    let error = manager
+        .call(&paths, &on, "fake", "echo", json!({"text":"later"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("switched off by the user"));
+
+    assert!(!manager.reconcile_config(&on).await);
+    let restored = manager
+        .call(&paths, &off, "fake", "echo", json!({"text":"restored"}))
+        .await
+        .unwrap();
+    assert_eq!(call_result(&restored).unwrap(), "restored");
+    let last = manager.connection(&paths, &on, "fake").await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &last));
+    manager.stop_all().await;
+}
+
+#[tokio::test]
 async fn changed_timeout_replaces_cached_stdio_but_keeps_in_flight_calls_alive() {
     let _env = credential_env::EnvGuard::isolated();
     let paths = temp_paths("mcp-timeout-reload");

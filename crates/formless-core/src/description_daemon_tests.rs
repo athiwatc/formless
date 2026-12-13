@@ -26,6 +26,74 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn offline_mcp_switch_validates_exact_names_and_allows_forgetting_saved_names() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut cfg = Config::default();
+    cfg.mcp.servers.insert(
+        "fixture".into(),
+        crate::config::McpServerCfg {
+            disabled: true,
+            disabled_tools: vec!["gone".into()],
+            ..Default::default()
+        },
+    );
+    let (_fixture, daemon) = Fixture::daemon(&env, cfg.clone());
+    daemon
+        .with_store(|st| {
+            crate::mcp::sync_registry(
+                st,
+                "fixture",
+                &[crate::mcp::McpTool {
+                    name: "read.item".into(),
+                    description: "Fixture".into(),
+                    input_schema: json!({"type":"object"}),
+                    annotations: json!({}),
+                }],
+            )
+        })
+        .unwrap();
+    let toggle = |tool: &str, enabled| Request::SetMcpToolEnabled {
+        name: "fixture".into(),
+        tool: tool.into(),
+        enabled,
+    };
+    assert!(daemon.handle(toggle("read_item", false)).await.is_err());
+    assert_eq!(
+        daemon.config().unwrap().mcp.servers["fixture"].disabled_tools,
+        ["gone"]
+    );
+    let saved = daemon.handle(toggle("read.item", false)).await.unwrap();
+    assert_eq!(saved["sync_pending"], true);
+    let name = crate::mcp::registry_name("fixture", "read.item");
+    for depth in [0, 1] {
+        let error = daemon
+            .clone()
+            .execute_tool_value(
+                "session".into(),
+                "run".into(),
+                name.clone(),
+                json!({}),
+                depth,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                CancellationToken::new(),
+                cfg.clone(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("switched off by the user"), "{error}");
+    }
+    let forgotten = daemon.handle(toggle("gone", true)).await.unwrap();
+    assert_eq!(forgotten["sync_pending"], true);
+    assert_eq!(
+        daemon.config().unwrap().mcp.servers["fixture"].disabled_tools,
+        ["read.item"]
+    );
+}
+
+#[tokio::test]
 async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let env = crate::credential_env::EnvGuard::isolated();
     env.set("NO_PROXY", "127.0.0.1,localhost");
@@ -37,13 +105,20 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let remote_name: Arc<StdMutex<String>> = Arc::new(StdMutex::new("count".into()));
     let missing_tool: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
     let fail_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let finish_call = Arc::new(tokio::sync::Notify::new());
     use std::sync::atomic::Ordering::Relaxed;
     let model_requests: Arc<StdMutex<Vec<Value>>> = Arc::default();
     let app=axum::Router::new()
-        .route("/mcp",axum::routing::post({let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();let fail_list=fail_list.clone();move |axum::Json(request):axum::Json<Value>|{let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();let fail_list=fail_list.clone();async move {
+        .route("/mcp",axum::routing::post({let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();let fail_list=fail_list.clone();let admitted=admitted.clone();let finish_call=finish_call.clone();move |axum::Json(request):axum::Json<Value>|{let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();let fail_list=fail_list.clone();let admitted=admitted.clone();let finish_call=finish_call.clone();async move {
             if request["id"].is_null(){return axum::http::StatusCode::ACCEPTED.into_response();}
             let result=match request["method"].as_str().unwrap_or_default(){
                 "initialize"=>json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"private fixture","version":"1"}}),
+                "tools/call"=>{
+                    admitted.notify_one();
+                    finish_call.notified().await;
+                    json!({"content":[{"type":"text","text":"admitted call completed"}]})
+                },
                 "tools/list"=>{
                     if fail_list.load(Relaxed) {
                         return axum::http::StatusCode::FORBIDDEN.into_response();
@@ -318,6 +393,27 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .handle(Request::RetireTool { id: other_info.id })
         .await
         .unwrap();
+    let old = daemon.config().unwrap();
+    let running = tokio::spawn({
+        let daemon = daemon.clone();
+        let old = old.clone();
+        async move {
+            daemon
+                .mcp
+                .call_with_config(
+                    &daemon.paths,
+                    &old.mcp,
+                    "private-server",
+                    "count",
+                    json!({}),
+                    Some(&|| daemon.config()),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), admitted.notified())
+        .await
+        .unwrap();
     fail_list.store(true, Relaxed);
     let failed_disable = daemon
         .handle(Request::SetMcpToolEnabled {
@@ -348,6 +444,43 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .unwrap()
         .iter()
         .any(|definition| definition["function"]["name"] == name));
+    finish_call.notify_one();
+    let completed = running.await.unwrap().unwrap();
+    assert_eq!(completed["content"][0]["text"], "admitted call completed");
+    // Exercise the common top-level and nested dispatcher with a still-listed, pinned Tool.
+    for depth in [0, 1] {
+        let error = daemon
+            .clone()
+            .execute_tool_value(
+                session.clone(),
+                "fixture".into(),
+                name.clone(),
+                json!({}),
+                depth,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                CancellationToken::new(),
+                old.clone(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("switched off by the user"), "{error}");
+    }
+    assert!(daemon
+        .mcp
+        .call(
+            &daemon.paths,
+            &old.mcp,
+            "private-server",
+            "count",
+            json!({})
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("switched off by the user"));
     fail_list.store(false, Relaxed);
     let disabled_listing = daemon
         .handle(Request::ListMcpTools {
@@ -528,6 +661,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .await
         .unwrap();
     assert_eq!(saved_enable["enabled"], true);
+    assert_eq!(saved_enable["sync_pending"], true);
     let pending_status = daemon.handle(Request::ListMcpServers).await.unwrap();
     assert_eq!(pending_status[0]["state"], "auth needed");
     fail_list.store(false, Relaxed);
@@ -545,6 +679,91 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         crate::mcp::server_tool_name(&version.code),
         Some("zz_hidden")
     );
+    let typo = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "typo".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(typo.to_string().contains("does not offer tool"));
+    assert!(!daemon.config().unwrap().mcp.servers["private-server"]
+        .disabled_tools
+        .contains(&"typo".into()));
+    *missing_tool.locked() = Some("count".into());
+    let listing = daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let ghost = listing["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "count")
+        .unwrap();
+    assert_eq!(ghost["off_no_longer_offered"], true);
+    assert!(!ghost["enabled"].as_bool().unwrap());
+    let servers = daemon.mcp_servers().await.unwrap();
+    assert_eq!(servers[0].missing_disabled_tools, ["count"]);
+    daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "count".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert!(!daemon.config().unwrap().mcp.servers["private-server"]
+        .disabled_tools
+        .contains(&"count".into()));
+
+    // A retired-only name cannot seed a new switch, but the active stored row
+    // shown when the server temporarily omits a tool must still switch off.
+    let toggle = |tool: &str, enabled| Request::SetMcpToolEnabled {
+        name: "private-server".into(),
+        tool: tool.into(),
+        enabled,
+    };
+    let list = || Request::ListMcpTools {
+        name: "private-server".into(),
+    };
+    assert!(daemon.handle(toggle("count", false)).await.is_err());
+    *missing_tool.locked() = Some("zz_hidden".into());
+    let stored = daemon.handle(list()).await.unwrap();
+    assert!(stored["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == "zz_hidden" && row["enabled"] == true));
+    assert!(daemon.handle(toggle("zz_hidden", true)).await.is_err());
+    assert!(daemon.handle(toggle("ZZ_HIDDEN", false)).await.is_err());
+    let off = daemon.handle(toggle("zz_hidden", false)).await.unwrap();
+    assert_eq!(off["sync_pending"], false);
+    assert_eq!(
+        daemon.mcp_servers().await.unwrap()[0].missing_disabled_tools,
+        ["zz_hidden"]
+    );
+    *missing_tool.locked() = None;
+    let returned = daemon.handle(list()).await.unwrap();
+    let row = returned["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "zz_hidden")
+        .unwrap();
+    assert_eq!(row["enabled"], false);
+    assert_eq!(row["reachable_via_find_tools"], false);
+    assert_ne!(row["off_no_longer_offered"], true);
+    assert!(daemon.mcp_servers().await.unwrap()[0]
+        .missing_disabled_tools
+        .is_empty());
+    daemon.handle(toggle("zz_hidden", true)).await.unwrap();
+    assert!(daemon.config().unwrap().mcp.servers["private-server"]
+        .disabled_tools
+        .is_empty());
     daemon.mcp.stop_all().await;
     drop(provider);
     drop(daemon);
