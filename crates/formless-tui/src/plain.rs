@@ -523,6 +523,7 @@ pub fn unfinished_run_text(value: &serde_json::Value) -> Option<String> {
 /// since the request. An older terminal event cannot replace a newer Run.
 #[derive(Default)]
 struct RunState {
+    step_revision: u64,
     generation: u64,
     running: bool,
     run_id: Option<String>,
@@ -534,6 +535,9 @@ struct RunState {
 impl RunState {
     fn accept(&mut self, event: &Event) -> bool {
         match event {
+            Event::StepPending { .. } | Event::StepResolved { .. } => {
+                self.step_revision = self.step_revision.wrapping_add(1);
+            }
             Event::RunStarted { run_id, .. } => {
                 self.generation = self.generation.wrapping_add(1);
                 self.running = true;
@@ -664,7 +668,7 @@ impl RunState {
     }
 }
 
-type PendingSnapshots = HashMap<u64, (String, u64, bool)>;
+type PendingSnapshots = HashMap<u64, (String, u64, bool, u64)>;
 
 fn request_session_snapshot(
     client: &DaemonClient,
@@ -678,7 +682,12 @@ fn request_session_snapshot(
     });
     snapshots.insert(
         request_id,
-        (session_id.to_owned(), state.generation, explicit),
+        (
+            session_id.to_owned(),
+            state.generation,
+            explicit,
+            state.step_revision,
+        ),
     );
     request_id
 }
@@ -691,7 +700,7 @@ fn apply_snapshot_response(
     result: Option<&serde_json::Value>,
     state: &mut RunState,
 ) -> Vec<String> {
-    let Some((snapshot_session_id, generation, explicit)) = snapshots.remove(&request_id) else {
+    let Some((snapshot_session_id, generation, explicit, _)) = snapshots.remove(&request_id) else {
         return Vec::new();
     };
     if !ok || snapshot_session_id != selected_session_id {
@@ -759,6 +768,10 @@ enum ApprovalKind {
 
 /// Something waiting for the user's next line.
 enum Prompt {
+    Step {
+        id: String,
+        complete: bool,
+    },
     Approval {
         id: String,
         kind: ApprovalKind,
@@ -812,8 +825,8 @@ fn plain_scope_hint(options: &[PathOption]) -> Option<String> {
 
 /// Submission and application are distinct: an open prompt may have been
 /// cancelled or answered by another client before this request is processed.
-#[derive(Clone, Copy)]
 enum PendingReply {
+    Step { id: String, action: &'static str },
     Approval(bool),
     Promotion,
     Question,
@@ -884,6 +897,11 @@ impl ReplyAcks {
     fn has_room(&self) -> bool {
         self.0.len() < 128
     }
+    fn step_sent(&self, step_id: &str) -> bool {
+        self.0
+            .values()
+            .any(|reply| matches!(reply, PendingReply::Step { id, .. } if id == step_id))
+    }
     fn insert(&mut self, request: u64, reply: PendingReply) {
         self.0.insert(request, reply);
     }
@@ -895,22 +913,32 @@ impl ReplyAcks {
         error: Option<&str>,
     ) -> Option<String> {
         let reply = self.0.remove(&request)?;
-        let (kind, field) = match reply {
+        let (kind, field) = match &reply {
+            PendingReply::Step { .. } => ("Step decision", "action"),
             PendingReply::Approval(_) => ("Approval decision", "resolved"),
             PendingReply::Promotion => ("Promotion decision", "resolved"),
             PendingReply::Question => ("Answer", "answered"),
+        };
+        let accepted = match &reply {
+            PendingReply::Step { id, action } => result.is_some_and(|v| {
+                v["step_id"].as_str() == Some(id.as_str()) && v["action"].as_str() == Some(*action)
+            }),
+            _ => result.and_then(|v| v[field].as_bool()) == Some(true),
         };
         Some(if !ok {
             format!(
                 "{kind} was not applied: {}",
                 display_text(error.unwrap_or("request failed"))
             )
-        } else if result.and_then(|v| v[field].as_bool()) == Some(true) {
+        } else if accepted {
             match reply {
                 PendingReply::Approval(true) => "Approved.".into(),
                 PendingReply::Approval(false) => "Denied.".into(),
                 PendingReply::Promotion => "Promotion decision accepted.".into(),
                 PendingReply::Question => "Answered.".into(),
+                PendingReply::Step { .. } => {
+                    "Step decision accepted. This is not a Tool execution receipt.".into()
+                }
             }
         } else {
             format!("{kind} was not applied: the prompt was already closed, cancelled, or resolved elsewhere.")
@@ -944,11 +972,111 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
             },
             Event::ApprovalClosed { approval_id },
         ) => id == approval_id,
+        (Prompt::Step { id, .. }, Event::StepResolved { step_id, .. }) => id == step_id,
         (Prompt::Question { id, .. }, Event::UserQuestionClosed { question_id, .. }) => {
             id == question_id
         }
         _ => false,
     });
+}
+
+const STEP_REPLIES: &str = "Press Enter or type continue, edit <JSON object>, skip, or all (continue and turn off Step mode for this Session). /stop interrupts the Run.";
+const STEP_PREVIEW_REPLIES: &str =
+    "Incomplete preview: type skip or /stop. Continue, edit and all require complete arguments.";
+
+fn step_text(name: &str, arguments: &str, index: usize, count: usize, complete: bool) -> String {
+    format!(
+        "Step {} of {}: Tool {} with arguments {}. {}",
+        index.saturating_add(1),
+        count,
+        display_text(name),
+        display_text(arguments),
+        if complete {
+            STEP_REPLIES
+        } else {
+            STEP_PREVIEW_REPLIES
+        }
+    )
+}
+
+fn queue_step(prompts: &mut VecDeque<Prompt>, step_id: &str, complete: bool) -> bool {
+    if let Some(Prompt::Step {
+        complete: prior, ..
+    }) = prompts
+        .iter_mut()
+        .find(|p| matches!(p, Prompt::Step { id, .. } if id == step_id))
+    {
+        // A live event has the full arguments; never downgrade it to a preview.
+        *prior |= complete;
+        return false;
+    }
+    prompts.push_back(Prompt::Step {
+        id: step_id.to_owned(),
+        complete,
+    });
+    true
+}
+
+fn restore_plain_steps(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: &str,
+    result: &serde_json::Value,
+    requested_revision: u64,
+    current_revision: u64,
+) -> Vec<String> {
+    // An older GetSession must not re-open an already resolved prompt.
+    if requested_revision != current_revision {
+        return vec![];
+    }
+    let Ok(inventory) = serde_json::from_value::<PendingSteps>(result["pending_steps"].clone())
+    else {
+        return vec![];
+    };
+    let mut notices = Vec::new();
+    for step in inventory.prompts.into_iter().take(MAX_PENDING_STEPS) {
+        if step.session_id != session_id
+            || step.step_id.is_empty()
+            || step.index >= step.count
+            || step.arguments_preview.len() > STEP_PREVIEW_BYTES
+            || step.arguments_preview.len() > step.arguments_bytes
+        {
+            continue;
+        }
+        let complete = step.arguments_preview.len() == step.arguments_bytes;
+        if queue_step(prompts, &step.step_id, complete) {
+            notices.push(format!(
+                "Restored {}",
+                step_text(
+                    &step.tool_name,
+                    &step.arguments_preview,
+                    step.index,
+                    step.count,
+                    complete
+                )
+            ));
+        }
+    }
+    notices
+}
+
+fn parse_step_reply(text: &str, complete: bool) -> Option<(&'static str, Option<String>)> {
+    match text.trim() {
+        "skip" => Some(("skip", None)),
+        _ if !complete => None,
+        "" | "continue" | "c" => Some(("continue", None)),
+        "all" | "a" => Some(("all", None)),
+        text => {
+            let (command, arguments) = text.split_once(char::is_whitespace)?;
+            if !matches!(command, "edit" | "e") {
+                return None;
+            }
+            let arguments = arguments.trim();
+            serde_json::from_str::<serde_json::Value>(arguments)
+                .ok()?
+                .is_object()
+                .then(|| ("edit", Some(arguments.to_owned())))
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1037,6 +1165,9 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::ToolCallFinished { tool_name, ok, .. } => format!(
             "Tool {}: {tool_name}{}.",
             if *ok { "finished" } else { "failed" }, call_label
+        ),
+        Event::StepPending {tool_name,arguments,index,count,..} => format!(
+            "{}{}",end_stream(streaming),step_text(tool_name,arguments,*index,*count,true)
         ),
         // A paused Run was already reported by RunPaused.
         Event::RunFinished { status, .. } if status == "paused" => return None,
@@ -1468,6 +1599,9 @@ fn plain_prompt_for_line<'a>(
     prompts: &'a mut VecDeque<Prompt>,
     command: &str,
 ) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
+    if command == "/stop" && matches!(prompts.front(), Some(Prompt::Step { .. })) {
+        return Ok(None);
+    }
     if let Some(reason) = plain_command_rejection(command, true) {
         return Err(reason);
     }
@@ -1613,6 +1747,23 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                     }
                     say(&notice);
                 }
+                if let (Some((sid, _, false, revision)), Some(value)) = (snapshots.get(id), result)
+                {
+                    if *ok && sid == &session.id {
+                        for text in restore_plain_steps(
+                            &mut prompts,
+                            sid,
+                            value,
+                            *revision,
+                            run_state.step_revision,
+                        ) {
+                            if std::mem::take(&mut streaming) {
+                                println!();
+                            }
+                            say(&text);
+                        }
+                    }
+                }
                 for text in apply_snapshot_response(
                     &mut snapshots,
                     *id,
@@ -1679,6 +1830,9 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
             }
             remove_resolved_prompt(&mut prompts, &ev);
             match ev {
+                Event::StepPending { step_id, .. } => {
+                    queue_step(&mut prompts, &step_id, true);
+                }
                 Event::ApprovalRequested {
                     approval_id,
                     tool_id,
@@ -1737,7 +1891,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
         if text == "\x1b" || text == "/speak stop" {
             continue;
         }
-        // A waiting approval or question takes the next eligible line.
+        // A waiting prompt takes the next eligible line.
         let prompt = match plain_prompt_for_line(&mut prompts, &text) {
             Ok(prompt) => prompt,
             Err(message) => {
@@ -1747,6 +1901,38 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
         };
         if let Some(p) = prompt {
             match p {
+                Prompt::Step { id, complete } => {
+                    if reply_acks.step_sent(id) {
+                        say("A Step decision is still awaiting confirmation.");
+                        continue;
+                    }
+                    if !reply_acks.has_room() {
+                        say("Too many prompt replies await confirmation; wait before replying again.");
+                        continue;
+                    }
+                    let Some((action, arguments)) = parse_step_reply(&text, *complete) else {
+                        say(if *complete {
+                            STEP_REPLIES
+                        } else {
+                            STEP_PREVIEW_REPLIES
+                        });
+                        continue;
+                    };
+                    let request = client.send(Request::StepDecision {
+                        step_id: id.clone(),
+                        action: action.into(),
+                        arguments,
+                    });
+                    reply_acks.insert(
+                        request,
+                        PendingReply::Step {
+                            id: id.clone(),
+                            action,
+                        },
+                    );
+                    // A rejected edit leaves the prompt open. Only StepResolved retires it.
+                    say("Step decision sent; awaiting daemon confirmation.");
+                }
                 Prompt::Approval {
                     id,
                     kind,
@@ -1979,6 +2165,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
                 voice.reset();
+                prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                 switch_plain_session(
                     &client,
                     &mut session,
@@ -2010,6 +2197,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                 {
                     Some(s) => {
                         voice.reset();
+                        prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                         switch_plain_session(
                             &client,
                             &mut session,
@@ -2047,6 +2235,107 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_step(session: &str, id: &str, bytes: usize) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": session, "run_id": "r", "step_id": id,
+            "tool_name": "fixture-read", "arguments_preview":"{}",
+            "arguments_bytes":bytes, "index":0, "count":1
+        })
+    }
+
+    #[test]
+    fn plain_step_attach_keeps_approvals_and_controls_separate() {
+        let mut prompts = VecDeque::from([Prompt::Approval {
+            id: "approval".into(),
+            kind: ApprovalKind::Tool,
+            path_options: vec![],
+        }]);
+        let value = serde_json::json!({"pending_steps":{"more":false,"prompts":[
+            pending_step("elsewhere","other",2),pending_step("selected","one",2)
+        ]}});
+        let notices = restore_plain_steps(&mut prompts, "selected", &value, 0, 0);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("fixture-read"));
+        assert!(matches!(prompts.pop_front(), Some(Prompt::Approval { .. })));
+        assert!(plain_prompt_for_line(&mut prompts, "/mcp log").is_err());
+        assert!(matches!(
+            plain_prompt_for_line(&mut prompts, "/stop"),
+            Ok(None)
+        ));
+        assert!(matches!(plain_prompt_for_line(&mut prompts,"continue"),
+            Ok(Some(Prompt::Step { id, complete:true })) if id=="one"));
+        assert_eq!(parse_step_reply("", true), Some(("continue", None)));
+        assert_eq!(parse_step_reply("skip", true), Some(("skip", None)));
+        assert_eq!(parse_step_reply("all", true), Some(("all", None)));
+        assert_eq!(
+            parse_step_reply("edit {}", true),
+            Some(("edit", Some("{}".into())))
+        );
+        for line in ["s", "y", "always deny", "e []", "/mcp log"] {
+            assert!(parse_step_reply(line, true).is_none());
+        }
+        let mut acks = ReplyAcks::default();
+        acks.insert(
+            7,
+            PendingReply::Step {
+                id: "one".into(),
+                action: "continue",
+            },
+        );
+        assert!(acks.step_sent("one") && !acks.step_sent("other"));
+        let ack = serde_json::json!({"step_id":"one","action":"continue"});
+        assert!(acks
+            .response(7, true, Some(&ack), None)
+            .unwrap()
+            .starts_with("Step decision accepted."));
+        assert!(acks.response(7, true, Some(&ack), None).is_none());
+        assert!(!acks.step_sent("one"));
+        assert_eq!(prompts.len(), 1);
+    }
+
+    #[test]
+    fn plain_step_restoration_obeys_live_events_and_does_not_edit_previews() {
+        let mut prompts = VecDeque::new();
+        let value = serde_json::json!({"pending_steps":{"more":false,"prompts":[pending_step("s","one",8)]}});
+        assert!(
+            restore_plain_steps(&mut prompts, "s", &value, 0, 0)[0].contains("Incomplete preview")
+        );
+        for line in ["", "continue", "edit {}", "all"] {
+            assert!(parse_step_reply(line, false).is_none());
+        }
+        assert_eq!(parse_step_reply("skip", false), Some(("skip", None)));
+        let mut state = RunState::default();
+        let event = Event::StepPending {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "one".into(),
+            tool_name: "read\nonly".into(),
+            arguments: "{\n}".into(),
+            index: 0,
+            count: 1,
+        };
+        assert!(state.accept(&event));
+        assert!(!format_event(&event, &mut false, "").unwrap().contains('\n'));
+        assert!(!queue_step(&mut prompts, "one", true));
+        assert!(matches!(
+            prompts.front(),
+            Some(Prompt::Step { complete: true, .. })
+        ));
+        assert!(restore_plain_steps(&mut prompts, "s", &value, 0, state.step_revision).is_empty());
+        let old = state.step_revision;
+        let resolved = Event::StepResolved {
+            session_id: "s".into(),
+            step_id: "one".into(),
+            outcome: "continue".into(),
+        };
+        assert!(state.accept(&resolved));
+        remove_resolved_prompt(&mut prompts, &resolved);
+        assert!(
+            restore_plain_steps(&mut prompts, "s", &value, old, state.step_revision).is_empty()
+        );
+        assert!(prompts.is_empty());
+    }
 
     #[test]
     fn plain_mode_recognizes_and_rejects_mcp_slash_commands() {

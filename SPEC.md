@@ -1982,6 +1982,10 @@ pasting paths.
   dispatching the edit. `skip` answers the model that the user chose not to
   run it, and `all` runs it and the rest of the Run without stopping (step
   mode off).
+  `StepDecision` is a control request. Explicit `SetStepMode {on:false}`
+  releases that Session's existing waiters as `all`; the guarded
+  `DisableStepModeIfIdle` still rejects active or waiting Sessions. Neither
+  continuing nor disabling Step mode grants Tool permissions.
   `StepResolved` tells every client the step outcome: its action, or
   `interrupted` if no decision was received. If a later call is interrupted
   after earlier calls were decided, the assistant tool-call turn is persisted
@@ -5968,6 +5972,12 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
     plain-language meaning; the next line answers it (y, o or n).
     Questions list numbered options and are answered the same way, one at
     a time.
+  - Step prompts appear live and from `GetSession.pending_steps` when
+    reopening or switching to a Session. Enter or `continue` continues the
+    original call; `edit <JSON object>` replaces its arguments; `skip` skips
+    the call; `all` continues and disables Step mode for this Session. With
+    incomplete arguments only `skip` and `/stop` are offered. While answering
+    a Step, `/stop` interrupts the Run rather than answering the prompt.
   - Commands: `/new`, `/sessions`, `/switch N`, `/stop`, `/files [RUN]`,
     `/rewind [PATH]`, `/recap`, `/docs [topic]`, `/help`, `/quit` (alias
     `/exit`). `/files` shows tracked changes, `/rewind` attempts restoration,
