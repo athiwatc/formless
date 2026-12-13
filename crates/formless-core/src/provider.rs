@@ -2652,6 +2652,11 @@ impl Provider {
                     if !self.accepts_attachment(mime,model) {
                         return Err("the selected model/API does not accept this attachment natively; artifact reference retained".into());
                     }
+                    if a["source_bytes"].as_u64().is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
+                        && crate::daemon::is_raster_image(mime)
+                    {
+                        return Err("image source exceeds the 8 MiB inline limit; artifact reference retained".into());
+                    }
                     let bytes=frozen.sources.get(&attachment_identity(a))
                         .ok_or_else(||"the request's source-attachment prefix is exhausted".to_string())?
                         .as_ref().map_err(Clone::clone)?;
@@ -4709,7 +4714,7 @@ fn encoded_image(
     limits.max_alloc = Some(MAX_NATIVE_DECODED_BYTES);
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), actual);
     reader.limits(limits.clone());
-    let decoder = reader
+    let mut decoder = reader
         .into_decoder()
         .map_err(|_| "the image cannot be decoded within the image resource limits".to_string())?;
     let (width, height) = decoder.dimensions();
@@ -4726,10 +4731,20 @@ fn encoded_image(
         return Ok(url.clone());
     }
 
+    // Re-encoding a thumbnail drops the orientation tag. Apply it to the
+    // reduced pixels; unscaled images keep their original orientation tag.
+    let orientation = if max_px > 0 && width.max(height) > max_px {
+        decoder
+            .orientation()
+            .map_err(|_| "the image orientation could not be read".to_string())?
+    } else {
+        image::metadata::Orientation::NoTransforms
+    };
     let (bytes, mime) = match image::DynamicImage::from_decoder(decoder) {
         Ok(img) if max_px > 0 && img.width().max(img.height()) > max_px => {
             let (width, height) = resized_image_dimensions(img.width(), img.height(), max_px);
-            let small = img.thumbnail_exact(width, height);
+            let mut small = img.thumbnail_exact(width, height);
+            small.apply_orientation(orientation);
             let mut out = Vec::new();
             // PNG keeps transparency; anything else becomes JPEG.
             let (format, mime) = if small.color().has_alpha() {
@@ -5445,17 +5460,8 @@ fn retry_after_at(
     headers: &reqwest::header::HeaderMap,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if let Some(v) = header("retry-after") {
-        if let Ok(secs) = v.trim().parse::<f64>() {
-            if let Some(wait) = retry_seconds(secs) {
-                return Some(wait);
-            }
-        }
-        if let Ok(at) = chrono::DateTime::parse_from_rfc2822(v.trim()) {
-            let wait = at.signed_duration_since(now);
-            return Some(wait.to_std().unwrap_or_default());
-        }
+    if let Some(wait) = retry_after_header(headers, now) {
+        return Some(wait);
     }
     headers
         .iter()
@@ -5469,6 +5475,22 @@ fn retry_after_at(
             parse_reset_duration(raw)
         })
         .max()
+}
+
+pub(crate) fn retry_after_header(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<f64>() {
+        return retry_seconds(seconds);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(at.signed_duration_since(now).to_std().unwrap_or_default())
 }
 
 // Finite negatives retain the zero-wait behavior. Non-finite or overflowing

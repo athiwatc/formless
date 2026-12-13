@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared daemon <-> client protocol (SPEC §9.3). NDJSON framing: one JSON
 //! value per line.
 //!
@@ -3324,8 +3326,8 @@ pub enum Request {
         #[serde(default)]
         prompt: Option<String>,
     },
-    /// Step mode (`/step`): pause before each Tool call of this Session's
-    /// Runs until the user decides (SPEC §5.9).
+    /// Step mode (`/step`): pause before each Tool call from the main Run;
+    /// calls made within a Tool are not separately paused (SPEC §5.9).
     SetStepMode {
         session_id: String,
         on: bool,

@@ -274,6 +274,10 @@ npm audit
 npx --no-install wrangler deploy
 ```
 
+The Worker uses ES modules. The nested `web/package.json` keeps the shipped
+browser script importable as CommonJS by the Node rendering tests;
+`web/.assetsignore` excludes that Node metadata from deployed static assets.
+
 Requires `npx --no-install wrangler login` once from the relay directory. The custom domain, Durable Object
 binding, and migration are all declared in `wrangler.toml`.
 
