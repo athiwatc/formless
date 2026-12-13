@@ -53,6 +53,7 @@ mod registry_history;
 mod review_wrap;
 mod search_display;
 mod search_jump;
+mod session_marks;
 mod session_rename;
 mod session_ui;
 mod settings;
@@ -865,14 +866,16 @@ fn drafts_file(paths: &Paths) -> std::path::PathBuf {
 }
 
 /// A TUI bulk action that needs typed input first.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum BulkAction {
-    /// The user must type `delete` to confirm.
+    /// Explicit comparison forks, not the Sessions view marks.
     Delete,
+    /// The user must type `delete` to confirm the same selection revision.
+    MarkedDelete(u64, String),
     /// The user must type `delete` to confirm memory deletion.
     Forget { expires_at: Instant },
-    /// The input is tags to add.
-    Tag,
+    /// The input is tags to add to this selection revision.
+    Tag(u64, String),
 }
 
 #[derive(Debug, Clone)]
@@ -2477,7 +2480,7 @@ struct App {
     instructing: Option<String>,
     /// Sessions marked with Space for a bulk action (SPEC §10.4), and a
     /// bulk action waiting for its typed input (tags, or "delete").
-    marked: HashSet<String>,
+    marked: session_marks::Marks,
     bulk: Option<(BulkAction, Vec<String>)>,
     modules: Vec<ModuleInfo>,
     /// The module opened with `/module NAME` (SPEC §7.7).
@@ -2968,7 +2971,7 @@ impl App {
             import_mode: None,
             renaming: None,
             instructing: None,
-            marked: HashSet::new(),
+            marked: Default::default(),
             bulk: None,
             modules: Vec::new(),
             module_detail: None,
@@ -3057,6 +3060,7 @@ impl App {
 
     /// Initial connection and reconnect both refresh connection-specific state.
     fn attach_daemon(&mut self, client: DaemonClient, inbox: mpsc::Receiver<ServerMessage>) {
+        self.marked.disconnect();
         if self
             .renaming
             .as_ref()
@@ -3136,6 +3140,7 @@ impl App {
     /// The daemon went away (restart, crash): keep everything on screen,
     /// show "reconnecting…" and try again every 2 s (SPEC §10.5).
     fn daemon_lost(&mut self) {
+        self.marked.disconnect();
         if self
             .renaming
             .as_ref()
@@ -3811,6 +3816,10 @@ impl App {
                 _ => None,
             };
             let id = c.send(req);
+            if matches!(&kind, Pending::ListSessions) {
+                self.marked
+                    .legacy_requested(id, self.session_page_generation);
+            }
             if let Some(target) = self.search_jump.as_mut().filter(|target| {
                 target.request.is_none()
                     && state_read
@@ -4028,6 +4037,14 @@ impl App {
     fn stash_current_draft(&mut self, session_id: &str) {
         if !self.is_current(session_id) {
             return;
+        }
+        if let Some(owned) = self.marked_prompt_valid() {
+            // Stop even A → B → A from reviving the old confirmation. Only
+            // discard prompt text, never a recovered or destination draft.
+            if owned {
+                self.input = Default::default();
+            }
+            self.marked.invalidate_prompt();
         }
         // The instructions editor borrows the composer. Never turn its
         // contents into a chat draft on a switch, deletion or reconnect.
@@ -4615,6 +4632,15 @@ impl App {
                             }
                         }
                         Pending::ListSessions => {
+                            // Don't reset a newer page's filter or cursor: its last
+                            // Archived page is not a complete Session catalog.
+                            if !self.marked.accepts_legacy(
+                                id,
+                                self.session_page_generation,
+                                self.session_page_loading,
+                            ) {
+                                continue;
+                            }
                             if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
                                 self.session_page_loading = false;
                                 self.session_page_cursor = None;
@@ -8765,6 +8791,11 @@ impl App {
                 ));
             }
             Event::SessionUpdated { session } => {
+                self.marked.update(
+                    &session,
+                    self.session_page_loading
+                        .then_some(self.session_page_generation),
+                );
                 let selected = self.selected_session().map(|s| s.id.clone());
                 if self.is_current(&session.id) {
                     self.current_session_info = Some(session.clone());
@@ -8790,6 +8821,7 @@ impl App {
                 }
             }
             Event::SessionDeleted { id } => {
+                self.marked.deleted(&id);
                 if self.is_current(&id)
                     || self
                         .renaming
@@ -9079,6 +9111,11 @@ impl App {
     }
 
     fn submit_reviewed_chat(&mut self, queued: bool) {
+        if self.marked_prompt_valid() == Some(false) {
+            self.bulk = None;
+            self.unavailable_selection();
+            return;
+        }
         if self
             .instructing
             .as_deref()
@@ -12177,7 +12214,7 @@ impl App {
                         "Keep {model} and delete the other comparison forks."
                     ));
                     self.pager = None;
-                    self.bulk_key(KeyCode::Char('d'), ids);
+                    self.confirm_session_delete(BulkAction::Delete, ids);
                     return;
                 }
             }
@@ -12788,19 +12825,14 @@ impl App {
                 }
                 KeyCode::Char(' ') => {
                     if let Some(s) = self.selected_session().cloned() {
-                        if !self.marked.remove(&s.id) {
-                            self.marked.insert(s.id);
+                        if !self.marked.toggle(&s) {
+                            self.notes
+                                .push("Wait for the new Session list before marking rows.".into());
                         }
                     }
                 }
                 KeyCode::Char('d' | 'a' | 'e' | 't') if !self.marked.is_empty() => {
-                    let ids: Vec<String> = self
-                        .sessions
-                        .iter()
-                        .filter(|s| self.marked.contains(&s.id))
-                        .map(|s| s.id.clone())
-                        .collect();
-                    self.bulk_key(key.code, ids);
+                    self.bulk_key(key.code);
                 }
                 KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
                 KeyCode::Char('n') => self.request(
@@ -13174,6 +13206,11 @@ impl App {
         } else {
             self.sessions = sessions;
         }
+        self.marked.catalog(
+            &self.sessions,
+            self.session_page_generation,
+            self.session_page_archived.is_none() && self.session_page_cursor.is_none(),
+        );
         self.restore_session_selection(selected.as_deref());
 
         if self.current.is_none() {
@@ -14728,8 +14765,10 @@ impl App {
                 self.notes.push("cancelled".into());
             }
             KeyCode::Esc if self.bulk.is_some() => {
+                if self.marked_prompt_valid() != Some(false) {
+                    self.input.clear();
+                }
                 self.bulk = None;
-                self.input.clear();
                 self.notes.push("cancelled".into());
             }
             KeyCode::Esc if self.editing_queued.is_some() => {
@@ -16052,13 +16091,20 @@ fn composer_find(app: &App) -> Option<&FindBar> {
 }
 
 fn composer_prompt(app: &App) -> (&'static str, Color) {
+    if app.marked_prompt_valid() == Some(false) {
+        return ("selection changed · Esc to cancel › ", Color::Red);
+    }
     if let Some((action, ids)) = &app.bulk {
         (
             match action {
-                BulkAction::Delete if ids.len() == 1 => "type delete to delete 1 Session › ",
-                BulkAction::Delete => "type delete to delete these Sessions › ",
+                BulkAction::Delete | BulkAction::MarkedDelete(..) if ids.len() == 1 => {
+                    "type delete to delete 1 Session › "
+                }
+                BulkAction::Delete | BulkAction::MarkedDelete(..) => {
+                    "type delete to delete these Sessions › "
+                }
                 BulkAction::Forget { .. } => "type delete to delete these memories › ",
-                BulkAction::Tag => "tags to add › ",
+                BulkAction::Tag(..) => "tags to add › ",
             },
             Color::Red,
         )
@@ -18406,18 +18452,52 @@ impl App {
         self.request(Pending::SetTags, Request::SetSessionTags { id: s.id, tags });
     }
 
+    // A recovered chat draft is literal input, not a typed confirmation.
+    fn marked_input_available(&self) -> bool {
+        self.offline.is_none()
+            && self.attachments.is_empty()
+            && !self.input.is_literal()
+            && !self.input.project_review_pending
+            && !self.input.is_mcp_preview()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && !self.search_mode
+            && !self.editing_step
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+    }
+
+    // None leaves comparison, memory and normal chat inputs unchanged.
+    fn marked_prompt_valid(&self) -> Option<bool> {
+        let (BulkAction::Tag(revision, owner) | BulkAction::MarkedDelete(revision, owner), ids) =
+            self.bulk.as_ref()?
+        else {
+            return None;
+        };
+        Some(
+            self.is_current(owner)
+                && self.marked_input_available()
+                && self.marked.valid(*revision, ids),
+        )
+    }
+
     /// A bulk key on the marked Sessions: archive and export act at once;
     /// tag and delete ask for typed input first.
-    fn bulk_key(&mut self, code: KeyCode, ids: Vec<String>) {
+    fn bulk_key(&mut self, code: KeyCode) {
+        if self.offline.is_some() {
+            self.unavailable_selection();
+            return;
+        }
+        let Some((revision, ids)) = self.marked.selection(&self.sessions) else {
+            self.unavailable_selection();
+            return;
+        };
         let n = ids.len();
         match code {
             KeyCode::Char('a') => {
                 // Archive them, or restore them if all are archived.
-                let restore = self
-                    .sessions
-                    .iter()
-                    .filter(|s| ids.contains(&s.id))
-                    .all(|s| s.archived);
+                let restore = self.marked.all_archived();
                 for id in ids {
                     self.request(
                         Pending::SetArchive,
@@ -18439,23 +18519,42 @@ impl App {
                 self.notes.push(format!("exporting {n} Sessions"));
                 self.marked.clear();
             }
-            KeyCode::Char('t') => {
-                self.bulk = Some((BulkAction::Tag, ids));
-                self.view = View::Chat;
-                self.input.clear();
-                self.notes.push(format!(
-                    "Type tags to add to {n} Sessions, then Enter (Esc cancels)."
-                ));
+            KeyCode::Char('t' | 'd') => {
+                let Some(owner) = self.current.clone() else {
+                    self.unavailable_selection();
+                    return;
+                };
+                if !self.marked_input_available() || !self.input.is_empty() || self.bulk.is_some() {
+                    self.notes.push("Finish the current input before tagging or deleting marked Sessions. Draft and marks kept.".into());
+                    return;
+                }
+                if code == KeyCode::Char('d') {
+                    self.confirm_session_delete(BulkAction::MarkedDelete(revision, owner), ids);
+                } else {
+                    self.bulk = Some((BulkAction::Tag(revision, owner), ids));
+                    self.view = View::Chat;
+                    self.input.clear();
+                    self.notes.push(format!(
+                        "Type tags to add to {n} Sessions, then Enter (Esc cancels)."
+                    ));
+                }
             }
-            _ => {
-                self.bulk = Some((BulkAction::Delete, ids));
-                self.view = View::Chat;
-                self.input.clear();
-                self.notes.push(format!(
-                    "Type delete and Enter to delete {n} Sessions (Esc cancels)."
-                ));
-            }
+            _ => {}
         }
+    }
+
+    fn unavailable_selection(&mut self) {
+        self.notes.push("Selection changed or unavailable; nothing sent. Esc in Sessions clears marks, then reselect.".into());
+    }
+
+    fn confirm_session_delete(&mut self, action: BulkAction, ids: Vec<String>) {
+        let n = ids.len();
+        self.bulk = Some((action, ids));
+        self.view = View::Chat;
+        self.input.clear();
+        self.notes.push(format!(
+            "Type delete and Enter to delete {n} Sessions (Esc cancels)."
+        ));
     }
 
     fn confirm_forget(&mut self, arm: ForgetArm) {
@@ -18486,15 +18585,25 @@ impl App {
     }
 
     fn finish_bulk_at(&mut self, action: BulkAction, ids: Vec<String>, text: &str, now: Instant) {
+        // Validate the whole captured selection before the first RPC. The
+        // individual daemon operations don't form an atomic transaction.
+        if let BulkAction::MarkedDelete(revision, owner) | BulkAction::Tag(revision, owner) =
+            &action
+        {
+            if !self.is_current(owner) || !self.marked.valid(*revision, &ids) {
+                self.unavailable_selection();
+                return;
+            }
+        }
         match action {
-            BulkAction::Delete if text.trim() == "delete" => {
+            BulkAction::Delete | BulkAction::MarkedDelete(..) if text.trim() == "delete" => {
                 for id in &ids {
                     self.fire(Request::DeleteSession { id: id.clone() });
                 }
                 self.notes.push(format!("deleted {} Sessions", ids.len()));
                 self.refresh_session_list();
             }
-            BulkAction::Delete => self
+            BulkAction::Delete | BulkAction::MarkedDelete(..) => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
             BulkAction::Forget { expires_at } if now >= expires_at => self
@@ -18509,26 +18618,32 @@ impl App {
             BulkAction::Forget { .. } => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
-            BulkAction::Tag => {
+            BulkAction::Tag(..) => {
                 let add: Vec<String> = text
                     .split(|c: char| c.is_whitespace() || c == ',')
                     .map(|t| t.trim_start_matches('#').to_lowercase())
                     .filter(|t| !t.is_empty())
                     .collect();
-                for s in self
-                    .sessions
-                    .iter()
-                    .filter(|s| ids.contains(&s.id))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                {
-                    let mut tags = s.tags.clone();
-                    tags.extend(add.iter().cloned());
-                    self.request(Pending::SetTags, Request::SetSessionTags { id: s.id, tags });
+                let Some(requests) = ids
+                    .into_iter()
+                    .map(|id| {
+                        let mut tags = self.marked.tags(&id)?;
+                        tags.extend(add.iter().cloned());
+                        Some(Request::SetSessionTags { id, tags })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    self.unavailable_selection();
+                    return;
+                };
+                for request in requests {
+                    self.request(Pending::SetTags, request);
                 }
             }
         }
-        self.marked.clear();
+        if matches!(action, BulkAction::MarkedDelete(..) | BulkAction::Tag(..)) {
+            self.marked.clear();
+        }
     }
 
     /// `/rename` edits the current name, `/rename NAME` sets it, and
@@ -26465,7 +26580,7 @@ mod tests {
             import_mode: None,
             renaming: None,
             instructing: None,
-            marked: HashSet::new(),
+            marked: Default::default(),
             bulk: None,
             modules: Vec::new(),
             module_detail: None,
@@ -39276,6 +39391,298 @@ mod tests {
         assert_eq!(app.notes.last().unwrap(), "nothing to undo");
     }
 
+    fn mark_across_pages() -> (App, std::sync::mpsc::Receiver<String>) {
+        let mut app = test_app();
+        let mut rows = archive_fixture(1, 1);
+        rows[0].tags = vec!["first".into()];
+        rows[1].tags = vec!["second".into()];
+        app.view = View::Sessions;
+        app.session_page_cursor = Some("more".into());
+        app.apply_session_list(rows[..1].to_vec(), false, None);
+        app.key(key(KeyCode::Char(' ')));
+        app.session_filter.quick = 2;
+        app.session_page_archived = Some(true);
+        app.session_page_cursor = None;
+        app.apply_session_list(rows[1..].to_vec(), false, None);
+        app.key(key(KeyCode::Char(' ')));
+        assert!(app.marked.contains("s0") && app.marked.contains("s1"));
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        (app, sent)
+    }
+
+    fn marked_requests(sent: &std::sync::mpsc::Receiver<String>) -> Vec<Request> {
+        sent.try_iter()
+            .map(|line| {
+                serde_json::from_str::<RequestEnvelope>(&line)
+                    .unwrap()
+                    .request
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marked_legacy_replies_preserve_live_metadata_and_newer_archived_pages() {
+        for changed in ["live", "archived", "fresh", "reconnected", "unmarked"] {
+            let (mut app, sent) = mark_across_pages();
+            let (tx, inbox) = mpsc::channel();
+            app.inbox = Some(inbox);
+            let reply = |app: &mut App, id, result| {
+                tx.send(ServerMessage::Response {
+                    id,
+                    ok: true,
+                    result: Some(result),
+                    error: None,
+                })
+                .unwrap();
+                app.drain_daemon();
+            };
+            if changed == "reconnected" {
+                app.marked.disconnect();
+            }
+            app.request(Pending::ListSessions, Request::ListSessions);
+            let full: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let mut rows = archive_fixture(1, 1);
+            let mut updated = rows[0].clone();
+            updated.archived = true;
+            updated.tags = vec!["latest".into()];
+            match changed {
+                "live" => app.on_event(Event::SessionUpdated { session: updated }),
+                "archived" => {
+                    app.refresh_session_list();
+                    rows.remove(0);
+                }
+                "fresh" => rows[0] = updated,
+                "unmarked" => app.marked.clear(),
+                _ => {}
+            }
+            reply(&mut app, full.id, serde_json::json!(rows));
+            if changed == "archived" {
+                assert!(app.session_page_loading);
+                assert_eq!(app.session_page_archived, Some(true));
+                let page: RequestEnvelope =
+                    serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                reply(
+                    &mut app,
+                    page.id,
+                    serde_json::json!({
+                        "sessions": rows, "total": 1, "next_cursor": null
+                    }),
+                );
+                assert!(!app.session_page_loading);
+                assert_eq!(app.marked.tags("s0").unwrap(), ["first"]);
+            } else if changed == "reconnected" || changed == "unmarked" {
+                assert_eq!(app.sessions.len(), 2);
+                assert!(app.marked.selection(&app.sessions).is_none());
+                app.marked.clear();
+                assert!(app.marked.toggle(&rows[0]));
+                continue;
+            } else {
+                assert_eq!(app.marked.tags("s0").unwrap(), ["latest"]);
+            }
+            app.key(key(KeyCode::Char('a')));
+            let requests = marked_requests(&sent);
+            assert_eq!(requests.len(), 2);
+            for request in requests {
+                assert!(
+                    matches!(request, Request::SetSessionArchived { archived, .. }
+                    if archived == (changed == "archived"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marked_archive_and_export_include_hidden_sessions_once() {
+        for (command, all_archived) in [('a', false), ('a', true), ('e', false)] {
+            let (mut app, sent) = mark_across_pages();
+            if all_archived {
+                let mut session = archive_fixture(1, 0).pop().unwrap();
+                session.archived = true;
+                app.on_event(Event::SessionUpdated { session });
+                app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), false, None);
+            }
+            app.key(key(KeyCode::Char(command)));
+            let mut ids: Vec<_> = marked_requests(&sent)
+                .into_iter()
+                .map(|request| match request {
+                    Request::SetSessionArchived { id, archived }
+                        if command == 'a' && archived != all_archived =>
+                    {
+                        id
+                    }
+                    Request::ExportSession { id, format: None } if command == 'e' => id,
+                    _ => panic!("unexpected request or archive direction"),
+                })
+                .collect();
+            ids.sort();
+            assert_eq!(ids, ["s0", "s1"]);
+            assert!(app.marked.is_empty());
+        }
+    }
+
+    #[test]
+    fn marked_confirmations_keep_exact_ids_and_latest_tags_across_refresh() {
+        for command in ['t', 'd'] {
+            let (mut app, sent) = mark_across_pages();
+            app.key(key(KeyCode::Char(command)));
+            assert_eq!(app.bulk.as_ref().unwrap().1.len(), 2);
+            assert!(sent.try_recv().is_err());
+            let mut row = archive_fixture(1, 0).pop().unwrap();
+            row.tags = vec!["updated".into()];
+            app.session_page_archived = None;
+            app.session_page_cursor = Some("more".into());
+            app.apply_session_list(vec![row], false, None);
+            app.input
+                .set(if command == 't' { "#Extra" } else { "delete" });
+            app.submit_chat(false);
+            let mut ids = Vec::new();
+            for request in marked_requests(&sent) {
+                match request {
+                    Request::SetSessionTags { id, tags } if command == 't' => {
+                        let prior = if id == "s0" { "updated" } else { "second" };
+                        assert_eq!(tags, [prior, "extra"]);
+                        ids.push(id);
+                    }
+                    Request::DeleteSession { id } if command == 'd' => ids.push(id),
+                    Request::ListSessionsPage { .. } | Request::ListSessions if command == 'd' => {}
+                    _ => panic!("unexpected bulk request"),
+                }
+            }
+            ids.sort();
+            assert_eq!(ids, ["s0", "s1"]);
+            assert!(app.marked.is_empty());
+        }
+    }
+
+    #[test]
+    fn marked_missing_member_refuses_the_whole_batch_and_keeps_marks() {
+        for command in ['a', 'e', 't', 'd'] {
+            let (mut app, sent) = mark_across_pages();
+            app.session_page_archived = None;
+            app.apply_session_list(archive_fixture(1, 1)[1..].to_vec(), false, None);
+            app.key(key(KeyCode::Char(command)));
+            assert!(app.bulk.is_none() && sent.try_recv().is_err());
+            assert_eq!(app.marked.len(), 2);
+            assert!(app.notes.last().unwrap().contains("nothing sent"));
+        }
+    }
+
+    #[test]
+    fn marked_delayed_input_refuses_removal_reselection_or_another_connection() {
+        for command in ['t', 'd'] {
+            for changed in ["deleted", "reselected", "reconnected", "racing page"] {
+                let (mut app, mut sent) = mark_across_pages();
+                app.key(key(KeyCode::Char(command)));
+                assert!(app.bulk.is_some() && sent.try_recv().is_err());
+                let rows = archive_fixture(1, 1);
+                match changed {
+                    "deleted" => app.on_event(Event::SessionDeleted { id: "s0".into() }),
+                    "racing page" => {
+                        app.session_page_loading = true;
+                        let mut session = rows[0].clone();
+                        session.tags.push("concurrent".into());
+                        app.on_event(Event::SessionUpdated { session });
+                        app.session_page_loading = false;
+                    }
+                    "reselected" => {
+                        assert!(app.marked.toggle(&rows[0]));
+                        assert!(app.marked.toggle(&rows[0]));
+                    }
+                    _ => {
+                        let (client, next) = DaemonClient::recording();
+                        let (_tx, inbox) = std::sync::mpsc::channel();
+                        app.daemon_lost();
+                        app.attach_daemon(client, inbox);
+                        app.offline = None;
+                        sent = next;
+                        let _ = marked_requests(&sent);
+                    }
+                }
+                // Even the same IDs appearing again cannot revive a stale intent.
+                app.session_page_archived = None;
+                app.apply_session_list(rows, false, None);
+                app.input.set(if command == 't' { "add" } else { "delete" });
+                app.submit_chat(false);
+                assert!(sent.try_recv().is_err(), "{changed}");
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(app.notes.last().unwrap().contains("nothing sent"));
+            }
+        }
+    }
+
+    #[test]
+    fn marked_confirmation_never_consumes_chat_or_recovered_delete() {
+        for command in ['t', 'd'] {
+            for attempt in ["draft", "attachments", "recovered", "escape"] {
+                let (mut app, sent) = mark_across_pages();
+                match attempt {
+                    "draft" => app.input.set("delete"),
+                    "attachments" => app.attachments.push(("tiny.bin".into(), vec![1])),
+                    _ => {}
+                }
+                app.key(key(KeyCode::Char(command)));
+                if matches!(attempt, "recovered" | "escape") {
+                    assert!(app.bulk.is_some());
+                    app.sends.send(
+                        app.client.as_ref().unwrap(),
+                        "s1".into(),
+                        "delete".into(),
+                        SendMode::Send,
+                    );
+                    assert!(matches!(
+                        marked_requests(&sent).as_slice(),
+                        [Request::SendMessage { .. }]
+                    ));
+                    app.restore_unsent_draft();
+                    if attempt == "escape" {
+                        app.key(key(KeyCode::Esc));
+                    } else {
+                        app.submit_chat(false);
+                    }
+                    assert!(app.input.is_literal());
+                }
+                if attempt == "attachments" {
+                    assert_eq!(app.attachments, [("tiny.bin".into(), vec![1])]);
+                } else {
+                    assert_eq!(app.input.expanded(), "delete");
+                }
+                assert!(app.bulk.is_none() && app.marked.len() == 2);
+                assert!(sent.try_recv().is_err(), "{attempt}");
+            }
+        }
+    }
+
+    #[test]
+    fn marked_confirmation_does_not_follow_a_session_switch_or_round_trip() {
+        for round_trip in [false, true] {
+            let (mut app, sent) = mark_across_pages();
+            app.drafts
+                .entry("s0".into())
+                .or_default()
+                .input
+                .set("delete");
+            app.key(key(KeyCode::Char('d')));
+            app.input.set("partial confirmation");
+            app.switch_session("s0".into());
+            assert_eq!(app.input.expanded(), "delete");
+            if round_trip {
+                app.switch_session("s1".into());
+                assert!(app.input.is_empty());
+                assert_eq!(app.drafts["s0"].input.expanded(), "delete");
+                app.input.set("delete");
+            }
+            // Normal reads caused by switching are not bulk commands.
+            assert!(!marked_requests(&sent)
+                .iter()
+                .any(|req| matches!(req, Request::DeleteSession { .. })));
+            app.submit_chat(false);
+            assert_eq!(app.input.expanded(), "delete");
+            assert!(app.bulk.is_none() && app.marked.len() == 2);
+            assert!(sent.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn bulk_actions_on_marked_sessions() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -39318,7 +39725,7 @@ mod tests {
         app.view = View::Sessions;
         app.key(key(KeyCode::Char(' ')));
         app.key(key(KeyCode::Char('t')));
-        assert_eq!(app.bulk.as_ref().unwrap().0, BulkAction::Tag);
+        assert!(matches!(app.bulk.as_ref().unwrap().0, BulkAction::Tag(..)));
         app.key(key(KeyCode::Esc));
         assert!(app.bulk.is_none());
         app.view = View::Sessions;
