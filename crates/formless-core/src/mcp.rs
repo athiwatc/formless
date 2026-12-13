@@ -408,6 +408,7 @@ pub struct Connection {
     last_used: AtomicU64,
     request_timeout: Duration,
     active_requests: StdMutex<usize>,
+    offered_tools: StdMutex<Option<HashSet<String>>>,
     http_cleanup_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
@@ -668,6 +669,7 @@ impl Connection {
             last_used: AtomicU64::new(now_secs()),
             request_timeout,
             active_requests: StdMutex::new(0),
+            offered_tools: StdMutex::new(None),
             http_cleanup_tasks: StdMutex::new(Vec::new()),
             tools_changed: changed,
         })
@@ -1461,6 +1463,7 @@ impl Connection {
 
     pub async fn list_tools(self: &Arc<Self>) -> Result<Vec<McpTool>> {
         let mut out = Vec::new();
+        let mut cursors = HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = match &cursor {
@@ -1468,22 +1471,57 @@ impl Connection {
                 None => json!({}),
             };
             let page = self.request("tools/list", params).await?;
-            for t in page["tools"].as_array().into_iter().flatten() {
-                out.push(McpTool {
-                    name: t["name"].as_str().unwrap_or_default().to_string(),
-                    description: t["description"].as_str().unwrap_or_default().to_string(),
-                    input_schema: t
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object"})),
-                    annotations: t.get("annotations").cloned().unwrap_or(Value::Null),
-                });
-            }
-            cursor = page["nextCursor"].as_str().map(str::to_string);
+            cursor = self.accept_tools_page(&page, &mut out, &mut cursors)?;
             if cursor.is_none() {
                 return Ok(out);
             }
         }
+    }
+
+    fn accept_tools_page(
+        &self,
+        page: &Value,
+        out: &mut Vec<McpTool>,
+        cursors: &mut HashSet<String>,
+    ) -> Result<Option<String>> {
+        let tools = page["tools"]
+            .as_array()
+            .context("MCP tools/list result requires a tools array")?;
+        let cursor = page
+            .get("nextCursor")
+            .map(|value| {
+                value
+                    .as_str()
+                    .context("MCP tools/list result has invalid nextCursor")
+            })
+            .transpose()?;
+        // Cursors are opaque, including the empty string. Only omission ends a listing.
+        if let Some(next) = cursor {
+            anyhow::ensure!(
+                cursors.insert(next.to_owned()),
+                "MCP tools/list repeated nextCursor"
+            );
+        }
+        for t in tools {
+            out.push(McpTool {
+                name: t["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .context("MCP tools/list entry requires a name")?
+                    .to_string(),
+                description: t["description"].as_str().unwrap_or_default().to_string(),
+                input_schema: t
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object"})),
+                annotations: t.get("annotations").cloned().unwrap_or(Value::Null),
+            });
+        }
+        if cursor.is_none() {
+            // Only a complete listing, including a real empty array, is evidence of removal.
+            *self.offered_tools.locked() = Some(out.iter().map(|t| t.name.clone()).collect());
+        }
+        Ok(cursor.map(str::to_owned))
     }
 
     fn stop_http_session(&self) {
@@ -1670,6 +1708,159 @@ mod http_cleanup_tests {
         )
     }
 
+    #[tokio::test]
+    async fn only_complete_tool_pages_replace_the_known_offering() {
+        let connection = synthetic_connection();
+        let known = || connection.offered_tools.locked().clone();
+        connection
+            .accept_tools_page(
+                &json!({"tools":[{"name":"count"}]}),
+                &mut Vec::new(),
+                &mut HashSet::new(),
+            )
+            .unwrap();
+        let previous = Some(HashSet::from(["count".to_string()]));
+        assert_eq!(known(), previous);
+        for invalid in [
+            json!({}),
+            json!({"tools":null}),
+            json!({"tools":{}}),
+            json!({"tools":[{"name":"other"},{}]}),
+            json!({"tools":[{"name":""}]}),
+            json!({"tools":[],"nextCursor":false}),
+            json!({"tools":[],"nextCursor":null}),
+            json!({"tools":[],"nextCursor":"next"}),
+        ] {
+            let mut out = Vec::new();
+            let mut cursors = HashSet::new();
+            assert_eq!(
+                connection
+                    .accept_tools_page(
+                        &json!({"tools":[{"name":"first"}],"nextCursor":"next"}),
+                        &mut out,
+                        &mut cursors,
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some("next")
+            );
+            assert_eq!(known(), previous);
+            assert!(connection
+                .accept_tools_page(&invalid, &mut out, &mut cursors)
+                .is_err());
+            assert_eq!(known(), previous);
+        }
+        let mut out = Vec::new();
+        let mut cursors = HashSet::new();
+        assert_eq!(
+            connection
+                .accept_tools_page(
+                    &json!({"tools":[{"name":"first"}],"nextCursor":""}),
+                    &mut out,
+                    &mut cursors,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(known(), previous);
+        assert!(connection
+            .accept_tools_page(&json!({"tools":[{"name":"last"}]}), &mut out, &mut cursors)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            known(),
+            Some(HashSet::from(["first".to_string(), "last".to_string()]))
+        );
+        connection
+            .accept_tools_page(&json!({"tools":[]}), &mut Vec::new(), &mut HashSet::new())
+            .unwrap();
+        assert_eq!(known(), Some(HashSet::new()));
+    }
+
+    #[tokio::test]
+    async fn queued_tool_call_observes_current_switch_without_restarting_connection() {
+        let paths = Paths {
+            data_dir: "/nonexistent/mcp-switch-test".into(),
+            config_dir: "/nonexistent/mcp-switch-test".into(),
+            profile: "default".into(),
+        };
+        let mut old = crate::Config::default();
+        old.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "http://fixture.invalid/mcp".into(),
+                ..Default::default()
+            },
+        );
+        let manager = Manager::default();
+        manager.reconcile_config(&old.mcp).await;
+        let connection = synthetic_connection();
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("server".into(), connection.clone());
+        manager
+            .running_connections
+            .locked()
+            .insert("server".into(), Arc::downgrade(&connection));
+
+        let (generation, start) = manager.connection_start_snapshot("server");
+        let held = start.lock().await;
+        let source = StdMutex::new(old.clone());
+        let read = || Ok(source.locked().clone());
+        let mut queued = Box::pin(manager.call_with_config(
+            &paths,
+            &old.mcp,
+            "server",
+            "count",
+            json!({}),
+            Some(&read),
+        ));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let mut off = old.clone();
+        off.mcp.servers.get_mut("server").unwrap().disabled_tools =
+            vec!["count".into(), "gone".into()];
+        *source.locked() = off.clone();
+        drop(held);
+        assert!(queued
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("switched off by the user"));
+        // The explicitly published preferences also outrank a standalone stale snapshot.
+        assert!(manager
+            .call(&paths, &old.mcp, "server", "count", json!({}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("switched off by the user"));
+        assert!(Manager::default()
+            .call(&paths, &off.mcp, "server", "count", json!({}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("switched off by the user"));
+        assert_eq!(connection.next_id.load(Ordering::SeqCst), 1);
+        assert!(connection.is_alive());
+        assert_eq!(manager.connection_start_generation("server"), generation);
+
+        // Unknown listings, replacement endpoints and stopped servers are not evidence of removal.
+        let cfg = &off.mcp.servers["server"];
+        assert!(manager.missing_disabled_tools("server", cfg).is_empty());
+        *connection.offered_tools.locked() = Some(HashSet::from(["count".to_string()]));
+        assert_eq!(manager.missing_disabled_tools("server", cfg), ["gone"]);
+        let mut replacement = cfg.clone();
+        replacement.url = "http://other.invalid/mcp".into();
+        assert!(manager
+            .missing_disabled_tools("server", &replacement)
+            .is_empty());
+        manager.running_connections.locked().remove("server");
+        assert!(manager.missing_disabled_tools("server", cfg).is_empty());
+    }
+
     fn add_pending_http_cleanup(
         connection: &Connection,
     ) -> (oneshot::Sender<()>, oneshot::Receiver<()>, Arc<AtomicBool>) {
@@ -1849,12 +2040,47 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
 
 type LiveConfig<'a> = &'a (dyn Fn() -> Result<crate::Config> + Sync);
 
+fn check_switch(server: &str, tool: &str, disabled: &[String]) -> Result<()> {
+    if disabled.iter().any(|name| name == tool) {
+        anyhow::bail!("MCP tool '{server}/{tool}' is switched off by the user");
+    }
+    Ok(())
+}
+
+pub(crate) fn check_tool_enabled(cfg: &McpCfg, server: &str, tool: &str) -> Result<()> {
+    if let Some(settings) = cfg.servers.get(server) {
+        check_switch(server, tool, &settings.disabled_tools)?;
+    }
+    Ok(())
+}
+
+// Keep switch edits separate from connection identity: they affect new calls
+// without tearing down an already admitted request.
+struct PublishedSettings {
+    request_timeout: Duration,
+    disabled_tools: HashMap<String, Vec<String>>,
+}
+
+impl From<&McpCfg> for PublishedSettings {
+    fn from(cfg: &McpCfg) -> Self {
+        Self {
+            request_timeout: Duration::from_secs(cfg.request_timeout_secs),
+            disabled_tools: cfg
+                .servers
+                .iter()
+                .filter(|(_, s)| !s.disabled_tools.is_empty())
+                .map(|(name, s)| (name.clone(), s.disabled_tools.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Running servers, started on first use and stopped when idle.
 #[derive(Default)]
 pub struct Manager {
     // Some once the owner has explicitly published a configuration, even
     // if all servers were removed. A Run snapshot never owns this value.
-    reconcile_lock: Mutex<Option<Duration>>,
+    reconcile_lock: Mutex<Option<PublishedSettings>>,
     conns: Mutex<HashMap<String, Arc<Connection>>>,
     connection_start_states: StdMutex<HashMap<String, ConnectionStartState>>,
     running_connections: StdMutex<HashMap<String, std::sync::Weak<Connection>>>,
@@ -2150,8 +2376,10 @@ impl Manager {
         let reusable;
         {
             let published = self.reconcile_lock.lock().await;
-            request_timeout =
-                published.unwrap_or_else(|| Duration::from_secs(cfg.request_timeout_secs));
+            request_timeout = published.as_ref().map_or_else(
+                || Duration::from_secs(cfg.request_timeout_secs),
+                |settings| settings.request_timeout,
+            );
             reusable = |connection: &&Arc<Connection>| {
                 connection.is_alive() && connection.request_timeout == request_timeout
             };
@@ -2259,6 +2487,31 @@ impl Manager {
             .await
     }
 
+    async fn check_call_enabled(
+        &self,
+        cfg: &McpCfg,
+        server: &str,
+        tool: &str,
+        current: Option<LiveConfig<'_>>,
+    ) -> Result<()> {
+        if let Some(load) = current {
+            return check_tool_enabled(&load()?.mcp, server, tool);
+        }
+        // Standalone callers can publish newer preferences than the Run snapshot.
+        let published = self.reconcile_lock.lock().await;
+        match published.as_ref() {
+            Some(settings) => check_switch(
+                server,
+                tool,
+                settings
+                    .disabled_tools
+                    .get(server)
+                    .map_or(&[], Vec::as_slice),
+            ),
+            None => check_tool_enabled(cfg, server, tool),
+        }
+    }
+
     pub(crate) async fn call_with_config(
         &self,
         paths: &Paths,
@@ -2268,9 +2521,13 @@ impl Manager {
         arguments: Value,
         current: Option<LiveConfig<'_>>,
     ) -> Result<Value> {
+        self.check_call_enabled(cfg, server, tool, current).await?;
         let (conn, generation) = self
             .connection_with_generation(paths, cfg, server, current)
             .await?;
+        // The peer may have been starting, or queued behind another startup.
+        // Recheck immediately before admission, never after submitting the call.
+        self.check_call_enabled(cfg, server, tool, current).await?;
         let result = conn
             .request("tools/call", json!({"name": tool, "arguments": arguments}))
             .await;
@@ -2303,7 +2560,7 @@ impl Manager {
     pub async fn reconcile_config(&self, cfg: &McpCfg) -> bool {
         let mut published = self.reconcile_lock.lock().await;
         let mut conns = self.conns.lock().await;
-        *published = Some(Duration::from_secs(cfg.request_timeout_secs));
+        *published = Some(PublishedSettings::from(cfg));
         self.apply_config(cfg, &mut conns)
     }
 
@@ -2316,7 +2573,7 @@ impl Manager {
         // Read only *after* both waits. Publish the complete snapshot and
         // retire obsolete connections without a cancellation point between.
         let cfg = load()?;
-        *published = Some(Duration::from_secs(cfg.mcp.request_timeout_secs));
+        *published = Some(PublishedSettings::from(&cfg.mcp));
         let changed = self.apply_config(&cfg.mcp, &mut conns);
         Ok((cfg, changed))
     }
@@ -2590,6 +2847,35 @@ impl Manager {
             .get(server)
             .and_then(|connection| connection.upgrade())
             .is_some_and(|conn| conn.is_alive())
+    }
+
+    pub(crate) fn missing_disabled_tools(&self, server: &str, cfg: &McpServerCfg) -> Vec<String> {
+        if cfg.disabled_tools.is_empty() {
+            return Vec::new();
+        }
+        let generation = self.connection_start_generation(server);
+        let Some(connection) = self
+            .running_connections
+            .locked()
+            .get(server)
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return Vec::new();
+        };
+        self.with_current_connection(server, generation, &connection, || {
+            if !connection.is_alive()
+                || self.configs.locked().get(server) != Some(&connection_config_identity(cfg))
+            {
+                return Vec::new();
+            }
+            let offered = connection.offered_tools.locked();
+            cfg.disabled_tools
+                .iter()
+                .filter(|name| offered.as_ref().is_some_and(|tools| !tools.contains(*name)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     pub fn last_error(&self, server: &str) -> Option<String> {
