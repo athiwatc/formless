@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {EndpointPeer,deferred} from './test-bounded-wire.mjs';
+import {EventEmitter} from 'node:events';
+import {PassThrough} from 'node:stream';
+import {EndpointPeer,deferred,waitForRelayListener} from './test-bounded-wire.mjs';
 
 function peer({writeFailure=null}={}) {
  const listeners=new Set();
@@ -47,4 +49,123 @@ test('an unexpected active control write failure remains a fixture failure',asyn
  assert.equal(raw.closed,null,'failure occurred on an active socket');
  assert.equal(raw.attempts,1,'the active failure cannot be skipped as teardown');
  endpoint.dispose();
+});
+
+function listenerChild() {
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(),
+    pid: 43210, exitCode: null, signalCode: null, kills: [],
+    kill(signal) { this.kills.push(signal); },
+  });
+  return child;
+}
+const listenerPrefix = 'formless dev relay on http://127.0.0.1:';
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+test('relay listener waits for the entire split port line, then drains both pipes until close', async () => {
+  const child = listenerChild();
+  let settled = false;
+  const ready = waitForRelayListener(child).finally(() => { settled = true; });
+  child.stdout.emit('data', Buffer.from('starting\n' + listenerPrefix + '12'));
+  await turn();
+  assert.equal(settled, false);
+  child.stdout.emit('data', Buffer.from('345\r'));
+  await turn();
+  assert.equal(settled, false);
+  child.stdout.emit('data', Buffer.from('\n'));
+  const { port, closeChild } = await ready;
+  assert.equal(port, 12345);
+  assert.deepEqual(child.kills, []);
+  for (const pipe of [child.stdout, child.stderr]) {
+    pipe.write(Buffer.alloc(128 * 1024));
+    assert.equal(pipe.readableLength, 0);
+  }
+  const closing = closeChild();
+  assert.deepEqual(child.kills, [undefined]);
+  child.emit('close', 0);
+  assert.equal(await closing, 0);
+  assert.equal(child.stdout.listenerCount('error'), 0);
+  assert.equal(child.stderr.listenerCount('error'), 0);
+  assert.equal(child.stdout.listenerCount('data'), 0);
+  assert.equal(child.stderr.listenerCount('data'), 0);
+  assert.equal(child.listenerCount('error'), 0);
+  assert.equal(child.listenerCount('close'), 0);
+});
+
+test('a malformed listener line fails with its phase and waits for owned child cleanup', async () => {
+  const child = listenerChild();
+  let settled = false;
+  const ready = waitForRelayListener(child, 'restore first').finally(() => { settled = true; });
+  child.stderr.emit('data', Buffer.from('diagnostic'));
+  child.stdout.emit('data', Buffer.from(listenerPrefix + '12bad\n'));
+  await turn();
+  assert.deepEqual(child.kills, ['SIGKILL']);
+  assert.equal(settled, false);
+  child.emit('close');
+  await assert.rejects(ready, { message: 'owned relay invalid listener announcement (restore first; 10 stderr bytes)' });
+});
+
+test('an incomplete listener line times out at 3s and waits for close, without a retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const child = listenerChild();
+  let settled = false;
+  const ready = waitForRelayListener(child, 'register second').finally(() => { settled = true; });
+  child.stdout.emit('data', Buffer.from(listenerPrefix + '12345'));
+  t.mock.timers.tick(2999);
+  await turn();
+  assert.deepEqual(child.kills, []);
+  t.mock.timers.tick(1);
+  await turn();
+  assert.deepEqual(child.kills, ['SIGKILL']);
+  assert.equal(settled, false);
+  child.emit('close');
+  await assert.rejects(ready, /owned relay listener deadline \(register second;/);
+});
+
+test('a spawn error waits for close without attempting to signal an absent process', async () => {
+  const child = listenerChild();
+  child.pid = undefined;
+  const ready = waitForRelayListener(child);
+  child.emit('error', Error('fixture'));
+  await turn();
+  assert.deepEqual(child.kills, []);
+  child.emit('close');
+  await assert.rejects(ready, /owned relay startup error/);
+});
+
+test('owned relay reports post-ready child and pipe errors on close without copying output', async () => {
+  for (const source of ['stdout', 'stderr', 'child']) {
+    const child = listenerChild();
+    const ready = waitForRelayListener(child, 'restore second');
+    child.stdout.write(listenerPrefix + '54321 (mock provider at /mock/v1)\n');
+    const { port, closeChild } = await ready;
+    assert.equal(port, 54321);
+    child.stderr.write('diagnostic');
+    const emitter = source === 'child' ? child : child[source];
+    emitter.emit('error', Error('fixture content'));
+    emitter.emit('error', Error('follow-up'));
+    const closing = closeChild();
+    child.emit('close', 0);
+    await assert.rejects(closing, { message: 'owned relay child or pipe error (restore second; 10 stderr bytes)' });
+    assert.equal(emitter.listenerCount('error'), 0);
+  }
+});
+
+test('a cleanup deadline retains the original startup phase and cause, and still drains until close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const child = listenerChild();
+  const ready = waitForRelayListener(child, 'register first');
+  t.mock.timers.tick(3000);
+  await turn();
+  assert.deepEqual(child.kills, ['SIGKILL']);
+  t.mock.timers.tick(3000);
+  await assert.rejects(ready, error => {
+    assert.equal(error.message, 'owned relay startup cleanup (register first) deadline');
+    assert.equal(error.cause.message, 'owned relay listener deadline (register first; 0 stderr bytes)');
+    return true;
+  });
+  child.stderr.emit('error', Error('late pipe failure'));
+  child.emit('close', null, 'SIGKILL');
+  assert.equal(child.stderr.listenerCount('error'), 0);
+  assert.deepEqual(child.kills, ['SIGKILL']);
 });
