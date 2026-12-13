@@ -38318,7 +38318,7 @@ mod tests {
                     .collect();
                 if view == View::Tools {
                     assert!(
-                        matches!(requests.as_slice(), [Request::GetTool { id }] if id == "tool-apple")
+                        matches!(requests.as_slice(), [Request::GetTool { id, .. }] if id == "tool-apple")
                     );
                 } else {
                     assert_eq!(app.current.as_deref(), Some("session-apple"));
