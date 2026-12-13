@@ -2986,8 +2986,9 @@ None ship by default (principle 1).
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
   registry Tool. The daemon checks the exact server tool name before saving a
-  preference. While a server is offline a known registry Tool can still be
-  disabled. Calls already admitted may finish. Later calls, including nested
+  preference. A still-active registry Tool can be turned off by its exact name
+  even if it is absent from the current listing or the server is offline.
+  Calls already admitted may finish. Later calls, including nested
   calls through `tools.call` and pinned definitions, fail as “switched off by
   the user” even if registry sync failed. A listing identifies disabled names
   the server no longer offers. Turning one on forgets that stored preference.

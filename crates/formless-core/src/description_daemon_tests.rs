@@ -719,6 +719,51 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert!(!daemon.config().unwrap().mcp.servers["private-server"]
         .disabled_tools
         .contains(&"count".into()));
+
+    // A retired-only name cannot seed a new switch, but the active stored row
+    // shown when the server temporarily omits a tool must still switch off.
+    let toggle = |tool: &str, enabled| Request::SetMcpToolEnabled {
+        name: "private-server".into(),
+        tool: tool.into(),
+        enabled,
+    };
+    let list = || Request::ListMcpTools {
+        name: "private-server".into(),
+    };
+    assert!(daemon.handle(toggle("count", false)).await.is_err());
+    *missing_tool.locked() = Some("zz_hidden".into());
+    let stored = daemon.handle(list()).await.unwrap();
+    assert!(stored["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == "zz_hidden" && row["enabled"] == true));
+    assert!(daemon.handle(toggle("zz_hidden", true)).await.is_err());
+    assert!(daemon.handle(toggle("ZZ_HIDDEN", false)).await.is_err());
+    let off = daemon.handle(toggle("zz_hidden", false)).await.unwrap();
+    assert_eq!(off["sync_pending"], false);
+    assert_eq!(
+        daemon.mcp_servers().await.unwrap()[0].missing_disabled_tools,
+        ["zz_hidden"]
+    );
+    *missing_tool.locked() = None;
+    let returned = daemon.handle(list()).await.unwrap();
+    let row = returned["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "zz_hidden")
+        .unwrap();
+    assert_eq!(row["enabled"], false);
+    assert_eq!(row["reachable_via_find_tools"], false);
+    assert_ne!(row["off_no_longer_offered"], true);
+    assert!(daemon.mcp_servers().await.unwrap()[0]
+        .missing_disabled_tools
+        .is_empty());
+    daemon.handle(toggle("zz_hidden", true)).await.unwrap();
+    assert!(daemon.config().unwrap().mcp.servers["private-server"]
+        .disabled_tools
+        .is_empty());
     daemon.mcp.stop_all().await;
     drop(provider);
     drop(daemon);

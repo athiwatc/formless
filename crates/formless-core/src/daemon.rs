@@ -20151,9 +20151,18 @@ impl Daemon {
             Ok((conn, generation, tools))
         }
         .await;
+        // ListMcpTools also displays active stored entries omitted by the server.
+        // Only an exact MCP-owned binding can stand in for an absent name, and
+        // only to turn it off (including when discovery is unavailable).
+        let can_disable_stored = || -> Result<bool> {
+            Ok(!enabled
+                && self
+                    .with_reader(|st| crate::mcp::bound_registry_tool(st, name, tool))?
+                    .is_some_and(|info| !info.retired))
+        };
         match offered {
             Ok((conn, generation, tools)) => {
-                if !tools.iter().any(|t| t.name == tool) {
+                if !tools.iter().any(|t| t.name == tool) && !can_disable_stored()? {
                     bail!("MCP server '{name}' does not offer tool '{tool}'");
                 }
                 self.mcp
@@ -20161,13 +20170,7 @@ impl Daemon {
                     .context("MCP server changed during validation; retry the toggle")?
             }
             Err(error) => {
-                // Discovery can fail while offline. Only an exact stored binding
-                // (including collision-disambiguated names) can still be disabled.
-                if !enabled
-                    && self
-                        .with_reader(|st| crate::mcp::bound_registry_tool(st, name, tool))?
-                        .is_some()
-                {
+                if can_disable_stored()? {
                     return save();
                 }
                 Err(anyhow!(crate::mcp_catalog::redact_server_text(

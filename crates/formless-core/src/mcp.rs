@@ -1463,6 +1463,7 @@ impl Connection {
 
     pub async fn list_tools(self: &Arc<Self>) -> Result<Vec<McpTool>> {
         let mut out = Vec::new();
+        let mut cursors = HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = match &cursor {
@@ -1470,14 +1471,19 @@ impl Connection {
                 None => json!({}),
             };
             let page = self.request("tools/list", params).await?;
-            cursor = self.accept_tools_page(&page, &mut out)?;
+            cursor = self.accept_tools_page(&page, &mut out, &mut cursors)?;
             if cursor.is_none() {
                 return Ok(out);
             }
         }
     }
 
-    fn accept_tools_page(&self, page: &Value, out: &mut Vec<McpTool>) -> Result<Option<String>> {
+    fn accept_tools_page(
+        &self,
+        page: &Value,
+        out: &mut Vec<McpTool>,
+        cursors: &mut HashSet<String>,
+    ) -> Result<Option<String>> {
         let tools = page["tools"]
             .as_array()
             .context("MCP tools/list result requires a tools array")?;
@@ -1486,10 +1492,16 @@ impl Connection {
             .map(|value| {
                 value
                     .as_str()
-                    .filter(|s| !s.is_empty())
                     .context("MCP tools/list result has invalid nextCursor")
             })
             .transpose()?;
+        // Cursors are opaque, including the empty string. Only omission ends a listing.
+        if let Some(next) = cursor {
+            anyhow::ensure!(
+                cursors.insert(next.to_owned()),
+                "MCP tools/list repeated nextCursor"
+            );
+        }
         for t in tools {
             out.push(McpTool {
                 name: t["name"]
@@ -1701,7 +1713,11 @@ mod http_cleanup_tests {
         let connection = synthetic_connection();
         let known = || connection.offered_tools.locked().clone();
         connection
-            .accept_tools_page(&json!({"tools":[{"name":"count"}]}), &mut Vec::new())
+            .accept_tools_page(
+                &json!({"tools":[{"name":"count"}]}),
+                &mut Vec::new(),
+                &mut HashSet::new(),
+            )
             .unwrap();
         let previous = Some(HashSet::from(["count".to_string()]));
         assert_eq!(known(), previous);
@@ -1713,32 +1729,43 @@ mod http_cleanup_tests {
             json!({"tools":[{"name":""}]}),
             json!({"tools":[],"nextCursor":false}),
             json!({"tools":[],"nextCursor":null}),
-            json!({"tools":[],"nextCursor":""}),
+            json!({"tools":[],"nextCursor":"next"}),
         ] {
             let mut out = Vec::new();
+            let mut cursors = HashSet::new();
             assert_eq!(
                 connection
                     .accept_tools_page(
                         &json!({"tools":[{"name":"first"}],"nextCursor":"next"}),
-                        &mut out
+                        &mut out,
+                        &mut cursors,
                     )
                     .unwrap()
                     .as_deref(),
                 Some("next")
             );
             assert_eq!(known(), previous);
-            assert!(connection.accept_tools_page(&invalid, &mut out).is_err());
+            assert!(connection
+                .accept_tools_page(&invalid, &mut out, &mut cursors)
+                .is_err());
             assert_eq!(known(), previous);
         }
         let mut out = Vec::new();
-        connection
-            .accept_tools_page(
-                &json!({"tools":[{"name":"first"}],"nextCursor":"next"}),
-                &mut out,
-            )
-            .unwrap();
+        let mut cursors = HashSet::new();
+        assert_eq!(
+            connection
+                .accept_tools_page(
+                    &json!({"tools":[{"name":"first"}],"nextCursor":""}),
+                    &mut out,
+                    &mut cursors,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(known(), previous);
         assert!(connection
-            .accept_tools_page(&json!({"tools":[{"name":"last"}]}), &mut out)
+            .accept_tools_page(&json!({"tools":[{"name":"last"}]}), &mut out, &mut cursors)
             .unwrap()
             .is_none());
         assert_eq!(
@@ -1746,7 +1773,7 @@ mod http_cleanup_tests {
             Some(HashSet::from(["first".to_string(), "last".to_string()]))
         );
         connection
-            .accept_tools_page(&json!({"tools":[]}), &mut Vec::new())
+            .accept_tools_page(&json!({"tools":[]}), &mut Vec::new(), &mut HashSet::new())
             .unwrap();
         assert_eq!(known(), Some(HashSet::new()));
     }
