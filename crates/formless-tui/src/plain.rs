@@ -719,7 +719,11 @@ fn switch_plain_session(
     state: &mut RunState,
     feedback: &mut PlainFeedback,
     snapshots: &mut PendingSnapshots,
+    prompts: &mut VecDeque<Prompt>,
 ) -> u64 {
+    if selected.id != session.id {
+        prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
+    }
     *session = selected;
     *state = RunState::default();
     *feedback = PlainFeedback::default();
@@ -1689,11 +1693,25 @@ fn plain_command_rejection(command: &str, reject_mcp_typos: bool) -> Option<&'st
     None
 }
 
+fn plain_switch_index(command: &str) -> Option<usize> {
+    command
+        .strip_prefix("/switch ")?
+        .trim()
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)
+}
+
 fn plain_prompt_for_line<'a>(
     prompts: &'a mut VecDeque<Prompt>,
     command: &str,
 ) -> std::result::Result<Option<&'a mut Prompt>, &'static str> {
-    if command == "/stop" && matches!(prompts.front(), Some(Prompt::Step { .. })) {
+    // These controls neither answer nor remove a Step. Only a completed Session
+    // change retires its local prompt; the daemon still owns the decision.
+    if matches!(prompts.front(), Some(Prompt::Step { .. }))
+        && (matches!(command, "/stop" | "/quit" | "/exit" | "/new" | "/sessions")
+            || plain_switch_index(command).is_some())
+    {
         return Ok(None);
     }
     if let Some(reason) = plain_command_rejection(command, true) {
@@ -2318,7 +2336,6 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
                 voice.reset();
-                prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                 switch_plain_session(
                     &client,
                     &mut session,
@@ -2326,6 +2343,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                     &mut run_state,
                     &mut feedback,
                     &mut snapshots,
+                    &mut prompts,
                 );
                 say(&format!("New Session: {}.", session.name));
             }
@@ -2342,15 +2360,9 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                 let list: Vec<SessionInfo> =
                     serde_json::from_value(wait(client.send(Request::ListSessions))?)
                         .unwrap_or_default();
-                match cmd["/switch ".len()..]
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| list.get(n.wrapping_sub(1)))
-                {
+                match plain_switch_index(cmd).and_then(|index| list.get(index)) {
                     Some(s) => {
                         voice.reset();
-                        prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                         switch_plain_session(
                             &client,
                             &mut session,
@@ -2358,6 +2370,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
                             &mut run_state,
                             &mut feedback,
                             &mut snapshots,
+                            &mut prompts,
                         );
                         say(&format!("Switched to {}.", session.name));
                     }
@@ -2445,6 +2458,101 @@ mod tests {
         assert!(acks.response(7, true, Some(&ack), None).is_none());
         assert!(!acks.step_sent("one"));
         assert_eq!(prompts.len(), 1);
+    }
+
+    #[test]
+    fn plain_step_navigation_is_reserved_only_at_a_step() {
+        let mut prompts = VecDeque::new();
+        queue_step(&mut prompts, "waiting", true);
+        for cmd in ["/quit", "/exit", "/new", "/sessions", "/switch 2", "/stop"] {
+            assert!(matches!(plain_prompt_for_line(&mut prompts, cmd), Ok(None)));
+        }
+        for cmd in [
+            "//quit",
+            "/quit now",
+            "/newer",
+            "/switch",
+            "/switch 0",
+            "/switch x",
+            "/switch 2 extra",
+            "skip",
+        ] {
+            assert!(matches!(plain_prompt_for_line(&mut prompts, cmd),
+                Ok(Some(Prompt::Step { id, .. })) if id == "waiting"));
+        }
+        let sessions = ["a", "b"];
+        let select = |cmd| plain_switch_index(cmd).and_then(|i| sessions.get(i));
+        assert_eq!(select("/switch 2"), Some(&"b"));
+        assert_eq!(select("/switch 5"), None);
+        assert_eq!(prompts.len(), 1);
+        prompts.push_front(Prompt::Question {
+            id: "q".into(),
+            questions: vec![],
+            answers: vec![],
+        });
+        for cmd in ["/quit", "/switch 2"] {
+            assert!(matches!(
+                plain_prompt_for_line(&mut prompts, cmd),
+                Ok(Some(Prompt::Question { .. }))
+            ));
+        }
+        prompts.push_front(Prompt::Approval {
+            id: "a".into(),
+            kind: ApprovalKind::Tool,
+            path_options: vec![],
+        });
+        for cmd in ["/exit", "/new", "/sessions", "/stop"] {
+            assert!(matches!(
+                plain_prompt_for_line(&mut prompts, cmd),
+                Ok(Some(Prompt::Approval { .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn plain_step_navigation_restores_the_undecided_inventory_on_return() {
+        let (client, sent) = DaemonClient::recording();
+        let info = |id: &str| -> SessionInfo {
+            serde_json::from_value(
+                serde_json::json!({"id": id,"name": id,"created_at":"","updated_at":""}),
+            )
+            .unwrap()
+        };
+        let mut session = info("a");
+        let mut prompts = VecDeque::new();
+        queue_step(&mut prompts, "waiting", true);
+        let mut snapshots = PendingSnapshots::new();
+        let mut state = RunState::default();
+        let mut feedback = PlainFeedback::default();
+        for (target, before_restore) in [("a", 1), ("b", 0), ("a", 0)] {
+            let request = switch_plain_session(
+                &client,
+                &mut session,
+                info(target),
+                &mut state,
+                &mut feedback,
+                &mut snapshots,
+                &mut prompts,
+            );
+            assert_eq!(prompts.len(), before_restore);
+            let subscribe: RequestEnvelope =
+                serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let snapshot: RequestEnvelope =
+                serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(subscribe.request, Request::Subscribe { sessions: Some(ids), .. } if ids == [target])
+            );
+            assert!(matches!(snapshot.request, Request::GetSession { id } if id == target));
+            assert_eq!(snapshot.id, request);
+            assert!(sent.try_recv().is_err());
+            let inventory = serde_json::json!({"pending_steps":{"more":false, "prompts":[pending_step("a","waiting",2)]}});
+            let (sid, _, _, rev) = snapshots.remove(&request).unwrap();
+            restore_plain_steps(&mut prompts, &sid, &inventory, rev, state.step_revision);
+        }
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            matches!(prompts.front(), Some(Prompt::Step { id, complete: true }) if id == "waiting")
+        );
     }
 
     #[test]
@@ -3143,6 +3251,7 @@ mod tests {
             &mut state,
             &mut feedback,
             &mut snapshots,
+            &mut VecDeque::new(),
         );
         assert_eq!(session.id, "paused");
         assert!(!state.running);
@@ -3239,6 +3348,7 @@ mod tests {
             &mut state,
             &mut feedback,
             &mut snapshots,
+            &mut VecDeque::new(),
         );
         let running_snapshot = serde_json::json!({
             "running": true,
