@@ -51,6 +51,112 @@ async fn approval(rx: &mut mpsc::Receiver<ServerMessage>) -> Event {
     .await
     .expect("actual registry approval")
 }
+#[tokio::test]
+async fn environment_preview_is_name_only_and_grants_only_the_approved_capabilities() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (_fixture, daemon) = Fixture::daemon(&env, "http://127.0.0.1");
+    let cfg = daemon.config().unwrap();
+    let caps = Capabilities::parse(&["process:git".into(), "env:HOME".into()]).unwrap();
+    let (session, tool, version) = daemon
+        .with_store(|store| {
+            let (tool, _) = store.create_tool_version(
+                "env_preview_fixture",
+                "Show child environment names",
+                "{}",
+                "{}",
+                "function run() { return true; }",
+                &caps,
+                64,
+                "user",
+            )?;
+            let (_, version) = store.get_tool_current(&tool.id)?.unwrap();
+            Ok((store.create_session(None)?.id, tool, version))
+        })
+        .unwrap();
+    // Exercise the ordinary approval and inventory path, without running a child.
+    let input = json!({"env": {
+        "HOME": "visible-nowhere-home",
+        "PATH": "visible-nowhere-path",
+        "TZ": "visible-nowhere-tz"
+    }});
+    let cancel = CancellationToken::new();
+    let mut events = subscribe(&daemon);
+    let prompt = daemon.ensure_approval(
+        &cfg,
+        &session,
+        "direct",
+        &tool,
+        &version,
+        &caps,
+        Some(&input),
+        &cancel,
+        None,
+    );
+    let (approved, ()) = tokio::join!(prompt, async {
+        let event = approval(&mut events).await;
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("visible-nowhere-"));
+        let Event::ApprovalRequested {
+            approval_id,
+            context: Some(context),
+            capabilities,
+            ..
+        } = event
+        else {
+            panic!("missing approval context")
+        };
+        let evidence = context.environment.as_ref().unwrap();
+        assert_eq!(evidence.declared_keys, ["HOME"]);
+        assert_eq!(evidence.invocation_keys, ["HOME", "PATH", "TZ"]);
+        assert_eq!(evidence.missing_grants, ["PATH"]);
+        assert_eq!(capabilities, caps.to_specs());
+        let lines = formless_protocol::approval_context_lines(&context).join("\n");
+        assert!(lines.contains("PATH requires env:PATH"));
+        assert!(!lines.contains("visible-nowhere-"));
+        assert_eq!(
+            daemon.handle(Request::ListApprovals).await.unwrap(),
+            json!([])
+        );
+        daemon
+            .handle(Request::ApprovalDecision {
+                approval_id,
+                approved: true,
+                scope: ApprovalScope::Always,
+                paths: Default::default(),
+                remember_denial: false,
+            })
+            .await
+            .unwrap();
+    });
+    assert!(approved);
+    let list = || async {
+        let grants: Vec<GrantInfo> =
+            serde_json::from_value(daemon.handle(Request::ListApprovals).await.unwrap()).unwrap();
+        let mut specs: Vec<_> = grants
+            .into_iter()
+            .filter(|grant| grant.tool_id == tool.id)
+            .map(|grant| {
+                assert_eq!(grant.scope, ApprovalScope::Always);
+                grant.capability
+            })
+            .collect();
+        specs.sort();
+        specs
+    };
+    assert_eq!(list().await, ["env:HOME", "process:git"]);
+    let result = daemon
+        .handle(Request::RevokeGrant {
+            tool_id: tool.id.clone(),
+            capability: Some("env:HOME".into()),
+            scope: ApprovalScope::Always,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result["revoked"], true);
+    assert_eq!(list().await, ["process:git"]);
+}
+
 fn stream(call: Option<(&str, Value)>) -> axum::response::Response {
     let value = if let Some((name, args)) = call {
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call-{name}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})
@@ -508,7 +614,7 @@ async fn late_pending_model_input_retains_failed_audit_evidence_until_handle_con
     let mut cfg = daemon.config().unwrap();
     cfg.tools.pending_threshold_secs = 0;
     let cancel = CancellationToken::new();
-    let answer = daemon
+    let (answer, _) = daemon
         .dispatch_pending(
             &session,
             &producer,
