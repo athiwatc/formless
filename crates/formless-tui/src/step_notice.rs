@@ -47,7 +47,6 @@ impl App {
             && self.offline.is_none()
             && self.step.is_none()
             && self.step_mode
-            && self.running()
             && !run.is_empty()
             && !session.is_empty())
         .then_some((session, run.as_str()))
