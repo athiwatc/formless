@@ -5541,7 +5541,13 @@ impl App {
                             let enabled = result["enabled"] == true;
                             self.notes.push(format!(
                                 "{name}: {tool} is {}",
-                                if enabled { "on" } else { "off" }
+                                if enabled && result["sync_pending"] == true {
+                                    "pending server sync"
+                                } else if enabled {
+                                    "allowed"
+                                } else {
+                                    "off"
+                                }
                             ));
                             if !enabled {
                                 self.notes.extend(mcp_tool_disable_messages(&result));
@@ -16224,6 +16230,9 @@ fn files_pager_lines(files: &[formless_protocol::RunFileInfo], untracked: bool) 
 }
 
 fn mcp_tool_access_label(tool: &serde_json::Value) -> &'static str {
+    if tool["off_no_longer_offered"] == true {
+        return "off, no longer offered (turn on to forget)";
+    }
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
@@ -24245,7 +24254,50 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_toggle_waits_for_reply_and_reports_pending_sync() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, rx) = mpsc::channel();
+        app.inbox = Some(rx);
+        app.slash("mcp tool docs count on");
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::SetMcpToolEnabled { name, tool, enabled: true }
+            if name == "docs" && tool == "count")
+        );
+        assert!(matches!(
+            app.pending.get(&request.id),
+            Some(Pending::McpToolToggle)
+        ));
+        assert!(sent.try_recv().is_err());
+        assert!(!app.notes.iter().any(|n| n.starts_with("docs: count is")));
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "name":"docs", "tool":"count", "enabled":true, "sync_pending":true
+            })),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app
+            .notes
+            .iter()
+            .any(|n| n == "docs: count is pending server sync"));
+        let refresh: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(refresh.request, Request::ListMcpTools { name } if name == "docs"));
+    }
+
+    #[test]
     fn mcp_tool_listing_reports_prefix_search_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(
+                &serde_json::json!({"enabled": false, "off_no_longer_offered": true})
+            ),
+            "off, no longer offered (turn on to forget)"
+        );
         assert_eq!(
             mcp_tool_access_label(&serde_json::json!({
                 "enabled": true,
