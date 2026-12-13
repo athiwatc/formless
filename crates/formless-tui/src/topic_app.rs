@@ -1546,7 +1546,7 @@ mod tests {
         let (mut app, wire) = connected(vec![]);
         app.current = Some("main".into());
         app.input.set(r"C:\work\");
-        app.input.set_literal(true);
+        app.input.mark_mcp_preview();
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert_eq!(app.input.expanded(), "C:\\work\\\n");
         app.input.set("typed\\");
@@ -1556,6 +1556,129 @@ mod tests {
             .requests()
             .iter()
             .any(|r| matches!(r.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
+    fn mcp_prompt_origin_survives_edits_and_history_but_not_unrelated_drafts() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.input.set("Preview");
+        app.input.mark_mcp_preview();
+        app.input.insert_char('\\');
+        assert!(app.input.is_mcp_preview());
+        let history = [r"recalled\"];
+        app.input.history_prev(&history);
+        assert!(app.input.is_literal());
+        assert!(!app.input.is_mcp_preview());
+        app.input.history_next(&history);
+        assert!(app.input.is_mcp_preview());
+        app.input.set("another");
+        app.input.set_literal(true);
+        assert!(!app.input.is_mcp_preview());
+        assert!(app.input.undo());
+        assert!(app.input.is_mcp_preview());
+        assert_eq!(app.input.expanded(), r"Preview\");
+        app.save_drafts();
+        app.input.clear();
+        app.load_drafts();
+        app.input = app.drafts.remove("main").unwrap().input;
+        assert!(app.input.is_mcp_preview());
+        app.input.history_prev(&history);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.expanded(), "recalled\n");
+        assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_does_not_disable_message_or_queue_edit_newlines() {
+        for queued in [false, true] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input.set("old preview");
+            app.input.mark_mcp_preview();
+            if queued {
+                app.queued.push(QueuedMessage {
+                    id: 7,
+                    content: "work\\".into(),
+                    revision: Some(0),
+                });
+                app.slash("queue edit 1");
+            } else {
+                app.messages.push(MessageInfo {
+                    generated_by: None,
+                    id: "m".into(),
+                    session_id: "main".into(),
+                    seq: 1,
+                    role: "user".into(),
+                    content: "work\\".into(),
+                    created_at: String::new(),
+                    meta: None,
+                });
+                app.slash("edit");
+            }
+            assert!(app.input.is_literal());
+            assert!(!app.input.is_mcp_preview());
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.input.expanded(), "work\n");
+            assert_eq!(app.editing_queued.is_some(), queued);
+            assert_eq!(app.editing_id.is_some(), !queued);
+            assert!(wire.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_typed_aliases_keep_a_final_backslash_but_other_lines_still_wrap() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        for command in [
+            r"/prompt fixture:prompt path=C:\work\",
+            r"/mcp:fixture:prompt path=C:\work\",
+        ] {
+            app.input.set(command);
+            press(&mut app, KeyCode::Enter);
+            assert!(wire.requests().iter().any(|r| matches!(&r.request,
+                Request::PrepareMcpPrompt { raw_arguments, .. } if raw_arguments == r"path=C:\work\")));
+        }
+        for ordinary in ["/prompts", "/promptly", "/mcp log"] {
+            app.input.set(&format!("{ordinary} work\\"));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.input.expanded(), format!("{ordinary} work\n"));
+        }
+        app.input.set(r"/prompt fixture:prompt path=C:\work\x");
+        app.input.left();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.input.expanded(),
+            "/prompt fixture:prompt path=C:\\work\nx"
+        );
+        app.input.clear();
+        app.input
+            .history_prev(&[r"/prompt fixture:prompt path=C:\work\"]);
+        assert!(app.input.is_literal());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.input.expanded(),
+            "/prompt fixture:prompt path=C:\\work\n"
+        );
+        assert!(wire.requests().is_empty());
+    }
+
+    #[test]
+    fn mcp_prompt_keeps_escaped_final_spaces_without_changing_normal_trim() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        for command in ["/mcp:fixture:prompt", "/prompt fixture:prompt"] {
+            app.input.set(&format!("  {command} path=end\\ "));
+            app.submit_chat(false);
+            assert!(
+                wire.requests().iter().any(|r| matches!(&r.request,
+                Request::PrepareMcpPrompt { raw_arguments, .. } if raw_arguments == "path=end\\ "))
+            );
+        }
+        app.input.set("  ordinary text  ");
+        app.submit_chat(false);
+        assert!(wire.requests().iter().any(|r| matches!(&r.request,
+            Request::SendMessage { content, .. } if content == "ordinary text")));
     }
 
     #[test]

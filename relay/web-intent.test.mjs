@@ -2853,6 +2853,23 @@ test('both MCP spellings preserve raw arguments and stage an editable draft with
   }
 });
 
+test('MCP commands retain an escaped final space without changing ordinary command trimming', async () => {
+  for (const prefix of ['/mcp:fixture:summary', '/prompt fixture:summary']) {
+    const calls = [];
+    const c = setup(['stageMcpPrompt', 'slash', 'submit'], {
+      act: async req => { calls.push({ ...req }); return null; },
+      ALIASES: {}, COMMANDS: [{ name: 'local', run: arg => calls.push(arg) }],
+    });
+    c.$('input').value = '  ' + prefix + ' path=end\\ ';
+    await c.submit(false);
+    assert.deepEqual(calls, [{ type: 'prepare_mcp_prompt', server: 'fixture', name: 'summary', raw_arguments: 'path=end\\ ' }]);
+    c.$('input').value = '  /local trimmed   ';
+    await c.submit(false);
+    assert.equal(calls[1], 'trimmed');
+    assert.equal(c.S.outbox.length, 0);
+  }
+});
+
 test('pending MCP previews never replace another Session, connection, edit or newer draft', async () => {
   for (const change of [
     c => { c.S.current = 'B'; },

@@ -11353,9 +11353,9 @@
     note("Review the server-authored MCP draft before sending it from the composer.");
   }
 
-  async function slash(cmd) {
-    if (cmd.startsWith("mcp:")) return stageMcpPrompt(cmd.slice(4));
-    if (/^prompt\s/.test(cmd)) return stageMcpPrompt(cmd.slice(6));
+  async function slash(cmd, raw = cmd) {
+    if (cmd.startsWith("mcp:")) return stageMcpPrompt(raw.slice(4));
+    if (/^prompt\s/.test(cmd)) return stageMcpPrompt(raw.slice(6));
     const [first, ...rest] = cmd.split(/\s+/);
     const name = ALIASES[first] !== undefined ? ALIASES[first] : first;
     const c = COMMANDS.find((x) => x.name === name);
@@ -11393,7 +11393,8 @@
       input.value = "";
       saveDraft(S.current, "");
       autosize();
-      return slash(text.slice(1).trim());
+      // Retain escaped trailing spaces for MCP; all other commands use the trimmed text.
+      return slash(text.slice(1).trim(), draftSnapshot.trimStart().slice(1).trimStart());
     }
     const submitKey = [S.storageScope || "", text].join("\u0000");
     if (S.submitting.has(submitKey)) return;

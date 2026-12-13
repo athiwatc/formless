@@ -3,6 +3,16 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{Map, Value};
 use std::fmt::Write;
 
+/// Reserve a leading double backslash only for a server and share prefix.
+/// Patterns such as `\\*` and `\\d+` still use the ordinary backslash escape.
+fn starts_unc_path(mut chars: impl Iterator<Item = char>) -> bool {
+    chars.next().is_some_and(char::is_alphanumeric)
+        && chars.find(|&c| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_')) == Some('\\')
+        && chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '$'))
+}
+
 /// Only an unquoted key and equals sign start a named argument. Preserve
 /// empty quoted tokens, including an empty positional or named value.
 pub(crate) fn arguments(raw: &str, prompt: &Value) -> Result<Map<String, Value>> {
@@ -24,12 +34,7 @@ pub(crate) fn arguments(raw: &str, prompt: &Value) -> Result<Map<String, Value>>
                     matches!(next, '\\' | '"')
                         || (quote.is_none() && (next.is_whitespace() || matches!(next, '\'' | '=')))
                 });
-                if escaped == Some('\\')
-                    && text.is_empty()
-                    && chars
-                        .peek()
-                        .is_some_and(|&c| !c.is_whitespace() && !matches!(c, '\\' | '"' | '\''))
-                {
+                if escaped == Some('\\') && text.is_empty() && starts_unc_path(chars.clone()) {
                     text.push('\\');
                 }
                 text.push(escaped.unwrap_or('\\'));
@@ -166,6 +171,12 @@ mod tests {
             (r#"path="C:\work\\""#, r"C:\work\"),
             (r"path='C:\work files\'", r"C:\work files\"),
             (r"two\ words", "two words"),
+            ("path=end\\ ", "end "),
+            (r#"path="\\*""#, r"\*"),
+            (r"\\d+", r"\d+"),
+            (r"\\server", r"\server"),
+            (r"\\server\", r"\server\"),
+            (r"\\build-01.example\C$\src", r"\\build-01.example\C$\src"),
             (r"a\=b", "a=b"),
             (r#"path="a\"b\=c\ d""#, r#"a"b\=c\ d"#),
             (r"it\'s", "it's"),

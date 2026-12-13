@@ -12,6 +12,8 @@ const PASTE_COLLAPSE_CHARS: usize = 1500;
 pub struct InputLine {
     /// Prompt-template/recalled message data has no slash-command authority.
     literal: bool,
+    /// Distinct from ordinary literal text, such as an edit or a history recall.
+    mcp_preview: bool,
     pub(crate) project_review_pending: bool,
     text: String,
     history: crate::text_history::History<EditSnapshot>,
@@ -34,7 +36,7 @@ pub struct InputLine {
     /// Display labels only. Undo can reuse a label from discarded history.
     paste_sequence: usize,
     /// Browsing history: (index into the history, the draft to restore).
-    browsing: Option<(usize, String, bool, bool)>,
+    browsing: Option<(usize, BrowsedDraft)>,
     /// Ctrl+R: the query and the history index it matched.
     search: Option<(String, Option<usize>)>,
 }
@@ -46,8 +48,17 @@ struct PasteSegment {
 }
 
 #[derive(Debug, Clone)]
+struct BrowsedDraft {
+    text: String,
+    literal: bool,
+    mcp_preview: bool,
+    project_review_pending: bool,
+}
+
+#[derive(Debug, Clone)]
 struct EditSnapshot {
     literal: bool,
+    mcp_preview: bool,
     project_review_pending: bool,
     text: String,
     cursor: usize,
@@ -112,6 +123,7 @@ impl InputLine {
     pub(crate) fn projection(&self) -> Self {
         Self {
             literal: self.literal,
+            mcp_preview: self.mcp_preview,
             project_review_pending: self.project_review_pending,
             text: self.text.clone(),
             cursor: self.cursor,
@@ -126,6 +138,7 @@ impl InputLine {
     fn snapshot(&self) -> EditSnapshot {
         EditSnapshot {
             literal: self.literal,
+            mcp_preview: self.mcp_preview,
             project_review_pending: self.project_review_pending,
             text: self.text.clone(),
             cursor: self.cursor,
@@ -138,6 +151,7 @@ impl InputLine {
         self.visual_goal = None;
         self.logical_goal = None;
         self.literal = s.literal;
+        self.mcp_preview = s.mcp_preview;
         self.project_review_pending = s.project_review_pending;
         self.text = s.text;
         self.cursor = s.cursor;
@@ -362,12 +376,22 @@ impl InputLine {
     /// not add a separate text edit or split one undo operation.
     pub(crate) fn set_literal(&mut self, literal: bool) {
         self.literal = literal;
+        self.mcp_preview = false;
+    }
+
+    pub(crate) fn mark_mcp_preview(&mut self) {
+        self.literal = true;
+        self.mcp_preview = true;
+    }
+
+    pub(crate) fn is_mcp_preview(&self) -> bool {
+        self.mcp_preview
     }
 
     /// Replace the text, cursor at the end.
     pub fn set(&mut self, s: &str) {
         self.before_edit(false);
-        self.literal = false;
+        self.set_literal(false);
         self.project_review_pending = false;
         self.anchor = None;
         self.text = s.to_string();
@@ -888,15 +912,17 @@ impl InputLine {
             self.browsing = None;
             return;
         }
-        let (idx, draft, literal, review) = match self.browsing.take() {
-            Some((i, _, _, _)) if history.get(i).is_none() => return,
-            Some((0, d, literal, review)) => (0, d, literal, review),
-            Some((i, d, literal, review)) => (i - 1, d, literal, review),
+        let (idx, draft) = match self.browsing.take() {
+            Some((i, _)) if history.get(i).is_none() => return,
+            Some((i, draft)) => (i.saturating_sub(1), draft),
             None => (
                 history.len() - 1,
-                self.expanded(),
-                self.literal,
-                self.project_review_pending,
+                BrowsedDraft {
+                    text: self.expanded(),
+                    literal: self.literal,
+                    mcp_preview: self.mcp_preview,
+                    project_review_pending: self.project_review_pending,
+                },
             ),
         };
         let Some(entry) = history.get(idx) else {
@@ -904,12 +930,12 @@ impl InputLine {
         };
         self.set(entry.as_ref());
         self.literal = true;
-        self.browsing = Some((idx, draft, literal, review));
+        self.browsing = Some((idx, draft));
     }
 
     /// Down back towards the draft.
     pub fn history_next(&mut self, history: &[impl AsRef<str>]) {
-        let Some((idx, draft, literal, review)) = self.browsing.take() else {
+        let Some((idx, draft)) = self.browsing.take() else {
             return;
         };
         if history.get(idx).is_none() {
@@ -918,11 +944,12 @@ impl InputLine {
         if let Some(next) = idx.checked_add(1).and_then(|i| history.get(i)) {
             self.set(next.as_ref());
             self.literal = true;
-            self.browsing = Some((idx + 1, draft, literal, review));
+            self.browsing = Some((idx + 1, draft));
         } else {
-            self.set(&draft);
-            self.literal = literal;
-            self.project_review_pending = review;
+            self.set(&draft.text);
+            self.literal = draft.literal;
+            self.mcp_preview = draft.mcp_preview;
+            self.project_review_pending = draft.project_review_pending;
         }
     }
 

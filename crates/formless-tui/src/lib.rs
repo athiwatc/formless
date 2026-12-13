@@ -5782,7 +5782,7 @@ impl App {
                                 result["text"].as_str().filter(|s| !s.trim().is_empty())
                             {
                                 self.input.set(text);
-                                self.input.set_literal(true);
+                                self.input.mark_mcp_preview();
                                 self.notes.push(
                                     "Review the server-authored MCP draft before pressing Enter to send.".into(),
                                 );
@@ -8370,9 +8370,9 @@ impl App {
         }
         self.restored_send = None;
         let literal_input = self.input.is_literal();
-        let text = self.input.take();
+        let raw_text = self.input.take();
         self.vim_input.reset();
-        let text = text.trim().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
             // Enter on an empty input retries a failed or paused Run
             // from the banner, without retyping (SPEC §5.4).
@@ -8467,8 +8467,8 @@ impl App {
             return;
         }
         if !literal_input {
-            if let Some(cmd) = text.strip_prefix('/') {
-                self.slash(cmd.trim());
+            if let Some(cmd) = raw_text.trim_start().strip_prefix('/') {
+                self.slash(cmd.trim_start());
                 return;
             }
         }
@@ -9188,7 +9188,9 @@ impl App {
         }
     }
 
-    fn slash(&mut self, cmd: &str) {
+    fn slash(&mut self, raw_cmd: &str) {
+        // Only MCP's daemon parser needs the original trailing whitespace.
+        let cmd = raw_cmd.trim_end();
         let forget_query = cmd.strip_prefix("forget ").map(str::trim);
         if cmd == "forget" || forget_query.is_some() {
             self.forget_generation = self.forget_generation.wrapping_add(1);
@@ -9909,10 +9911,9 @@ impl App {
                         .push("usage: /memory [rm|on|off ID | edit ID TEXT]".into()),
                 }
             }
-            cmd if cmd.starts_with("mcp:")
-                || cmd.strip_prefix("prompt").is_some_and(|rest| rest.starts_with(char::is_whitespace)) => {
-                let raw = cmd.strip_prefix("mcp:")
-                    .or_else(|| cmd.strip_prefix("prompt"))
+            cmd if is_mcp_prompt_command(cmd) => {
+                let raw = raw_cmd.strip_prefix("mcp:")
+                    .or_else(|| raw_cmd.strip_prefix("prompt"))
                     .unwrap_or_default()
                     .trim_start();
                 let (target, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
@@ -13436,6 +13437,9 @@ impl App {
             input.set_literal(literal_input);
             input.project_review_pending =
                 literal_input && value["project_review_pending"].as_bool() == Some(true);
+            if literal_input && !input.project_review_pending && value["mcp_preview"] == true {
+                input.mark_mcp_preview();
+            }
             self.drafts.insert(
                 sid,
                 Draft {
@@ -13451,6 +13455,8 @@ impl App {
         let encode = |input: &input::InputLine, literal: bool| {
             if input.project_review_pending {
                 serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true})
+            } else if input.is_mcp_preview() {
+                serde_json::json!({"text":input.expanded(),"literal":true,"mcp_preview":true})
             } else if literal {
                 serde_json::json!({"text":input.expanded(),"literal":true})
             } else {
@@ -13472,6 +13478,24 @@ impl App {
         } else if let Ok(json) = serde_json::to_string(&out) {
             let _ = std::fs::write(file, json);
         }
+    }
+
+    fn at_typed_mcp_prompt_end(&self) -> bool {
+        !self.input.is_literal()
+            && self.input.cursor_byte() == self.input.len()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.instructing.is_none()
+            && self.renaming.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && !self.search_mode
+            && !self.editing_step
+            && self
+                .input
+                .trim_start()
+                .strip_prefix('/')
+                .is_some_and(|cmd| is_mcp_prompt_command(cmd.trim_start()))
     }
 
     /// Chat-view keys: the line editor, history, sending and scrolling
@@ -13649,15 +13673,18 @@ impl App {
             }
             KeyCode::End if self.input.is_empty() => self.follow_chat_bottom(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.input.newline(),
-            // A held submit key must not send a literal draft that arrived
+            // A held submit key must not send a preview that arrived
             // after the original press. Editing and navigation still repeat.
-            _ if self.input.is_literal()
+            _ if self.input.is_mcp_preview()
                 && key.kind == KeyEventKind::Repeat
                 && (key.code == KeyCode::Enter || is_queue_key(&key)) => {}
             _ if is_queue_key(&key) => self.submit_chat(true),
-            // The trailing `\` newline shortcut is for typed text, not literal drafts.
+            // A final backslash can belong to a typed MCP argument or the
+            // staged preview. Unrelated drafts keep the newline shortcut.
             KeyCode::Enter
-                if !self.input.is_literal() && self.input.before_cursor().ends_with('\\') =>
+                if self.input.before_cursor().ends_with('\\')
+                    && !self.input.is_mcp_preview()
+                    && !self.at_typed_mcp_prompt_end() =>
             {
                 self.input.backspace();
                 self.input.newline();
@@ -16714,6 +16741,13 @@ fn chat_header_at(
         spans.push(Span::styled(format!("  {t}"), ui::dim(app.color)));
     }
     Line::from(spans)
+}
+
+fn is_mcp_prompt_command(cmd: &str) -> bool {
+    cmd.starts_with("mcp:")
+        || cmd
+            .strip_prefix("prompt")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Keys that queue a message (SPEC §10.5): Ctrl+Enter where the terminal
