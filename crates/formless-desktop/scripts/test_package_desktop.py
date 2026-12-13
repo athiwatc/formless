@@ -380,6 +380,27 @@ class Packaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cleanliness changed"):
             package.ensure_source(repository, commit, False, stage)
 
+    def test_stale_notice_lock_binding_is_refused_before_cargo(self):
+        desktop = self.root / "repo/crates/formless-desktop"
+        scripts = desktop / "scripts"
+        scripts.mkdir(parents=True)
+        notices = desktop / "notices"
+        notices.mkdir()
+        (desktop / "Cargo.lock").write_text("current lock", encoding="utf-8")
+        (notices / "UPSTREAM.json").write_text(
+            json.dumps({"schema": 1, "cargo_lock_sha256": "0" * 64}),
+            encoding="utf-8",
+        )
+        output = self.root / "refused-output"
+        with patch.object(package, "__file__", str(scripts / "package-desktop.py")), \
+                patch.object(package, "run", side_effect=["head", "1700000000", b""]) as run, \
+                patch.object(package.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "reviewed notices do not match Cargo.lock"):
+                package.package(argparse.Namespace(output=str(output), allow_dirty=False))
+            self.assertEqual(run.call_count, 3)  # Git queries only, no compiler or Cargo.
+            popen.assert_not_called()
+        self.assertFalse(output.exists())
+
     def test_server_graph_is_refused_before_build_or_staging(self):
         repository=self.root / "repo"
         scripts=repository / "crates/formless-desktop/scripts"
@@ -439,12 +460,17 @@ class Packaging(unittest.TestCase):
                 self.assertIsNone(encoding)
                 return b""
             if arguments == ["rustc", "-vV"]:
+                self.assertEqual(_cwd, desktop)
                 return "host: aarch64-apple-darwin"
             if arguments[:2] == ["cargo", "metadata"]:
+                self.assertEqual(_cwd, desktop)
+                self.assertEqual(arguments[arguments.index("--manifest-path") + 1], "Cargo.toml")
                 return json.dumps(metadata)
             if arguments[:2] == ["cargo", "build"]:
+                self.assertEqual(_cwd, repository)
                 return json.dumps(dict(reason="compiler-artifact", target=dict(name="formless"), executable=str(binary)))
             if arguments == ["rustc", "--print", "target-list"]:
+                self.assertEqual(_cwd, desktop)
                 return "aarch64-apple-darwin"
             if arguments[:2] == ["otool", "-l"]:
                 self.assertIsNone(encoding)
@@ -460,6 +486,8 @@ class Packaging(unittest.TestCase):
             process.wait.return_value = 0
 
             def windows_build_pipe(_command, *, cwd, stdout, encoding=None, text=False):
+                self.assertEqual(cwd, desktop)
+                self.assertEqual(_command[_command.index("--manifest-path") + 1], "Cargo.toml")
                 output = json.dumps(artifact, ensure_ascii=False).encode("utf-8")
                 process.stdout = [output.decode(encoding or "cp1252") if encoding or text else output]
                 return popen.return_value

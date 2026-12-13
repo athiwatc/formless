@@ -1,19 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createRenderFixture } from './test-web-render.mjs';
 import test from 'node:test';
-import vm from 'node:vm';
 
-const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
-const start = source.indexOf('  const W = (s) =>');
-const end = source.indexOf('\n  function javascriptNumberEnd(', start);
-assert.ok(start >= 0 && end > start);
-const context = vm.createContext({ h: (tag, props, text) => ({ cls: props.class, text }) });
-vm.runInContext(source.slice(start, end), context);
+const { client } = createRenderFixture();
 
 function tokens(lang, text) {
-  const out = context.highlight(text, lang);
-  assert.equal(out.map(x => typeof x === 'string' ? x : x.text).join(''), text);
-  return Array.from(out.filter(x => typeof x !== 'string'), x => [x.cls, x.text]);
+  const out = client.highlight(text, lang);
+  assert.equal(out.map(x => typeof x === 'string' ? x : x.textContent).join(''), text);
+  return Array.from(out.filter(x => typeof x !== 'string'), x => [x.className, x.textContent]);
 }
 
 test('PHP hash comments stop before the next line even with block openers', () => {
