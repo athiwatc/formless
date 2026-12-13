@@ -854,7 +854,7 @@ impl InputLine {
         };
         let base_literal = self.literal;
         self.before_edit(false);
-        self.remove_selection();
+        self.remove_selection_for(&text);
         let start = self.insert_raw(&text);
         self.literal = base_literal || self.ring.literal(0);
         // Track inserted bytes, not a cursor snapped across a neighboring cluster.

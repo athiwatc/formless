@@ -1690,6 +1690,75 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_yank_only_replaces_a_whole_different_selection_and_undo_is_unarmed() {
+        for (cut, whole, expected, preview) in [
+            ("Report", true, "Report", true),
+            ("ts", false, "Reports", true),
+            ("docs", true, "docs", false),
+        ] {
+            let (mut app, wire) = connected(vec![]);
+            app.current = Some("main".into());
+            app.input.set(cut);
+            app.input.kill_to_start();
+            app.input.set("Report");
+            app.input.mark_mcp_preview();
+            press(&mut app, KeyCode::Enter);
+            assert!(app.input.mcp_submit.is_some());
+            app.input.prepare_selection(true);
+            if whole {
+                app.input.home();
+            } else {
+                app.input.left();
+            }
+            app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+            assert_eq!(app.input.expanded(), expected);
+            assert_eq!(app.input.is_mcp_preview(), preview);
+            assert!(app.input.is_literal());
+            assert_eq!(app.input.mcp_submit, None);
+            assert!(app.input.undo());
+            assert_eq!(app.input.expanded(), "Report");
+            assert!(app.input.is_mcp_preview() && app.input.is_literal());
+            assert_eq!(app.input.mcp_submit, None);
+            press(&mut app, KeyCode::F(4));
+            assert!(wire.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_prompt_can_be_replaced_by_a_yanked_question_answer() {
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
+        app.running_sessions.insert("main".into());
+        app.input.set("docs");
+        app.input.kill_to_start();
+        app.input.set("Trip notes");
+        app.input.mark_mcp_preview();
+        app.on_event(Event::UserQuestion {
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q1".into(),
+            session_id: "main".into(),
+            question: "Which folder?".into(),
+            options: vec![],
+            questions: vec![],
+            user_only: true,
+        });
+        app.input.prepare_selection(true);
+        app.input.home();
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.input.expanded(), "docs");
+        assert!(!app.input.is_mcp_preview() && app.input.is_literal());
+        assert!(wire.requests().is_empty());
+        press(&mut app, KeyCode::Enter);
+        let replies = wire.requests();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].request, Request::AnswerQuestion { question_id, answer, .. }
+            if question_id == "q1" && answer == "docs")
+        );
+    }
+
+    #[test]
     fn mcp_prompt_selection_keeps_partial_or_identical_edits_and_undo_unarmed() {
         let (mut app, wire) = connected(vec![]);
         app.current = Some("main".into());
