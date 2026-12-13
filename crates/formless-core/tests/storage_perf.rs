@@ -26,20 +26,26 @@ fn record_search_allocation(bytes: usize) {
     });
 }
 
+// SAFETY: all allocations and releases use System. The counters use only
+// constant-initialized thread-local Cells and saturating integer arithmetic.
 unsafe impl GlobalAlloc for SearchAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_search_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout, forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_search_allocation(layout.size());
+        // SAFETY: the caller supplies a valid nonzero layout and System zeroes the result.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record_search_allocation(size);
+        // SAFETY: ptr belongs to System with this layout and the caller supplies the new size.
         unsafe { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr and layout are the original allocation pair from System.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -117,7 +123,9 @@ fn million_message_search_fits_its_allocation_and_latency_budget() {
 
 fn temp_db(tag: &str) -> PathBuf {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let db = PathBuf::from(format!("/tmp/fl-perf-{tag}-{short}/f.db"));
+    let db = std::env::temp_dir()
+        .join(format!("fl-perf-{tag}-{short}"))
+        .join("f.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     db
 }

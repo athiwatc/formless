@@ -20,7 +20,7 @@ function fixture(fallback = false) {
     h: (tag, attrs, ...children) => ({tag, attrs, children}),
     payload: text => ({text}), artifactRefs: () => [], summarizeArgs: () => 'arguments', uiFormat: String });
   const start = source.indexOf('  const summarySegments =');
-  vm.runInContext(source.slice(start, source.indexOf('  function rateCell', start)), c);
+  vm.runInContext(source.slice(start, source.indexOf('  const SAFE_URL', start)) + fn('truncate') + fn('logicalLineCount'), c);
   vm.runInContext(fn('recordedDuration'), c);
   vm.runInContext(fn('toolCallChip'), c);
   vm.runInContext(fn('canvasRef'), c);

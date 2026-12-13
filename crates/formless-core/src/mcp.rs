@@ -4,12 +4,15 @@
 //! Tools; executed by the server, never by the sandbox).
 
 use anyhow::{anyhow, Context, Result};
+use formless_runtime::process_group::SupervisedChild;
 use formless_runtime::LockExt as _;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
@@ -19,10 +22,15 @@ use crate::{Paths, Store};
 
 pub const PREFIX: &str = "mcp__";
 const PROTOCOL_VERSION: &str = "2025-06-18";
+const MCP_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Registry name of a server's tool: `mcp__<server>__<tool>`, restricted
 /// to the characters provider function names allow (max 64).
 pub fn registry_name(server: &str, tool: &str) -> String {
+    build_registry_name(server, tool, false)
+}
+
+fn build_registry_name(server: &str, tool: &str, force_hash: bool) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -34,9 +42,33 @@ pub fn registry_name(server: &str, tool: &str) -> String {
             })
             .collect()
     };
-    let mut name = format!("{PREFIX}{}__{}", clean(server), clean(tool));
-    name.truncate(64);
-    name
+    let mut label = clean(server);
+    let mut function = clean(tool);
+    let plain = format!("{PREFIX}{label}__{function}");
+    if !force_hash
+        && plain.len() <= 64
+        && label == server
+        && function == tool
+        && !server.contains("__")
+        && !tool.starts_with('_')
+        && !tool.to_ascii_lowercase().contains("__h")
+    {
+        return plain;
+    }
+
+    // Reserve the suffix even when an original name resembles a generated one.
+    // Length-prefix the server to distinguish pairs with the same concatenation.
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update((server.len() as u64).to_be_bytes());
+    hash.update(server.as_bytes());
+    hash.update(tool.as_bytes());
+    let digest = format!("{:x}", hash.finalize());
+    let suffix = format!("__h{}", &digest[..24]);
+    let available = 64 - PREFIX.len() - 2 - suffix.len();
+    label.truncate(available);
+    function.truncate(available - label.len());
+    format!("{PREFIX}{label}__{function}{suffix}")
 }
 
 /// (server, tool) of a registry name, if it stands for an MCP tool. The
@@ -53,6 +85,54 @@ pub struct McpTool {
     pub input_schema: Value,
     /// The server's hints (`readOnlyHint`, `destructiveHint`, …).
     pub annotations: Value,
+}
+
+#[derive(Debug)]
+pub struct RequestTimeout {
+    method: String,
+    timeout: Duration,
+}
+
+impl std::fmt::Display for RequestTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MCP {} request timed out after {:?} (mcp.request_timeout_secs)",
+            self.method, self.timeout
+        )
+    }
+}
+
+impl std::error::Error for RequestTimeout {}
+
+fn request_timeout_error(method: &str, timeout: Duration) -> anyhow::Error {
+    anyhow::Error::new(RequestTimeout {
+        method: method.to_string(),
+        timeout,
+    })
+}
+
+fn is_reqwest_timeout(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_timeout)
+}
+
+fn mcp_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+    // Protocol methods determine replay safety. A redirect or library retry
+    // must not issue a second POST outside that decision.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(timeout)
+}
+
+fn request_client(timeout: Duration) -> Result<reqwest::Client> {
+    mcp_client_builder(timeout)
+        .read_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .context("build MCP HTTP client")
 }
 
 /// Environment a stdio server starts with: a minimal base, its literal
@@ -118,7 +198,7 @@ mod postgres_env_tests {
     }
 }
 
-type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 #[derive(Debug)]
 pub(crate) struct McpRequestFailure {
@@ -291,8 +371,8 @@ impl Drop for SessionRecoveryGuard<'_> {
 enum Io {
     /// A child process: newline-delimited JSON-RPC on stdin/stdout.
     Stdio {
-        stdin: Mutex<tokio::process::ChildStdin>,
-        child: StdMutex<Option<tokio::process::Child>>,
+        stdin: Mutex<Option<tokio::process::ChildStdin>>,
+        child: StdMutex<Option<SupervisedChild>>,
     },
     /// Streamable HTTP: every message is a POST; an answer comes back as
     /// the JSON body or on an SSE body. The session id rides on a header.
@@ -326,10 +406,16 @@ pub struct Connection {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
+    request_timeout: Duration,
     active_requests: StdMutex<usize>,
     http_cleanup_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
+}
+
+enum ReapReason {
+    Idle,
+    Dead,
 }
 
 struct ActiveRequest(Arc<Connection>);
@@ -365,7 +451,7 @@ fn route(msg: &Value, pending: &Pending, changed: &AtomicBool) -> Option<Value> 
         (Some(id), None) => {
             if let Some(tx) = pending.locked().remove(&id) {
                 let out = match msg.get("error") {
-                    Some(e) => Err(e["message"].as_str().unwrap_or("MCP error").to_string()),
+                    Some(e) => Err(response_error(e)),
                     None => Ok(msg["result"].clone()),
                 };
                 let _ = tx.send(out);
@@ -397,6 +483,35 @@ fn sse_messages(body: &str) -> Vec<Value> {
             serde_json::from_str(&data.join("\n")).ok()
         })
         .collect()
+}
+
+fn sse_event_end(body: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    let mut line_breaks = 0;
+    while index < body.len() {
+        match body[index] {
+            b'\r' => {
+                line_breaks += 1;
+                index += if body.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                line_breaks += 1;
+                index += 1;
+            }
+            _ => {
+                line_breaks = 0;
+                index += 1;
+            }
+        }
+        if line_breaks == 2 {
+            return Some(index);
+        }
+    }
+    None
 }
 
 fn with_headers(
@@ -448,32 +563,29 @@ fn replayable_http_request(msg: &Value) -> bool {
         )
 }
 
-fn mcp_http_client() -> Result<reqwest::Client> {
-    // Protocol methods determine replay safety. A redirect or library retry
-    // must not issue a second POST outside that decision.
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()?)
-}
-
 impl Connection {
     /// Connect to a configured server and complete the MCP handshake.
-    pub async fn start(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
-        Self::start_with_registration(paths, name, cfg, |_| true).await
+    pub async fn start(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        request_timeout: Duration,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_registration(paths, name, cfg, request_timeout, |_| true).await
     }
 
     async fn start_with_registration(
         paths: &Paths,
         name: &str,
         cfg: &McpServerCfg,
+        request_timeout: Duration,
         mut register: impl FnMut(Arc<Self>) -> bool,
     ) -> Result<Arc<Self>> {
         match cfg.transport.as_str() {
             "" | "stdio" => {
-                let conn = Self::spawn_stdio(paths, name, cfg)?;
+                let conn = Self::spawn_stdio(paths, name, cfg, request_timeout)?;
                 if !register(conn.clone()) {
-                    conn.stop();
+                    conn.stop().await;
                     return Err(anyhow!("MCP server '{name}' startup was invalidated"));
                 }
                 conn.initialize_cancellable(name)
@@ -482,9 +594,9 @@ impl Connection {
                 Ok(conn)
             }
             "http" => {
-                let conn = Self::http(paths, name, cfg)?;
+                let conn = Self::http(paths, name, cfg, request_timeout)?;
                 if !register(conn.clone()) {
-                    conn.stop();
+                    conn.stop().await;
                     return Err(anyhow!("MCP server '{name}' startup was invalidated"));
                 }
                 match conn.initialize_cancellable(name).await {
@@ -492,13 +604,13 @@ impl Connection {
                     // An older server: fall back to HTTP+SSE.
                     Err(error) if is_legacy_sse_fallback(&error) => {
                         let legacy = tokio::select! {
-                            legacy = Self::legacy_sse(cfg) => legacy?,
+                            legacy = Self::legacy_sse(cfg, request_timeout) => legacy?,
                             _ = conn.wait_for_stop() => {
                                 return Err(anyhow!("MCP server '{name}' startup was stopped"));
                             }
                         };
                         if !register(legacy.clone()) {
-                            legacy.stop();
+                            legacy.stop().await;
                             return Err(anyhow!("MCP server '{name}' startup was invalidated"));
                         }
                         legacy
@@ -542,6 +654,7 @@ impl Connection {
         pending: Pending,
         alive: Arc<AtomicBool>,
         changed: Arc<AtomicBool>,
+        request_timeout: Duration,
     ) -> Arc<Self> {
         let (stop_signal, _) = watch::channel(false);
         Arc::new(Self {
@@ -553,17 +666,23 @@ impl Connection {
             next_id: AtomicU64::new(1),
             alive,
             last_used: AtomicU64::new(now_secs()),
+            request_timeout,
             active_requests: StdMutex::new(0),
             http_cleanup_tasks: StdMutex::new(Vec::new()),
             tools_changed: changed,
         })
     }
 
-    fn spawn_stdio(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
+    fn spawn_stdio(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        request_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         if cfg.command.is_empty() {
             return Err(anyhow!("MCP server '{name}' has no command"));
         }
-        let log_path = crate::mcp_log::path(paths, name);
+        let log_path = crate::mcp_log::path(paths, name)?;
         std::fs::create_dir_all(paths.data_dir.join("mcp"))?;
         let log = crate::mcp_log::open(&log_path)?;
         let mut cmd = tokio::process::Command::new(&cfg.command);
@@ -572,19 +691,31 @@ impl Connection {
             .envs(server_env(cfg))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
         if let Some(dir) = &cfg.cwd {
             cmd.current_dir(dir);
         }
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            cmd.as_std_mut().pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+        let mut child = SupervisedChild::spawn(cmd)
+            .map_err(anyhow::Error::msg)
             .with_context(|| format!("start MCP server '{name}' ({})", cfg.command))?;
-        let stdin = child.stdin.take().context("server stdin")?;
-        let stdout = child.stdout.take().context("server stdout")?;
-        let stderr = child.stderr.take().context("server stderr")?;
+        let (stdin, stdout, stderr) = child.take_pipes();
+        let stdin = stdin.context("server stdin")?;
+        let stdout = stdout.context("server stdout")?;
+        let stderr = stderr.context("server stderr")?;
         let stderr_reader = tokio::spawn(async move {
             if let Err(error) = crate::mcp_log::capture(stderr, log).await {
                 tracing::warn!(path = %log_path.display(), %error, "capture MCP stderr");
@@ -597,12 +728,13 @@ impl Connection {
         );
         let conn = Self::new(
             Io::Stdio {
-                stdin: Mutex::new(stdin),
+                stdin: Mutex::new(Some(stdin)),
                 child: StdMutex::new(Some(child)),
             },
             pending.clone(),
             alive.clone(),
             changed.clone(),
+            request_timeout,
         );
         let weak = Arc::downgrade(&conn);
         let stdout_reader = tokio::spawn(async move {
@@ -627,13 +759,18 @@ impl Connection {
         Ok(conn)
     }
 
-    fn http(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
+    fn http(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        request_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         if cfg.url.is_empty() {
             return Err(anyhow!("an http MCP server needs a url"));
         }
         Ok(Self::new(
             Io::Http {
-                client: mcp_http_client()?,
+                client: request_client(request_timeout)?,
                 url: cfg.url.clone(),
                 headers: cfg.headers.clone().into_iter().collect(),
                 session: StdMutex::new(HttpSession::default()),
@@ -644,37 +781,63 @@ impl Connection {
             Default::default(),
             Arc::new(AtomicBool::new(true)),
             Default::default(),
+            request_timeout,
         ))
     }
 
     /// Legacy HTTP+SSE: open the event stream, wait for the `endpoint`
     /// event, then read answers from the stream in the background.
-    async fn legacy_sse(cfg: &McpServerCfg) -> Result<Arc<Self>> {
-        let client = mcp_http_client()?;
+    async fn legacy_sse(cfg: &McpServerCfg, request_timeout: Duration) -> Result<Arc<Self>> {
+        let client = request_client(request_timeout)?;
+        // The event-stream GET stays open after discovery, so it only has
+        // connect and discovery bounds, not read or total timeouts.
+        let stream_client = mcp_client_builder(request_timeout)
+            .build()
+            .context("build MCP SSE stream client")?;
         let headers: Vec<(String, String)> = cfg.headers.clone().into_iter().collect();
-        let resp = with_headers(client.get(&cfg.url), &headers)
-            .header("accept", "text/event-stream")
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
-        let endpoint = loop {
-            let chunk = futures_util::StreamExt::next(&mut stream)
-                .await
-                .context("SSE stream ended before the endpoint event")??;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            if let Some(end) = buf.find("\n\n") {
-                let event: String = buf.drain(..end + 2).collect();
-                if event.lines().any(|l| l.trim() == "event: endpoint") {
-                    let data = event
-                        .lines()
-                        .find_map(|l| l.strip_prefix("data:"))
-                        .context("endpoint event without data")?;
-                    break data.trim().to_string();
+        let discovery = async {
+            let resp = with_headers(stream_client.get(&cfg.url), &headers)
+                .header("accept", "text/event-stream")
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let endpoint = loop {
+                let chunk = futures_util::StreamExt::next(&mut stream)
+                    .await
+                    .context("SSE stream ended before the endpoint event")??;
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                if let Some(end) = buf.find("\n\n") {
+                    let event: String = buf.drain(..end + 2).collect();
+                    if event.lines().any(|l| l.trim() == "event: endpoint") {
+                        let data = event
+                            .lines()
+                            .find_map(|l| l.strip_prefix("data:"))
+                            .context("endpoint event without data")?;
+                        break data.trim().to_string();
+                    }
                 }
-            }
+            };
+            Ok::<_, anyhow::Error>((endpoint, stream, buf))
         };
+        let (endpoint, mut stream, mut buf) =
+            match tokio::time::timeout(request_timeout, discovery).await {
+                Err(_) => {
+                    return Err(request_timeout_error(
+                        "legacy SSE endpoint discovery",
+                        request_timeout,
+                    ))
+                }
+                Ok(Err(error)) if is_reqwest_timeout(&error) => {
+                    return Err(request_timeout_error(
+                        "legacy SSE endpoint discovery",
+                        request_timeout,
+                    ))
+                }
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(discovery)) => discovery,
+            };
         let post_url = reqwest::Url::parse(&cfg.url)?.join(&endpoint)?.to_string();
         let (pending, alive, changed): (Pending, _, _) = (
             Default::default(),
@@ -713,6 +876,7 @@ impl Connection {
             pending,
             alive,
             changed,
+            request_timeout,
         ))
     }
 
@@ -738,27 +902,67 @@ impl Connection {
         Ok(Some(ActiveRequest(self.clone())))
     }
 
-    fn should_reap_idle(&self, now: u64, idle_secs: u64) -> bool {
+    fn retire_if_idle(&self, now: u64, idle_secs: u64) -> Option<ReapReason> {
         let active_requests = self.active_requests.locked();
         if !self.is_alive() {
-            return true;
+            return Some(ReapReason::Dead);
         }
         if *active_requests > 0
             || now.saturating_sub(self.last_used.load(Ordering::SeqCst)) < idle_secs
         {
-            return false;
+            return None;
         }
-        self.alive.store(false, Ordering::SeqCst);
-        true
+        Some(if self.alive.swap(false, Ordering::SeqCst) {
+            ReapReason::Idle
+        } else {
+            ReapReason::Dead
+        })
     }
 
     /// Send a message whose answer (if any) arrives through `route`.
     async fn write(&self, msg: &Value) -> Result<()> {
         match &self.io {
-            Io::Stdio { stdin, .. } => {
+            Io::Stdio { stdin, child } => {
                 let mut stdin = stdin.lock().await;
+                let Some(stdin) = stdin.as_mut() else {
+                    return Err(anyhow!("MCP server is stopping"));
+                };
+                if !self.is_alive() {
+                    return Err(anyhow!("MCP server is not running"));
+                }
+                // A dropped write_all can leave part of a JSON line in the pipe.
+                // Retire the stream before another writer acquires the lock.
+                struct StdioFrame<'a> {
+                    alive: &'a AtomicBool,
+                    child: &'a StdMutex<Option<SupervisedChild>>,
+                    complete: bool,
+                }
+                impl Drop for StdioFrame<'_> {
+                    fn drop(&mut self) {
+                        if self.complete {
+                            return;
+                        }
+                        // Drop runs with the stdin lock held. Retire the stream
+                        // synchronously before letting a queued writer proceed.
+                        self.alive.store(false, Ordering::SeqCst);
+                        let Some(child) = self.child.locked().take() else {
+                            return; // A concurrent stop already owns cleanup.
+                        };
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            runtime.spawn(async move {
+                                let _ = child.finish().await;
+                            });
+                        }
+                    }
+                }
+                let mut frame = StdioFrame {
+                    alive: &self.alive,
+                    child,
+                    complete: false,
+                };
                 stdin.write_all(format!("{msg}\n").as_bytes()).await?;
                 stdin.flush().await?;
+                frame.complete = true;
             }
             Io::LegacySse {
                 client,
@@ -969,14 +1173,33 @@ impl Connection {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.contains("text/event-stream"));
-        let body = resp.text().await?;
-        let messages = if is_sse {
-            sse_messages(&body)
-        } else {
-            match serde_json::from_str::<Value>(&body)? {
-                Value::Array(batch) => batch,
-                one => vec![one],
+        if is_sse {
+            let mut response = resp;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                body.extend_from_slice(&chunk);
+                while let Some(end) = sse_event_end(&body) {
+                    let event: Vec<_> = body.drain(..end).collect();
+                    let event = String::from_utf8_lossy(&event)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    for m in sse_messages(&event) {
+                        if m["id"].as_u64() == Some(want) && m.get("method").is_none() {
+                            return self.checked_http_reply(Some(m), session.generation);
+                        }
+                        if let Some(reply) = route(&m, &self.pending, &self.tools_changed) {
+                            let _ = Box::pin(self.http_post_server_reply(&reply, session.clone()))
+                                .await;
+                        }
+                    }
+                }
             }
+            return Ok(None);
+        }
+        let body = resp.text().await?;
+        let messages = match serde_json::from_str::<Value>(&body)? {
+            Value::Array(batch) => batch,
+            one => vec![one],
         };
         let mut answer = None;
         for m in messages {
@@ -986,13 +1209,17 @@ impl Connection {
                 let _ = Box::pin(self.http_post_server_reply(&reply, session.clone())).await;
             }
         }
+        self.checked_http_reply(answer, session.generation)
+    }
+
+    fn checked_http_reply(&self, answer: Option<Value>, generation: u64) -> Result<Option<Value>> {
         if let Some(error) = answer.as_ref().and_then(|reply| reply.get("error")) {
             let error = response_error(error);
             if error
                 .downcast_ref::<McpRequestFailure>()
                 .is_some_and(|failure| failure.auth_required)
             {
-                self.mark_http_session_dead(session.generation);
+                self.mark_http_session_dead(generation);
             }
             return Err(error);
         }
@@ -1013,8 +1240,19 @@ impl Connection {
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
-            .await
+        tokio::time::timeout(
+            self.request_timeout,
+            self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params})),
+        )
+        .await
+        .map_err(|_| request_timeout_error(method, self.request_timeout))?
+        .map_err(|error| {
+            if is_reqwest_timeout(&error) {
+                request_timeout_error(method, self.request_timeout)
+            } else {
+                error
+            }
+        })
     }
 
     async fn recover_http_session(self: &Arc<Self>, expired_generation: u64) -> Result<()> {
@@ -1119,52 +1357,80 @@ impl Connection {
     pub async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
         let _activity = self.begin_request()?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        struct CancelOnDrop(Option<(Arc<Connection>, u64)>);
+        struct CancelOnDrop {
+            connection: Arc<Connection>,
+            id: u64,
+            reason: &'static str,
+            active: bool,
+        }
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
-                if let Some((conn, id)) = self.0.take() {
-                    conn.pending.locked().remove(&id);
-                    if conn.is_alive() {
-                        tokio::spawn(async move {
-                            let _ = conn
-                                .notify(
-                                    "notifications/cancelled",
-                                    json!({"requestId": id, "reason": "cancelled by the user"}),
-                                )
-                                .await;
-                        });
+                if self.active {
+                    self.connection.pending.locked().remove(&self.id);
+                    if !self.connection.is_alive() {
+                        return;
                     }
+                    let (conn, id, reason) =
+                        (self.connection.clone(), self.id, self.reason.to_string());
+                    tokio::spawn(async move {
+                        let _ = conn
+                            .notify(
+                                "notifications/cancelled",
+                                json!({"requestId": id, "reason": reason}),
+                            )
+                            .await;
+                    });
                 }
             }
         }
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let mut guard = CancelOnDrop(Some((self.clone(), id)));
-        let answer = if let Io::Http { .. } = self.io {
-            self.http_request(&msg, id)
-                .await
-                .and_then(|reply| reply.context("the server sent no answer"))
-                .map(|reply| reply["result"].clone())
-        } else {
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut pending = self.pending.locked();
-                if !self.is_alive() {
-                    guard.0 = None;
-                    return Err(anyhow!("MCP server stopped before answering"));
-                }
-                pending.insert(id, tx);
-            }
-            if let Err(error) = self.write(&msg).await {
-                self.pending.locked().remove(&id);
-                guard.0 = None;
-                return Err(error);
-            }
-            rx.await
-                .map_err(|_| anyhow!("MCP server stopped before answering"))?
-                .map_err(|e| anyhow!("{e}"))
+        let mut guard = CancelOnDrop {
+            connection: self.clone(),
+            id,
+            reason: "cancelled by the user",
+            active: true,
         };
-        guard.0 = None;
-        answer
+        let response = tokio::time::timeout(self.request_timeout, async {
+            if let Io::Http { .. } = self.io {
+                let reply = self
+                    .http_request(&msg, id)
+                    .await?
+                    .context("the server sent no answer")?;
+                Ok(reply["result"].clone())
+            } else {
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut pending = self.pending.locked();
+                    if !self.is_alive() {
+                        return Err(anyhow!("MCP server stopped before answering"));
+                    }
+                    pending.insert(id, tx);
+                }
+                self.write(&msg).await?;
+                rx.await
+                    .map_err(|_| anyhow!("MCP server stopped before answering"))?
+            }
+        })
+        .await;
+        match response {
+            Err(_) => {
+                guard.reason = "request timed out";
+                Err(request_timeout_error(method, self.request_timeout))
+            }
+            Ok(Err(error)) if is_reqwest_timeout(&error) => {
+                guard.reason = "request timed out";
+                Err(request_timeout_error(method, self.request_timeout))
+            }
+            Ok(answer) => {
+                // A rejected POST has no reply to wait for. In particular,
+                // do not send a second POST or tear down a shared SSE reader.
+                guard.active = false;
+                if answer.is_err() {
+                    self.pending.locked().remove(&id);
+                }
+                answer
+            }
+        }
     }
 
     /// Every item of a paginated list method (`resources/list`, …).
@@ -1271,36 +1537,52 @@ impl Connection {
         }
     }
 
-    /// Stop the server: kill a stdio process group, close an event stream,
-    /// or terminate an HTTP session best-effort.
-    pub fn stop(&self) {
+    fn begin_stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
         self.stop_signal.send_replace(true);
         fail_pending(&self.pending, "MCP server stopped before answering");
-        match &self.io {
-            Io::Stdio { child, .. } => {
-                if let Some(mut child) = child.locked().take() {
-                    #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        extern "C" {
-                            fn kill(pid: i32, sig: i32) -> i32;
-                        }
-                        // SAFETY: plain syscall; the server leads its own group.
-                        unsafe {
-                            kill(-(pid as i32), 9);
-                        }
+        for reader in std::mem::take(&mut *self.background_readers.locked()) {
+            reader.abort();
+        }
+    }
+
+    /// Used from a cancelled startup's Drop and synchronous registry changes.
+    fn stop_in_background(self: &Arc<Self>) {
+        self.begin_stop();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let connection = self.clone();
+            runtime.spawn(async move { connection.stop().await });
+        }
+    }
+
+    /// Close stdio and stop the server's process tree.
+    pub async fn stop(&self) -> Option<ExitStatus> {
+        self.begin_stop();
+        let status = match &self.io {
+            Io::Stdio { stdin, child } => {
+                let child = child.locked().take()?;
+                let stdin_closed = match tokio::time::timeout(MCP_STOP_GRACE, stdin.lock()).await {
+                    Ok(mut stdin) => {
+                        drop(stdin.take());
+                        true
                     }
-                    let _ = child.start_kill();
-                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                        runtime.spawn(async move {
-                            let _ = child.wait().await;
-                        });
-                    }
+                    Err(_) => false,
+                };
+                if stdin_closed {
+                    child.terminate_gracefully(MCP_STOP_GRACE).await.ok()
+                } else {
+                    child.finish().await.ok()
                 }
             }
-            Io::LegacySse { reader, .. } => reader.abort(),
-            Io::Http { .. } => self.stop_http_session(),
-        }
+            Io::LegacySse { reader, .. } => {
+                reader.abort();
+                None
+            }
+            Io::Http { .. } => {
+                self.stop_http_session();
+                None
+            }
+        };
         if let Some(mut reader) = self.stderr_reader.locked().take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
@@ -1315,21 +1597,37 @@ impl Connection {
                 reader.abort();
             }
         }
-        for reader in std::mem::take(&mut *self.background_readers.locked()) {
-            reader.abort();
-        }
+        status
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.stop();
+        self.alive.store(false, Ordering::SeqCst);
+        match &mut self.io {
+            Io::Stdio { stdin, child } => {
+                drop(stdin.get_mut().take());
+                if let Some(child) = child
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            let _ = child.terminate_gracefully(MCP_STOP_GRACE).await;
+                        });
+                    }
+                }
+            }
+            Io::LegacySse { reader, .. } => reader.abort(),
+            Io::Http { .. } => self.stop_http_session(),
+        }
     }
 }
 
 fn fail_pending(pending: &Pending, message: &str) {
     for (_, sender) in std::mem::take(&mut *pending.locked()) {
-        let _ = sender.send(Err(message.to_string()));
+        let _ = sender.send(Err(anyhow!("{message}")));
     }
 }
 
@@ -1360,6 +1658,7 @@ mod http_cleanup_tests {
             Default::default(),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(McpCfg::default().request_timeout_secs),
         )
     }
 
@@ -1502,11 +1801,15 @@ mod request_activity_tests {
             Default::default(),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(McpCfg::default().request_timeout_secs),
         );
         let activity = connection.begin_request().unwrap();
         assert!(activity.is_none());
         connection.last_used.store(0, Ordering::SeqCst);
-        assert!(connection.should_reap_idle(now_secs() + 1, 1));
+        assert!(matches!(
+            connection.retire_if_idle(now_secs() + 1, 1),
+            Some(ReapReason::Idle)
+        ));
     }
 }
 
@@ -1536,10 +1839,14 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
     }
 }
 
+type LiveConfig<'a> = &'a (dyn Fn() -> Result<crate::Config> + Sync);
+
 /// Running servers, started on first use and stopped when idle.
 #[derive(Default)]
 pub struct Manager {
-    reconcile_lock: Mutex<()>,
+    // Some once the owner has explicitly published a configuration, even
+    // if all servers were removed. A Run snapshot never owns this value.
+    reconcile_lock: Mutex<Option<Duration>>,
     conns: Mutex<HashMap<String, Arc<Connection>>>,
     connection_start_states: StdMutex<HashMap<String, ConnectionStartState>>,
     running_connections: StdMutex<HashMap<String, std::sync::Weak<Connection>>>,
@@ -1573,7 +1880,7 @@ impl Drop for ConnectionStartGuard<'_> {
                 self.manager
                     .take_starting_connection(&self.server, self.generation, None)
             {
-                connection.stop();
+                connection.stop_in_background();
             }
         }
     }
@@ -1602,6 +1909,11 @@ fn request_failure(error: &anyhow::Error) -> (Option<u16>, bool) {
             http_status = http_status.or(failure.http_status);
             auth_required |= failure.auth_required;
         }
+        if let Some(failure) = cause.downcast_ref::<OAuthTokenFailure>() {
+            // A token endpoint status is diagnostic, not by itself a
+            // resource-server challenge (for example, invalid_client).
+            http_status.get_or_insert(failure.http_status);
+        }
         if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
             if let Some(status) = error.status() {
                 let status = status.as_u16();
@@ -1615,6 +1927,11 @@ fn request_failure(error: &anyhow::Error) -> (Option<u16>, bool) {
 
 fn connection_config_identity(config: &McpServerCfg) -> McpServerCfg {
     let mut identity = config.clone();
+    // Config validation expands the default transport. A settings-only edit
+    // must not interrupt a live stdio request or invalidate its tool schema.
+    if identity.transport.is_empty() {
+        identity.transport = "stdio".into();
+    }
     identity.disabled_tools.clear();
     identity
 }
@@ -1694,7 +2011,7 @@ impl Manager {
             state.pending_connection.take()
         };
         if let Some(connection) = &pending {
-            connection.stop();
+            connection.begin_stop();
         }
         pending
     }
@@ -1737,7 +2054,7 @@ impl Manager {
             state.pending_connection.replace(connection)
         };
         if let Some(previous) = previous {
-            previous.stop();
+            previous.stop_in_background();
         }
         true
     }
@@ -1771,7 +2088,7 @@ impl Manager {
         cfg: &McpCfg,
         server: &str,
     ) -> Result<Arc<Connection>> {
-        self.connection_with_generation(paths, cfg, server)
+        self.connection_with_generation(paths, cfg, server, None)
             .await
             .map(|(connection, _)| connection)
     }
@@ -1781,8 +2098,21 @@ impl Manager {
         paths: &Paths,
         cfg: &McpCfg,
         server: &str,
+        current: Option<LiveConfig<'_>>,
     ) -> Result<(Arc<Connection>, u64)> {
-        self.reconcile_config(cfg).await;
+        // A Run can outlive an edit. Its snapshot states which server it
+        // was approved to use; it must never restore a superseded endpoint.
+        if let Some(load) = current {
+            self.reconcile_current(load).await?;
+        } else {
+            // Standalone users can supply their initial config on first
+            // use. Once published, replacements require explicit reconcile.
+            let published = self.reconcile_lock.lock().await;
+            if published.is_none() && self.configs.locked().is_empty() {
+                let mut conns = self.conns.lock().await;
+                self.apply_config(cfg, &mut conns);
+            }
+        }
         let scfg = cfg
             .servers
             .get(server)
@@ -1790,10 +2120,33 @@ impl Manager {
             .with_context(|| format!("no enabled MCP server '{server}'"))?
             .clone();
         let identity = connection_config_identity(&scfg);
+        if self.configs.locked().get(server) != Some(&identity) {
+            return Err(anyhow!(
+                "MCP server '{server}' changed before connecting; retry"
+            ));
+        }
         let (generation, start_lock) = self.connection_start_snapshot(server);
-        let _start = start_lock.lock().await;
+        let _start = match start_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let guard = start_lock.lock().await;
+                if let Some(load) = current {
+                    self.reconcile_current(load).await?;
+                }
+                guard
+            }
+        };
+        // A timeout-only reload changes the HTTP client's baked-in deadlines,
+        // not the server's identity. Prior requests keep their original Arc.
+        let request_timeout;
+        let reusable;
         {
-            let _reconcile = self.reconcile_lock.lock().await;
+            let published = self.reconcile_lock.lock().await;
+            request_timeout =
+                published.unwrap_or_else(|| Duration::from_secs(cfg.request_timeout_secs));
+            reusable = |connection: &&Arc<Connection>| {
+                connection.is_alive() && connection.request_timeout == request_timeout
+            };
             if self.connection_start_generation(server) != generation
                 || self.configs.locked().get(server) != Some(&identity)
             {
@@ -1802,7 +2155,7 @@ impl Manager {
                 ));
             }
             let conns = self.conns.lock().await;
-            if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
+            if let Some(c) = conns.get(server).filter(reusable) {
                 return Ok((c.clone(), generation));
             }
         }
@@ -1812,26 +2165,33 @@ impl Manager {
             generation,
             armed: true,
         };
-        match Connection::start_with_registration(paths, server, &scfg, |connection| {
-            self.register_starting_connection(server, generation, connection)
-        })
-        .await
-        {
+        let started = Connection::start_with_registration(
+            paths,
+            server,
+            &scfg,
+            request_timeout,
+            |connection| self.register_starting_connection(server, generation, connection),
+        )
+        .await;
+        if let Some(load) = current {
+            self.reconcile_current(load).await?;
+        }
+        match started {
             Ok(conn) => {
                 let _reconcile = self.reconcile_lock.lock().await;
                 if self.connection_start_generation(server) != generation
                     || self.configs.locked().get(server) != Some(&identity)
                 {
-                    conn.stop();
+                    conn.stop_in_background();
                     return Err(anyhow!(
                         "MCP server '{server}' startup was invalidated while connecting"
                     ));
                 }
                 let mut conns = self.conns.lock().await;
-                if let Some(existing) = conns.get(server).filter(|existing| existing.is_alive()) {
+                if let Some(existing) = conns.get(server).filter(reusable) {
                     self.take_starting_connection(server, generation, Some(&conn));
                     start_guard.armed = false;
-                    conn.stop();
+                    conn.stop_in_background();
                     return Ok((existing.clone(), generation));
                 }
                 let generation = if let Some(previous) = conns.remove(server) {
@@ -1839,7 +2199,9 @@ impl Manager {
                         .advance_connection_start_generation(server, generation, &conn)
                         .context("MCP startup generation changed while publishing connection")?;
                     start_guard.generation = next_generation;
-                    previous.stop();
+                    if !previous.is_alive() {
+                        previous.stop_in_background();
+                    }
                     next_generation
                 } else {
                     generation
@@ -1848,7 +2210,7 @@ impl Manager {
                     .take_starting_connection(server, generation, Some(&conn))
                     .is_none()
                 {
-                    conn.stop();
+                    conn.stop_in_background();
                     return Err(anyhow!(
                         "MCP server '{server}' startup was cancelled before publication"
                     ));
@@ -1863,7 +2225,7 @@ impl Manager {
             }
             Err(e) => {
                 if let Some(connection) = self.take_starting_connection(server, generation, None) {
-                    connection.stop();
+                    connection.stop().await;
                 }
                 start_guard.armed = false;
                 let _reconcile = self.reconcile_lock.lock().await;
@@ -1885,7 +2247,22 @@ impl Manager {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
-        let (conn, generation) = self.connection_with_generation(paths, cfg, server).await?;
+        self.call_with_config(paths, cfg, server, tool, arguments, None)
+            .await
+    }
+
+    pub(crate) async fn call_with_config(
+        &self,
+        paths: &Paths,
+        cfg: &McpCfg,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        current: Option<LiveConfig<'_>>,
+    ) -> Result<Value> {
+        let (conn, generation) = self
+            .connection_with_generation(paths, cfg, server, current)
+            .await?;
         let result = conn
             .request("tools/call", json!({"name": tool, "arguments": arguments}))
             .await;
@@ -1913,8 +2290,30 @@ impl Manager {
         result
     }
 
+    /// Standalone owners explicitly publish their current settings. Daemon
+    /// code instead uses reconcile_current so a queued read cannot win later.
     pub async fn reconcile_config(&self, cfg: &McpCfg) -> bool {
-        let _reconcile = self.reconcile_lock.lock().await;
+        let mut published = self.reconcile_lock.lock().await;
+        let mut conns = self.conns.lock().await;
+        *published = Some(Duration::from_secs(cfg.request_timeout_secs));
+        self.apply_config(cfg, &mut conns)
+    }
+
+    pub(crate) async fn reconcile_current(
+        &self,
+        load: impl FnOnce() -> Result<crate::Config>,
+    ) -> Result<(crate::Config, bool)> {
+        let mut published = self.reconcile_lock.lock().await;
+        let mut conns = self.conns.lock().await;
+        // Read only *after* both waits. Publish the complete snapshot and
+        // retire obsolete connections without a cancellation point between.
+        let cfg = load()?;
+        *published = Some(Duration::from_secs(cfg.mcp.request_timeout_secs));
+        let changed = self.apply_config(&cfg.mcp, &mut conns);
+        Ok((cfg, changed))
+    }
+
+    fn apply_config(&self, cfg: &McpCfg, conns: &mut HashMap<String, Arc<Connection>>) -> bool {
         let changed_servers = {
             let mut configs = self.configs.locked();
             let current = cfg
@@ -1941,7 +2340,9 @@ impl Manager {
             return false;
         }
         for server in &changed_servers {
-            self.invalidate_connection_start(server);
+            if let Some(pending) = self.invalidate_connection_start(server) {
+                pending.stop_in_background();
+            }
         }
 
         let cached_liveness = changed_servers
@@ -1980,14 +2381,13 @@ impl Manager {
                 }
             }
         }
-        let mut conns = self.conns.lock().await;
         let mut errors = self.errors.locked();
         let mut running_connections = self.running_connections.locked();
         let mut live_after_config_change = Vec::new();
         for server in changed_servers {
             let was_running = conns.get(&server).is_some_and(|conn| conn.is_alive());
             if let Some(conn) = conns.remove(&server) {
-                conn.stop();
+                conn.stop_in_background();
             }
             running_connections.remove(&server);
             errors.remove(&server);
@@ -1997,7 +2397,6 @@ impl Manager {
         }
         drop(running_connections);
         drop(errors);
-        drop(conns);
         if !live_after_config_change.is_empty() {
             let mut changed_configs = self.config_changed_servers.locked();
             for server in live_after_config_change {
@@ -2118,42 +2517,55 @@ impl Manager {
     }
 
     /// Stop servers idle for `idle_secs` (they restart on the next call).
-    pub async fn reap_idle(&self, idle_secs: u64) {
-        self.reap_idle_changed(idle_secs).await;
+    pub async fn reap_idle(&self, idle_secs: u64) -> Vec<Option<ExitStatus>> {
+        self.reap_idle_inner(idle_secs).await.1
     }
 
     pub(crate) async fn reap_idle_changed(&self, idle_secs: u64) -> bool {
-        let _reconcile = self.reconcile_lock.lock().await;
-        let now = now_secs();
+        self.reap_idle_inner(idle_secs).await.0
+    }
+
+    async fn reap_idle_inner(&self, idle_secs: u64) -> (bool, Vec<Option<ExitStatus>>) {
         let mut changed = false;
-        let mut conns = self.conns.lock().await;
-        let expired = conns
-            .iter()
-            .filter(|(_, connection)| connection.should_reap_idle(now, idle_secs))
-            .map(|(server, _)| server.clone())
-            .collect::<Vec<_>>();
-        for server in &expired {
-            self.invalidate_connection_start(server);
-        }
-        for server in expired {
-            if let Some(connection) = conns.remove(&server) {
-                connection.stop();
+        let mut stopped = Vec::new();
+        {
+            let _reconcile = self.reconcile_lock.lock().await;
+            let now = now_secs();
+            let mut conns = self.conns.lock().await;
+            conns.retain(|server, connection| {
+                let Some(reason) = connection.retire_if_idle(now, idle_secs) else {
+                    return true;
+                };
+                if let Some(pending) = self.invalidate_connection_start(server) {
+                    stopped.push(pending);
+                }
+                // Idle eviction ends this connection's status even when
+                // its final error arrived after the last request began.
+                // Early cleanup of a dead transport is different: keep its
+                // fresh diagnosis below until the idle interval expires.
+                if matches!(reason, ReapReason::Idle) {
+                    self.errors.locked().remove(server);
+                }
+                stopped.push(connection.clone());
                 changed = true;
-            }
+                false
+            });
+            self.errors.locked().retain(|server, error| {
+                let keep = conns
+                    .get(server)
+                    .is_some_and(|connection| connection.is_alive())
+                    || now.saturating_sub(error.timestamp) < idle_secs;
+                changed |= !keep;
+                keep
+            });
+            self.running_connections
+                .locked()
+                .retain(|_, connection| connection.upgrade().is_some_and(|conn| conn.is_alive()));
         }
-        let mut errors = self.errors.locked();
-        errors.retain(|server, error| {
-            let keep = conns
-                .get(server)
-                .is_some_and(|connection| connection.is_alive())
-                || now.saturating_sub(error.timestamp) < idle_secs;
-            changed |= !keep;
-            keep
-        });
-        self.running_connections
-            .locked()
-            .retain(|_, connection| connection.upgrade().is_some_and(|conn| conn.is_alive()));
-        changed
+        let statuses =
+            futures_util::future::join_all(stopped.iter().map(|connection| connection.stop()))
+                .await;
+        (changed, statuses)
     }
 
     pub async fn is_running(&self, server: &str) -> bool {
@@ -2229,13 +2641,33 @@ impl Manager {
 
     /// Stop one server (it starts again on its next use).
     pub async fn stop(&self, server: &str) {
-        let _reconcile = self.reconcile_lock.lock().await;
-        self.invalidate_connection_start(server);
-        if let Some(c) = self.conns.lock().await.remove(server) {
-            c.stop();
-        }
-        self.errors.locked().remove(server);
-        self.running_connections.locked().remove(server);
+        self.stop_if_current(server, || Ok(true))
+            .await
+            .expect("unconditional stop");
+    }
+
+    pub(crate) async fn stop_if_current(
+        &self,
+        server: &str,
+        current: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        let connections = {
+            let _reconcile = self.reconcile_lock.lock().await;
+            let mut conns = self.conns.lock().await;
+            if !current()? {
+                return Ok(false);
+            }
+            let pending = self.invalidate_connection_start(server);
+            let current = conns.remove(server);
+            if let Some(connection) = &current {
+                connection.begin_stop();
+            }
+            self.errors.locked().remove(server);
+            self.running_connections.locked().remove(server);
+            [pending, current]
+        };
+        futures_util::future::join_all(connections.iter().flatten().map(|c| c.stop())).await;
+        Ok(true)
     }
 
     /// Running servers that announced a changed tool list since asked.
@@ -2249,7 +2681,7 @@ impl Manager {
             .collect()
     }
 
-    pub async fn stop_all(&self) {
+    pub async fn stop_all(&self) -> Vec<Option<ExitStatus>> {
         let connections = {
             let _reconcile = self.reconcile_lock.lock().await;
             let mut conns = self.conns.lock().await;
@@ -2264,15 +2696,18 @@ impl Manager {
                 .filter_map(|server| self.invalidate_connection_start(&server))
                 .collect::<Vec<_>>();
             for (_, connection) in conns.drain() {
-                connection.stop();
+                connection.begin_stop();
                 connections.push(connection);
             }
             self.running_connections.locked().clear();
             connections
         };
-        for connection in connections {
+        futures_util::future::join_all(connections.into_iter().map(|connection| async move {
+            let status = connection.stop().await;
             connection.await_http_session_cleanup().await;
-        }
+            status
+        }))
+        .await
     }
 }
 
@@ -2310,19 +2745,181 @@ pub fn prompt_text(result: &Value) -> String {
 /// Bring the registry in line with a server's tool list: new tools are
 /// added, changed ones get a new version, vanished ones are retired.
 pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
-    let caps = formless_runtime::Capabilities::parse(&[format!("mcp:{server}")])
-        .map_err(|e| anyhow!(e))?;
-    let mut seen = std::collections::HashSet::new();
+    sync_configured_registry(store, server, tools, None)
+}
+
+fn owns_binding(
+    version: &formless_protocol::ToolVersionInfo,
+    capability: &str,
+    tool: &str,
+) -> bool {
+    version.author == "mcp"
+        && version.capabilities.iter().any(|cap| cap == capability)
+        && server_tool_name(&version.code) == Some(tool)
+}
+
+/// Resolve the full listing, including disabled tools, before assigning names.
+/// A case-only rename keeps its ordinary key. Simultaneous case variants use
+/// separate hashed keys unless an exact binding already owns the ordinary key.
+pub(crate) fn registry_names(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<Vec<String>> {
+    let capability = format!("mcp:{server}");
+    let peer_server = cfg.is_some_and(|cfg| {
+        cfg.servers
+            .keys()
+            .any(|s| s != server && s.eq_ignore_ascii_case(server))
+    });
+    let mut counts = HashMap::new();
     for t in tools {
-        let name = registry_name(server, &t.name);
-        seen.insert(name.to_lowercase());
-        sync_registry_tool(store, &name, t, &caps)?;
+        *counts.entry(t.name.to_ascii_lowercase()).or_insert(0usize) += 1;
     }
-    let prefix = registry_name(server, "").to_lowercase();
+    tools
+        .iter()
+        .map(|t| {
+            let plain = registry_name(server, &t.name);
+            let hashed = build_registry_name(server, &t.name, true);
+            if plain == hashed
+                || store
+                    .get_tool_by_name(&hashed)?
+                    .is_some_and(|(_, version)| owns_binding(&version, &capability, &t.name))
+            {
+                return Ok(hashed);
+            }
+            if (peer_server || counts[&t.name.to_ascii_lowercase()] > 1)
+                && !store
+                    .get_tool_by_name(&plain)?
+                    .is_some_and(|(_, version)| owns_binding(&version, &capability, &t.name))
+            {
+                return Ok(hashed);
+            }
+            Ok(plain)
+        })
+        .collect()
+}
+
+pub(crate) fn bound_registry_tool(
+    store: &Store,
+    server: &str,
+    tool: &str,
+) -> Result<Option<formless_protocol::ToolInfo>> {
+    let cap = format!("mcp:{server}");
+    for name in [
+        registry_name(server, tool),
+        build_registry_name(server, tool, true),
+    ] {
+        if let Some((info, version)) = store.get_tool_by_name(&name)? {
+            if owns_binding(&version, &cap, tool) {
+                return Ok(Some(info));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn sync_configured_registry(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+) -> Result<usize> {
+    store.transaction(|store| sync_registry_locked(store, server, tools, cfg, None))
+}
+
+fn sync_registry_locked(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    cfg: Option<&McpCfg>,
+    previous_filter: Option<&[String]>,
+) -> Result<usize> {
+    let capability = format!("mcp:{server}");
+    let caps = formless_runtime::Capabilities::parse(std::slice::from_ref(&capability))
+        .map_err(|e| anyhow!(e))?;
+    let names = registry_names(store, server, tools, cfg)?;
+    let disabled = cfg
+        .and_then(|c| c.servers.get(server))
+        .map(|s| &s.disabled_tools);
+    let mut seen = std::collections::HashSet::new();
     let mut retired = 0;
-    for t in store.list_tools(false)? {
-        let lower = t.name.to_lowercase();
-        if lower.starts_with(&prefix) && !seen.contains(&lower) {
+    for (t, name) in tools.iter().zip(names) {
+        if disabled.is_some_and(|d| d.contains(&t.name)) {
+            continue;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            anyhow::bail!("MCP server listed duplicate registry names");
+        }
+        // A listing that retries a failed filter edit must not revive
+        // unrelated manually retired tools or overwrite their metadata.
+        if previous_filter.is_some_and(|previous| !previous.contains(&t.name)) {
+            continue;
+        }
+        let normalized_description = crate::descriptions::screen(&t.description).text;
+        let schema = t.input_schema.to_string();
+        // The server's own tool name rides in the version's code field (never
+        // executed): registry names are sanitised, calls need the original.
+        let code = format!("// MCP tool {}\n// annotations {}", t.name, t.annotations);
+        if let Some((info, version)) = store.get_tool_by_name(&name)? {
+            if version.author != "mcp" {
+                anyhow::bail!("MCP registry name {name} already belongs to a local Tool");
+            }
+            let same_binding = server_tool_name(&version.code)
+                .is_some_and(|raw| raw.eq_ignore_ascii_case(&t.name))
+                && version
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap.eq_ignore_ascii_case(&capability));
+            if same_binding {
+                if info.retired {
+                    store.set_tool_retired(&info.id, false)?;
+                }
+                if info.description == normalized_description
+                    && version.input_schema == schema
+                    && version.code == code
+                    && version.capabilities == [capability.as_str()]
+                {
+                    continue;
+                }
+            } else {
+                store.archive_mcp_registry_alias(&info.id)?;
+                retired += usize::from(!info.retired);
+            }
+        }
+        store.create_tool_version_with_schema_policy(
+            &name,
+            &t.description,
+            &schema,
+            "{}",
+            &code,
+            &caps,
+            256,
+            "mcp",
+            crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
+        )?;
+    }
+    if let Some(previous) = previous_filter {
+        for tool in disabled
+            .into_iter()
+            .flatten()
+            .filter(|tool| !previous.contains(tool))
+        {
+            if let Some(info) = bound_registry_tool(store, server, tool)? {
+                if !info.retired {
+                    store.set_tool_retired(&info.id, true)?;
+                    retired += 1;
+                }
+            }
+        }
+        return Ok(retired);
+    }
+    for t in store.registry_tool_summaries(false)? {
+        if t.author == "mcp"
+            && t.capabilities.contains(&capability)
+            && !seen.contains(&t.name.to_lowercase())
+        {
             store.set_tool_retired(&t.id, true)?;
             retired += 1;
         }
@@ -2333,86 +2930,16 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
 pub(crate) fn sync_registry_filter(
     store: &Store,
     server: &str,
-    enabled_tools: &[McpTool],
+    tools: &[McpTool],
     previous: &[String],
-    current: &[String],
+    cfg: &McpCfg,
 ) -> Result<()> {
-    let capability = format!("mcp:{server}");
-    let caps = formless_runtime::Capabilities::parse(std::slice::from_ref(&capability))
-        .map_err(|e| anyhow!(e))?;
-    let registry_key = |name: &str| registry_name(server, name).to_ascii_lowercase();
-    let changed_keys: std::collections::BTreeSet<_> = current
-        .iter()
-        .filter(|name| !previous.contains(name))
-        .chain(previous.iter().filter(|name| !current.contains(name)))
-        .map(|name| registry_key(name))
-        .collect();
-    for key in changed_keys {
-        let existing = store.get_tool_by_name(&key)?;
-        if let Some((_, version)) = &existing {
-            if version.author != "mcp" || !version.capabilities.contains(&capability) {
-                continue;
-            }
-        }
-        let mut live_matches = enabled_tools
-            .iter()
-            .filter(|tool| registry_key(&tool.name) == key);
-        let active = existing.filter(|(info, _)| !info.retired);
-        // An explicit enable can restore an inactive key; the last live match wins
-        // just as in a full sync.
-        if active.is_some()
-            || live_matches
-                .clone()
-                .any(|tool| previous.contains(&tool.name))
-        {
-            if let Some(tool) = live_matches.next_back() {
-                sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
-            } else if let Some((info, version)) = active {
-                if server_tool_name(&version.code)
-                    .is_some_and(|owner| current.iter().any(|name| name == owner))
-                {
-                    store.set_tool_retired(&info.id, true)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn sync_registry_tool(
-    store: &Store,
-    name: &str,
-    tool: &McpTool,
-    caps: &formless_runtime::Capabilities,
-) -> Result<()> {
-    let description = crate::descriptions::screen(&tool.description).text;
-    let schema = tool.input_schema.to_string();
-    // Registry names are sanitised; calls need the server's original name.
-    let code = format!(
-        "// MCP tool {}\n// annotations {}",
-        tool.name, tool.annotations
-    );
-    if let Some((info, version)) = store.get_tool_by_name(name)? {
-        if info.retired {
-            store.set_tool_retired(&info.id, false)?;
-        }
-        if info.description == description && version.input_schema == schema && version.code == code
-        {
-            return Ok(());
-        }
-    }
-    store.create_tool_version_with_schema_policy(
-        name,
-        &tool.description,
-        &schema,
-        "{}",
-        &code,
-        caps,
-        256,
-        "mcp",
-        crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
-    )?;
-    Ok(())
+    // Resolve names from the full listing, including disabled tools. A
+    // case variant or sanitized sibling must retain its own binding.
+    store.transaction(|store| {
+        sync_registry_locked(store, server, tools, Some(cfg), Some(previous))?;
+        Ok(())
+    })
 }
 
 pub(crate) fn retire_registry_tools_for_server(store: &Store, server: &str) -> Result<usize> {
@@ -2465,6 +2992,7 @@ mod state_regression_tests {
             Default::default(),
             Arc::new(AtomicBool::new(alive)),
             Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(McpCfg::default().request_timeout_secs),
         )
     }
 
@@ -2505,6 +3033,7 @@ mod state_regression_tests {
             pending.clone(),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(McpCfg::default().request_timeout_secs),
         );
 
         let waiting_connection = conn.clone();
@@ -2522,7 +3051,7 @@ mod state_regression_tests {
         assert_eq!(pending.locked().len(), 1);
         assert!(!waiting_call.is_finished());
 
-        conn.stop();
+        conn.stop().await;
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(1), waiting_call)
                 .await
@@ -2532,6 +3061,44 @@ mod state_regression_tests {
                 .to_string(),
             "MCP server stopped before answering"
         );
+    }
+
+    #[test]
+    fn pending_filter_retry_keeps_case_siblings_and_manual_retirement_separate() {
+        let store = Store::open_in_memory().unwrap();
+        let tools =
+            ["Search", "search", "search.item", "search_item", "other"].map(|name| McpTool {
+                name: name.into(),
+                description: name.into(),
+                input_schema: json!({"type":"object"}),
+                annotations: json!({}),
+            });
+        let mut config = McpCfg::default();
+        config
+            .servers
+            .insert("peer".into(), McpServerCfg::default());
+        sync_configured_registry(&store, "peer", &tools, Some(&config)).unwrap();
+        let bound = |name: &str| bound_registry_tool(&store, "peer", name).unwrap().unwrap();
+        let original = tools.each_ref().map(|t| bound(&t.name).id);
+        store.set_tool_retired(&bound("other").id, true).unwrap();
+        let disabled = vec!["Search".to_string(), "search.item".to_string()];
+        config.servers.get_mut("peer").unwrap().disabled_tools = disabled.clone();
+        sync_registry_filter(&store, "peer", &tools, &[], &config).unwrap();
+        assert!(bound("Search").retired);
+        assert!(!bound("search").retired);
+        assert!(bound("search.item").retired);
+        assert!(!bound("search_item").retired);
+        config
+            .servers
+            .get_mut("peer")
+            .unwrap()
+            .disabled_tools
+            .clear();
+        sync_registry_filter(&store, "peer", &tools, &disabled, &config).unwrap();
+        assert!(!bound("Search").retired);
+        assert!(!bound("search.item").retired);
+        assert!(bound("other").retired);
+        assert_eq!(tools.each_ref().map(|t| bound(&t.name).id), original);
     }
 
     #[test]
@@ -2578,6 +3145,13 @@ mod state_regression_tests {
             OAuthTokenFailure::new(Some("invalid_client".into()), 401, "client rejected").into(),
         );
         assert_eq!(request_failure(&invalid_client), (Some(401), false));
+        let expired = anyhow::Error::new(OAuthTokenFailure::new(
+            Some("invalid_grant".into()),
+            400,
+            "refresh refused",
+        ))
+        .context(McpRequestFailure::authentication("login again"));
+        assert_eq!(request_failure(&expired), (Some(400), true));
     }
 
     #[test]
@@ -2619,7 +3193,7 @@ mod state_regression_tests {
 
         let _connections = manager.conns.lock().await;
         assert!(manager.is_running_cached("server"));
-        connection.stop();
+        connection.stop().await;
         assert!(!manager.is_running_cached("server"));
     }
 
@@ -2709,10 +3283,14 @@ mod state_regression_tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             barrier.wait().await;
             loop {
-                let identity_changed = manager.configs.locked().get("server")
-                    != Some(&connection_config_identity(&initial.servers["server"]));
                 let reconcile_held = manager.reconcile_lock.try_lock().is_err();
-                if started.load(Ordering::SeqCst) == 2 && identity_changed && reconcile_held {
+                if started.load(Ordering::SeqCst) == 2 && reconcile_held {
+                    // Waiting for the connection map must not expose half
+                    // the change if this reconciliation is cancelled.
+                    assert_eq!(
+                        manager.configs.locked().get("server"),
+                        Some(&connection_config_identity(&initial.servers["server"]))
+                    );
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -2799,20 +3377,16 @@ mod state_regression_tests {
         let second_start_manager = manager.clone();
         let second_start_paths = paths.clone();
         let second_start_cfg = cfg.clone();
-        let second_start_started = Arc::new(tokio::sync::Notify::new());
-        let second_started = second_start_started.clone();
-        let second_start = tokio::spawn(async move {
-            second_started.notify_one();
+        // Poll the second attempt into the per-server lock before editing
+        // config. Signalling at task entry allowed the edit to race the first
+        // poll, occasionally making the "stale" request a fresh config change.
+        let second_start = async move {
             second_start_manager
                 .connection(&second_start_paths, &second_start_cfg, "a")
                 .await
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            second_start_started.notified(),
-        )
-        .await
-        .expect("second server A start did not begin");
+        };
+        tokio::pin!(second_start);
+        assert!(futures_util::poll!(&mut second_start).is_pending());
 
         let mut changed_cfg = cfg.clone();
         changed_cfg.servers.get_mut("a").unwrap().url = "http://a2.example/mcp".into();
@@ -2837,7 +3411,6 @@ mod state_regression_tests {
             tokio::time::timeout(std::time::Duration::from_secs(1), second_start)
                 .await
                 .expect("second startup did not finish")
-                .unwrap()
                 .is_err()
         );
         assert_eq!(initializations.load(Ordering::SeqCst), 1);
@@ -3080,6 +3653,7 @@ mod state_regression_tests {
                 Default::default(),
                 Arc::new(AtomicBool::new(true)),
                 Arc::new(AtomicBool::new(false)),
+                Duration::from_secs(McpCfg::default().request_timeout_secs),
             );
             manager
                 .conns
@@ -3126,6 +3700,104 @@ mod state_regression_tests {
 
         verify_stale_failure(false).await;
         verify_stale_failure(true).await;
+    }
+
+    #[tokio::test]
+    async fn stale_run_cannot_dial_removed_server_or_replace_current_connection() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-authority-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let old_endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        old_endpoint.set_nonblocking(true).unwrap();
+        let mut old = crate::Config::default();
+        old.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: format!("http://{}/old", old_endpoint.local_addr().unwrap()),
+                ..Default::default()
+            },
+        );
+        let manager = Manager::default();
+        manager.reconcile_config(&old.mcp).await;
+        let removed = crate::Config::default();
+        manager.reconcile_config(&removed.mcp).await;
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.call(&paths, &old.mcp, "server", "echo", json!({})),
+        )
+        .await
+        .expect("old snapshot tried to initialize removed server");
+        assert!(rejected
+            .unwrap_err()
+            .to_string()
+            .contains("changed before connecting"));
+        assert!(manager.configs.locked().is_empty());
+
+        let mut replacement = old.clone();
+        replacement.mcp.servers.get_mut("server").unwrap().url = "http://new.example/mcp".into();
+        manager.reconcile_config(&replacement.mcp).await;
+        let active = legacy_connection(true);
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("server".into(), active.clone());
+        manager
+            .running_connections
+            .locked()
+            .insert("server".into(), Arc::downgrade(&active));
+        let generation = manager.connection_start_generation("server");
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.call_with_config(
+                &paths,
+                &old.mcp,
+                "server",
+                "echo",
+                json!({}),
+                Some(&|| Ok(replacement.clone())),
+            ),
+        )
+        .await
+        .expect("old snapshot tried to initialize replaced server");
+        assert!(rejected
+            .unwrap_err()
+            .to_string()
+            .contains("changed before connecting"));
+        assert_eq!(
+            old_endpoint.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(manager.connection_start_generation("server"), generation);
+        assert!(manager.is_running_cached("server"));
+        assert!(Arc::ptr_eq(
+            &active,
+            manager.conns.lock().await.get("server").unwrap()
+        ));
+        manager.stop_all().await;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn queued_reconciliation_reads_after_the_wait_and_never_publishes_half_an_edit() {
+        let manager = Manager::default();
+        let mut initial = crate::Config::default();
+        initial
+            .mcp
+            .servers
+            .insert("server".into(), McpServerCfg::default());
+        manager.reconcile_config(&initial.mcp).await;
+        let source = StdMutex::new(initial);
+        let held = manager.conns.lock().await;
+        let queued = manager.reconcile_current(|| Ok(source.locked().clone()));
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        source.locked().mcp.servers.clear();
+        drop(held);
+        let (latest, changed) = queued.await.unwrap();
+        assert!(changed);
+        assert!(latest.mcp.servers.is_empty());
+        assert!(manager.configs.locked().is_empty());
     }
 
     #[tokio::test]
@@ -3197,6 +3869,21 @@ mod state_regression_tests {
         assert!(manager
             .pending_registry_refresh_servers_for(&old)
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_eviction_clears_even_a_recent_sync_error() {
+        let manager = Manager::default();
+        let conn = legacy_connection(true);
+        conn.last_used
+            .store(now_secs().saturating_sub(120), Ordering::SeqCst);
+        manager.conns.lock().await.insert("server".into(), conn);
+        manager.set_error("server", Some("failed tool listing".into()));
+
+        assert!(manager.reap_idle_changed(60).await);
+        assert!(manager.last_error_details("server").is_none());
+        assert!(!manager.is_running("server").await);
+        assert!(!manager.reap_idle_changed(60).await);
     }
 
     #[tokio::test]

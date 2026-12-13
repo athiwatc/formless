@@ -443,10 +443,8 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(tool_access("other"), false);
     assert_eq!(tool_access("count"), false);
     *remote_name.locked() = "zz.hidden".into();
-    assert_eq!(
-        crate::mcp::registry_name("private-server", "zz.hidden"),
-        search_only_name
-    );
+    let dotted_name = crate::mcp::registry_name("private-server", "zz.hidden");
+    assert_ne!(dotted_name, search_only_name);
     for enabled in [false, true] {
         daemon
             .with_config_edit(|cfg| {
@@ -506,9 +504,17 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let (info, version) = daemon
         .with_store(|st| Ok(st.get_tool_by_name(&search_only_name)?.unwrap()))
         .unwrap();
-    assert!(!info.retired);
+    assert!(info.retired);
     assert_eq!(
         crate::mcp::server_tool_name(&version.code),
+        Some("zz_hidden")
+    );
+    let (sibling_info, sibling_version) = daemon
+        .with_store(|st| Ok(st.get_tool_by_name(&dotted_name)?.unwrap()))
+        .unwrap();
+    assert!(!sibling_info.retired);
+    assert_eq!(
+        crate::mcp::server_tool_name(&sibling_version.code),
         Some("zz.hidden")
     );
     *remote_name.locked() = "count".into();

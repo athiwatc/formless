@@ -807,6 +807,22 @@ pub fn parse_token_response(
     })
 }
 
+fn known_oauth_error(error: &str) -> Option<&'static str> {
+    [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "access_denied",
+        "temporarily_unavailable",
+        "server_error",
+    ]
+    .into_iter()
+    .find(|known| *known == error)
+}
+
 fn sanitized_oauth_error(body: &[u8], submitted_secrets: &[&str]) -> String {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
     let mut parts = Vec::new();
@@ -815,19 +831,7 @@ fn sanitized_oauth_error(body: &[u8], submitted_secrets: &[&str]) -> String {
         if let Some(error) = value["error"].as_str() {
             // Classify raw protocol values before masking free text. A short
             // submitted value must not corrupt the standard failure category.
-            classification = [
-                "invalid_request",
-                "invalid_client",
-                "invalid_grant",
-                "unauthorized_client",
-                "unsupported_grant_type",
-                "invalid_scope",
-                "access_denied",
-                "temporarily_unavailable",
-                "server_error",
-            ]
-            .into_iter()
-            .find(|known| *known == error);
+            classification = known_oauth_error(error);
             if classification.is_none() {
                 parts.push(error.to_string());
             }
@@ -1067,7 +1071,12 @@ async fn token_request(
         let detail = sanitized_oauth_error(&body, &known);
         let code = serde_json::from_slice::<Value>(&body)
             .ok()
-            .and_then(|value| value["error"].as_str().map(str::to_string));
+            .and_then(|value| {
+                value["error"]
+                    .as_str()
+                    .and_then(known_oauth_error)
+                    .map(str::to_string)
+            });
         let message = if detail.is_empty() {
             format!("OAuth token endpoint returned {status}")
         } else {
