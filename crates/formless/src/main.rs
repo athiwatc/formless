@@ -40,6 +40,7 @@ mod cli_session_templates;
 mod cli_session_usage;
 mod cli_setup;
 mod cli_subagents;
+mod cli_tool_data;
 mod cli_tool_detail;
 mod cli_tool_diff;
 mod cli_tool_filters;
@@ -781,6 +782,14 @@ enum PromptsAction {
 
 #[derive(Subcommand)]
 enum ToolsAction {
+    /// Inspect stored Tool keys and sizes without reading their values
+    #[command(
+        after_help = "Examples:\n  formless tools data list TOOL_NAME\n  formless tools data list TOOL_NAME --shared team --json"
+    )]
+    Data {
+        #[command(subcommand)]
+        action: cli_tool_data::Action,
+    },
     /// Retained description warnings and exact before/after changes
     Reviews {
         /// Tool name to inspect; omit to list retained reviews
@@ -10319,6 +10328,7 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
     use formless_tui::client::request_once;
     formless_core::daemon::ensure_daemon(&paths)?;
     match action {
+        ToolsAction::Data { action } => cli_tool_data::run(&paths, action),
         ToolsAction::Diff {
             name,
             from,

@@ -291,6 +291,17 @@ fn run_cancelled(cancel: &CancellationToken, cancel_flag: &AtomicBool) -> bool {
     cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst)
 }
 
+fn tool_data_error(error: anyhow::Error) -> anyhow::Error {
+    use crate::storage::ToolDataInputError;
+    match error.downcast_ref::<ToolDataInputError>() {
+        Some(reason @ ToolDataInputError::UnknownTool) => {
+            RequestFailure::not_found(reason.to_string()).into()
+        }
+        Some(reason) => RequestFailure::invalid(reason.to_string()).into(),
+        None => error,
+    }
+}
+
 /// Unknown errors remain uncoded rather than guessing from their prose.
 fn error_reply(id: u64, e: &anyhow::Error) -> ServerMessage {
     match e.downcast_ref::<RequestFailure>() {
@@ -6954,6 +6965,26 @@ impl Daemon {
             Request::ListTools => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_tool_summaries(true))?,
             )?),
+            Request::ListToolData { id, shared, cursor } => {
+                // Only the daemon's owner IPC path. Connection labels are
+                // supplied by clients and do not grant inspection rights.
+                let owner = current_client().is_some_and(|(conn, _)| {
+                    self.subs.locked().iter().any(|sub| {
+                        sub.conn == conn
+                            && !sub.kick.is_cancelled()
+                            && matches!(&sub.tx, crate::relay_buffers::ConnectionSender::Raw(_))
+                    })
+                });
+                if !owner {
+                    bail!(RequestFailure::internal(
+                        "Tool data requires a local owner connection"
+                    ));
+                }
+                let page = self
+                    .with_store(|st| st.tool_data_page(&id, shared.as_deref(), cursor.as_deref()))
+                    .map_err(tool_data_error)?;
+                Ok(serde_json::to_value(page)?)
+            }
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),
