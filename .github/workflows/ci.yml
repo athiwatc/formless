@@ -102,6 +102,14 @@ jobs:
       - name: Windows login service command parsing
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
+      - name: Windows review ACL snapshot and file metadata
+        if: steps.changes.outputs.run_smoke == 'true'
+        run: >-
+          cargo test --locked -p formless-core --lib --
+          --exact
+          review_file_io::windows::tests::native_acl_copy_excludes_reserved_capacity
+          review_file_io::windows::tests::native_windows_metadata_is_preserved_or_unverifiable_state_refuses_all_writes
+          review_file_io::windows::tests::ordinary_existing_file_bytes_roundtrip_retains_object_and_visible_security
       - name: Open-handle log retention
         if: steps.changes.outputs.run_smoke == 'true'
         run: cargo test --locked -p formless-core --test logs
