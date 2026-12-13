@@ -231,6 +231,9 @@ fn choose(
         .filter_map(|m| stat(m))
         .filter(|s| s.qualifies(min, bar))
         .collect::<Vec<_>>();
+    // Ranking and its explanation must share the same evidence. An unqualified
+    // candidate with missing counters does not change the basis for qualifiers.
+    let known_tokens = qualifiers.iter().all(|s| s.total_tokens.is_some());
     let legacy = main.then(|| best_legacy(candidates, stats)).flatten();
     let exploring = if main {
         legacy
@@ -274,7 +277,6 @@ fn choose(
             .max(1.0);
         // Missing counters do not make a candidate cheaper. Use a common
         // latency-only basis until every qualifier has known token totals.
-        let known_tokens = qualifiers.iter().all(|s| s.avg_tokens().is_some());
         let effort = |s: &Stat| {
             s.avg_ms() / ms
                 + if known_tokens {
@@ -291,17 +293,41 @@ fn choose(
         (s.model.clone(), Reason::UnpricedEffort)
     };
     let rows=candidates.iter().map(|m|match stat(m){Some(s)=>json!({"model":m,"samples":s.samples,"good_rate":s.good_rate(),"qualified":s.qualifies(min,bar),"avg_ms":s.avg_ms(),"avg_tokens":s.avg_tokens(),"usd_per_success":s.usd_per_success()}),None=>json!({"model":m,"samples":0,"qualified":false,"usd_per_success":null})}).collect::<Vec<_>>();
-    let rule = match reason {
-        Reason::KnownUsd => "lowest complete USD per success among qualified known-cost models",
-        Reason::UnpricedEffort => "no qualified complete USD basis: relative tokens plus latency",
-        Reason::Explore => "exploring an under-sampled model",
-        Reason::ColdStart => "no qualifier: first configured candidate",
-        Reason::LegacyScore => "no qualifier: smoothed success, latency and exploration score",
+    let (reason_kind, rule) = match reason {
+        Reason::KnownUsd => (
+            "known_usd",
+            "lowest complete USD per success among qualified known-cost models",
+        ),
+        Reason::UnpricedEffort => (
+            "unpriced_effort",
+            if known_tokens {
+                "no qualified complete USD basis: relative tokens plus latency"
+            } else {
+                "no qualified complete USD basis: latency only (missing token counters)"
+            },
+        ),
+        Reason::Explore => ("explore", "exploring an under-sampled model"),
+        Reason::ColdStart => ("cold_start", "no qualifier: first configured candidate"),
+        Reason::LegacyScore => (
+            "legacy_score",
+            "no qualifier: smoothed success, latency and exploration score",
+        ),
+    };
+    let token_basis = match (known_tokens, reason) {
+        (true, _) => "complete",
+        (false, Reason::UnpricedEffort) => "unknown counters: shared latency-only fallback",
+        (false, _) => "unknown counters",
     };
     Ok(Some(Choice {
         model: picked.clone(),
         reason,
-        explanation: json!({"picked":picked,"reason":rule,"candidates":rows,"token_basis":if qualifiers.iter().all(|s|s.total_tokens.is_some()){"complete"}else{"unknown counters: shared latency-only fallback"}}),
+        explanation: json!({
+            "picked": picked,
+            "reason_kind": reason_kind,
+            "reason": rule,
+            "candidates": rows,
+            "token_basis": token_basis,
+        }),
     }))
 }
 pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<Option<Choice>> {
@@ -317,8 +343,9 @@ pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<O
     )?;
     if let (Some(choice), Some(kind)) = (&mut choice, subset_fallback) {
         choice.explanation["subset_fallback"] = json!(kind);
+        let rule = choice.explanation["reason"].as_str().unwrap_or_default();
         choice.explanation["reason"] = json!(format!(
-            "The {kind} subset matched no candidates. Using the first configured candidate."
+            "The {kind} subset matched no candidates. Using the first configured candidate. Selection rule: {rule}."
         ));
     }
     Ok(choice)
@@ -483,6 +510,10 @@ mod tests {
         let strong = select_auto(&cfg, &stats, true).unwrap().unwrap();
         assert_eq!(strong.model, "premium");
         assert_eq!(strong.explanation["subset_fallback"], "strong");
+        assert_eq!(strong.explanation["reason_kind"], "known_usd");
+        let reason = strong.explanation["reason"].as_str().unwrap();
+        assert!(reason.contains("strong subset matched no candidates"));
+        assert!(reason.contains("lowest complete USD"));
         assert_eq!(
             strong.explanation["candidates"].as_array().unwrap().len(),
             1
@@ -603,6 +634,108 @@ mod tests {
                 }
             ),
             Some(2.0)
+        );
+    }
+
+    fn auto_and_role(stats: &[Stat], explore_role: bool) -> [Choice; 2] {
+        let cfg = config();
+        [
+            select_auto(&cfg, stats, false).unwrap().unwrap(),
+            select_task(&cfg, &cfg.routing_models, stats, 5, 0.8, explore_role)
+                .unwrap()
+                .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn both_selectors_explain_the_basis_that_changed_the_winner() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0x1052);
+        for _ in 0..32 {
+            // Force both branches for every seeded sample: twice as fast vs
+            // at least four times fewer tokens, then one missing counter.
+            let ms = rng.gen_range(1..=500) as f64;
+            let tokens = rng.gen_range(1..=5000) as f64;
+            let mut stats = [
+                stat("premium", None, ms, tokens * rng.gen_range(4..=20) as f64),
+                stat("cheap", None, ms * 2.0, tokens),
+            ];
+            for choice in auto_and_role(&stats, false) {
+                assert_eq!(choice.model, "cheap");
+                assert_eq!(choice.reason, Reason::UnpricedEffort);
+                let d = choice.explanation;
+                assert_eq!(d["picked"], "cheap");
+                assert_eq!(d["reason_kind"], "unpriced_effort");
+                assert!(d["reason"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("relative tokens plus latency"));
+                assert_eq!(d["token_basis"], "complete");
+                assert_eq!(d["candidates"][1]["avg_tokens"], tokens);
+            }
+
+            stats[0].total_tokens = None;
+            for choice in auto_and_role(&stats, false) {
+                assert_eq!(choice.model, "premium");
+                assert_eq!(choice.reason, Reason::UnpricedEffort);
+                let d = choice.explanation;
+                assert_eq!(d["picked"], "premium");
+                assert_eq!(d["reason_kind"], "unpriced_effort");
+                assert!(d["reason"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("latency only (missing token counters)"));
+                assert_eq!(d["candidates"][0]["avg_ms"], ms);
+                assert!(d["candidates"][0]["avg_tokens"].is_null());
+            }
+
+            // Known USD still wins without counters; no latency fallback was used.
+            stats[1].usd = Some(0.9);
+            for choice in auto_and_role(&stats, false) {
+                assert_eq!(choice.model, "cheap");
+                assert_eq!(choice.reason, Reason::KnownUsd);
+                let d = choice.explanation;
+                assert_eq!(d["reason_kind"], "known_usd");
+                assert!(d["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("lowest complete USD"));
+                assert_eq!(d["token_basis"], "unknown counters");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_and_role_report_exploration_and_distinct_no_qualifier_rules() {
+        for choice in auto_and_role(&[], true) {
+            assert_eq!(choice.model, "premium");
+            assert_eq!(choice.reason, Reason::Explore);
+            assert_eq!(choice.explanation["reason_kind"], "explore");
+            assert_eq!(
+                choice.explanation["reason"],
+                "exploring an under-sampled model"
+            );
+        }
+        let mut stats = [
+            stat("premium", None, 10.0, 1.0),
+            stat("cheap", None, 10.0, 1.0),
+        ];
+        stats[0].good = 1;
+        stats[1].good = 7;
+        let [auto, role] = auto_and_role(&stats, false);
+        assert_eq!(auto.model, "cheap");
+        assert_eq!(auto.reason, Reason::LegacyScore);
+        assert_eq!(auto.explanation["reason_kind"], "legacy_score");
+        assert!(auto.explanation["reason"]
+            .as_str()
+            .unwrap()
+            .contains("smoothed success"));
+        assert_eq!(role.model, "premium");
+        assert_eq!(role.reason, Reason::ColdStart);
+        assert_eq!(role.explanation["reason_kind"], "cold_start");
+        assert_eq!(
+            role.explanation["reason"],
+            "no qualifier: first configured candidate"
         );
     }
 

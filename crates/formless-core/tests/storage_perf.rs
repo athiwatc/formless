@@ -163,6 +163,251 @@ fn v39_ships_the_missing_indexes() {
 }
 
 #[test]
+fn session_list_pages_bound_10k_fixture_and_use_the_order_index() {
+    let db = temp_db("session-list-page");
+    let store = Store::open(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE seq(n) AS (
+             SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10000
+         )
+         INSERT INTO sessions(id, name, created_at, updated_at)
+         SELECT 'session-' || n, 'fixture', '2026-01-01', '2026-01-01' FROM seq;
+         UPDATE sessions SET deleted_at='2026-01-02'
+         WHERE id LIKE 'session-%' AND CAST(substr(id, 9) AS INTEGER) <= 25;
+         UPDATE sessions SET archived=1
+         WHERE id LIKE 'session-%' AND CAST(substr(id, 9) AS INTEGER) BETWEEN 26 AND 50;",
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let first = store
+        .list_sessions_page(Some(200), None, None, None)
+        .unwrap();
+    let bytes = serde_json::to_vec(&first).unwrap().len();
+    let elapsed = started.elapsed();
+    assert_eq!(first.total, 9_975);
+    assert_eq!(first.sessions.len(), 200);
+    assert!(first.next_cursor.is_some());
+    assert!(bytes < 1_000_000, "page serialized to {bytes} bytes");
+    assert!(elapsed < Duration::from_millis(50), "page took {elapsed:?}");
+
+    let second = store
+        .list_sessions_page(Some(200), first.next_cursor.as_deref(), None, None)
+        .unwrap();
+    assert_eq!(second.sessions.len(), 200);
+    assert_ne!(
+        first.sessions.last().unwrap().id,
+        second.sessions.first().unwrap().id
+    );
+
+    let unarchived = store
+        .list_sessions_page(None, None, Some("FIXTURE"), Some(false))
+        .unwrap();
+    assert_eq!(unarchived.total, 9_950);
+    assert_eq!(unarchived.sessions.len(), 200);
+    let archived = store
+        .list_sessions_page(None, None, None, Some(true))
+        .unwrap();
+    assert_eq!(archived.total, 25);
+    let no_match = store
+        .list_sessions_page(None, None, Some("not present"), None)
+        .unwrap();
+    assert_eq!(no_match.total, 0);
+    assert!(no_match.sessions.is_empty());
+
+    let mut plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT s.* FROM sessions s WHERE s.deleted_at IS NULL
+             ORDER BY s.archived, s.pinned DESC, s.updated_at DESC, s.id LIMIT 201",
+        )
+        .unwrap();
+    let details = plan
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let details = details.join("\n");
+    assert!(details.contains("idx_sessions_catalog_order"), "{details}");
+    assert!(!details.contains("USE TEMP B-TREE"), "{details}");
+    println!("10k sessions: first page {elapsed:?}, {bytes} bytes; plan: {details}");
+
+    drop(plan);
+    assert_eq!(store.list_sessions().unwrap().len(), first.total as usize);
+    drop(conn);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn session_pages_order_equal_keys_by_id_and_reject_bad_cursors() {
+    let db = temp_db("session-page-ties");
+    let store = Store::open(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id, name, created_at, updated_at) VALUES
+         ('tie-e', 'e', 'same', 'same'),
+         ('tie-c', 'c', 'same', 'same'),
+         ('tie-a', 'a', 'same', 'same'),
+         ('tie-d', 'd', 'same', 'same'),
+         ('tie-b', 'b', 'same', 'same');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut cursor = None;
+    let mut ids = Vec::new();
+    loop {
+        let page = store
+            .list_sessions_page(Some(1), cursor.as_deref(), None, None)
+            .unwrap();
+        assert_eq!(page.total, 5);
+        ids.extend(page.sessions.into_iter().map(|session| session.id));
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
+    }
+    assert_eq!(ids, ["tie-a", "tie-b", "tie-c", "tie-d", "tie-e"]);
+    assert!(store
+        .list_sessions_page(Some(1), Some("sessions:v1:not-base64"), None, None)
+        .is_err());
+
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn truncated_catalog_reports_the_same_resume_target_as_the_unfiltered_list() {
+    let db = temp_db("session-resume");
+    let store = Store::open(&db).unwrap();
+    let raw = Connection::open(&db).unwrap();
+    raw.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<200)
+         INSERT INTO sessions(id, name, pinned, created_at, updated_at)
+         SELECT printf('pin-%03d', n), 'fixture', 1, '0', '1' FROM seq;
+         INSERT INTO sessions(id, name, pinned, archived, deleted_at, created_at, updated_at) VALUES
+         ('recent-a','fixture',0,0,NULL,'0','2'),
+         ('recent-z','fixture',0,0,NULL,'0','2'),
+         ('archived','fixture',1,1,NULL,'0','3'),
+         ('trashed','fixture',1,0,'4','0','4');",
+    )
+    .unwrap();
+    let check = |expected: &str| {
+        let page = store.list_sessions_page(None, None, None, None).unwrap();
+        assert_eq!(page.sessions.len(), 200);
+        assert!(page.sessions.iter().all(|s| s.pinned && !s.archived));
+        assert_eq!(page.resume_id.as_deref(), Some(expected));
+        let list = store.list_sessions().unwrap();
+        assert_eq!(
+            list.iter()
+                .filter(|s| !s.archived)
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                .unwrap()
+                .id,
+            expected
+        );
+        let next = store
+            .list_sessions_page(None, page.next_cursor.as_deref(), None, None)
+            .unwrap();
+        assert!(next.resume_id.is_none());
+        assert!(next.next_cursor.is_none());
+    };
+    check("recent-z");
+    raw.execute_batch("UPDATE sessions SET updated_at='2' WHERE id LIKE 'pin-%'")
+        .unwrap();
+    check("recent-z");
+    raw.execute_batch("UPDATE sessions SET updated_at='5' WHERE id LIKE 'pin-%'")
+        .unwrap();
+    check("pin-200");
+    for (query, archived) in [(Some("fixture"), None), (None, Some(false))] {
+        let page = store
+            .list_sessions_page(Some(1), None, query, archived)
+            .unwrap();
+        assert!(page.next_cursor.is_some());
+        assert!(page.resume_id.is_none());
+    }
+    raw.execute_batch("UPDATE sessions SET archived=1").unwrap();
+    let archived_only = store.list_sessions_page(Some(1), None, None, None).unwrap();
+    assert!(archived_only.next_cursor.is_some());
+    assert!(archived_only.resume_id.is_none());
+    drop(raw);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn catalog_index_is_derived_only_on_writable_opens() {
+    let db = temp_db("session-catalog-index");
+    let store = Store::open(&db).unwrap();
+    let first = store.create_session(Some("first".into())).unwrap().id;
+    let second = store.create_session(Some("second".into())).unwrap().id;
+    drop(store);
+
+    let check_schema = |expected_indexes: i64| {
+        let raw =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let version: i64 = raw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let indexes: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sessions_catalog_order'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(indexes, expected_indexes);
+        let usage_tables: i64 = raw.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tool_store_profile_usage'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(usage_tables, 1);
+    };
+    check_schema(1);
+    // Simulate a current profile created before this derived index existed.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP INDEX idx_sessions_catalog_order;")
+        .unwrap();
+    check_schema(0);
+    let reader = Store::open_reader(&db).unwrap();
+    let page = reader.list_sessions_page(None, None, None, None).unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page
+        .sessions
+        .iter()
+        .any(|s| s.id == first && s.name == "first"));
+    assert!(page
+        .sessions
+        .iter()
+        .any(|s| s.id == second && s.name == "second"));
+    let truncated = reader
+        .list_sessions_page(Some(1), None, None, None)
+        .unwrap();
+    assert!(truncated.next_cursor.is_some());
+    assert_eq!(
+        truncated.resume_id.as_deref(),
+        page.sessions
+            .iter()
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .map(|s| s.id.as_str())
+    );
+    drop(reader);
+    check_schema(0);
+    for _ in 0..2 {
+        let reopened = Store::open(&db).unwrap();
+        assert_eq!(
+            reopened.list_sessions_page(None, None, None, None).unwrap(),
+            page
+        );
+        drop(reopened);
+        check_schema(1);
+    }
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn opening_a_v67_database_adds_query_indexes_once_without_changing_checkpoint_rows() {
     let db = temp_db("checkpoint-usage-indexes");
     let store = Store::open(&db).unwrap();

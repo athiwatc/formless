@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {daemonClaim,claimRoom,claimAuthorization} from './daemon-claim.mjs';
@@ -8,17 +7,84 @@ import {wireOpen,wireWait} from './test-wire.mjs';
 import {LIMITS,MemoryBudget,WireEndpoint} from './web/transport.mjs';
 const endpointPeers=new WeakMap();
 export const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve};};
+
+// A pipe read is not a log line. Own the child until dev.mjs announces the
+// complete bound port, or until its failed startup has been cleaned up.
+export async function waitForRelayListener(child, phase = 'startup') {
+  const ready = Promise.withResolvers(), closed = deferred();
+  const sources = [child, child.stdout, child.stderr];
+  let pending = '', stderrBytes = 0, announced = false, finished = false, errorAfterReady;
+  const diagnostic = reason => Error(
+    'owned relay ' + reason + ' (' + phase + '; ' + stderrBytes + ' stderr bytes)'
+  );
+  const fail = reason => ready.reject(diagnostic(reason));
+  const count = bytes => { stderrBytes += bytes.length; };
+  const read = bytes => {
+    if (announced) return; // Continue draining stdout without retaining later output.
+    const lines = (pending + bytes).split('\n');
+    pending = lines.pop().slice(-4096);
+    for (const line of lines) {
+      if (!line.startsWith('formless dev relay on ')) continue;
+      const match = line.match(/^formless dev relay on http:\/\/127\.0\.0\.1:(\d{1,5})(?: \(mock provider at \/mock\/v1\))?\r?$/);
+      const port = Number(match?.[1]);
+      if (!(port > 0 && port <= 65535)) return fail('invalid listener announcement');
+      announced = true;
+      pending = '';
+      return ready.resolve(port);
+    }
+  };
+  const onError = () => {
+    if (announced) errorAfterReady ??= diagnostic('child or pipe error');
+    else fail('startup error');
+  };
+  const onClose = code => {
+    finished = true;
+    if (!announced) fail('exited before listening');
+    for (const source of sources) source.off('error', onError);
+    child.stdout.off('data', read);
+    child.stderr.off('data', count);
+    closed.resolve(code);
+  };
+  const running = () => !finished && child.pid && child.exitCode === null && child.signalCode === null;
+  async function closeChild() {
+    if (running()) child.kill();
+    const code = await closed.promise;
+    if (errorAfterReady) throw errorAfterReady;
+    return code;
+  }
+  const timer = setTimeout(() => fail('listener deadline'), 3000);
+  child.once('close', onClose);
+  for (const source of sources) source.on('error', onError);
+  child.stderr.on('data', count);
+  child.stdout.on('data', read);
+  try {
+    return { port: await ready.promise, closeChild };
+  } catch (error) {
+    if (running()) child.kill('SIGKILL');
+    try {
+      await deadline(closed.promise, 'owned relay startup cleanup (' + phase + ')', 3000);
+    } catch (cleanup) {
+      cleanup.cause = error;
+      throw cleanup;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function server(options={}){
  const env={...process.env,...options.env};if(!options.env){delete env.VAPID_PUBLIC_KEY;delete env.VAPID_PRIVATE_JWK;}
  const args=[...(options.nodeArgs||[]),fileURLToPath(new URL('./dev.mjs',import.meta.url)),'--port','0'];if(options.allowLocalPush)args.push('--allow-local-push');
  if(options.database)args.push('--database',options.database);
  if(options.maxPersistentRooms!==undefined)args.push('--max-persistent-rooms',String(options.maxPersistentRooms));
+ const key=options.roomKey||Uint8Array.from({length:32},(_,i)=>i),claim=await daemonClaim(key),room=await claimRoom(claim),authorization=claimAuthorization(claim);
  const child=spawn(process.execPath,args,{env,stdio:['ignore','pipe','pipe']});
  const peers=[];
- const port=await new Promise((resolve,reject)=>{let out='';const timeout=setTimeout(()=>reject(Error('owned relay listener deadline')),3000);child.stdout.on('data',bytes=>{out+=bytes;if(out.length>4096)out=out.slice(-4096);const m=out.match(/relay on http:\/\/127\.0\.0\.1:(\d+)/);if(m){clearTimeout(timeout);resolve(Number(m[1]));}});child.once('error',reject);child.once('exit',()=>{clearTimeout(timeout);reject(Error('owned relay exited'));});});
- const key=options.roomKey||Uint8Array.from({length:32},(_,i)=>i),claim=await daemonClaim(key),room=await claimRoom(claim),authorization=claimAuthorization(claim),base=`ws://127.0.0.1:${port}/relay/${room}`;
+ const {port,closeChild}=await waitForRelayListener(child,options.startupPhase);
+ const base=`ws://127.0.0.1:${port}/relay/${room}`;
  async function openRoom(roomID,role,auth=role==='daemon'?authorization:undefined){const p=await wireOpen(`ws://127.0.0.1:${port}/relay/${roomID}?role=${role}&mux=1&transport=1`,auth);peers.push(p);return p;}
- return{base,authorization,openRoom,async open(role,auth=role==='daemon'?authorization:undefined){return openRoom(room,role,auth);},async close(){const wrappers=peers.map(p=>endpointPeers.get(p)).filter(Boolean);for(const wrapper of wrappers)wrapper.dispose();for(const p of peers)p.terminate();try{await Promise.all(wrappers.map(wrapper=>wrapper.settled()));}finally{if(child.exitCode===null){child.kill();const [code]=await once(child,'exit');if(options.database&&process.platform!=='win32')assert.equal(code,0,"persistent relay must drain on SIGTERM");}}}};
+ return{base,authorization,openRoom,async open(role,auth=role==='daemon'?authorization:undefined){return openRoom(room,role,auth);},async close(){const wrappers=peers.map(p=>endpointPeers.get(p)).filter(Boolean);for(const wrapper of wrappers)wrapper.dispose();for(const p of peers)p.terminate();try{await Promise.all(wrappers.map(wrapper=>wrapper.settled()));}finally{const code=await closeChild();if(options.database&&process.platform!=='win32')assert.equal(code,0,"persistent relay must drain on SIGTERM");}}};
 }
 export class EndpointPeer {
  constructor(peer,role,consume=()=>{}) {

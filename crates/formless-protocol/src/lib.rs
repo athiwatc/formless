@@ -45,6 +45,7 @@ pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
 pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
 pub const TOOL_DATA_METADATA_FEATURE: &str = "tool_data_metadata_v1";
+pub const JOB_RUN_STORAGE_FULL_CODE_FEATURE: &str = "job_run_storage_full_code_v1";
 pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,6 +636,7 @@ pub const FEATURES: &[&str] = &[
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     JOB_OPTIONS_PATCH_FEATURE,
     TOOL_DATA_METADATA_FEATURE,
+    JOB_RUN_STORAGE_FULL_CODE_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
     OLLAMA_PULL_JOBS_FEATURE,
@@ -867,6 +869,16 @@ pub struct SessionInfo {
     /// Standing instructions for this Session's agent (SPEC §5.1).
     #[serde(default)]
     pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionListPage {
+    pub sessions: Vec<SessionInfo>,
+    pub total: i64,
+    pub next_cursor: Option<String>,
+    /// Most recently active unarchived Session, even beyond a pinned first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
 }
 
 /// Stored transcript comparison. This never creates a Run or calls a model.
@@ -3225,6 +3237,16 @@ pub enum Request {
     GetSettings,
     Shutdown,
     ListSessions,
+    ListSessionsPage {
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
     CreateSession {
         name: Option<String>,
     },
@@ -4206,6 +4228,11 @@ pub enum Request {
     },
     /// Fire a job now, outside its schedule (its next run is unchanged).
     RunJobNow {
+        id: String,
+    },
+    /// RunJobNow with a coded failure if storage is full. Check
+    /// `JOB_RUN_STORAGE_FULL_CODE_FEATURE` before sending.
+    RunJobNowWithCode {
         id: String,
     },
     /// A job's latest firings (`Vec<JobRunInfo>`), newest first.
@@ -5292,6 +5319,7 @@ pub mod codes {
     pub const NOT_FOUND: &str = "not_found";
     pub const BUSY: &str = "busy";
     pub const BUDGET: &str = "budget";
+    pub const STORAGE_FULL: &str = "storage_full";
     pub const INVALID: &str = "invalid";
     pub const INTERNAL: &str = "internal";
 }
@@ -6263,6 +6291,21 @@ mod tests {
     }
 
     #[test]
+    fn coded_job_run_is_an_opt_in_without_changing_legacy_wire_shape() {
+        use serde_json::{from_value, json, to_value};
+
+        let legacy = json!({"type": "run_job_now", "id": "job"});
+        let coded = json!({"type": "run_job_now_with_code", "id": "job"});
+        let request: Request = from_value(legacy.clone()).unwrap();
+        assert!(matches!(&request, Request::RunJobNow { id } if id == "job"));
+        assert_eq!(to_value(request).unwrap(), legacy);
+        let request: Request = from_value(coded.clone()).unwrap();
+        assert!(matches!(&request, Request::RunJobNowWithCode { id } if id == "job"));
+        assert_eq!(to_value(request).unwrap(), coded);
+        assert!(FEATURES.contains(&JOB_RUN_STORAGE_FULL_CODE_FEATURE));
+    }
+
+    #[test]
     fn unknown_request_types_are_named_and_keep_their_id() {
         let line = r#"{"id":9,"protocol":1,"request":{"type":"teleport","to":"mars"}}"#;
         assert_eq!(lenient_id(line), 9);
@@ -6554,6 +6597,51 @@ mod tests {
         }
         assert_eq!(sensitive_read_warning("fs:read:/private/project"), None);
         assert_eq!(sensitive_read_warning("fs:write:/private/project"), None);
+    }
+}
+
+#[cfg(test)]
+mod session_list_wire_compatibility_tests {
+    use super::Request;
+
+    #[test]
+    fn paged_listing_is_additive_and_legacy_list_wire_is_unchanged() {
+        let legacy = serde_json::to_value(Request::ListSessions).unwrap();
+        assert_eq!(legacy, serde_json::json!({"type": "list_sessions"}));
+        let decoded: Request = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+        let minimal: Request = serde_json::from_value(serde_json::json!({
+            "type": "list_sessions_page"
+        }))
+        .unwrap();
+        assert!(matches!(
+            minimal,
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: None
+            }
+        ));
+
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "type": "list_sessions_page",
+            "limit": 25,
+            "cursor": "opaque",
+            "query": "draft",
+            "archived": false
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            Request::ListSessionsPage {
+                limit: Some(25),
+                cursor: Some(ref cursor),
+                query: Some(ref query),
+                archived: Some(false)
+            } if cursor == "opaque" && query == "draft"
+        ));
     }
 }
 

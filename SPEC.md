@@ -4267,7 +4267,12 @@ such as `read_file`, `read_text_file` and `file_read`.
    query plans asked for: `runs(session_id, created_at)`,
    `invocations(run_id)`, `invocations(session_id, tool_id)`,
    `invocations(tool_id) WHERE status='running'`, `artifacts(session_id)`
-   and `audit(created_at)`.
+   and `audit(created_at)`. `ListSessionsPage` reads a bounded keyset page
+   using `(archived, pinned DESC, updated_at DESC, id)` and its partial index
+   over nondeleted Sessions; its `total` is a filtered `COUNT(*)`, not a
+   materialized list length. `Status.sessions` is also a direct count. Writable
+   opens install the catalog index as a derived index without a new schema
+   version. Read-only opens work without the index and leave it absent.
 
 Schema upgrades snapshot the database before any step, then commit each step
 and its version bump together. Before a fresh snapshot, the daemon estimates
@@ -4642,6 +4647,11 @@ refresh a cache, nightly cleanup.
   firing exits 0 when its Run starts or its message is accepted into the
   Session queue; skipped, paused and error results exit 1 in both human and
   JSON modes.
+  Clients that see the `job_run_storage_full_code_v1` feature may opt into
+  `RunJobNowWithCode {id}`. It uses the same admission and normally returns
+  the same result, but reports storage-full refusal as `ok: false` with
+  `result: {"code":"storage_full"}` and the usual human-readable error.
+  `RunJobNow` and the CLI keep the existing `{id, status}` result.
 - **Delivery:** `deliver` (`AddJob`, `SetJobOptions`, `PatchJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
@@ -5579,10 +5589,37 @@ daemon security report.
   (`sessions.archived`, migration v34) tidies the list without losing
   history. `ListSessions` still returns archived Sessions, last and
   flagged; clients hide them by default, and search still finds them.
+  The legacy no-argument request still returns the full array.
+  `ListSessionsPage {limit, cursor, query, archived}` is additive: it returns
+  up to 200 `SessionInfo` rows, the filtered `total`, and an opaque next cursor.
+  Omitted page limits default to 200. A query matches an ID prefix or a
+  substring of a name, preview, or tag using Unicode lowercase on both
+  sides (not accent removal or locale-specific collation). Omitting the
+  archived filter includes both groups. Cursors seek after the last row
+  in the existing archive, pin, activity and id order. A truncated,
+  unfiltered first page may also return `resume_id` for the latest
+  unarchived Session, so pinned rows do not change what
+  `tui.on_start = "last"` resumes. This is an id, not an
+  extra catalog row.
   - TUI: `a` archives or restores the selected Session, and the `v`
     quick filter cycles all → running → archived.
-  - Web: a collapsible "Archived (N)" group and Archive/Unarchive in the
-    Session menu.
+  - Web: the sidebar loads 50 Sessions at a time. Load more Sessions reads
+    the next page. New job can load another page of Session choices
+    without changing the selection or submitting the form.
+    The switcher searches beyond the loaded rows, includes
+    ID prefixes, and ranks an exact ID first among the loaded rows and one
+    filtered page. A collapsible archive group shows loaded archived
+    Sessions. Archive/Unarchive stays in the Session menu.
+    Back and Forward also resolve missing rows on a partial catalog,
+    rather than assuming off-page Sessions are deleted. Off-page history,
+    link and command lookups each read at most four filtered pages of
+    50 rows. Even a full ID can occur in unrelated names or previews. If
+    200 earlier matches hide the target, the lookup reports too many
+    results rather than guessing or scanning the entire catalog.
+    Only an explicit unsupported reply to the first page request enables
+    legacy full lists for that connection. A daemon with the earlier
+    name/preview-only page filter cannot reliably locate off-page IDs or
+    tags. Update the daemon and web client together for those lookups.
   - CLI: `formless sessions list [--archived]`, `formless sessions
     archive|unarchive ID` (an id prefix is enough).
 - **Pinned Sessions.** `SetSessionPinned {id, pinned}` (`sessions.pinned`,
@@ -6188,12 +6225,13 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
 - Each client uses the same formatting locales: `en-US` for English,
   `th-TH` for Thai, and `de-DE` for German in Auto (with English interface
   strings). Other locales fall back to `en-US`. Dates retain the Gregorian
-  calendar and Latin digits. Full token counts use locale-specific digit
-  grouping; narrow summaries can abbreviate them. Currency remains USD and
-  uses locale-specific symbols and separators with precision shared across
-  clients. Displayed USD amounts round decimal ties away from zero, without
-  changing stored values. Tools and Sessions use locale-aware collation when sorted by name;
-  recent Sessions still come first by default. In the TUI, changing the
+  calendar and Latin digits. Full token counts use a shared digit-grouping
+  policy with locale-specific separators; narrow summaries can abbreviate them.
+  Currency remains USD and uses locale-specific symbols and separators with
+  precision shared across clients. Displayed USD amounts round decimal ties
+  away from zero, without changing stored values. Tools and Sessions use
+  locale-aware collation when sorted by name; recent Sessions still come
+  first by default. In the TUI, changing the
   language preserves the selected Tool and Session as their lists reorder.
   Web Session shortcuts follow the visible sidebar rows when name sorting
   is enabled. The web document's `lang` follows the text catalog, including

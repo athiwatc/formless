@@ -7,6 +7,7 @@
 use icu_collator::{Collator, CollatorBorrowed};
 use icu_decimal::{
     input::{Decimal, FloatPrecision},
+    options::GroupingStrategy,
     DecimalFormatter,
 };
 use icu_locale_core::{locale, Locale};
@@ -146,12 +147,21 @@ struct Formatters {
 impl Formatters {
     fn new(locale: UiLocale) -> Self {
         Self {
-            number: DecimalFormatter::try_new(locale.tag().into(), Default::default())
-                .expect("bundled UI decimal data"),
+            number: decimal_formatter(locale, LOCALE_POLICY.group_digits),
             names: Collator::try_new(locale.tag().into(), Default::default())
                 .expect("bundled UI collation data"),
         }
     }
+}
+
+fn decimal_formatter(locale: UiLocale, group_digits: bool) -> DecimalFormatter {
+    let grouping = if group_digits {
+        GroupingStrategy::Auto
+    } else {
+        GroupingStrategy::Never
+    };
+    DecimalFormatter::try_new(locale.tag().into(), grouping.into())
+        .expect("bundled UI decimal data")
 }
 
 pub fn compare_names(left: &str, right: &str) -> Ordering {
@@ -535,20 +545,27 @@ struct MoneyPolicy {
     report: [i16; 2],
 }
 
-static MONEY_POLICY: LazyLock<MoneyPolicy> = LazyLock::new(|| {
-    let source = include_str!("../../../relay/web/locale-policy.js").trim();
-    let json = source
-        .strip_prefix("globalThis.formlessMoney = ")
-        .and_then(|s| s.strip_suffix(';'))
-        .expect("shared money policy");
-    serde_json::from_str(json).expect("shared money precision")
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalePolicy {
+    group_digits: bool,
+    money: MoneyPolicy,
+}
+
+static LOCALE_POLICY: LazyLock<LocalePolicy> = LazyLock::new(|| {
+    let json = include_str!("../../../relay/web/locale-policy.js")
+        .trim()
+        .strip_prefix("globalThis.formlessLocale = ")
+        .and_then(|source| source.strip_suffix(';'))
+        .expect("shared locale policy script");
+    serde_json::from_str(json).expect("shared locale policy")
 });
 
 pub fn money(value: f64, context: Money) -> String {
     let [min, max] = match context {
-        Money::Usage => MONEY_POLICY.usage,
-        Money::Estimate => MONEY_POLICY.estimate,
-        Money::Report => MONEY_POLICY.report,
+        Money::Usage => LOCALE_POLICY.money.usage,
+        Money::Estimate => LOCALE_POLICY.money.estimate,
+        Money::Report => LOCALE_POLICY.money.report,
     };
     let Ok(mut amount) = Decimal::try_from_f64(value.abs(), FloatPrecision::RoundTrip) else {
         return "—".into();
@@ -669,6 +686,15 @@ mod tests {
             Lang::En
         );
         assert_eq!(select_locale("en", || unreachable!()).language(), Lang::En);
+    }
+
+    #[test]
+    fn decimal_formatter_can_disable_grouping() {
+        let tokens = 1234567.into();
+        let grouped = decimal_formatter(UiLocale::De, true);
+        let ungrouped = decimal_formatter(UiLocale::De, false);
+        assert_eq!(grouped.format_to_string(&tokens), "1.234.567");
+        assert_eq!(ungrouped.format_to_string(&tokens), "1234567");
     }
 
     #[test]
