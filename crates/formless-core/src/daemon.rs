@@ -17951,12 +17951,15 @@ impl Daemon {
                 let call = self
                     .mcp
                     .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
-                // Error classes (SPEC §7.9): the server could not be reached
-                // or died (`mcp-transport`) vs the tool reported an error
+                // Error classes (SPEC §7.9): request deadlines (`mcp-timeout`),
+                // server failures (`mcp-transport`), and reported tool errors
                 // (`mcp-tool-error`).
                 let outcome: std::result::Result<Value, (&str, String)> = tokio::select! {
                     _ = cancel.cancelled() => Err(("user-cancelled", "interrupted".to_string())),
                     r = call => match r {
+                        Err(e) if e.is::<crate::mcp::RequestTimeout>() => {
+                            Err(("mcp-timeout", format!("{e:#}")))
+                        }
                         Err(e) => Err(("mcp-transport", format!("{e:#}"))),
                         Ok(v) => crate::mcp::call_result(&v)
                             .map(|v| crate::mcp::untrusted(&server, v))
@@ -18984,24 +18987,52 @@ impl Daemon {
 
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
+        let expected = Config::load_file_only(&self.paths)?
+            .mcp
+            .servers
+            .remove(name)
+            .ok_or_else(|| {
+                anyhow::Error::new(RequestFailure::not_found(format!("no MCP server '{name}'")))
+            })?;
+        // Wait for any token rotation without holding the config edit lock.
+        // Invalid legacy names cannot own managed log or credential paths.
+        let logout_lock = if crate::mcp_auth::server_name_is_safe(name) {
+            Some(
+                crate::mcp_auth::lock_for_login_change(&self.paths, name)
+                    .await
+                    .context("MCP server not removed: could not lock the local login")?,
+            )
+        } else {
+            None
+        };
+        let mut local_login_cleared = false;
         self.with_config_edit(|cfg| {
-            if !cfg.mcp.servers.contains_key(name) {
-                return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                    "no MCP server '{name}'"
-                ))));
+            if cfg.mcp.servers.get(name) != Some(&expected) {
+                bail!("MCP server '{name}' changed during removal; retry");
+            }
+            // A server added later under the same name must not inherit the
+            // old login (#866). Fail before changing config or retiring tools.
+            if let Some(lock) = &logout_lock {
+                crate::mcp_auth::clear_login_locked(&self.paths, name, lock)
+                    .context("MCP server not removed: could not clear the local login")?;
+                local_login_cleared = true;
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
-            // Legacy invalid names cannot own a managed log, but remain removable.
-            if crate::mcp_auth::server_name_is_safe(name) {
+            if logout_lock.is_some() {
                 crate::mcp_log::remove(&self.paths, name)?;
             }
             cfg.mcp.servers.remove(name);
             Ok(true)
+        })
+        .map_err(|error| {
+            if local_login_cleared {
+                error.context("MCP local login cleared, but removal did not complete; check the server list and retry if still configured")
+            } else {
+                error
+            }
         })?;
+        drop(logout_lock);
         self.mcp.stop(name).await;
-        // Its login goes with it: a server added later under the same name
-        // must not inherit it (#866).
-        let _ = crate::mcp_auth::logout(&self.paths, name);
         let retired = self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
         let _ = self.with_store(|st| st.audit(actor, "mcp.remove", name));
         self.broadcast(Event::McpServersChanged);

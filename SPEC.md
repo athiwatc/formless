@@ -2791,7 +2791,9 @@ None ship by default (principle 1).
 - **Config:** `[mcp.servers.<name>]` in `config.toml`: `command`, `args`,
   `cwd`, `env` (literal values), `env_keys` (daemon variables passed
   through; never `FORMLESS_*`), `disabled`, `disabled_tools` (the
-  server's own names of tools to leave out); `mcp.idle_secs` (300).
+  server's own names of tools to leave out); `mcp.idle_secs` (300) and
+  `mcp.request_timeout_secs` (60). Changing the request timeout creates a
+  fresh connection on next use; existing calls keep their original deadline.
 - **stdio transport:** the daemon spawns the server in its own supervised
   process group with a minimal environment (as `process.run`, §7.4); Linux
   sets `PR_SET_PDEATHSIG` on the direct child, and Windows assigns the child
@@ -2812,8 +2814,12 @@ None ship by default (principle 1).
   older oversized logs, which `formless storage` also reports. Log views read up
   to the final 1 MB. Servers start on first use, stop after
   `idle_secs` without calls, and a crashed server is simply started again
-  on the next call (the failed call is a failed Invocation, never a hung
-  Run). Cancelling an Invocation sends `notifications/cancelled`.
+  on the next call. Each request, including initialization, is bounded by
+  `request_timeout_secs`; request expirations are classified `mcp-timeout`
+  and send `notifications/cancelled`. Legacy SSE endpoint discovery uses the
+  same bound. Its persistent event-stream GET has connect and discovery bounds,
+  but no read/total timeout; POST requests have connect/read/total deadlines.
+  Cancelling an Invocation also sends that notification.
 - **Registry:** at daemon start each enabled server's tools are listed into
   the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
   When a name needs sanitizing, truncating, or escaping a reserved separator,
@@ -2829,8 +2835,9 @@ None ship by default (principle 1).
   reports that it is retired. They are found, listed, pinned and
   **measured** like Tools, but
   run on the server, and the optimiser never rewrites them. Failures are
-  classified `mcp-transport` (server unreachable, failed to start, died)
-  or `mcp-tool-error` (the tool reported `isError`); `find_tools` warns
+  classified `mcp-transport` (server unreachable, failed to start, died),
+  `mcp-timeout` (request deadline expired), or `mcp-tool-error` (the tool
+  reported `isError`); `find_tools` warns
   about any Tool measured below 50% success over 5+ calls, so the agent can
   prefer another or build its own. The `mcp__` prefix is reserved.
 - **Wrapped MCP tools.** A Tool wraps an MCP tool when it has called it
@@ -2865,8 +2872,9 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed. Normal login requests a browser open without printing the
-  authorization URL. If no browser appears, press Ctrl+C to cancel the
+  removed. If the daemon cannot lock or clear that local login, removal fails
+  and the server stays configured. Normal login requests a browser open
+  without printing the authorization URL. If no browser appears, press Ctrl+C to cancel the
   waiting login before rerunning `formless mcp login <server> --no-browser`.
   This explicit manual mode prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
@@ -7052,6 +7060,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `compaction.trigger_fraction` | 0.8 | Fraction of the context window at which compaction starts (§11) |
 | `memory.confirm_writes` | `never` | Ask before keeping a note the agent writes: `never`, `sensitive` (personal details) or `always` (§7.11) |
 | `mcp.idle_secs` | 300 | Stop an MCP server process after this long without calls; it restarts on the next one (§7.9) |
+| `mcp.request_timeout_secs` | 60 | Maximum wait in seconds (minimum 1) for one MCP request, including initialization; expiry cancels the request (§7.9) |
 | `tui.queue_key` | Ctrl+Enter | Kept for compatibility; queueing is Ctrl+Enter (kitty protocol), Ctrl+J or Alt+Enter (§10.5) |
 | `tui.vim_mode` | false | Normal/Insert editing in composer and internal Tool editor; /vim toggles it persistently, Insert Esc enters Normal, Normal Esc stops a Run and editor Ctrl+Q explicitly cancels (§10.2) |
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |

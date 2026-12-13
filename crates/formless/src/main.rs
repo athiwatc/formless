@@ -9479,7 +9479,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             println!("Logged in to '{server}'.");
         }
         McpAction::Logout { server } => {
-            for line in formless_core::mcp_auth::logout(&paths, &server) {
+            for line in formless_core::mcp_auth::logout(&paths, &server)? {
                 println!("{line}");
             }
             println!("Deleted stored OAuth tokens for '{server}'.");
