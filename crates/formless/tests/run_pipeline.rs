@@ -754,6 +754,15 @@ fn documented_environment_variables_run_headless_without_saved_setup() {
 
 #[test]
 fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
+    check_plain_chat_approval("y folder", true);
+}
+
+#[test]
+fn shipped_plain_chat_persists_a_tool_denial_and_reports_it() {
+    check_plain_chat_approval("always deny", false);
+}
+
+fn check_plain_chat_approval(answer: &str, approved: bool) {
     use formless_protocol::Request;
     use formless_runtime::Capabilities;
     use formless_tui::client::DaemonClient;
@@ -769,7 +778,7 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
         .create_session(Some("Plain approval fixture".into()))
         .unwrap()
         .id;
-    let spec = format!("fs:write:{}", file.display());
+    let spec = format!("fs:write:{}", file.canonicalize().unwrap().display());
     let (tool, _) = store
         .create_tool_version(
             "plain_scope",
@@ -777,7 +786,7 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
             "{}",
             "{}",
             "function run(){return {};}",
-            &Capabilities::parse(&[spec]).unwrap(),
+            &Capabilities::parse(std::slice::from_ref(&spec)).unwrap(),
             32,
             "user",
         )
@@ -805,46 +814,75 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|error| panic!("waiting for {needle}: {error}"));
             if line.contains(needle) {
-                break;
+                break line;
             }
         }
     };
     wait_for("Formless, chat.");
-    writeln!(input, "/security").unwrap();
-    wait_for("Approvals:");
     let (client, events) = DaemonClient::connect(&f.paths).unwrap();
+    let response = |request: u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let formless_protocol::ServerMessage::Response {
+                id, error, result, ..
+            } = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                if id == request {
+                    assert!(error.is_none(), "{error:?}");
+                    break result.expect("daemon response");
+                }
+            }
+        }
+    };
+    // The first round trip also makes sure chat is subscribed before the Tool call.
+    let check_report = |input: &mut std::process::ChildStdin, expected_denials: u64| {
+        let status = response(client.send(Request::SecurityStatus));
+        assert_eq!(status["denials"], expected_denials);
+        writeln!(input, "/security").unwrap();
+        for line in formless_protocol::security_report(&status).lines() {
+            assert_eq!(wait_for(line), line);
+        }
+    };
+    check_report(&mut input, 0);
     let request = client.send(Request::RunTool {
         id: tool.id.clone(),
         input: json!({}),
         session_id: session,
     });
     wait_for("offers folder scope");
-    writeln!(input, "y folder").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let formless_protocol::ServerMessage::Response {
-            id, error, result, ..
-        } = events
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap()
-        {
-            if id == request {
-                assert!(error.is_none(), "{error:?}");
-                let result = result.expect("direct tool response");
-                assert_eq!(result["ok"], true, "{result}");
-                break;
-            }
-        }
-    }
+    writeln!(input, "{answer}").unwrap();
+    let result = response(request);
+    assert_eq!(result["ok"], approved, "{result}");
+    wait_for(if approved { "Approved." } else { "Denied." });
     let store = Store::open(&f.paths.db_file()).unwrap();
-    let (granted, _) = store.get_approval(&tool.id).unwrap().unwrap();
-    assert_eq!(
-        granted.to_specs(),
-        [format!(
-            "fs:write:{}",
-            folder.canonicalize().unwrap().display()
-        )]
-    );
+    let grant = store.get_approval(&tool.id).unwrap();
+    let denials = store.list_denials().unwrap();
+    if approved {
+        assert!(denials.is_empty());
+        assert_eq!(
+            grant.unwrap().0.to_specs(),
+            [format!(
+                "fs:write:{}",
+                folder.canonicalize().unwrap().display()
+            )]
+        );
+    } else {
+        assert!(grant.is_none());
+        assert_eq!(denials.len(), 1);
+        assert_eq!(denials[0].capability, spec);
+        assert_eq!(denials[0].tool_name, "plain_scope");
+        assert_eq!(
+            store
+                .list_audit(Some("tool.deny_always"), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    drop(store);
+    check_report(&mut input, u64::from(!approved));
     writeln!(input, "/quit").unwrap();
 }
 

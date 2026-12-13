@@ -100,6 +100,7 @@ function setup(names, extras = {}) {
     assert.ok(start >= 0 && end > start, 'approval text helpers');
     vm.runInContext(source.slice(start, end), context);
   }
+  if (names.includes('renderApproval')) dependencies.push('approvalSource');
   const implementations = names.includes('applyIncomingShare') ? [...names, 'applyIncomingShareRecord'] : names;
   vm.runInContext([...new Set([...dependencies, ...implementations])].map(fn).join('\n'), context);
   return context;
@@ -1420,6 +1421,22 @@ test('approval decisions stay pending until confirmed; failures remain retryable
   const retry = c.decide(true, 'once'); waits[1].resolve({ resolved: true }); await retry;
   assert.equal(c.S.approvals.length, 0); assert.equal(c.S.batchAnswers.b[1], 'once');
   assert.equal(notes.filter(x => x.startsWith('approved ')).length, 1);
+});
+test('only a confirmed Always deny points to Forget in web Approvals', async () => {
+  const notes = [], sent = [];
+  const c = setup(['decide'], {
+    request: async req => { sent.push(req); return { resolved: req.approval_id !== 'gone' }; },
+    renderApproval() {}, renderStatus() {}, note: x => notes.push(x), isRunning: () => false,
+    isBroad: () => false, pickedPaths: () => ({}),
+  });
+  c.S.approvalHelpSeen = true;
+  for (const [id, remember] of [['gone', true], ['once', false], ['remember', true]]) {
+    c.S.approvals = [{ kind: 'tool', id, tool_id: 'reader-id', tool_name: 'reader' }];
+    await c.decide(false, 'always', remember);
+  }
+  assert.deepEqual(sent.map(req => req.remember_denial), [true, false, true]);
+  assert.equal(notes.filter(line => line.includes('Remembered denials')).length, 1);
+  assert.match(notes.at(-1), /Approvals.*Remembered denials.*Forget/);
 });
 test('a stale approval response cannot be reported as an accepted denial', async () => {
   const notes = [];
@@ -4580,4 +4597,34 @@ test('removed attachment rows do not allocate late playback object URLs', async 
   await playback;
   assert.deepEqual(created, []);
   assert.equal(row.children.some(child => child.tag === 'audio'), false);
+});
+
+test('Approvals forgets only the selected denial after confirmation and reloads the security report', async () => {
+  const requests = [], rows = [];
+  let confirmed = false, denied = true;
+  const c = setup(['refreshDenialOverview'], {
+    denialOverviewSeq: 0, S: { view: 'approvals', storageScope: 'local', ws: {} },
+    request: async req => {
+      requests.push({...req});
+      if (req.type === 'list_denials') return denied ? [{capability:'fs:read:/fixture',tool_name:'Reader'}] : [];
+      if (req.type === 'security_status') return {report: denied ? 'Always denied: 1' : 'Always denied: 0'};
+      assert.equal(req.type, 'forget_denial');
+      denied = false;
+      return {forgotten:1};
+    },
+    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    ask: async () => confirmed,
+  });
+  c.$('denial-overview').open = true;
+  c.$('remembered-denials').append = node => rows.push(node);
+  await c.refreshDenialOverview();
+  const forget = rows[0].children.find(node => node.tag === 'button').attrs.onclick;
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 1');
+  await forget();
+  assert.equal(requests.length, 2);
+  confirmed = true;
+  await forget();
+  assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
+  assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
+  assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
 });

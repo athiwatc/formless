@@ -1971,7 +1971,9 @@ pasting paths.
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
-  the Session's Runs stop before each Tool call. The daemon broadcasts
+  each Run stop before dispatching each Tool call returned by the main model
+  loop. Calls made within a Tool's execution are not separately paused. The
+  daemon broadcasts
   `StepPending {step_id, tool_name, arguments, index, count}` and waits
   for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
   `edit` runs it with new arguments (a JSON object, also stored on the
@@ -2562,9 +2564,10 @@ pattern (§4.4).
     - `store` gates the Tool's own namespace, and `store:<ns>` gates a
       shared namespace other Tools can name too.
     - Limits: 64 KiB per serialized JSON value, 5 MiB of keys and values
-      per namespace, and 50 MiB across a profile's Tool and test
-      namespaces, including the stored namespace names. Keys are 1–256
-      UTF-8 bytes, and `list`
+      per namespace, and `tools.max_store_profile_bytes` (default 50 MiB)
+      across a profile's Tool and test namespaces, including the stored
+      namespace names. Lowering the profile limit preserves existing data and
+      allows reads and deletes. Keys are 1–256 UTF-8 bytes, and `list`
       returns at most 1000 keys. Delete keys to make room when a quota is
       reached.
     - Values live in the `tool_kv` table (schema v23). They are never
@@ -2617,9 +2620,26 @@ pattern (§4.4).
   current version with `requireModule(name)` (modules may require other
   modules; loading is smoke-tested at creation). LLM calls from inside
   Tools are §7.5's gated `llm` Capability.
-- Modules in the UIs: `GetModule {id|name}` returns a `ModuleDetail`: the
-  module, its versions oldest first with code and author, and `used_by`,
-  the active Tools whose current code loads it.
+- Registry detail (#889): `GetTool {id, versions}` and `GetModule {id, versions}`
+  accept these projections. The module ID may also be a module name.
+  - `"current"` (new client default) loads just the current source, with
+    the normal detail including dependencies and, for Tools, current-version
+    and all-time metrics.
+  - `"history"` adds `version_summaries`, oldest first: `version`, `author`,
+    `created_at` and source `size_bytes`. Tool entries add the retained call
+    count and, when available, success rate (successes ÷ successes and
+    failures). Other per-version metrics accompany only loaded bodies.
+  - `"summaries"` returns this metadata without sources; module reports
+    include `used_by` (active Tools loading the module). Tool summaries
+    and exact reads omit the dependency, review and invocation panels.
+  - `{"version":N}` returns only that source in `versions`. A missing version
+    is a not-found error, not a request for the latest version.
+  - `"all"` returns the original full detail. Omitted selectors identify
+    legacy wire clients and retain that response. When a legacy daemon
+    ignores a selector, clients derive history from `versions` and select
+    source by exact ID and version.
+- Modules in the UIs: `GetModule` with `"history"` returns a `ModuleDetail`
+  with the current code, summaries and `used_by`.
 
   - **Editing:** `UpdateModuleCode` saves new code as a new version
     (author `user`) through the same syntax and load check as
@@ -2629,12 +2649,13 @@ pattern (§4.4).
   - **Deleting:** `DeleteModule` removes the module and its versions
     (`ModuleDeleted`).
   - **TUI:** `/modules` lists them. `/module NAME` shows the detail in the
-    Tools view, and adds `edit` (the code editor, Ctrl+S saves),
-    `rollback N` and `delete`. Deleting a module Tools load needs the
+    Tools view, and adds `version N` (read that version), `edit` (the
+    code editor, Ctrl+S saves), `rollback N` and `delete`. Deleting a module Tools load needs the
     command twice.
-  - **Web:** each module under Tools opens to its versions (click one to
-    roll back), used by, code, "Edit code" and "Delete". Delete warns,
-    naming the Tools that load it.
+  - **Web:** each module under Tools shows the current code, version
+    selector, dependents, "Edit code" and "Delete". Selecting a previous
+    version loads it for review; rollback is a separate action. Delete
+    warns, naming the Tools that load it.
 - Sub-agents (v2; v2.2 makes them a Capability only): a Tool with the
   `agent` Capability calls `agents.run(task, {system, model, role})` to run a
   sub-agent. Its provider loop runs over the same Tools and ends on a final
@@ -2770,9 +2791,22 @@ None ship by default (principle 1).
 - **Config:** `[mcp.servers.<name>]` in `config.toml`: `command`, `args`,
   `cwd`, `env` (literal values), `env_keys` (daemon variables passed
   through; never `FORMLESS_*`), `disabled`, `disabled_tools` (the
-  server's own names of tools to leave out); `mcp.idle_secs` (300).
-- **stdio transport:** the daemon spawns the server in its own process
-  group with a minimal environment (as `process.run`, §7.4), speaks
+  server's own names of tools to leave out); `mcp.idle_secs` (300) and
+  `mcp.request_timeout_secs` (60). Changing the request timeout creates a
+  fresh connection on next use; existing calls keep their original deadline.
+- **stdio transport:** the daemon spawns the server in its own supervised
+  process group with a minimal environment (as `process.run`, §7.4); Linux
+  sets `PR_SET_PDEATHSIG` on the direct child, and Windows assigns the child
+  to a kill-on-close Job Object. Normal stop and idle reaping close stdin,
+  allow a short grace period, send `SIGTERM` to a Unix process group, then
+  kill the remaining group and reap the direct child; Windows terminates the
+  Job Object after the stdin grace period. Linux's parent-death signal applies
+  only to the direct child, so descendants may survive a daemon crash; crash
+  cleanup on non-Linux Unix platforms is best effort, and descendants that
+  detach from their process group or Job Object cannot be guaranteed to stop.
+  If the stdin writer remains held past the stop timeout, shutdown skips the
+  grace period and force-terminates the tree.
+  The daemon speaks
   newline-delimited JSON-RPC (`initialize`, `tools/list`, `tools/call`),
   answers the server's `ping`, and writes its stderr to
   `<data>/mcp/<name>.log`. Before a write would exceed 2 MB, the daemon
@@ -2780,8 +2814,12 @@ None ship by default (principle 1).
   older oversized logs, which `formless storage` also reports. Log views read up
   to the final 1 MB. Servers start on first use, stop after
   `idle_secs` without calls, and a crashed server is simply started again
-  on the next call (the failed call is a failed Invocation, never a hung
-  Run). Cancelling an Invocation sends `notifications/cancelled`.
+  on the next call. Each request, including initialization, is bounded by
+  `request_timeout_secs`; request expirations are classified `mcp-timeout`
+  and send `notifications/cancelled`. Legacy SSE endpoint discovery uses the
+  same bound. Its persistent event-stream GET has connect and discovery bounds,
+  but no read/total timeout; POST requests have connect/read/total deadlines.
+  Cancelling an Invocation also sends that notification.
 - **Registry:** at daemon start each enabled server's tools are listed into
   the registry as `mcp__<server>__<tool>`, with the `mcp:<server>` Capability.
   When a name needs sanitizing, truncating, or escaping a reserved separator,
@@ -2797,8 +2835,9 @@ None ship by default (principle 1).
   reports that it is retired. They are found, listed, pinned and
   **measured** like Tools, but
   run on the server, and the optimiser never rewrites them. Failures are
-  classified `mcp-transport` (server unreachable, failed to start, died)
-  or `mcp-tool-error` (the tool reported `isError`); `find_tools` warns
+  classified `mcp-transport` (server unreachable, failed to start, died),
+  `mcp-timeout` (request deadline expired), or `mcp-tool-error` (the tool
+  reported `isError`); `find_tools` warns
   about any Tool measured below 50% success over 5+ calls, so the agent can
   prefer another or build its own. The `mcp__` prefix is reserved.
 - **Wrapped MCP tools.** A Tool wraps an MCP tool when it has called it
@@ -2833,8 +2872,9 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed. Normal login requests a browser open without printing the
-  authorization URL. If no browser appears, press Ctrl+C to cancel the
+  removed. If the daemon cannot lock or clear that local login, removal fails
+  and the server stays configured. Normal login requests a browser open
+  without printing the authorization URL. If no browser appears, press Ctrl+C to cancel the
   waiting login before rerunning `formless mcp login <server> --no-browser`.
   This explicit manual mode prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
@@ -2849,8 +2889,11 @@ None ship by default (principle 1).
   (running), `idle` (starts on first use), `failed` (the last start or
   call failed) or `auth needed` (the error is a 401 / missing login).
   `McpServerLog {name, lines?}` returns the end of the server's stderr
-  log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
+  log with its path and byte size for stdio servers. Returned lines are
+  redacted before display. A remote HTTP server reports that it has no
+  stderr log. Removing or replacing a server clears its old log.
+  Clients expose this via `formless mcp log NAME`, TUI `/mcp log NAME`
+  in the pager, and the web Log button for stdio. The web shows Login (the `formless mcp login` command) for
   `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
@@ -3729,10 +3772,24 @@ such as `read_file`, `read_text_file` and `file_read`.
   connection, so Settings reports the attached daemon's mode. Until the
   reply arrives the mode is shown as unknown. The web already reconnects
   on its own.
-- **Resource use.** `Status.resources` has the daemon's memory (RSS),
-  CPU % and CPU time (from `ps`; absent on Windows), the database and
-  artifact sizes, pending Invocations and uptime. `formless daemon status`
-  prints them (`--json` for everything), the TUI's `/status` and the web's
+- **Resource use.** `Status` returns version and health fields with cached
+  `resources`: daemon memory (RSS), CPU % and CPU time (from `ps`), database
+  and artifact sizes, pending Invocations and uptime. The daemon refreshes
+  this snapshot at most once per second; concurrent polls share an in-flight
+  sample.
+  `cpu_percent` is not current or interval utilization. The accompanying
+  `cpu_percent_semantics` value identifies the daemon's `ps` convention:
+  `lifetime_average` on Linux (procps `ps` divides CPU time by elapsed process
+  lifetime), `decaying_average` on macOS (Darwin `ps` averages over up to a
+  minute of previous real time), and `best_effort` on other Unix systems.
+  The CLI, TUI and web label the value from this metadata; missing or unknown
+  metadata is shown as best-effort. `memory_bytes`, `cpu_percent` and
+  `cpu_time` are best-effort on Unix: if `ps` cannot be started or produces no
+  usable row, they are absent, and unparseable numeric values are `null`;
+  Windows returns no process fields. The other resource fields are available
+  on both. Session totals use `COUNT(*)`, and artifact totals use `COUNT(*)`
+  and `SUM()` rather than loading the rows. `formless daemon status` prints
+  these details (`--json` for everything), the TUI's `/status` and the web's
   `/status` show them.
 
 ### 9.2 Concurrency
@@ -4331,8 +4388,13 @@ run_tool = "network_policy"     # a registry Tool, or…
 ```
 
 - **Input:** a hook gets the event as JSON: event, tool, arguments, the
-  Tool's Capabilities, Session and Run. post_tool adds the result
-  (clipped to 4000 characters) and `ok`; run_end has the Run's `status`.
+  Tool's Capabilities, Session and Run. `post_tool` adds the final `result`
+  (clipped to 4000 characters) and the success flag `ok`. The flag comes
+  from the call outcome, not the output text: even a result starting with
+  `error:` can be a success. When a Tool call returns a pending handle
+  (§6.2), the hook waits for the Invocation
+  to finish and receives its output or error once, even if the caller
+  never collects the handle. `run_end` has the Run's `status`.
   A Tool hook gets it as input, and a command gets it on stdin.
   For Tool calls, the `capabilities` payload and filter use scopes bound to the
   call arguments. A binding failure keeps the declared list for the hook.
@@ -4341,6 +4403,8 @@ run_tool = "network_policy"     # a registry Tool, or…
   After a command exits, Formless gives its output pipes a short grace
   period to drain and then stops any remaining processes in the hook's
   process group. A hook that reaches its timeout also stops the group.
+  Interrupting the Run terminates an active command hook and its process
+  group immediately, including while its output pipes are draining.
 - **pre_tool:**
   - Runs before every matching call, built-ins included.
   - A Tool hook returning `{deny: true, reason}`, or a command exiting
@@ -4736,6 +4800,11 @@ run_tool = "network_policy"     # a registry Tool, or…
 
 ### 10.3 Approvals (modal)
 
+The TUI `/approvals` pager and the web Approvals view list remembered denials.
+Use `/approvals forget CAPABILITY` in the TUI or **Forget** beside a web
+denial to remove that exact denial. The web view also displays the shared
+daemon security report.
+
 - **Plain-language summary.** Code means little to non-programmers, so a
   Tool's approval also shows what it does in a few plain sentences: what
   it reads, what it changes or sends, anything risky.
@@ -4939,9 +5008,10 @@ run_tool = "network_policy"     # a registry Tool, or…
   audit-logged. Clients: TUI `/revoke NAME [CAPABILITY]` and the Tool
   detail's "Approved" list; web Tool detail × per item and "Revoke all".
 
-- **Reading before trusting (TUI).** In the approval, `v` opens the
-  Tool's full code for that version in the pager, numbered and
-  highlighted (`ApprovalRequested.tool_id` identifies the Tool). `?`
+- **Reading before trusting.** In an approval, `v` in the TUI and
+  "Full code" on the web request only the Tool ID and version being
+  approved. Neither substitutes a different body or opens a stale reply
+  after the approval changes. The TUI pager numbers and highlights code. `?`
   explains each capability in plain words under it, e.g. "fs:write:/x —
   can create, overwrite or delete files under /x".
 - **Typing while an approval is open (TUI).** The approval stays on
@@ -5138,6 +5208,11 @@ run_tool = "network_policy"     # a registry Tool, or…
   history (author, timestamps, replaced-version stats), Invocation tallies,
   optimiser history, `needs attention` flags. Actions: rollback, restore
   (retired), purge (confirmed, user-only), export/import, audit log view.
+  Selecting a previous version loads its code, without rolling back.
+  In the TUI, `b` opens the version picker; `v` reads the selected code
+  and `d` compares it to the displayed current version. Only Enter followed
+  by a second confirmation rolls back. The web loads the previous-version
+  diff on expansion.
   Tool JS is editable in the TUI (v2): `E` in the Tools view opens the
   current version's code; Ctrl+S saves it as a new immutable version
   (author `user`, same schemas/Capabilities) through the usual syntax +
@@ -6940,6 +7015,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tools.max_random_bytes` | 1048576 | Largest decoded `randomBytes(n)` result; excess is an error (§7.5) |
 | `tools.fetch_connect_timeout_secs` | 10 | Tool `fetch`/`fetchChunks` connection deadline, clamped to 1–86400 seconds; applies to shared and DNS-pinned clients. DNS admission/resolution waits on each hop are bounded by the smaller of this budget and the remaining total deadline |
 | `tools.fetch_timeout_secs` | 60 | Total Tool HTTP deadline across DNS waits, redirects and response-body reads, clamped to 1–86400 seconds; trickling data does not reset it. Cancellation returns promptly and HTTP workers retain this deadline. OS DNS uses one fixed pool of four workers with at most sixteen queued lookups: expired queued work is skipped and late results discarded. OS lookups cannot be forcibly cancelled; a stalled lookup may retain one of those four fixed workers, while fetch callers still stop waiting at their deadlines. Timeout errors say `fetch timed out`, distinct from connection failures |
+| `tools.max_store_profile_bytes` | 52428800 | Combined persistent Tool store payload budget in bytes (§7.5). Zero disables writes. |
 | `tools.max_read_bytes` | 67108864 | Largest `fs.read` or `fetch` body (64 MB): larger fails as a resource error pointing to `fs.readChunks` / `fetchChunks` (§7.5) |
 | `tools.max_process_output_bytes` | 16777216 | `process.run` keeps this much of stdout and of stderr (16 MB); the rest is read and dropped, and the result says `truncated: true` |
 | `tools.max_log_bytes` | 1048576 | All `log` lines of one Invocation (1 MB); later lines are dropped after one marker line |
@@ -6989,6 +7065,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `compaction.trigger_fraction` | 0.8 | Fraction of the context window at which compaction starts (§11) |
 | `memory.confirm_writes` | `never` | Ask before keeping a note the agent writes: `never`, `sensitive` (personal details) or `always` (§7.11) |
 | `mcp.idle_secs` | 300 | Stop an MCP server process after this long without calls; it restarts on the next one (§7.9) |
+| `mcp.request_timeout_secs` | 60 | Maximum wait in seconds (minimum 1) for one MCP request, including initialization; expiry cancels the request (§7.9) |
 | `tui.queue_key` | Ctrl+Enter | Kept for compatibility; queueing is Ctrl+Enter (kitty protocol), Ctrl+J or Alt+Enter (§10.5) |
 | `tui.vim_mode` | false | Normal/Insert editing in composer and internal Tool editor; /vim toggles it persistently, Insert Esc enters Normal, Normal Esc stops a Run and editor Ctrl+Q explicitly cancels (§10.2) |
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |
@@ -7667,9 +7744,8 @@ and sorted active Tool dependents without code bodies. `--version N` emits
 exactly that stored source, preserving its existing trailing newline; missing
 versions are usage errors. `--json` returns the complete existing ModuleDetail
 and conflicts with `--version`. Invalid versions/conflicts fail before contact.
-GetModule still fetches every version's code even for metadata-only output;
-client projection does not reduce backend work (see #889). No module mutation
-is exposed by these commands.
+The CLI requests `summaries`, one exact version, or `all` respectively.
+No module mutation is exposed by these commands.
 
 `usage [--by day|model|provider|purpose|role|session] [--since DURATION] [--json]`
 reads the existing full-range UsageByDay aggregation once, independently of
@@ -7721,10 +7797,10 @@ metadata rows. Omitted counts point to `--json`, which retains the existing
 complete detail contract. No new call inputs/outputs are added to these
 summaries; the existing schema/example sections remain. `--code` conflicts
 with JSON and writes only the exact current version source, preserving its
-trailing newline state; a missing current version is an error. This intentional
-human-detail layout change leaves fetching, metrics and security fields intact.
-The existing GetTool all-version payload remains until protocol selectors
-are addressed separately (#889).
+trailing newline state; a missing current version is an error. The human view
+requests current source and code-free history; `--code` requests only the
+current version. Only `--json` requests every version's source and metrics.
+Older daemons can still return the full history; the same output rules apply.
 
 Run inspection includes recorded cache-read, cache-write and reasoning token
 counts. The human `runs show` report derives duration from the stored timestamps,

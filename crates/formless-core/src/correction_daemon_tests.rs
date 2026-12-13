@@ -1,9 +1,13 @@
 //! Real dispatch and model-loop seams; private state and owned loopback only.
 use super::*;
 
+struct FixtureRoot(std::path::PathBuf);
+
 struct Fixture {
     daemon: Arc<Daemon>,
-    root: std::path::PathBuf,
+    // Fields drop in declaration order. Close the daemon's SQLite handles
+    // before removing the directory, which Windows cannot do while it is open.
+    root: FixtureRoot,
     session: String,
     run: String,
     cfg: Config,
@@ -11,7 +15,9 @@ struct Fixture {
 impl Fixture {
     fn new(cfg: Config) -> Self {
         let root = std::env::temp_dir().join(format!("fl-correction-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
         let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let root = FixtureRoot(root);
         cfg.save(&paths).unwrap();
         let daemon = Arc::new(Daemon::new(paths).unwrap());
         let (session, run) = daemon
@@ -49,9 +55,9 @@ impl Fixture {
             .await
     }
 }
-impl Drop for Fixture {
+impl Drop for FixtureRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 fn config() -> Config {
@@ -60,6 +66,79 @@ fn config() -> Config {
     cfg.skills.auto_create = false;
     cfg.security.secure = false;
     cfg
+}
+
+#[tokio::test]
+async fn correction_fixture_releases_its_database_before_cleanup() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(config());
+    let root = f.root.0.clone();
+    assert!(root.is_dir());
+    drop(f);
+    assert!(!root.try_exists().unwrap());
+}
+
+#[tokio::test]
+async fn inline_post_hook_distinguishes_identical_success_and_failure_text() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let mut cfg = config();
+    cfg.tools.pending_threshold_secs = 30;
+    cfg.hooks.push(crate::config::HookCfg {
+        event: "post_tool".into(),
+        tool: Some("fixture_outcome".into()),
+        run_tool: Some("record_outcome".into()),
+        ..Default::default()
+    });
+    let f = Fixture::new(cfg);
+    f.daemon
+        .with_store(|st| {
+            for (name, code) in [
+                ("fixture_outcome", "function run(i){ if (i.fail) throw new Error('fixture failure'); return i.text; }"),
+                ("record_outcome", "function run(){ return {}; }"),
+            ] {
+                st.create_tool_version(
+                    name,
+                    "Fixture",
+                    r#"{"type":"object"}"#,
+                    "{}",
+                    code,
+                    &Capabilities::default(),
+                    64,
+                    "user",
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Replay an actual error byte-for-byte as a successful Tool result.
+    let (error, failed, _) = f.dispatch("fixture_outcome", r#"{"fail":true}"#).await;
+    assert!(
+        failed && error.starts_with("error:") && error.contains("fixture failure"),
+        "{error}"
+    );
+    let (text, failed, _) = f
+        .dispatch("fixture_outcome", &json!({"text":error}).to_string())
+        .await;
+    assert!(!failed);
+    assert_eq!(text, error);
+    let events: Vec<Value> = f
+        .daemon
+        .with_reader(|st| st.run_invocations(&f.run))
+        .unwrap()
+        .into_iter()
+        .filter(|(name, _, _)| name == "record_outcome")
+        .map(|(_, input, status)| {
+            assert_eq!(status, "success");
+            serde_json::from_str(&input).unwrap()
+        })
+        .collect();
+    assert_eq!(events.len(), 2);
+    for (event, ok) in events.iter().zip([false, true]) {
+        assert_eq!(event["event"], "post_tool");
+        assert_eq!(event["result"], error);
+        assert_eq!(event["ok"], ok);
+    }
 }
 
 #[tokio::test]

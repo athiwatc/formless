@@ -13,7 +13,7 @@ import http.server
 import pathlib
 import sys
 import threading
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from browser_fixture import artifact_dir, chromium_executable
 
@@ -560,8 +560,9 @@ def run():
             page.get_by_role('menuitem',name='Rename',exact=True).click()
             page.wait_for_selector('#ask-backdrop:not(.hidden)')
             page.locator('#ask-cancel').click()
+            expect(page.locator('#ask-backdrop')).to_be_hidden()
             check(page.locator('#sidebar').evaluate('(e)=>e.classList.contains("open")'),'mobile prompt Cancel preserves background drawer')
-            check(page.locator(session_trigger).evaluate('(e)=>e===document.activeElement'),'mobile prompt Cancel restores invoking menu trigger')
+            expect(page.locator(session_trigger), 'mobile prompt Cancel restores invoking menu trigger').to_be_focused()
             page.evaluate('() => {__focus817.modal("Mobile close fixture",__focus817.h("p",null,"Pointer close fixture"));}')
             check(page.evaluate('() => __focus817.activeDialog().trigger===document.querySelector("#sessions .session.active .menu")'),'mobile close modal captures invoking menu trigger')
             page.evaluate('__focus817.renderSessions()')

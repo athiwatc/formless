@@ -796,6 +796,20 @@ fn plain_approval_paths(
         .collect()
 }
 
+/// Never suggest a wider reply the parser would reject for this combination.
+fn plain_scope_hint(options: &[PathOption]) -> Option<String> {
+    if !options.iter().any(|option| option.choices.len() > 1) {
+        return None;
+    }
+    let example = ["folder", "repo", "project"]
+        .into_iter()
+        .find(|kind| plain_approval_paths(options, kind).is_some());
+    Some(match example {
+        Some(kind) => format!("To widen every listed path, add a scope offered for all paths after y, s or h, for example y {kind}."),
+        None => "There is no wider scope common to all paths. Reply without a scope to keep the exact paths.".into(),
+    })
+}
+
 /// Submission and application are distinct: an open prompt may have been
 /// cancelled or answered by another client before this request is processed.
 #[derive(Clone, Copy)]
@@ -1094,8 +1108,8 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
                     evidence.push(format!("{} offers {} scope: {}", option.capability, choice.kind, choice.path));
                 }
             }
-            if path_options.iter().any(|option| option.choices.len() > 1) {
-                evidence.push("To widen every listed path, add its offered scope after y, s or h, for example y folder.".into());
+            if let Some(hint) = plain_scope_hint(path_options) {
+                evidence.push(hint);
             }
             let evidence = evidence.join("\n");
             let what = if evidence.is_empty() {
@@ -1105,7 +1119,7 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
             };
             let what = escape_approval_controls(&what);
             let denial = if tool_id.is_some() {
-                "n to deny, or always deny to remember the denial"
+                "n or N to deny once, or type always deny to remember the denial"
             } else {
                 "or n to deny this request"
             };
@@ -2860,6 +2874,46 @@ mod tests {
     }
 
     #[test]
+    fn plain_scope_help_uses_a_reply_available_for_every_path() {
+        let option = |cap: &str, wider: &str| PathOption {
+            capability: cap.to_owned(),
+            choices: vec![
+                PathChoice {
+                    kind: "folder".into(),
+                    path: "/demo/sub".into(),
+                    ..Default::default()
+                },
+                PathChoice {
+                    kind: wider.into(),
+                    path: "/demo".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(plain_scope_hint(&[]).is_none());
+        for wider in ["repo", "project"] {
+            let choices = [option("fs:read:/demo/sub", wider)];
+            let hint = plain_scope_hint(&choices).unwrap();
+            assert!(hint.contains(&format!("y {wider}")));
+            assert!(!hint.contains("y folder"));
+            assert!(plain_approval_reply(
+                "id",
+                ApprovalKind::Tool,
+                &choices,
+                &format!("y {wider}")
+            )
+            .is_ok());
+        }
+        let different = [
+            option("fs:read:/demo/sub", "repo"),
+            option("fs:write:/demo/sub", "project"),
+        ];
+        let hint = plain_scope_hint(&different).unwrap();
+        assert!(hint.contains("Reply without a scope"));
+        assert!(plain_approval_reply("id", ApprovalKind::Tool, &different, "y repo").is_err());
+    }
+
+    #[test]
     fn plain_approval_uses_only_scopes_offered_by_the_daemon() {
         let option = PathOption {
             capability: "fs:read:/fixture/a".into(),
@@ -3064,7 +3118,7 @@ mod tests {
             *detail = Some("Pinned reader v2 requests credential access\u{e0061}".into());
         }
         let text = format_event(&sensitive, &mut streaming, "").unwrap();
-        assert!(text.ends_with("n to deny, or always deny to remember the denial."));
+        assert!(text.ends_with("n or N to deny once, or type always deny to remember the denial."));
         assert!(text.contains("Pinned reader v2 requests credential access⟨U+E0061⟩"));
         assert!(text.contains("fs:read-sensitive:/private/project/token⟨U+200B⟩.json"));
         assert!(text.contains("exact approved path identity only, not descendants"));

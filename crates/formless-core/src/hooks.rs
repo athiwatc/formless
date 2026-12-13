@@ -73,6 +73,23 @@ pub fn tool_verdict(v: &Value) -> (bool, String) {
 pub const MAX_HOOK_OUTPUT: usize = 64 * 1024;
 const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// Cancelling the Run drops the command future, whose supervised child
+/// terminates the entire process group even if a pipe is still open.
+pub(crate) async fn run_command_until_cancelled(
+    cmd: &str,
+    program: &std::path::Path,
+    args: &[String],
+    payload: &Value,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (bool, String) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => (false, "interrupted".into()),
+        result = run_resolved_command(cmd, program, args, payload, timeout) => result,
+    }
+}
+
 /// Run a hook command (no shell) with the payload on stdin. Exit 0
 /// allows; otherwise its output is the reason. The payload is written
 /// while the output is read, so a hook that echoes a large payload
@@ -86,7 +103,7 @@ pub async fn run_command(
     run_resolved_command(cmd, std::path::Path::new(cmd), args, payload, timeout).await
 }
 
-pub(crate) async fn run_resolved_command(
+async fn run_resolved_command(
     cmd: &str,
     program: &std::path::Path,
     args: &[String],
@@ -232,6 +249,74 @@ mod pipe_tests {
         let child_survived = marker.exists();
         std::fs::remove_dir_all(&temp).unwrap();
         assert!(!child_survived, "a descendant outlived the hook");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_hook_does_not_spawn_the_resolved_command() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        // A spawn attempt would fail with a different verdict.
+        let result = super::run_command_until_cancelled(
+            "formless-hook-fixture",
+            std::path::Path::new("/nonexistent/formless-hook-fixture"),
+            &[],
+            &serde_json::json!({}),
+            std::time::Duration::from_secs(5),
+            &cancel,
+        )
+        .await;
+        assert_eq!(result, (false, "interrupted".into()));
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_running_hook_terminates_its_process_group() {
+        use std::time::Duration;
+        let temp = std::env::temp_dir().join(format!("formless-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        let ready = temp.join("ready");
+        let release = temp.join("release");
+        let survived = temp.join("survived");
+        let args = vec![
+            "-c".into(),
+            r#"(printf ready > "$1"; while [ ! -f "$2" ]; do sleep 0.05; done; printf survived > "$3") & wait"#.into(),
+            "formless-hook-fixture".into(),
+            ready.to_string_lossy().into_owned(),
+            release.to_string_lossy().into_owned(),
+            survived.to_string_lossy().into_owned(),
+        ];
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let payload = serde_json::json!({});
+        let hook = super::run_command_until_cancelled(
+            "formless-hook-fixture",
+            std::path::Path::new("/bin/sh"),
+            &args,
+            &payload,
+            Duration::from_secs(30),
+            &cancel,
+        );
+        let interrupt = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("hook descendant started");
+            cancel.cancel();
+        };
+        let (verdict, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(hook, interrupt)
+        })
+        .await
+        .expect("hook interruption did not wait for its configured timeout");
+        assert_eq!(verdict, (false, "interrupted".into()));
+        std::fs::write(&release, b"release").unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !survived.exists(),
+            "hook descendant continued after cancellation"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test]
