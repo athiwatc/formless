@@ -644,6 +644,12 @@ fn comparison_ack_survives_disconnect_after_enqueue_and_restart_before_commit() 
         let notice = ComparisonNotice::recovered(target, ack_required);
         (StdMutex::new(BTreeMap::from([(id.clone(), notice)])), event)
     };
+    let acknowledge = |pending: &ComparisonNotices, store: &Store, conn| {
+        let Some(ack) = ComparisonAck::new(pending, &id, conn) else {
+            return Ok(false);
+        };
+        ack.commit(store, false)
+    };
     let (pending, event) = recover(&store);
     let subscribe = |conn, session: &str| {
         let (tx, rx) = mpsc::channel(2);
@@ -686,7 +692,7 @@ fn comparison_ack_survives_disconnect_after_enqueue_and_restart_before_commit() 
     assert!(
         wrong_rx.try_recv().is_err() && legacy.try_recv().is_err() && second_rx.try_recv().is_err()
     );
-    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 4).unwrap());
+    assert!(!acknowledge(&pending, &store, 4).unwrap());
     assert!(ComparisonNotice::ready(&pending, &subs).is_empty());
     // The writer accepted the frame, but the client never read it.
     // Leave the reader registered: a half-closed connection cannot starve
@@ -695,7 +701,7 @@ fn comparison_ack_survives_disconnect_after_enqueue_and_restart_before_commit() 
     assert!(ComparisonNotice::ready(&pending, &subs).contains_key(&id));
     ComparisonNotice::offer(&pending, &subs, &id, event.clone());
     assert!(!ComparisonNotice::release(&pending, 3));
-    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 3).unwrap());
+    assert!(!acknowledge(&pending, &store, 3).unwrap());
     let received = second_rx.try_recv().unwrap();
     assert!(
         matches!(&received, ServerMessage::Event(Event::ComparisonReady {
@@ -712,9 +718,9 @@ fn comparison_ack_survives_disconnect_after_enqueue_and_restart_before_commit() 
          WHEN json_extract(OLD.meta,'$.comparison.notice_pending')=1
             AND json_extract(NEW.meta,'$.comparison.notice_pending') IS NULL
          BEGIN INSERT INTO defer_ack VALUES (1); END;").unwrap();
-    let failure = ComparisonNotice::acknowledge(&pending, &store, &id, 4).unwrap_err();
+    let failure = acknowledge(&pending, &store, 4).unwrap_err();
     assert!(failure.to_string().contains("FOREIGN KEY"), "{failure:#}");
-    assert_eq!(pending.locked()[&id].in_flight, Some(4));
+    assert!(ComparisonAck::new(&pending, &id, 4).is_some());
     let still_pending: i64 = db.query_row(
         "SELECT count(*) FROM messages WHERE json_extract(meta,'$.comparison.notice_pending')=1",
         [],
@@ -735,14 +741,14 @@ fn comparison_ack_survives_disconnect_after_enqueue_and_restart_before_commit() 
     // Changing Session before ACK releases the old lease even while the
     // queue stays open. A new Watch on the same connection may re-offer it.
     assert!(ComparisonNotice::release(&pending, 5));
-    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 5).unwrap());
+    assert!(!acknowledge(&pending, &store, 5).unwrap());
     ComparisonNotice::offer(&pending, &subs, &id, event.clone());
     assert_eq!(
         serde_json::to_value(rx.try_recv().unwrap()).unwrap(),
         serde_json::to_value(&received).unwrap()
     );
-    assert!(ComparisonNotice::acknowledge(&pending, &store, &id, 5).unwrap());
-    assert!(!ComparisonNotice::acknowledge(&pending, &store, &id, 5).unwrap());
+    assert!(acknowledge(&pending, &store, 5).unwrap());
+    assert!(!acknowledge(&pending, &store, 5).unwrap());
     ComparisonNotice::offer(&pending, &subs, &id, event);
     assert!(
         rx.try_recv().is_err(),
@@ -836,4 +842,291 @@ fn comparison_selections_reject_duplicate_targets_before_provider_contact() {
     assert_eq!(targets[0].model, targets[1].model);
     assert_ne!(targets[0].provider, targets[1].provider);
     assert_eq!(targets[2].model, "auto");
+}
+
+struct AckFixture {
+    store: StdMutex<Store>,
+    writes: std::cell::Cell<u32>,
+    db: rusqlite::Connection,
+    id: String,
+    origin: String,
+    pending: ComparisonNotices,
+    subs: Subs,
+    event: Event,
+    root: Fixture,
+}
+
+impl AckFixture {
+    fn new() -> Self {
+        let root =
+            Fixture(std::env::temp_dir().join(format!("fl-ack-busy-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let path = root.0.join("comparison.db");
+        let store = Store::open(&path).unwrap();
+        store.set_busy_timeout_millis(12).unwrap();
+        let (id, comparison) = admitted_comparison(&store, true);
+        let first = &comparison.forks[0];
+        store
+            .append_message(&first.session_id, "assistant", "frozen answer")
+            .unwrap();
+        store.set_run_status(&first.run_id, "completed").unwrap();
+        store
+            .set_run_status(&comparison.forks[1].run_id, "paused")
+            .unwrap();
+        let origin = comparison.origin;
+        assert_eq!(
+            store.recover_comparison_notices().unwrap().get(&id),
+            Some(&(origin.clone(), true))
+        );
+        let group = store.comparison_group(&id).unwrap().unwrap();
+        let event = Daemon::comparison_event(&origin, &id, group, true).unwrap();
+        let notice = ComparisonNotice::recovered(origin.clone(), true);
+        Self {
+            store: StdMutex::new(store),
+            writes: std::cell::Cell::new(0),
+            db: rusqlite::Connection::open(path).unwrap(),
+            pending: StdMutex::new(BTreeMap::from([(id.clone(), notice)])),
+            subs: Arc::default(),
+            id,
+            origin,
+            event,
+            root,
+        }
+    }
+
+    fn offer(&self) {
+        if ComparisonNotice::ready(&self.pending, &self.subs).contains_key(&self.id) {
+            ComparisonNotice::offer(&self.pending, &self.subs, &self.id, self.event.clone());
+        }
+    }
+
+    fn watch(&self, conn: u64) -> mpsc::Receiver<ServerMessage> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut sub = comparison_subscriber(tx);
+        sub.conn = conn;
+        sub.filter.locked().sessions = Some(HashSet::from([self.origin.clone()]));
+        assert!(sub.filter.locked().watch_comparison_notices(&self.origin));
+        self.subs.locked().push(sub);
+        self.offer();
+        assert!(
+            matches!(rx.try_recv(), Ok(ServerMessage::Event(Event::ComparisonReady {
+                comparison_id, ack_required: true, ..
+            })) if comparison_id == self.id)
+        );
+        rx
+    }
+
+    async fn ack(&self, conn: u64) -> Result<bool> {
+        ComparisonAck::persist(&self.pending, &self.id, conn, |ack, retry| {
+            self.writes.set(self.writes.get() + 1);
+            ack.commit(&self.store.locked(), retry)
+        })
+        .await
+    }
+
+    fn check_pending(&self, expected: u32) {
+        let count: u32 = self.db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE json_extract(meta,'$.comparison.notice_pending')=1",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, expected);
+        assert_eq!(
+            self.store
+                .try_lock()
+                .unwrap()
+                .busy_timeout_millis()
+                .unwrap(),
+            12
+        );
+    }
+}
+
+#[tokio::test]
+async fn comparison_ack_retries_busy_writer_without_reoffering_or_restarting() {
+    let f = AckFixture::new();
+    let mut rx = f.watch(1);
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut ack = Box::pin(f.ack(1));
+    // The first attempt is synchronous until the bounded retry delay.
+    assert!(futures_util::poll!(&mut ack).is_pending());
+    f.check_pending(2);
+    assert!(f.pending.try_lock().is_ok());
+    assert!(f.subs.try_lock().is_ok());
+    f.db.execute_batch("ROLLBACK").unwrap();
+    assert!(ack.await.unwrap());
+    assert!(!f.ack(1).await.unwrap());
+    assert_eq!(f.writes.get(), 2, "one busy writer, one durable ACK");
+    f.check_pending(0);
+    f.offer();
+    assert!(rx.try_recv().is_err());
+    let reopened = Store::open(&f.root.0.join("comparison.db")).unwrap();
+    assert!(reopened.recover_comparison_notices().unwrap().is_empty());
+    assert_eq!(
+        reopened.comparison_group(&f.id).unwrap().unwrap()["forks"][0]["result"]["answer"],
+        "frozen answer"
+    );
+}
+
+#[tokio::test]
+async fn comparison_ack_busy_retry_cannot_consume_a_replacement_lease() {
+    for new_owner in [1, 2] {
+        let f = AckFixture::new();
+        let mut rx = f.watch(1);
+        f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut old = Box::pin(f.ack(1));
+        assert!(futures_util::poll!(&mut old).is_pending());
+        assert!(ComparisonNotice::release(&f.pending, 1));
+        f.db.execute_batch("ROLLBACK").unwrap();
+        if new_owner == 1 {
+            // A new Watch after leaving and rejoining on the very same socket.
+            f.offer();
+            assert!(
+                matches!(rx.try_recv(), Ok(ServerMessage::Event(Event::ComparisonReady {
+                    comparison_id, ..
+                })) if comparison_id == f.id)
+            );
+        } else {
+            f.subs.locked().clear();
+            rx = f.watch(new_owner);
+        }
+        assert!(!old.await.unwrap());
+        f.check_pending(2);
+        assert!(f.ack(new_owner).await.unwrap());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn comparison_ack_busy_retries_stop_and_constraint_failure_is_immediate() {
+    let f = AckFixture::new();
+    let mut rx = f.watch(1);
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), f.ack(1))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(f.writes.get(), 3, "first attempt and two bounded retries");
+    assert!(error
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(crate::storage::is_sqlite_busy_or_locked));
+    f.check_pending(2);
+    f.db.execute_batch(
+        "ROLLBACK; CREATE TRIGGER reject_ack BEFORE UPDATE OF meta ON messages
+          BEGIN SELECT RAISE(ABORT,'permanent receipt failure'); END;",
+    )
+    .unwrap();
+    let mut denied = Box::pin(f.ack(1));
+    assert!(
+        matches!(futures_util::poll!(&mut denied), std::task::Poll::Ready(Err(error))
+            if error.to_string().contains("permanent receipt failure"))
+    );
+    f.check_pending(2);
+    assert_eq!(f.writes.get(), 4, "constraint failures must not be retried");
+    f.db.execute_batch("DROP TRIGGER reject_ack").unwrap();
+    assert!(f.ack(1).await.unwrap());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn comparison_ack_rechecks_the_writer_after_waiting_for_store() {
+    let f = AckFixture::new();
+    let owner = std::cell::Cell::new(Some(f.watch(1)));
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut old = Box::pin(ComparisonAck::persist(
+        &f.pending,
+        &f.id,
+        1,
+        |ack, retry| {
+            if retry {
+                // A competing Store owner outlasts the writer. Close the queue
+                // after the retry delay but before the ACK can acquire Store.
+                let _holder = f.store.locked();
+                drop(owner.take().unwrap());
+            }
+            ack.commit(&f.store.locked(), retry)
+        },
+    ));
+    assert!(futures_util::poll!(&mut old).is_pending());
+    f.db.execute_batch("ROLLBACK").unwrap();
+    assert!(!old.await.unwrap());
+    assert!(owner.into_inner().is_none());
+    f.check_pending(2);
+    let mut fresh = f.watch(2);
+    assert!(f.ack(2).await.unwrap());
+    assert!(fresh.try_recv().is_err());
+    f.check_pending(0);
+}
+
+#[test]
+fn comparison_ack_lease_observes_relay_closure_without_owning_the_writer() {
+    use crate::relay_buffers::{ConnectionSender, Pool, RelayOutput};
+    let f = AckFixture::new();
+    let pool = Arc::new(Pool::default());
+    let kick = CancellationToken::new();
+    let memory = pool.client(kick.clone()).unwrap();
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut filter = EventFilter {
+        sessions: Some(HashSet::from([f.origin.clone()])),
+        ..EventFilter::default()
+    };
+    assert!(filter.watch_comparison_notices(&f.origin));
+    f.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: ConnectionSender::Relay(RelayOutput { tx, memory }),
+        filter: Arc::new(StdMutex::new(filter)),
+        kick,
+        gaps: BTreeMap::new(),
+    });
+    f.offer();
+    drop(rx.try_recv().unwrap());
+    let ack = ComparisonAck::new(&f.pending, &f.id, 1).unwrap();
+    assert!(!ack.lease.writer.is_closed());
+    assert_eq!(rx.sender_strong_count(), 1);
+    drop(rx);
+    assert!(!ack.commit(&f.store.locked(), true).unwrap());
+    f.check_pending(2);
+    f.subs.locked().clear();
+    assert_eq!(pool.usage(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn comparison_ack_received_before_writer_closure_still_gets_its_first_attempt() {
+    let f = AckFixture::new();
+    let owner = f.watch(1);
+    let ack = ComparisonAck::new(&f.pending, &f.id, 1).unwrap();
+    drop(owner);
+    assert!(ack.commit(&f.store.locked(), false).unwrap());
+    f.check_pending(0);
+}
+
+#[tokio::test]
+async fn comparison_ack_dead_writer_and_cancelled_request_leave_the_new_owner_intact() {
+    let f = AckFixture::new();
+    let first = f.watch(1);
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut old = Box::pin(f.ack(1));
+    assert!(futures_util::poll!(&mut old).is_pending());
+    drop(first); // Half-closed writer, reader still registered.
+    f.db.execute_batch("ROLLBACK").unwrap();
+    assert!(!old.await.unwrap());
+    f.check_pending(2);
+
+    let _second = f.watch(2);
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut abandoned = Box::pin(f.ack(2));
+    assert!(futures_util::poll!(&mut abandoned).is_pending());
+    f.subs
+        .locked()
+        .iter()
+        .find(|sub| sub.conn == 2)
+        .unwrap()
+        .kick
+        .cancel();
+    f.db.execute_batch("ROLLBACK").unwrap();
+    let mut third = f.watch(3);
+    drop(abandoned); // A kicked connection's worker is aborted during teardown.
+    f.check_pending(2);
+    assert!(f.ack(3).await.unwrap());
+    assert!(third.try_recv().is_err());
 }
