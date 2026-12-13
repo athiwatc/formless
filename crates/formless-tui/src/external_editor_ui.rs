@@ -920,7 +920,7 @@ mod tests {
             if mcp {
                 app.input.mark_mcp_preview();
                 app.submit_chat(false);
-                assert_eq!(app.input.mcp_submit, Some(SendMode::Send));
+                assert_eq!(app.input.mcp_submit, Some((SendMode::Send, false)));
             } else {
                 app.input.set_literal(true);
             }

@@ -7582,6 +7582,7 @@ impl App {
                 open.user_only = user_only;
                 self.notes.push(open.prompt());
                 if self.is_current(&open.session_id) {
+                    self.input.mcp_submit = None;
                     self.set_activity("awaiting your answer");
                 }
                 self.questions.push(open);
@@ -8329,7 +8330,7 @@ impl App {
         }
     }
 
-    fn mcp_submit_mode(&self, queued: bool) -> Option<SendMode> {
+    fn mcp_submit_mode(&self, queued: bool) -> Option<(SendMode, bool)> {
         (self.input.is_mcp_preview()
             && self.view == View::Chat
             && self.current.is_some()
@@ -8346,7 +8347,9 @@ impl App {
             && self.bulk.is_none()
             && !self.search_mode
             && !self.editing_step)
-            .then(|| self.chat_send_mode(queued))
+            // Queue starts a Run if the daemon is idle. Recheck both the
+            // wire mode and the state that determined the visible action.
+            .then(|| (self.chat_send_mode(queued), self.running()))
     }
 
     fn submit_chat(&mut self, queued: bool) {
@@ -11692,7 +11695,7 @@ impl App {
             }
             return;
         }
-        if let Some(mode) = mcp_submit {
+        if let Some(intent @ (mode, _)) = mcp_submit {
             let queued = mode == SendMode::Queue;
             let current = self.mcp_submit_mode(queued);
             match key.code {
@@ -11700,7 +11703,7 @@ impl App {
                 // still cancels this intent, never interrupts that new Run.
                 KeyCode::Esc if current.is_some() => return,
                 KeyCode::F(4)
-                    if current == Some(mode)
+                    if current == Some(intent)
                         && key.kind == KeyEventKind::Press
                         && key.modifiers.is_empty() =>
                 {
@@ -15169,13 +15172,21 @@ fn draw_input(
     if let Some(notice) = app.input.edit_notice() {
         title = format!(" {notice} ");
     }
-    if let Some(mode) = app.input.mcp_submit {
-        let action = match mode {
-            SendMode::Send => "send",
-            SendMode::Steer => "steer",
-            SendMode::Queue => "queue",
+    let replacing_for_answer = app.input.is_mcp_preview() && app.current_question().is_some();
+    if replacing_for_answer {
+        title = " Replace the entire MCP draft to answer ".to_owned();
+    } else if let Some((mode, busy)) = app.input.mcp_submit {
+        let action = match (mode, busy) {
+            (SendMode::Send, _) => "send",
+            (SendMode::Steer, _) => "steer",
+            (SendMode::Queue, true) => "queue (sends if idle)",
+            (SendMode::Queue, false) => "send if idle, else queue",
         };
-        title = format!(" F4: {action} MCP · Esc: edit ·{title}");
+        title = if app.running() == busy {
+            format!(" F4: {action} · Esc: edit · MCP ·{title}")
+        } else {
+            " Run changed · review again · Esc: edit ".to_owned()
+        };
     }
     let flashing =
         app.input.edit_notice().is_some() || app.target_flash.is_some_and(|t| Instant::now() < t);
@@ -15187,7 +15198,8 @@ fn draw_input(
     if flashing {
         block = block.border_style(bold_fg(app.color, Color::Yellow));
     }
-    if area.width > 64 && focus.is_none() && app.input.mcp_submit.is_none() {
+    if area.width > 64 && focus.is_none() && app.input.mcp_submit.is_none() && !replacing_for_answer
+    {
         block = block.title(ui::hint(
             &if app.input.is_mcp_preview() {
                 format!(

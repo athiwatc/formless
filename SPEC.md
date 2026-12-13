@@ -3122,8 +3122,13 @@ None ship by default (principle 1).
   enters the original Session's empty composer. Sending requires a separate
   user action. In the TUI, Enter or a queue shortcut displays the proposed
   action at the composer; only a separate F4 confirms it. Esc keeps the
-  draft. Editing (including Vim and external edits) retains the draft's
-  origin, but editing or switching Sessions cancels the confirmation.
+  draft. Queue sends immediately if the daemon is idle at admission;
+  otherwise it queues. If the TUI sees a different active/idle state at
+  F4 than when the action was armed, review again. Editing (including
+  Vim and external edits) retains the draft's origin, but editing or
+  switching Sessions cancels confirmation. To answer a question, select
+  the entire preview and replace it with new text; partial edits and
+  identical replacements remain previews.
   The CLI and existing integrations retain `GetMcpPrompt`.
 - **Approval** (MCP tools are not sandboxed, so approval is the gate):
   each server is approved once on first use (the modal shows its command

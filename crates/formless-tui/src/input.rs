@@ -14,8 +14,8 @@ pub struct InputLine {
     literal: bool,
     /// Distinct from ordinary literal text, such as an edit or a history recall.
     mcp_preview: bool,
-    /// A single next-key intent, never part of undo, history or saved drafts.
-    pub(crate) mcp_submit: Option<formless_protocol::SendMode>,
+    /// A single next-key (wire mode, Run active) intent; never persisted.
+    pub(crate) mcp_submit: Option<(formless_protocol::SendMode, bool)>,
     pub(crate) project_review_pending: bool,
     text: String,
     history: crate::text_history::History<EditSnapshot>,
@@ -262,6 +262,19 @@ impl InputLine {
         Some(text)
     }
 
+    // Called after the undo snapshot. A new answer replacing every byte of
+    // a preview is user text; partial edits and identical pastes are not.
+    fn remove_selection_for(&mut self, replacement: &str) {
+        if self.mcp_preview
+            && !replacement.is_empty()
+            && self.selection() == Some(0..self.text.len())
+            && self.expanded() != replacement
+        {
+            self.mcp_preview = false;
+        }
+        self.remove_selection();
+    }
+
     fn remove_selection(&mut self) -> bool {
         let Some(r) = self.selection() else {
             self.anchor = None;
@@ -458,8 +471,10 @@ impl InputLine {
 
     pub fn insert_char(&mut self, c: char) {
         self.before_edit(c != '\n' && self.selection().is_none());
-        self.remove_selection();
-        self.insert_raw(c.encode_utf8(&mut [0; 4]));
+        let mut bytes = [0; 4];
+        let text = c.encode_utf8(&mut bytes);
+        self.remove_selection_for(text);
+        self.insert_raw(text);
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -467,7 +482,7 @@ impl InputLine {
             return;
         }
         self.before_edit(false);
-        self.remove_selection();
+        self.remove_selection_for(s);
         self.insert_raw(s);
     }
 
@@ -481,7 +496,7 @@ impl InputLine {
             self.break_edit_group();
         }
         self.before_edit(true);
-        self.remove_selection();
+        self.remove_selection_for(text);
         self.insert_raw(text);
     }
 
@@ -588,8 +603,8 @@ impl InputLine {
             return;
         }
         self.before_edit(false);
-        self.remove_selection();
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.remove_selection_for(&s);
         let lines = s.lines().count();
         if lines > PASTE_COLLAPSE_LINES || s.chars().count() > PASTE_COLLAPSE_CHARS {
             self.paste_sequence += 1;
