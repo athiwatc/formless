@@ -234,6 +234,8 @@ pub struct Store {
     /// Bumped whenever stored messages change other than by appending
     /// (edit/truncate, delete), so [`ContextCache`]s know to rebuild.
     rewrites: std::sync::atomic::AtomicU64,
+    // This connection's registry writes; other connections are covered by data_version.
+    registry_revision: std::sync::atomic::AtomicU64,
     // Connection drops before this private directory; source files are never
     // held by a forecast reader or touched by close-time optimize.
     _forecast_snapshot: Option<forecast_snapshot::SnapshotDir>,
@@ -3085,6 +3087,7 @@ impl Store {
         Ok(Self {
             conn,
             rewrites: Default::default(),
+            registry_revision: Default::default(),
             _forecast_snapshot: None,
             artifact_root: file.parent().map(|parent| parent.join("artifacts")),
             description_notifications: Default::default(),
@@ -3225,6 +3228,7 @@ impl Store {
         Ok(Self {
             conn,
             rewrites: Default::default(),
+            registry_revision: Default::default(),
             _forecast_snapshot: None,
             artifact_root: file.parent().map(|parent| parent.join("artifacts")),
             description_notifications: Default::default(),
@@ -3239,6 +3243,7 @@ impl Store {
         Ok(Self {
             conn,
             rewrites: Default::default(),
+            registry_revision: Default::default(),
             _forecast_snapshot: None,
             artifact_root: None,
             description_notifications: Default::default(),
@@ -3258,6 +3263,31 @@ impl Store {
         statement
             .execute(params)
             .map_err(|error| self.normalize_write_error(error.into()))
+    }
+
+    /// Registry definitions and metadata use this path, not session loads or
+    /// usage counters. An enclosing rollback can cause a harmless cache miss.
+    fn registry_ex(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        let changed = self.ex(sql, params)?;
+        if changed != 0 {
+            self.registry_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(changed)
+    }
+
+    /// Compare only on the daemon's writer connection. data_version changes
+    /// for *other* writers, including in-place legacy repairs, not our own
+    /// unrelated Session writes. Never infer freshness from timestamps alone.
+    pub(crate) fn tool_search_fingerprint(&self) -> Result<(i64, u64)> {
+        let external = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((
+            external,
+            self.registry_revision
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ))
     }
 
     #[cfg(test)]
@@ -8029,18 +8059,18 @@ impl Store {
             }
             None => {
                 let tid = uuid::Uuid::new_v4().to_string();
-                self.ex(
+                self.registry_ex(
                     "INSERT INTO tools(id,name,name_lower,description,current_version,created_at,updated_at) VALUES(?1,?2,?3,?4,0,?5,?5)",
                     params![tid, name, lower, description, t],
                 )?;
                 (tid, 1)
             }
         };
-        self.ex(
+        self.registry_ex(
             "INSERT INTO tool_versions(id,tool_id,version,input_schema,output_schema,code,capabilities,memory_mb,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![uuid::Uuid::new_v4().to_string(), tool_id, version, input_schema, output_schema, code, serde_json::to_string(&caps.to_specs())?, memory_mb, author, t],
         )?;
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET description=?2, current_version=?3, updated_at=?4 WHERE id=?1",
             params![tool_id, description, version, t],
         )?;
@@ -8125,6 +8155,49 @@ impl Store {
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Usage is deliberately not part of the structural search cache.
+    /// The maintained rollup gives live ranking and warning data without
+    /// walking Invocation history or invalidating the corpus on every call.
+    pub(crate) fn tool_search_usage(&self) -> Result<crate::tools::SearchUsage> {
+        let mut stmt =
+            self.ps("SELECT tool_id, total, success, failure FROM tool_invocation_summary")?;
+        let rows = stmt.query_map([], |r| {
+            let success: i64 = r.get(2)?;
+            let denom = success + r.get::<_, i64>(3)?;
+            Ok((
+                r.get(0)?,
+                (
+                    r.get(1)?,
+                    (denom > 0).then(|| success as f64 / denom as f64),
+                ),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The same registry order and exclusions as the full duplicate report.
+    /// Stream one current definition at a time, without per-Tool metrics,
+    /// output schemas, old versions, or retaining any source in the index.
+    pub(crate) fn tool_duplicate_signatures(&self) -> Result<Vec<crate::dupes::Signature>> {
+        let mut stmt = self.ps("SELECT t.name, t.description, v.input_schema, v.code
+             FROM tools t JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
+             WHERE t.retired=0 ORDER BY t.name_lower")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let name: String = r.get(0)?;
+            if !name.starts_with(crate::mcp::PREFIX) {
+                out.push(crate::dupes::Signature::new(
+                    &name,
+                    &crate::descriptions::screen(&r.get::<_, String>(1)?).text,
+                    &r.get::<_, String>(2)?,
+                    &r.get::<_, String>(3)?,
+                ));
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn registry_tool_summaries(
@@ -9315,6 +9388,15 @@ impl Store {
         Ok(())
     }
 
+    /// Pin refresh needs only an already selected Tool's display label.
+    /// Don't reload its source, metrics or recent history to compare versions.
+    pub(crate) fn tool_pin_label(&self, id: &str) -> Result<Option<(String, i64)>> {
+        Ok(self
+            .ps("SELECT name, current_version FROM tools WHERE id=?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
     /// Drop pins so the next listing shows current definitions: the given
     /// Tools, or all of the Session's (`None`). Returns (tool id, version
     /// that was pinned) for each dropped pin.
@@ -9373,13 +9455,13 @@ impl Store {
 
     /// A Tool's human title (SPEC §7.2); empty clears it.
     pub fn set_tool_title(&self, id: &str, title: &str) -> Result<Option<ToolInfo>> {
-        self.ex("UPDATE tools SET title=?2 WHERE id=?1", params![id, title])?;
+        self.registry_ex("UPDATE tools SET title=?2 WHERE id=?1", params![id, title])?;
         self.tool_info(id)
     }
 
     /// Switch a Tool off or on for the agent (SPEC §7.2).
     pub fn set_tool_disabled(&self, id: &str, disabled: bool) -> Result<Option<ToolInfo>> {
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET disabled=?2 WHERE id=?1",
             params![id, disabled as i64],
         )?;
@@ -9388,7 +9470,7 @@ impl Store {
 
     /// Pin a Tool for the agent, or unpin it (SPEC §7.1).
     pub fn set_tool_pinned(&self, id: &str, pinned: bool) -> Result<Option<ToolInfo>> {
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET user_pinned=?2 WHERE id=?1",
             params![id, pinned as i64],
         )?;
@@ -9397,7 +9479,7 @@ impl Store {
 
     /// A Tool's tags (SPEC §7.2), already normalised.
     pub fn set_tool_tags(&self, id: &str, tags: &[String]) -> Result<Option<ToolInfo>> {
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET tags=?2 WHERE id=?1",
             params![id, serde_json::to_string(tags)?],
         )?;
@@ -9405,7 +9487,7 @@ impl Store {
     }
 
     pub fn set_tool_retired(&self, id: &str, retired: bool) -> Result<Option<ToolInfo>> {
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET retired=?2, updated_at=?3 WHERE id=?1",
             params![id, retired as i64, now()],
         )?;
@@ -9637,10 +9719,7 @@ impl Store {
             "DELETE FROM tool_kv WHERE namespace=?1",
             params![format!("tool:{id}")],
         )?;
-        Ok(self
-            .conn
-            .execute("DELETE FROM tools WHERE id=?1", params![id])?
-            > 0)
+        Ok(self.registry_ex("DELETE FROM tools WHERE id=?1", params![id])? > 0)
     }
 
     pub fn rollback_tool(&self, id: &str, version: i64) -> Result<Option<ToolInfo>> {
@@ -9656,7 +9735,7 @@ impl Store {
         if !exists {
             return Ok(None);
         }
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET current_version=?2, updated_at=?3 WHERE id=?1",
             params![id, version, now()],
         )?;
@@ -10574,7 +10653,7 @@ impl Store {
     /// MCP name now belongs to another remote tool.
     pub(crate) fn archive_mcp_registry_alias(&self, id: &str) -> Result<()> {
         let archived = format!("mcp__retired.{id}");
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET retired=1, name=?2, name_lower=?2, updated_at=?3 WHERE id=?1",
             params![id, archived, now()],
         )?;
@@ -11435,7 +11514,7 @@ impl Store {
     }
 
     pub fn set_needs_attention(&self, tool_id: &str, on: bool) -> Result<()> {
-        self.ex(
+        self.registry_ex(
             "UPDATE tools SET needs_attention=?2, updated_at=?3 WHERE id=?1",
             params![tool_id, on as i64, now()],
         )?;

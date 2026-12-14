@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::main_topic_suggestions::{self, PROPOSE_TOPIC, READ_TOPIC_CONTEXT};
@@ -1223,28 +1224,75 @@ pub fn search_tools_with(
     limit: usize,
     method: &str,
 ) -> Result<Vec<ToolInfo>> {
-    Ok(search_tool_summaries_with(store, query, limit, method)?
-        .into_iter()
-        .map(registry_summary_as_tool_info)
-        .collect())
+    Ok(ToolSearchIndex::load(store)?.rank(query, limit, method, None))
 }
 
-fn search_tool_summaries_with(
-    store: &Store,
-    query: &str,
-    limit: usize,
-    method: &str,
-) -> Result<Vec<RegistryToolSummary>> {
-    let tools = provider_compatible_tools(store)?;
-    if method.eq_ignore_ascii_case("keyword") {
-        search_tools_from(tools, query, limit)
-    } else {
-        search_tools_bm25_from(tools, query, limit)
+pub(crate) type SearchUsage = std::collections::HashMap<String, (i64, Option<f64>)>;
+
+/// Immutable, provider-compatible registry. Each query-dependent tokenization
+/// is built at most once per generation; keyword searches need neither.
+/// Duplicate analysis is lazy too: no source reads for an empty search.
+pub(crate) struct ToolSearchIndex {
+    tools: Vec<RegistryToolSummary>,
+    bm25: [OnceLock<Bm25Corpus>; 2],
+    pub(crate) duplicates: OnceLock<Vec<crate::dupes::Signature>>,
+}
+
+impl ToolSearchIndex {
+    pub(crate) fn load(store: &Store) -> Result<Self> {
+        Ok(Self::new(provider_compatible_tools(store)?))
     }
-}
 
-fn registry_summary_as_tool_info(summary: RegistryToolSummary) -> ToolInfo {
-    formless_protocol::ToolSummary::from(&summary).into()
+    fn new(tools: Vec<RegistryToolSummary>) -> Self {
+        Self {
+            tools,
+            bm25: Default::default(),
+            duplicates: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn rank(
+        &self,
+        query: &str,
+        limit: usize,
+        method: &str,
+        live: Option<&SearchUsage>,
+    ) -> Vec<ToolInfo> {
+        let (match_all, scores) = if method.eq_ignore_ascii_case("keyword") {
+            keyword_scores(&self.tools, query)
+        } else {
+            let stems = stems(query);
+            let singleton = stems.len() == 1 && is_single_script_grapheme(&stems[0]);
+            let corpus = self.bm25[usize::from(singleton)]
+                .get_or_init(|| Bm25Corpus::build(&self.tools, singleton));
+            (stems.is_empty(), corpus.scores(stems))
+        };
+        let mut ranked: Vec<_> = self
+            .tools
+            .iter()
+            .zip(scores)
+            .filter(|(_, score)| match_all || *score != 0.0)
+            .map(|(t, score)| {
+                let (calls, rate) = match live {
+                    Some(rows) => rows.get(&t.id).copied().unwrap_or_default(),
+                    None => (t.invocations, t.success_rate),
+                };
+                let usage = (calls as f64 + 1.0).ln() * rate.unwrap_or(0.5);
+                (score * 10.0 + usage, t, calls, rate)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, summary, calls, rate)| {
+                let mut info = ToolInfo::from(formless_protocol::ToolSummary::from(summary));
+                info.invocations = calls;
+                info.success_rate = rate;
+                info
+            })
+            .collect()
+    }
 }
 
 /// Word groups treated as related when searching ("download web page"
@@ -1303,24 +1351,22 @@ fn stems_with_script_unigrams(s: &str, include_script_unigrams: bool) -> Vec<Str
 /// matches and the [`SYNONYMS`] groups at reduced weight. Ties go to the
 /// more used, more reliable Tool.
 pub fn search_tools_bm25(store: &Store, query: &str, limit: usize) -> Result<Vec<ToolInfo>> {
-    Ok(search_tools_bm25_from(agent_tools(store)?, query, limit)?
-        .into_iter()
-        .map(registry_summary_as_tool_info)
-        .collect())
+    Ok(ToolSearchIndex::new(agent_tools(store)?).rank(query, limit, "bm25", None))
 }
 
-fn search_tools_bm25_from(
-    tools: Vec<RegistryToolSummary>,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<RegistryToolSummary>> {
-    let query_terms = stems(query);
-    // Only singleton queries use unigrams, preserving longer-query rankings.
-    let include_script_unigrams =
-        query_terms.len() == 1 && is_single_script_grapheme(&query_terms[0]);
-    let docs: Vec<Vec<String>> = tools
-        .iter()
-        .map(|t| {
+struct Bm25Corpus {
+    // One posting per (token, document); its value includes repeated name/tag weight.
+    postings: std::collections::HashMap<String, Vec<(usize, usize)>>,
+    lengths: Vec<usize>,
+    avg_len: f64,
+}
+
+impl Bm25Corpus {
+    fn build(tools: &[RegistryToolSummary], include_script_unigrams: bool) -> Self {
+        let mut postings: std::collections::HashMap<String, Vec<(usize, usize)>> =
+            Default::default();
+        let mut lengths = Vec::with_capacity(tools.len());
+        for (i, t) in tools.iter().enumerate() {
             let name = stems_with_script_unigrams(&t.name, include_script_unigrams);
             let mut doc: Vec<String> = name.iter().chain(&name).chain(&name).cloned().collect();
             // Tags weigh like the name; the title like the description.
@@ -1345,88 +1391,91 @@ fn search_tools_bm25_from(
                     ));
                 }
             }
-            doc
-        })
-        .collect();
-    // Query terms with weights: the words themselves, then their synonyms.
-    let mut terms: Vec<(String, f64)> = Vec::new();
-    for w in query_terms {
-        for group in SYNONYMS
-            .iter()
-            .filter(|g| g.iter().any(|s| word_match(s, &w)))
-        {
-            for s in group.iter() {
-                if !terms.iter().any(|(t, _)| t == s) {
-                    terms.push((s.to_string(), 0.4));
+            lengths.push(doc.len());
+            for token in doc {
+                let entries = postings.entry(token).or_default();
+                if let Some((_, count)) = entries.last_mut().filter(|(id, _)| *id == i) {
+                    *count += 1;
+                } else {
+                    entries.push((i, 1));
                 }
             }
         }
-        match terms.iter_mut().find(|(t, _)| *t == w) {
-            Some(t) => t.1 = 1.0,
-            None => terms.push((w, 1.0)),
+        let avg_len = lengths.iter().sum::<usize>() as f64 / tools.len().max(1) as f64;
+        Self {
+            postings,
+            lengths,
+            avg_len,
         }
     }
-    let n = docs.len() as f64;
-    let avg_len = docs.iter().map(Vec::len).sum::<usize>() as f64 / n.max(1.0);
-    let (k1, b) = (1.2, 0.75);
-    // A document term counts fully when equal, half when it is a prefix match.
-    let tf = |doc: &[String], term: &str| -> f64 {
-        doc.iter()
-            .map(|d| {
-                if d == term {
+
+    fn scores(&self, query_terms: Vec<String>) -> Vec<f64> {
+        // Query terms with weights: the words themselves, then their synonyms.
+        let mut terms: Vec<(String, f64)> = Vec::new();
+        for w in query_terms {
+            for group in SYNONYMS
+                .iter()
+                .filter(|g| g.iter().any(|s| word_match(s, &w)))
+            {
+                for s in group.iter() {
+                    if !terms.iter().any(|(t, _)| t == s) {
+                        terms.push((s.to_string(), 0.4));
+                    }
+                }
+            }
+            match terms.iter_mut().find(|(t, _)| *t == w) {
+                Some(t) => t.1 = 1.0,
+                None => terms.push((w, 1.0)),
+            }
+        }
+        let n = self.lengths.len() as f64;
+        let (k1, b) = (1.2, 0.75);
+        let mut scores = vec![0.0; self.lengths.len()];
+        let mut frequencies = vec![0.0; self.lengths.len()];
+        for (term, weight) in terms {
+            // Count distinct matching documents once per expanded term. A
+            // single document can have both an exact and several prefix hits.
+            frequencies.fill(0.0);
+            let mut df = 0;
+            for (word, entries) in &self.postings {
+                let credit = if word == &term {
                     1.0
-                } else if word_match(d, term) {
+                } else if word_match(word, &term) {
                     0.5
                 } else {
-                    0.0
-                }
-            })
-            .sum()
-    };
-    let mut scored: Vec<(f64, RegistryToolSummary)> = tools
-        .into_iter()
-        .zip(&docs)
-        .filter_map(|(t, doc)| {
-            let mut score = 0.0;
-            for (term, weight) in &terms {
-                let f = tf(doc, term);
-                if f == 0.0 {
                     continue;
+                };
+                for &(i, count) in entries {
+                    if frequencies[i] == 0.0 {
+                        df += 1;
+                    }
+                    frequencies[i] += count as f64 * credit;
                 }
-                let df = docs.iter().filter(|d| tf(d, term) > 0.0).count() as f64;
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                let len_norm = 1.0 - b + b * doc.len() as f64 / avg_len.max(1.0);
-                score += weight * idf * f * (k1 + 1.0) / (f + k1 * len_norm);
             }
-            if !terms.is_empty() && score == 0.0 {
-                return None;
+            let df = df as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for (i, &f) in frequencies.iter().enumerate() {
+                if f != 0.0 {
+                    let len_norm = 1.0 - b + b * self.lengths[i] as f64 / self.avg_len.max(1.0);
+                    scores[i] += weight * idf * f * (k1 + 1.0) / (f + k1 * len_norm);
+                }
             }
-            let usage = (t.invocations as f64 + 1.0).ln() * t.success_rate.unwrap_or(0.5);
-            Some((score * 10.0 + usage, t))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(scored.into_iter().take(limit).map(|(_, t)| t).collect())
+        }
+        scores
+    }
 }
 
 /// Keyword search over active Tools (SPEC §7.1). Name hits outrank
 /// description hits; ties go to the more used, more reliable Tool.
 pub fn search_tools(store: &Store, query: &str, limit: usize) -> Result<Vec<ToolInfo>> {
-    Ok(search_tools_from(agent_tools(store)?, query, limit)?
-        .into_iter()
-        .map(registry_summary_as_tool_info)
-        .collect())
+    Ok(ToolSearchIndex::new(agent_tools(store)?).rank(query, limit, "keyword", None))
 }
 
-fn search_tools_from(
-    tools: Vec<RegistryToolSummary>,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<RegistryToolSummary>> {
+fn keyword_scores(tools: &[RegistryToolSummary], query: &str) -> (bool, Vec<f64>) {
     let q = tokens(query);
-    let mut scored: Vec<(f64, RegistryToolSummary)> = tools
-        .into_iter()
-        .filter_map(|t| {
+    let scores = tools
+        .iter()
+        .map(|t| {
             let name = tokens(&t.name);
             let desc = tokens(&format!("{} {}", t.title, t.description));
             let mut score = 0.0;
@@ -1439,15 +1488,10 @@ fn search_tools_from(
                     score += 1.0;
                 }
             }
-            if !q.is_empty() && score == 0.0 {
-                return None;
-            }
-            let usage = (t.invocations as f64 + 1.0).ln() * t.success_rate.unwrap_or(0.5);
-            Some((score * 10.0 + usage, t))
+            score
         })
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(scored.into_iter().take(limit).map(|(_, t)| t).collect())
+    (q.is_empty(), scores)
 }
 
 /// The function definition a registry Tool is listed to the model with.
@@ -3266,6 +3310,148 @@ mod tests {
             ),
             (vec!["target".into()], vec!["utility".into()])
         );
+    }
+
+    #[test]
+    fn bm25_counts_a_document_once_even_when_multiple_prefixes_match() {
+        let docs =
+            ["parse parser parse", "parser", "unrelated"].map(|description| RegistryToolSummary {
+                name: "fixture".into(),
+                description: description.into(),
+                ..Default::default()
+            });
+        let corpus = Bm25Corpus::build(&docs, false);
+        // 3x name + description. Two, not three, documents match.
+        let expected = |frequency: f64, len: f64| {
+            let idf = (1.0_f64 + 1.5 / 2.5).ln();
+            idf * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * len / (14.0 / 3.0)))
+        };
+        for (term, first, second) in [("parse", 2.5, 0.5), ("parser", 2.0, 1.0)] {
+            let scores = corpus.scores(stems(term));
+            assert!((scores[0] - expected(first, 6.0)).abs() < 1e-12);
+            assert!((scores[1] - expected(second, 4.0)).abs() < 1e-12);
+            assert_eq!(scores[2], 0.0);
+        }
+    }
+
+    #[test]
+    fn indexed_search_keeps_usage_live_and_invalidates_for_metadata_and_version_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let add = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run() {}",
+                    &Default::default(),
+                    64,
+                    "test",
+                )
+                .unwrap()
+                .0
+        };
+        let a = add("ledger_a", "ledger records");
+        let b = add("ledger_b", "ledger records");
+        let index = ToolSearchIndex::load(&store).unwrap();
+        let rank = || {
+            index.rank(
+                "ledger",
+                2,
+                "bm25",
+                Some(&store.tool_search_usage().unwrap()),
+            )
+        };
+        assert_eq!(rank()[0].id, a.id);
+        let stamp = store.tool_search_fingerprint().unwrap();
+        store
+            .record_invocation(
+                &b.id, 1, None, None, None, "success", "", "{}", "{}", "", 1, 10,
+            )
+            .unwrap();
+        let ranked = rank();
+        assert_eq!(ranked[0].id, b.id);
+        assert_eq!(
+            (ranked[0].invocations, ranked[0].success_rate),
+            (1, Some(1.0))
+        );
+        assert_eq!(store.tool_search_fingerprint().unwrap(), stamp);
+        let mut previous = stamp;
+        let mut changed = || {
+            let current = store.tool_search_fingerprint().unwrap();
+            assert_ne!(current, previous);
+            previous = current;
+        };
+        store.set_tool_title(&a.id, "index title").unwrap();
+        changed();
+        store.set_tool_tags(&a.id, &["tagged".into()]).unwrap();
+        changed();
+        store.set_tool_disabled(&a.id, true).unwrap();
+        changed();
+        store.set_tool_disabled(&a.id, false).unwrap();
+        changed();
+        add("ledger_a", "new edition");
+        changed();
+        store.rollback_tool(&a.id, 1).unwrap();
+        changed();
+        store.set_tool_retired(&a.id, true).unwrap();
+        changed();
+        store.set_tool_retired(&a.id, false).unwrap();
+        changed();
+        assert!(store.purge_tool(&a.id).unwrap());
+        changed();
+    }
+
+    #[test]
+    fn indexed_duplicate_hints_match_the_full_report_including_ties() {
+        let store = Store::open_in_memory().unwrap();
+        let mut ids = Vec::new();
+        for (name, code) in [
+            ("read_file", "function run(){ return 1 }"),
+            ("file_text_read", "function run(){ return 2 }"),
+            ("alpha", "function run(){ return 1 }"),
+            ("zeta", "function run(){ return 1 }"),
+            ("mcp__raw__read", "function run(){ return 1 }"),
+            ("retired", "function run(){ return 1 }"),
+        ] {
+            let (info, _) = store
+                .create_tool_version(
+                    name,
+                    "read the file",
+                    "{}",
+                    "{}",
+                    code,
+                    &Default::default(),
+                    64,
+                    "test",
+                )
+                .unwrap();
+            ids.push(info.id);
+        }
+        store.set_tool_disabled(&ids[2], true).unwrap();
+        store.set_tool_retired(&ids[5], true).unwrap();
+        let all = store.current_tools().unwrap();
+        let pairs = crate::dupes::near_duplicates(&all);
+        let signatures = store.tool_duplicate_signatures().unwrap();
+        assert_eq!(
+            crate::dupes::similar_names(&signatures, "read_file"),
+            ["alpha", "zeta", "file_text_read"]
+        );
+        for (tool, _) in all {
+            let expected: Vec<_> = pairs
+                .iter()
+                .filter_map(|p| {
+                    (p.a == tool.name)
+                        .then_some(p.b.as_str())
+                        .or((p.b == tool.name).then_some(p.a.as_str()))
+                })
+                .collect();
+            assert_eq!(
+                crate::dupes::similar_names(&signatures, &tool.name),
+                expected
+            );
+        }
     }
 
     #[test]

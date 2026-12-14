@@ -1953,6 +1953,11 @@ fn truncated_call_message(tool: &str) -> String {
 /// Shared module (name, code) snapshot handed to Invocations.
 type ModuleCode = Arc<Vec<(String, String)>>;
 
+struct IndexedRegistry {
+    fingerprint: (i64, u64),
+    index: Arc<toolreg::ToolSearchIndex>,
+}
+
 /// Read-only database connections for client queries (see `with_reader`).
 const READER_CONNECTIONS: usize = 4;
 /// Where the newest registry change is kept for `UndoRegistryChange`.
@@ -2579,6 +2584,7 @@ pub struct Daemon {
     http: reqwest::Client,
     /// Module code snapshot keyed by its fingerprint (see `module_code`).
     modules: StdMutex<Option<(String, ModuleCode)>>,
+    tool_search: StdMutex<Option<IndexedRegistry>>,
     /// Running MCP servers ((SPEC §7.9)).
     pub(crate) mcp: crate::mcp::Manager,
     mcp_registry_sync: StdMutex<()>,
@@ -3015,6 +3021,7 @@ impl Daemon {
             mcp: Default::default(),
             mcp_registry_sync: StdMutex::new(()),
             modules: StdMutex::new(None),
+            tool_search: StdMutex::new(None),
             // `provider.proxy` applies from start-up (restart to change it).
             http,
             naming: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -14191,8 +14198,8 @@ impl Daemon {
             args["description"].as_str().unwrap_or_default()
         );
         let method = self.config().map(|c| c.tools.search).unwrap_or_default();
-        self.with_store(|st| toolreg::search_tools_with(st, &query, 3, &method))
-            .map(|hits| hits.iter().any(|t| t.id != tool_id))
+        self.search_registry(&query, 3, &method)
+            .map(|(_, hits)| hits.iter().any(|t| t.id != tool_id))
             .unwrap_or(false)
     }
 
@@ -16339,6 +16346,37 @@ impl Daemon {
         Ok((info, version, smoke_note, compatibility))
     }
 
+    /// Only the cheap generation check needs the writer. Build snapshots on
+    /// a reader; rank outside both the connection and cache locks.
+    fn search_registry(
+        &self,
+        query: &str,
+        limit: usize,
+        method: &str,
+    ) -> Result<(Arc<toolreg::ToolSearchIndex>, Vec<ToolInfo>)> {
+        let fingerprint = self.with_store(Store::tool_search_fingerprint)?;
+        let index = {
+            let mut cache = self.tool_search.locked();
+            match cache
+                .as_ref()
+                .filter(|entry| entry.fingerprint == fingerprint)
+            {
+                Some(entry) => entry.index.clone(),
+                None => {
+                    let index = Arc::new(self.with_reader(toolreg::ToolSearchIndex::load)?);
+                    *cache = Some(IndexedRegistry {
+                        fingerprint,
+                        index: index.clone(),
+                    });
+                    index
+                }
+            }
+        };
+        let usage = self.with_reader(Store::tool_search_usage)?;
+        let hits = index.rank(query, limit, method, Some(&usage));
+        Ok((index, hits))
+    }
+
     fn find_tools_impl(&self, session_id: &str, args: &Value) -> Result<String> {
         let query = args["query"].as_str().unwrap_or_default();
         let tools_cfg = self.config()?.tools;
@@ -16347,16 +16385,27 @@ impl Daemon {
             .unwrap_or(8)
             .clamp(1, tools_cfg.find_tools_max.max(1) as u64) as usize;
         let method = tools_cfg.search;
-        let mut hits =
-            self.with_store(|st| toolreg::search_tools_with(st, query, limit, &method))?;
+        let (index, mut hits) = self.search_registry(query, limit, &method)?;
         // A raw MCP tool that Tools already wrap is listed after them (they
         // carry measurement and optimisation); still listed, so the agent
         // can build on it. Searching for it by name or server keeps its rank.
-        let (wrappers, bindings) = self.with_reader(|st| {
-            let wrappers = st.mcp_wrappers()?;
-            let bindings = st.mcp_server_bindings(wrappers.keys())?;
-            Ok((wrappers, bindings))
-        })?;
+        // Wrapping relationships come from live Invocation history. They
+        // cannot affect a result with no raw MCP hits (SQLite LIKE is ASCII
+        // case-insensitive, including for legacy names).
+        let has_raw = hits.iter().any(|hit| {
+            hit.name
+                .get(..crate::mcp::PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(crate::mcp::PREFIX))
+        });
+        let (wrappers, bindings) = if has_raw {
+            self.with_reader(|st| {
+                let wrappers = st.mcp_wrappers()?;
+                let bindings = st.mcp_server_bindings(wrappers.keys())?;
+                Ok((wrappers, bindings))
+            })?
+        } else {
+            Default::default()
+        };
         let q = query.to_lowercase();
         let wrapped_by = |name: &str| -> Option<&Vec<String>> {
             let server = bindings.get(name)?.strip_prefix("mcp:")?;
@@ -16398,13 +16447,18 @@ impl Daemon {
         let ids: Vec<String> = hits.iter().map(|t| t.id.clone()).collect();
         self.with_store(|st| st.load_session_tools(session_id, &ids, "found"))?;
         let upgraded = self.refresh_pins(session_id, &ids)?;
-        let dupes = if hits.is_empty() {
-            Vec::new()
-        } else {
-            self.with_reader(|st| st.current_tools())
-                .map(|all| crate::dupes::near_duplicates(&all))
-                .unwrap_or_default()
-        };
+        if !hits.is_empty() && index.duplicates.get().is_none() {
+            // Hints are best effort. Never turn a transient read failure
+            // into a cached empty registry.
+            if let Ok(signatures) = self.with_reader(Store::tool_duplicate_signatures) {
+                let _ = index.duplicates.set(signatures);
+            }
+        }
+        let dupes = index
+            .duplicates
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let tools: Vec<Value> = hits
             .iter()
             .map(|t| {
@@ -16417,12 +16471,7 @@ impl Daemon {
                     "success_rate": t.success_rate,
                 });
                 // Near-duplicates (§8.10): prefer merging over adding a third.
-                let similar: Vec<&str> = dupes
-                    .iter()
-                    .filter_map(|p| {
-                        (p.a == t.name).then_some(p.b.as_str()).or((p.b == t.name).then_some(p.a.as_str()))
-                    })
-                    .collect();
+                let similar = crate::dupes::similar_names(dupes, &t.name);
                 if !similar.is_empty() {
                     v["similar_tools"] = json!(similar);
                     v["merge_hint"] = json!("near-duplicates: consider one general new version of this Tool covering them, then retire the others");
@@ -16463,16 +16512,18 @@ impl Daemon {
             .map(|s| json!({"name": s.name, "description": s.description, "load_with": "load_skill"}))
             .collect();
         // Repeated raw MCP chains among the hits (SPEC §8.3).
-        let chains: Vec<Value> = self
-            .mcp_chain_suggestions()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| {
-                c["calls"]
-                    .as_array()
-                    .is_some_and(|calls| calls.iter().any(|n| hits.iter().any(|t| *n == t.name)))
-            })
-            .collect();
+        let chains: Vec<Value> = if has_raw {
+            self.mcp_chain_suggestions().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+        .into_iter()
+        .filter(|c| {
+            c["calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|n| hits.iter().any(|t| *n == t.name)))
+        })
+        .collect();
         Ok(json!({
             "tools": tools,
             "modules": modules,
@@ -16494,11 +16545,10 @@ impl Daemon {
         let dropped = self.with_store(|st| st.unpin_definitions(session_id, Some(tool_ids)))?;
         let mut notes = Vec::new();
         for (id, pinned) in dropped {
-            if let Some((info, v)) = self.with_store(|st| st.get_tool_current(&id))? {
-                if v.version != pinned {
+            if let Some((name, current)) = self.with_reader(|st| st.tool_pin_label(&id))? {
+                if current != pinned {
                     notes.push(format!(
-                        "{} was upgraded from v{pinned} to v{}; its listed definition updates from your next step",
-                        info.name, v.version
+                        "{name} was upgraded from v{pinned} to v{current}; its listed definition updates from your next step"
                     ));
                 }
             }
@@ -30578,6 +30628,10 @@ mod canvas_request_tests {
 #[cfg(test)]
 #[path = "module_read_projection_tests.rs"]
 mod module_read_projection_tests;
+
+#[cfg(test)]
+#[path = "tool_search_daemon_tests.rs"]
+mod tool_search_daemon_tests;
 
 #[cfg(test)]
 #[path = "summary_search_handler_tests.rs"]
