@@ -10780,7 +10780,7 @@ impl Daemon {
         let (context_tokens, window_source) = self.context_window(&provider, &model).await;
         self.record_run_memories(session_id, run_id);
 
-        self.maybe_compact(
+        let compaction = self.maybe_compact(
             &provider,
             &cfg,
             session_id,
@@ -10789,8 +10789,8 @@ impl Daemon {
             context_tokens,
             window_source,
             pipeline.as_ref().map(|p| &p.options),
-        )
-        .await?;
+        );
+        interruptible_compaction(cancel, compaction).await?;
 
         if let Some((_, _, checkpoint, _, _)) = &first {
             if self.with_reader(|st| {
@@ -11170,19 +11170,20 @@ impl Daemon {
                         text: "The model's context window is full; compacting and asking again."
                             .into(),
                     });
-                    match self
-                        .compact_for_run(
-                            &provider,
-                            &cfg,
-                            session_id,
-                            run_id,
-                            &model,
-                            context_tokens,
-                            up_to,
-                            None,
-                        )
-                        .await
-                    {
+                    let compaction = self.compact_for_run(
+                        &provider,
+                        &cfg,
+                        session_id,
+                        run_id,
+                        &model,
+                        context_tokens,
+                        up_to,
+                        None,
+                    );
+                    match interruptible_compaction(cancel, compaction).await {
+                        // An interrupt isn't a failed summary: neither retry
+                        // the request nor commit the interrupted candidate.
+                        Err(e) if run_cancelled(cancel, cancel_flag) => return Err(e),
                         Ok(_) => {
                             // A successful compaction retries without storing
                             // this candidate. End its live text before retrying.
@@ -27318,6 +27319,156 @@ mod internal_usage_tests {
         (daemon, calls, sid)
     }
 
+    fn compaction_rate_limit(calls: Arc<std::sync::atomic::AtomicUsize>) -> axum::Router {
+        axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "240")],
+                        "busy",
+                    )
+                }
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn compaction_interrupt_wins_before_polling_work() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = interruptible_compaction::<()>(&cancel, async {
+            panic!("cancelled compaction must not start")
+        })
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "interrupted");
+    }
+
+    #[tokio::test]
+    async fn compaction_interrupt_drops_long_backoff_without_main_model_fallback() {
+        use tokio::time::{timeout, Duration};
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = compaction_rate_limit(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ProviderCfg {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "main".into(),
+            max_retries: 2,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let provider = Provider::new(cfg, "fixture".into())
+            .unwrap()
+            .with_retry_hook(Arc::new(move |notice| tx.send(notice).unwrap()));
+        let budgets = ["utility", "main"].map(|model| SummaryModelBudget {
+            model: model.into(),
+            context_tokens: 16_384,
+            ratio: 1.0,
+        });
+        let cancel = CancellationToken::new();
+        let summary = summarize_in_chunks(
+            &provider,
+            "synthetic history",
+            "utility",
+            Some("utility"),
+            "main",
+            &budgets,
+            "session",
+            "run",
+        );
+        let work = interruptible_compaction(&cancel, summary);
+        tokio::pin!(work);
+        let notice = tokio::select! {
+            notice = timeout(Duration::from_secs(5), rx.recv()) => notice.unwrap().unwrap(),
+            result = &mut work => panic!("compaction ended before retry: {result:?}"),
+        };
+        assert_eq!(notice.model, "utility");
+        assert_eq!(notice.wait, Duration::from_secs(240));
+        cancel.cancel();
+        let error = timeout(Duration::from_secs(1), work)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_interrupt_cancels_automatic_compaction_during_retry() {
+        use tokio::time::{timeout, Duration};
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "fixture");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut cfg = Config::default();
+        cfg.provider.model = "main".into();
+        cfg.provider.utility_model = Some("utility".into());
+        for model in ["main", "utility"] {
+            cfg.provider
+                .model_context_tokens
+                .insert(model.into(), 16_384);
+        }
+        cfg.compaction.server_side = false;
+        cfg.compaction.trigger_fraction = Some(0.001);
+        let (daemon, _, _root) =
+            daemon_with_mock_provider(compaction_rate_limit(calls.clone()), cfg).await;
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.provider.max_retries = 2;
+                Ok(true)
+            })
+            .unwrap();
+        let sid = daemon
+            .with_store(|st| {
+                let sid = st.create_session(None)?.id;
+                for _ in 0..3 {
+                    st.append_message(&sid, "user", "summarise this synthetic history")?;
+                    st.append_message(&sid, "assistant", "fixture answer")?;
+                }
+                st.append_message(&sid, "user", "new question")?;
+                Ok(sid)
+            })
+            .unwrap();
+        let (ctl, _rx) = RunCtl::reserve("compaction-retry".into());
+        daemon.runs.locked().insert(sid.clone(), ctl.clone());
+        let mut step = Box::pin(daemon.run_step(&sid, &ctl.run_id, &ctl.cancel, &ctl.cancel_flag));
+        let retry = async {
+            loop {
+                if let Some(event) = daemon.active_provider_retries.locked().get(&sid).cloned() {
+                    break event;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let event = tokio::select! {
+            result = &mut step => panic!("step ended before retry: {result:?}"),
+            event = timeout(Duration::from_secs(5), retry) => event.unwrap(),
+        };
+        assert!(matches!(event, Event::ProviderRetrying {
+            run_id, session_id, model, wait_secs: 240, attempt: 1, ..
+        } if run_id == ctl.run_id && session_id == sid && model == "utility"));
+        let reply = daemon
+            .handle(Request::InterruptRun {
+                session_id: sid.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply["interrupted"], true);
+        let error = timeout(Duration::from_secs(1), step)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(daemon
+            .with_reader(|st| st.latest_checkpoint(&sid))
+            .unwrap()
+            .is_none());
+    }
+
     /// A summary cut off at the output limit, or empty, makes no
     /// checkpoint: the turns stay (#619).
     #[tokio::test(flavor = "multi_thread")]
@@ -28888,6 +29039,20 @@ fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::Message
         }
     }
     out.join("\n")
+}
+
+/// Cancel the entire Run-owned compaction, outside the server/utility
+/// fallback logic. A dropped retry wait must not look like a failed model
+/// request that should be retried elsewhere. Prefer Esc if both are ready.
+async fn interruptible_compaction<T>(
+    cancel: &CancellationToken,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("interrupted"),
+        result = work => result,
+    }
 }
 
 /// Summarise `input`, in pieces when it is bigger than half the context
