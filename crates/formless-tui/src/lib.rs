@@ -3367,13 +3367,20 @@ impl App {
         self.reconnect_request = Some((id, session_id));
     }
 
-    fn reconnect_session_legacy(&mut self, generation: u64) {
-        let Some((_, session_id)) = self.reconnect_request.clone() else {
+    fn reconnect_session_legacy(&mut self, request: u64, generation: u64) {
+        let Some((active, session_id)) = self.reconnect_request.clone() else {
             return;
         };
+        if active != request {
+            return;
+        }
         if self.history_generation != generation
             || self.current.as_deref() != Some(session_id.as_str())
         {
+            // The response already retired this request's timeout. Don't leave
+            // recovery waiting on it, or fall back for a superseded Session.
+            self.reconnect_read_failed(request);
+            self.begin_reconnect_snapshot();
             return;
         }
         let Some(client) = &self.client else {
@@ -4834,7 +4841,7 @@ impl App {
                                 continue;
                             }
                             Pending::ReconnectSessionPage { generation } if unsupported => {
-                                self.reconnect_session_legacy(*generation);
+                                self.reconnect_session_legacy(id, *generation);
                                 continue;
                             }
                             Pending::GetOlderSessionPage { generation, .. }
@@ -9875,6 +9882,20 @@ impl App {
         }
         if let Some(edit) = self.editing_queued {
             self.submit_queued_edit(edit);
+            return;
+        }
+        // A new tail can omit an active edit. Without the original row the
+        // composer cannot tell whether re-running would discard later turns.
+        if self.editing_id.as_ref().is_some_and(|id| {
+            !self
+                .messages
+                .iter()
+                .any(|message| &message.id == id && self.is_current(&message.session_id))
+        }) {
+            self.edit_armed = false;
+            self.notes.push(
+                "Edit not sent: load the original message to review it, or press Esc to cancel. Draft kept.".into(),
+            );
             return;
         }
         if !self.expand_user_command() || self.topic_blocks_submit() {
@@ -32941,6 +32962,101 @@ mod tests {
         eprintln!(
             "indexed cache boundary 1024/1025/1026/subsequent: entries={entry_counts:?}, cold-1024={initial_time:?}, appends-1025/1026={timings:?}, warm-subsequent={subsequent_warm:?}"
         );
+    }
+
+    #[test]
+    fn refreshed_tail_keeps_an_off_page_edit_unsent_until_reviewed() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        app.current = Some("s1".into());
+        app.messages = history_messages(1, 2, "user", "original");
+        app.activate_focused_user_action(app.messages[0].clone(), 'e');
+        app.input.set("retained draft");
+        app.input.set_literal(true);
+        app.reconnect_request = Some((77, "s1".into()));
+        app.apply_reconnect_snapshot(
+            77,
+            history_result(history_messages(3, 102, "user", "tail"), true, 9, true),
+        );
+        assert_eq!(app.messages[0].seq, 3);
+
+        app.input_key(key(KeyCode::Enter));
+        app.submit_chat(true);
+        assert!(!app.edit_armed);
+        assert_eq!(app.editing_id.as_deref(), Some("history-1"));
+        assert_eq!(app.input.expanded(), "retained draft");
+        assert!(sent.try_recv().is_err());
+
+        app.request_older_history_page(3, 0);
+        let older = next_page_request(&sent);
+        call_jump_reply(
+            &mut app,
+            &tx,
+            older.id,
+            Some(history_result(
+                history_messages(1, 2, "user", "original"),
+                false,
+                9,
+                false,
+            )),
+        );
+        app.input_key(key(KeyCode::Enter));
+        assert!(
+            app.edit_armed,
+            "the restored original still requires confirmation"
+        );
+        assert_eq!(app.input.expanded(), "retained draft");
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_unsupported_reconnect_retires_only_the_answered_read() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        app.current = Some("s1".into());
+        app.offline = Some((Instant::now(), Instant::now()));
+        app.begin_reconnect_snapshot();
+        let stale = next_page_request(&sent).id;
+        app.on_event(Event::MessagesEdited {
+            session_id: "s1".into(),
+            metadata_only: None,
+        });
+        let unsupported = |id| ServerMessage::Response {
+            id,
+            ok: false,
+            result: Some(serde_json::json!({"code": codes::UNSUPPORTED})),
+            error: Some("unsupported request".into()),
+        };
+        tx.send(unsupported(stale)).unwrap();
+        app.drain_daemon();
+        let fresh = next_page_request(&sent).id;
+        assert_ne!(fresh, stale);
+        assert!(!app.pending.contains_key(&stale) && !app.pending_since.contains_key(&stale));
+        assert_eq!(app.reconnect_request.as_ref().unwrap().0, fresh);
+        assert!(app.pending_since.contains_key(&fresh));
+        app.reconnect_session_legacy(stale, app.history_generation);
+        assert!(sent.try_recv().is_err());
+        assert_eq!(app.reconnect_request.as_ref().unwrap().0, fresh);
+
+        tx.send(unsupported(fresh)).unwrap();
+        app.drain_daemon();
+        let legacy: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(legacy.request, Request::GetSession { id } if id == "s1"));
+        assert_eq!(app.reconnect_request.as_ref().unwrap().0, legacy.id);
+        call_jump_reply(
+            &mut app,
+            &tx,
+            legacy.id,
+            Some(reconnect_snapshot(false, vec![])),
+        );
+        assert!(app.reconnect_request.is_none() && app.offline.is_none());
+        assert!(sent.try_recv().is_err());
     }
 
     #[test]
