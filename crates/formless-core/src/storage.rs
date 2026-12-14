@@ -1474,6 +1474,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
         WHERE status IN ('success','failure');
 ";
 
+const RUN_MEMORIES_SQL: &str = "SELECT m.* FROM run_memories rm
+    JOIN memories m ON m.id=rm.memory_id WHERE rm.run_id=?1
+    ORDER BY m.scope, m.created_at, m.rowid";
+const RUN_MEMORY_COUNT_SQL: &str = "SELECT COUNT(*) FROM run_memories WHERE run_id=?1";
+
 const LATEST_CHECKPOINT_SQL: &str = "SELECT id, summary, up_to_seq FROM checkpoints
      WHERE session_id=?1 ORDER BY up_to_seq DESC, rowid DESC LIMIT 1";
 
@@ -1497,12 +1502,30 @@ fn grouped_usage_sql(by: &str, bounded: bool, utc_offset_minutes: Option<i32>) -
         "provider" => "CASE u.provider WHEN '' THEN 'default' ELSE u.provider END",
         "purpose" => "u.source",
         "session" => "u.session_id",
-        "role" => {
-            "COALESCE((SELECT t.role FROM task_stats t WHERE t.run_id=u.run_id LIMIT 1), 'main')"
-        }
+        "role" => "COALESCE(r.role, 'main')",
         _ => shifted_day
             .as_deref()
             .unwrap_or("substr(u.created_at, 1, 10)"),
+    };
+    // Usage records a Run, not a task. Resolve at most one unambiguous
+    // role per Run before joining, so repeated tasks never multiply charges.
+    let role_join = if by == "role" {
+        // Only group tasks for Runs in the requested usage window. Filter
+        // by Run ID, not task time: a Run may straddle the cutoff.
+        let in_range = if bounded {
+            "AND run_id IN (SELECT run_id FROM run_usage WHERE created_at >= ?1)"
+        } else {
+            ""
+        };
+        format!(
+            "LEFT JOIN (
+               SELECT run_id, MIN(role) AS role FROM task_stats
+               WHERE run_id <> '' {in_range}
+               GROUP BY run_id HAVING MIN(role) = MAX(role) AND MIN(role) <> ''
+             ) r ON r.run_id = u.run_id"
+        )
+    } else {
+        String::new()
     };
     let (label, order) = if by == "session" {
         (
@@ -1524,9 +1547,92 @@ fn grouped_usage_sql(by: &str, bounded: bool, utc_offset_minutes: Option<i32>) -
            SUM(u.cached_tokens), SUM(u.cache_write_tokens),
            CASE WHEN COUNT(u.cost)=COUNT(*) THEN SUM(u.cost) END, MAX(u.cost_unknown), {label}
          FROM run_usage u
+         {role_join}
          {filter}
          GROUP BY 1, 2, 3, (u.cost IS NULL), u.cost_unknown ORDER BY {order}"
     )
+}
+
+#[cfg(test)]
+#[test]
+fn role_usage_counts_each_request_once_even_when_tasks_share_a_run() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap().id;
+    // Sub-agents finish before the primary. Task costs cannot be inferred
+    // from their order or model: all of these calls used the same model.
+    for (run, role, hash) in [
+        ("mixed", "scout", "first"),
+        ("mixed", "critic", "second"),
+        ("mixed", "planner", ""),
+        ("same", "scout", "first"),
+        ("same", "scout", ""),
+        ("blank", "", ""),
+    ] {
+        store
+            .record_task(role, "m", &session, run, hash, 0, 0, 1, "completed")
+            .unwrap();
+    }
+    for (run, source, prompt_tokens) in [
+        ("mixed", "run", 10),
+        ("mixed", "agent", 20),
+        ("mixed", "agent", 30),
+        ("same", "run", 40),
+        ("legacy", "run", 50), // predates task stats
+        ("blank", "run", 60),
+    ] {
+        let usage = crate::provider::Usage {
+            prompt_tokens,
+            completion_tokens: 3,
+            cached_tokens: 2,
+            cache_write_tokens: 1,
+            cost: Some(0.125),
+            ..Default::default()
+        };
+        store
+            .record_usage_from(&session, run, "m", &usage, source)
+            .unwrap();
+    }
+
+    let roles = store.usage_grouped(None, "role").unwrap();
+    // Exercise the chart's bounded reader under a different scan order.
+    store
+        .conn
+        .execute_batch("PRAGMA reverse_unordered_selects = ON")
+        .unwrap();
+    let labeled = store
+        .usage_grouped_with_labels(Some("1970-01-01T00:00:00Z"), "role", Some(420))
+        .unwrap();
+    assert_eq!(
+        labeled,
+        roles
+            .iter()
+            .cloned()
+            .map(|row| (row, None))
+            .collect::<Vec<_>>()
+    );
+
+    let totals: Vec<_> = roles
+        .iter()
+        .map(|(role, _, _, p, c, cached, written, cost, _)| {
+            (role.as_str(), *p, *c, *cached, *written, cost.unwrap())
+        })
+        .collect();
+    assert_eq!(
+        totals,
+        [
+            ("main", 170, 15, 10, 5, 0.625),
+            ("scout", 40, 3, 2, 1, 0.125)
+        ]
+    );
+
+    let (ledger, _) = store.usage_rows(None, None).unwrap();
+    assert_eq!(ledger.len(), 1);
+    let (_, _, prompt, completion, cached, written, cost, _) = ledger[0];
+    let (a, b) = (totals[0], totals[1]);
+    assert_eq!(
+        (a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4, a.5 + b.5),
+        (prompt, completion, cached, written, cost.unwrap())
+    );
 }
 
 #[cfg(test)]
@@ -1542,7 +1648,7 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
          )
          INSERT INTO run_usage (session_id, run_id, model, prompt_tokens, completion_tokens,
                                 reasoning_tokens, cached_tokens, created_at, source, provider)
-         SELECT ?1, 'fixture', 'model', 1, 2, 0, 0,
+         SELECT ?1, printf('run-%d', n), 'model', 1, 2, 0, 0,
                 printf('2026-01-%02dT00:00:00Z', n % 28 + 1), 'run', ''
          FROM fixture",
             params![session],
@@ -1557,6 +1663,17 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
          INSERT INTO checkpoints (id, session_id, summary, up_to_seq, created_at)
          SELECT printf('fixture-%d', n), ?1, 'old', n, '2026-01-01T00:00:00Z' FROM fixture",
             params![session],
+        )
+        .unwrap();
+    // 1,929 Runs have no usage in the last day. Even the 71 in range
+    // have task history before the cutoff, which must still inform roles.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO task_stats (id, role, model, session_id, run_id, task_hash,
+                                     ms, tokens, turns, outcome, created_at)
+             SELECT run_id, 'scout', model, session_id, run_id, '', 1, 3, 1,
+                    'completed', '2025-12-31T00:00:00Z' FROM run_usage",
         )
         .unwrap();
     let newest = store.save_checkpoint(&session, "newest", 200).unwrap();
@@ -1585,17 +1702,28 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
     assert_eq!(latest, (newest, "newest".into(), 200));
 
     let since = "2026-01-28T00:00:00Z";
+    let range_search = "USING INDEX idx_run_usage_created (created_at>?)";
     let check_range = |sql: &str| {
         let usage_plan = plan(sql, since);
-        assert!(
-            usage_plan.contains("USING INDEX idx_run_usage_created (created_at>?)"),
-            "{usage_plan}"
-        );
+        assert!(usage_plan.contains(range_search), "{usage_plan}");
+        usage_plan
     };
     check_range(&usage_by_model_sql(true));
     for group in ["model", "provider", "purpose", "session", "role", "day"] {
-        check_range(&grouped_usage_sql(group, true, None));
+        let usage_plan = check_range(&grouped_usage_sql(group, true, None));
+        if group == "role" {
+            // Both the candidate Runs and the reported requests use the
+            // cutoff index. Never scan task history per request.
+            assert_eq!(usage_plan.matches(range_search).count(), 2, "{usage_plan}");
+            assert!(!usage_plan.contains("CORRELATED"), "{usage_plan}");
+        }
     }
+    let roles = store.usage_grouped(Some(since), "role").unwrap();
+    assert_eq!(roles.len(), 1);
+    assert_eq!(
+        (roles[0].0.as_str(), roles[0].3, roles[0].4),
+        ("scout", 71, 142)
+    );
     assert_eq!(
         store.usage_by_model(None).unwrap()["model"],
         (2000, 4000, 0)
@@ -10264,11 +10392,20 @@ impl Store {
     }
 
     pub fn list_memories(&self) -> Result<Vec<formless_protocol::MemoryInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT * FROM memories ORDER BY scope, created_at, rowid")?;
+        self.memory_rows(
+            "SELECT * FROM memories ORDER BY scope, created_at, rowid",
+            [],
+        )
+    }
+
+    fn memory_rows(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<formless_protocol::MemoryInfo>> {
+        let mut stmt = self.ps(sql)?;
         let mut rows: Vec<formless_protocol::MemoryInfo> = stmt
-            .query_map([], Self::row_memory)?
+            .query_map(params, Self::row_memory)?
             .collect::<rusqlite::Result<_>>()?;
         for memory in &mut rows {
             if let Ok(scope) = crate::memory::normalize_scope(&memory.scope) {
@@ -10354,20 +10491,16 @@ impl Store {
         Ok(())
     }
 
+    /// Only the linked notes, with the same current fields and order as list_memories.
     pub fn run_memories(&self, run_id: &str) -> Result<Vec<formless_protocol::MemoryInfo>> {
+        self.memory_rows(RUN_MEMORIES_SQL, [run_id])
+    }
+
+    /// Usage needs no note text. Both endpoints cascade on deletion since v88.
+    pub(crate) fn run_memory_count(&self, run_id: &str) -> Result<i64> {
         Ok(self
-            .list_memories()?
-            .into_iter()
-            .filter(|m| {
-                self.conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM run_memories WHERE run_id=?1 AND memory_id=?2)",
-                        params![run_id, m.id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false)
-            })
-            .collect())
+            .ps(RUN_MEMORY_COUNT_SQL)?
+            .query_row([run_id], |row| row.get(0))?)
     }
 
     /// Mark the enabled notes as used (a Session's prompt included them).
@@ -14987,6 +15120,63 @@ mod transcript_page_tests {
 #[cfg(test)]
 #[path = "storage_full_tests.rs"]
 mod storage_full_tests;
+
+#[cfg(test)]
+#[test]
+fn run_memory_reads_are_indexed_and_only_decode_linked_notes() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let session = store.create_session(None)?.id;
+    let run = store.create_run(&session)?;
+    let other = store.create_run(&session)?;
+    // Insertion order breaks ties, not the memory id or link order.
+    store.conn.execute_batch(
+        "INSERT INTO memories(id,text,dedup_key,enabled,created_at,updated_at) VALUES
+         ('z','first','first',0,'2',''), ('a','second','second',1,'2',''),
+         ('b','earlier','earlier',1,'1','');
+         WITH RECURSIVE fixture(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fixture WHERE n<2000)
+         INSERT INTO memories(id,text,dedup_key,created_at,updated_at)
+         SELECT 'other-'||n, 'fixture', 'other-'||n, '', '' FROM fixture;",
+    )?;
+    store.conn.execute(
+        "INSERT INTO run_memories SELECT ?1,id FROM memories WHERE id LIKE 'other-%'",
+        [&other],
+    )?;
+    store.set_run_memories(&run, &["a".into(), "b".into(), "z".into()])?;
+    // A malformed note in a different Run must not break this report.
+    store
+        .conn
+        .execute("UPDATE memories SET text=x'80' WHERE id='other-1'", [])?;
+    assert!(store.list_memories().is_err());
+    let rows = store.run_memories(&run)?;
+    assert_eq!(
+        rows.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["b", "z", "a"]
+    );
+    assert!(!rows[1].enabled);
+    assert_eq!(store.run_memory_count(&run)?, 3);
+    assert!(store.run_memories("absent")?.is_empty());
+    assert_eq!(store.run_memory_count("absent")?, 0);
+    // Count links without fetching text; detail decoding still surfaces errors.
+    assert_eq!(store.run_memory_count(&other)?, 2000);
+    assert!(store.run_memories(&other).is_err());
+    assert!(store.delete_memory("b")?);
+    assert_eq!(store.run_memory_count(&run)?, 2);
+    assert_eq!(store.run_memories(&run)?.len(), 2);
+
+    for sql in [RUN_MEMORIES_SQL, RUN_MEMORY_COUNT_SQL] {
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([&run], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        assert!(
+            plan.contains("(run_id=?)") && !plan.contains("SCAN "),
+            "{plan}"
+        );
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod run_memory_migration_tests {

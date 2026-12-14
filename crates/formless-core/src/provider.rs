@@ -349,6 +349,8 @@ pub struct Provider {
     /// Told before each retry wait, so clients can show "rate limited ·
     /// retrying in 8s (2/5)" instead of a plain wait (SPEC §4.4).
     on_retry: Option<RetryHook>,
+    /// Only installed on the provider clone used for a Run's compaction.
+    compaction_cancel: Option<CancellationToken>,
     /// Per-call warnings, such as an image that could not be attached.
     on_note: Option<NoteHook>,
     /// Shared breaker transitions, independently of a Session warning hook.
@@ -372,6 +374,11 @@ pub type UsageHook = Arc<dyn Fn(&str, &str, &Usage) -> Result<()> + Send + Sync>
 #[derive(Debug, thiserror::Error)]
 #[error("commit model usage before releasing budget admission")]
 pub(crate) struct UsageAccountingFailure;
+
+/// Stopping a Run isn't evidence that another summary model should be tried.
+#[derive(Debug, thiserror::Error)]
+#[error("interrupted")]
+pub(crate) struct CompactionInterrupted;
 
 /// Lifetime lease acquired before a model request and dropped after accounting.
 pub type RequestLease = Box<dyn std::any::Any + Send>;
@@ -1655,6 +1662,7 @@ impl Provider {
             structured_output: None,
             cache_key: None,
             on_retry: None,
+            compaction_cancel: None,
             on_note: None,
             on_breaker_note: None,
             on_usage: None,
@@ -1741,6 +1749,7 @@ impl Provider {
             structured_output: None,
             cache_key: None,
             on_retry: None,
+            compaction_cancel: None,
             on_note: None,
             on_breaker_note: None,
             on_usage: None,
@@ -1802,6 +1811,7 @@ impl Provider {
             credential_paths: Some(paths),
             cache_key: None,
             on_retry: None,
+            compaction_cancel: None,
             on_note: None,
             on_breaker_note: None,
             on_usage: None,
@@ -1910,6 +1920,25 @@ impl Provider {
     pub fn with_retry_hook(mut self, hook: RetryHook) -> Self {
         self.on_retry = Some(hook);
         self
+    }
+
+    pub(crate) fn for_run_compaction(&self, cancel: &CancellationToken) -> Self {
+        let mut scoped = self.clone();
+        scoped.compaction_cancel = Some(cancel.clone());
+        scoped
+    }
+
+    /// Observe cancellation between operations, never by dropping a request
+    /// or a credential refresh whose issuer may already have rotated a token.
+    pub(crate) fn check_compaction_cancel(&self) -> Result<()> {
+        if self
+            .compaction_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(CompactionInterrupted.into());
+        }
+        Ok(())
     }
 
     /// Report per-call warnings to `hook`. Standalone callers without a
@@ -3046,6 +3075,7 @@ impl Provider {
         let mut applied_fixes = Vec::new();
         let mut last_err = String::new();
         for (fallback_attempt, model) in models.iter().enumerate() {
+            self.check_compaction_cancel()?;
             let credential = self
                 .credential()
                 .await
@@ -3061,6 +3091,7 @@ impl Provider {
             // (#1088), so `sends` just bounds the total.
             let (mut attempt, mut sends) = (0, 0);
             'attempts: while attempt <= self.cfg.max_retries && sends <= attempt + MAX_RESENDS {
+                self.check_compaction_cancel()?;
                 sends += 1;
                 // Retain stricter endpoint repairs before extra_body can
                 // overwrite them again on a later physical attempt.
@@ -3116,6 +3147,7 @@ impl Provider {
                     .credential()
                     .await
                     .map_err(|error| auth.annotate(error))?;
+                self.check_compaction_cancel()?;
                 // A live key/OAuth refresh must not charge failures to a
                 // different credential identity captured before the refresh.
                 if self.breaker_key(model, &credential) != permit.key {
@@ -3193,6 +3225,7 @@ impl Provider {
                             response_complete,
                         )
                         .map_err(|error| auth.annotate(error))?;
+                        self.check_compaction_cancel()?;
                         let text = self.redact_native_diagnostic(&raw_text, &credential, Some(&b));
                         // Save every rejected response before any recovery can
                         // continue, including the final send at the resend cap.
@@ -3362,7 +3395,19 @@ impl Provider {
                     break 'attempts;
                 }
                 if attempt < self.cfg.max_retries {
-                    self.retry_wait(attempt, model, server_wait, reason).await;
+                    // Only the backoff is safe to drop. In particular, a 401
+                    // refresh above must persist the replacement before Esc
+                    // can stop the next attempt.
+                    let wait = self.retry_wait(attempt, model, server_wait, reason);
+                    if let Some(cancel) = &self.compaction_cancel {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(CompactionInterrupted.into()),
+                            () = wait => {}
+                        }
+                    } else {
+                        wait.await;
+                    }
                 }
                 attempt += 1;
             }
@@ -4159,6 +4204,7 @@ impl Provider {
         let body = json!({"model": model, "input": input});
         let mut auth = AuthRecovery::default();
         let (resp, permit) = loop {
+            self.check_compaction_cancel()?;
             // Admission belongs to each physical attempt; OAuth recovery state
             // belongs to this entire logical compaction request.
             let routing = crate::routing_observation::begin_attempt(
@@ -4173,6 +4219,7 @@ impl Provider {
                 .credential()
                 .await
                 .map_err(|error| auth.annotate(error))?;
+            self.check_compaction_cancel()?;
             let mut permit = self.breaker_permit(model, &credential).ok_or_else(|| {
                 anyhow!("model {model}: circuit breaker is open, probing, or at active-identity capacity")
             })?;
@@ -4220,6 +4267,7 @@ impl Provider {
                     response_complete,
                 )
                 .map_err(|error| auth.annotate(error))?;
+                self.check_compaction_cancel()?;
                 let text = self.redacted_error(&raw_text, &credential);
                 if status.as_u16() == 401 && self.recover_unauthorized(&credential, &mut auth).await
                 {
