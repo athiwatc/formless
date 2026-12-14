@@ -6380,10 +6380,10 @@
         const answerHere = lastAnswer && entry.items.includes(rendered.get(lastAnswer.id)) && !isRunning()
           && !(S.topicsAvailable && currentTopicAttempt());
         if (answerHere) {
-          const decorationKey = JSON.stringify([S.recap, S.rated, S.liveRun?.id, lastAnswer.id]);
+          const decorationKey = JSON.stringify([S.recap, S.rated, S.liveRun?.id, S.liveRun?.answerId, lastAnswer.id, sessionSeq]);
           if (!entry.decorations) entry.decorations = h("div", { class: "turn-actions" });
           if (entry.decorationKey !== decorationKey) {
-            entry.decorations.replaceChildren(...(S.recap ? [recapBlock(S.recap)] : []), rateButtons());
+            entry.decorations.replaceChildren(...(S.recap ? [recapBlock(S.recap)] : []), rateButtons(lastAnswer.id));
             entry.decorationKey = decorationKey;
           }
           entry.items.push(entry.decorations);
@@ -6413,19 +6413,23 @@
     note("The Session or latest Run changed. Open the action again.", true);
     return false;
   }
-  function rateButtons() {
+  function rateButtons(answerId) {
+    // Capture the owner at render, not when a stale button is pressed.
+    // Retry always targets the latest Run, independently of answer ownership.
+    const target = currentRunTarget();
+    const owned = target.run && answerId && S.liveRun.answerId === answerId;
     const rate = async (rating) => {
-      const target = currentRunTarget();
+      if (!owned || !ensureRunTarget(target) || S.liveRun?.answerId !== answerId) return;
       let comment = null;
       if (rating === "bad") {
         const input = h("textarea", { rows: 4, "aria-label": "Optional rating comment" });
         const save = await ask({ title: "What was wrong?", body: h("div", null, input), ok: "Submit rating" });
         if (save) comment = input.value || null;
       }
-      if (!ensureRunTarget(target)) return;
+      if (!ensureRunTarget(target) || S.liveRun?.answerId !== answerId) return;
       const r = await act({ type: "rate_run", session_id: target.session, run_id: target.run, rating, comment });
       if (r && target.session === S.current && target.sequence === sessionSeq
-          && target.run === (S.liveRun?.id || null) && (!target.run || !r.run_id || target.run === r.run_id)) {
+          && target.run === S.liveRun?.id && S.liveRun.answerId === answerId && (!r.run_id || target.run === r.run_id)) {
         S.rated = r.rating ? { session: target.session, run: r.run_id || target.run, rating: r.rating } : null;
         renderHistory();
         note(r.rating ? "rated " + (r.rating === "good" ? "👍" : "👎") : "rating cleared");
@@ -6434,7 +6438,7 @@
     const cur = S.rated?.session === S.current && S.rated?.run === (S.liveRun?.id || null) ? S.rated.rating : "";
     const btn = (rating, label, title) => h("button", { class: "btn ghost small" + (cur === rating ? " active" : ""), type: "button", title, "aria-pressed": String(cur === rating),
       onclick: () => rate(cur === rating ? "" : rating) }, label);
-    return h("div", { class: "rate" }, btn("good", "👍", "Good answer"), btn("bad", "👎", "Bad answer"),
+    return h("div", { class: "rate" }, ...(owned ? [btn("good", "👍", "Good answer"), btn("bad", "👎", "Bad answer")] : []),
       h("button", { class: "btn ghost small", type: "button", title: "Re-run your last message (/retry)", onclick: () => retryRun("") }, tr("Retry")),
       h("button", { class: "btn ghost small", type: "button", title: "Re-run your last message on another model; this answer stays in a fork", onclick: () => {
         const target = currentRunTarget();
@@ -7461,10 +7465,12 @@
     const resumable = u && ["paused", "interrupted"].includes(u.status) && !isRunning();
     const hints = [];
     const cap = S.stepLimit;
-    if (cap) hints.push(h("span", { class: "banner-text" }, cap.waived ? "This Run: step limit waived"
+    if (cap) hints.push(h("span", { class: "banner-text" }, cap.harness_steps != null
+      ? "Harness: step limit not enforced (" + cap.harness_steps + " configured)"
+      : cap.waived ? "This Run: step limit waived"
       : (cap.run_id ? "This Run" : "Next Run") + ": " + cap.max_steps + " steps"));
     // A later unfinished Run must not inherit the last answer's toggle.
-    if (S.rated && S.rated.session === S.current && S.rated.run !== S.liveRun?.id)
+    if (S.rated && S.rated.session === S.current && (S.rated.run !== S.liveRun?.id || !S.liveRun.answerId))
       hints.push(h("span", { class: "banner-text" }, "Last finished Run: rated " + S.rated.rating));
     box.classList.toggle("hidden", !resumable && !hints.length);
     if (!resumable) return box.replaceChildren(...hints);
@@ -11212,10 +11218,21 @@
   // event can release only its own cap, never an already queued /limit.
   function updateRunControls(ev) {
     let cap = S.stepLimit;
+    if (ev.type === "main_chat_backend_changed") {
+      if (!cap || S.mainChat?.id !== S.current) return;
+      cap.next_harness = ev.backend?.kind === "harness";
+      if (!cap.run_id) {
+        const configured = cap.harness_steps ?? cap.max_steps;
+        cap.max_steps = cap.next_harness ? null : configured;
+        cap.harness_steps = cap.next_harness ? configured : null;
+      }
+      return;
+    }
     const start = ev.type === "run_started";
     if (cap?.run_id && (start ? cap.run_id !== ev.run_id : cap.run_id === ev.run_id)) {
       cap = S.stepLimit = cap.profile_steps == null ? null
-        : { run_id: null, max_steps: cap.profile_steps, profile_steps: cap.profile_steps, waived: false };
+        : { run_id: null, max_steps: cap.next_harness ? null : cap.profile_steps, profile_steps: cap.profile_steps,
+          harness_steps: cap.next_harness ? cap.profile_steps : null, next_harness: !!cap.next_harness, waived: false };
     }
     if (start && cap && !cap.run_id) S.stepLimit = { ...cap, run_id: ev.run_id };
     if (ev.type === "run_finished" && ev.status !== "paused" && S.rated?.run !== ev.run_id) S.rated = null;
@@ -11226,12 +11243,25 @@
       ? { session: id, run: finished.run_id, rating: finished.rating } : null;
     S.stepLimit = result.step_limit || null;
     let latest = result.latest_run && result.latest_run.run_id;
+    // The latest assistant message may instead belong to an earlier Run.
+    // Only a closed (start, end] interval proves snapshot ownership.
+    const { start_message_seq: start, end_message_seq: end, status } = result.latest_run || {};
+    const answer = latest && S.messages.findLast(m => m.role === "assistant" && m.content);
+    let answerId = answer && !["paused", "running", "resumed"].includes(status)
+      && Number.isSafeInteger(start) && Number.isSafeInteger(end)
+      && Number.isSafeInteger(answer.seq) && answer.seq > start && answer.seq <= end ? answer.id : null;
     let recorded = result.last_recap || null;
     if (recorded && latest && recorded.run_id !== latest) recorded = null;
     let plan = result.plan || [], state = result.plan_state || null;
     for (const ev of events) {
+      if (ev.type === "main_chat_backend_changed") updateRunControls(ev);
       if (ev.session_id !== id) continue;
-      if (ev.type === "run_started") { latest = ev.run_id; recorded = null; }
+      if (ev.type === "run_started") {
+        if (latest !== ev.run_id) answerId = null;
+        latest = ev.run_id; recorded = null;
+      }
+      if (ev.type === "message_complete" && ev.run_id === latest) answerId = ev.answer_id;
+      if (ev.run_id === latest && (ev.type === "run_paused" || ev.status === "paused")) answerId = null;
       if (["run_started", "run_finished", "run_paused"].includes(ev.type) && (!latest || latest === ev.run_id)) updateRunControls(ev);
       if (ev.type === "run_recap" && (!latest || latest === ev.run_id)) recorded = { run_id: ev.run_id, recap: ev.recap };
       if (ev.type === "plan_updated") {
@@ -11245,7 +11275,7 @@
     S.plan = plan; S.planState = state;
     S.recap = recorded && recorded.recap;
     S.recapRunId = recorded && recorded.run_id;
-    if (latest) S.liveRun = { id: latest, ended: !S.running.has(id) };
+    S.liveRun = latest ? { id: latest, ended: !S.running.has(id), answerId } : null;
   }
   function applySessionLiveState(id, result, liveEvents) {
     if (typeof result.running !== "boolean" || !Array.isArray(result.pending_events)) return;
@@ -13127,7 +13157,7 @@
       } else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
         && !(ev.type === "message_appended" && ev.message?.role !== "assistant")) S.sessionSnapshot.retrying = null;
     }
-    if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
+    if (S.sessionSnapshot && ["main_chat_backend_changed", "run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
       S.sessionSnapshot.events.push(ev);
     }
     notifyFor(ev);
@@ -13135,6 +13165,10 @@
     switch (ev.type) {
       case "main_chat_backend_changed":
         S.mainBackend = ev.backend;
+        if (S.stepLimit && S.mainChat?.id === S.current) {
+          updateRunControls(ev);
+          renderRunBanner();
+        }
         renderTopicContext();
         break;
       case "deltas_dropped":
@@ -13173,6 +13207,17 @@
             ? ev.run_id === S.liveRun.id
             : S.streamingRun === S.liveRun.id && S.streaming && ev.message.content?.startsWith(S.streaming));
         const previous = liveReply && S.messages.at(-1);
+        if (here && ev.message.role === "assistant" && ev.message.content) {
+          // A native completion carries its Run ID. Harness replies are
+          // appends, so require an observed start and a new sequence.
+          const owner = ev.type === "message_complete" ? ev.run_id
+            : !S.sessionSnapshot && announcedRun?.session === ev.session_id && ev.message.seq > announcedRun.afterSeq
+              ? announcedRun.id : null;
+          if (owner && owner === S.liveRun?.id && !S.liveRun.ended) S.liveRun.answerId = ev.message.id;
+          if (S.sessionSnapshot && owner) {
+            S.sessionSnapshot.events.push({ type: "message_complete", session_id: ev.session_id, run_id: owner, answer_id: ev.message.id });
+          }
+        }
         // A persisted assistant step (e.g. text before a Tool call) replaces
         // the live stream, so the next step starts fresh.
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
@@ -13306,7 +13351,8 @@
           if (announcedRun?.session === ev.session_id && announcedRun.id === ev.run_id) announcedRun = null;
           clearLiveText();
           const focused = focusedLiveTools(S.liveTools || []);
-          S.liveTools = (S.liveTools || []).filter(t => t.status === "running" && t.handle || focused.has(t)); S.liveRun = { id: ev.run_id, ended: true };
+          S.liveTools = (S.liveTools || []).filter(t => t.status === "running" && t.handle || focused.has(t)); S.liveRun = { id: ev.run_id, ended: true,
+            answerId: ev.type === "run_paused" || ev.status === "paused" ? null : S.liveRun?.answerId };
           setActivity(null);
           if (ev.type === "run_paused") note("run paused: " + ((ev.explained && ev.explained.message) || ev.error), true);
           else if (ev.status === "abandoned") note("This run has ended; it cannot be resumed.");

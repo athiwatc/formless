@@ -1269,7 +1269,12 @@ automatically.
   `GetSessionPage` and `SetStepLimit` return `step_limit`, null when
   unconfigured or `{run_id, max_steps, profile_steps, waived}`: a null
   Run ID means next Run, and a waived continuation has no effective
-  `max_steps`. The web and TUI display this state on attach and reconnect.
+  `max_steps`. Main Chat harnesses do not enforce the native step cap:
+  `/limit N` is rejected there, but `/limit off` can clear a pending
+  override. A configured cap then appears as `harness_steps`, with
+  `max_steps` null. `next_harness: true` means the next Run is set to use
+  a harness. Switching backends never changes an admitted Run's mode.
+  The web and TUI display this state on attach and reconnect.
   A step is one successfully completed provider turn in the main agent loop;
   retries within a request do not each add a step. Sub-agent turns and
   Tool-side model completions are excluded, so this cap does not bound work
@@ -3851,7 +3856,11 @@ wanted. Each Run therefore records:
   comment). Both clients restore the verdict from `last_finished_run` in
   `GetSession` and `GetSessionPage`: null or `{run_id, rating}`, including
   an empty rating on a newer unrated result. A newer unfinished Run does
-  not inherit the previous verdict. Clicking a selected verdict again
+  not inherit the previous verdict. The TUI targets the displayed Run
+  when clearing it. Web verdict buttons require an answer belonging to
+  that Run; an interruption with no matching answer gets a separate
+  verdict label, not a toggle on an older answer. Retry still targets
+  the latest Run. Clicking a selected verdict again
   clears both the rating and its comment. Free text is absent from Session
   snapshots; use `runs show ID` to inspect a specific Run's feedback.
 

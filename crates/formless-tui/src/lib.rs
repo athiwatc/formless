@@ -686,7 +686,8 @@ fn reconnect_state_event(event: &Event) -> bool {
     attention_key(event).is_some()
         || matches!(
             event,
-            Event::RunStarted { .. }
+            Event::MainChatBackendChanged { .. }
+                | Event::RunStarted { .. }
                 | Event::RunFinished { .. }
                 | Event::RunPaused { .. }
                 | Event::QueueChanged { .. }
@@ -3595,6 +3596,11 @@ impl App {
         // was already rendered while the snapshot request was outstanding.
         for event in &events {
             match event {
+                Event::MainChatBackendChanged { backend }
+                    if self.topic.main().is_some_and(|main| main.id == session_id) =>
+                {
+                    controls.backend_changed(backend);
+                }
                 Event::RunStarted {
                     session_id: sid,
                     run_id,
@@ -8447,7 +8453,17 @@ impl App {
             ev @ (Event::HarnessPermissionRequested { .. }
             | Event::HarnessPermissionClosed { .. }) => self.topic_permission_event(ev),
             Event::TopicChanged { topic_id } => self.topic_changed(topic_id),
-            Event::MainChatBackendChanged { backend } => self.topic.main_backend_changed(backend),
+            Event::MainChatBackendChanged { backend } => {
+                if self
+                    .topic
+                    .main()
+                    .is_some_and(|main| self.is_current(&main.id))
+                {
+                    self.run_controls.backend_changed(&backend);
+                    self.run_state_revision = self.run_state_revision.wrapping_add(1);
+                }
+                self.topic.main_backend_changed(backend);
+            }
             Event::MessageAppended {
                 session_id,
                 message,
@@ -11876,7 +11892,13 @@ impl App {
                     Pending::RateRun(self.history_generation),
                     Request::RateRun {
                         session_id,
-                        run_id: None,
+                        // The daemon's default also considers legacy verdicts
+                        // on newer paused Runs. Clear exactly the one we show.
+                        run_id: if verb == "unrate" {
+                            self.run_controls.displayed_rating_run()
+                        } else {
+                            None
+                        },
                         rating: rating.into(),
                         comment: Some(comment.trim().to_string()).filter(|c| !c.is_empty()),
                     },
@@ -28986,7 +29008,9 @@ mod tests {
         };
         let mut snapshot = reconnect_snapshot(false, vec![]);
         snapshot["messages"] = serde_json::json!([msg("assistant", "answer")]);
-        snapshot["latest_run"] = serde_json::json!({"run_id":"r1", "status":"completed"});
+        // The newer paused Run can have a legacy rating. /unrate must
+        // never fall back to that Run when the displayed verdict is r1.
+        snapshot["latest_run"] = serde_json::json!({"run_id":"paused", "status":"paused"});
         snapshot["last_finished_run"] = serde_json::json!({"run_id":"r1","rating":"bad"});
         snapshot["step_limit"] =
             serde_json::json!({"run_id":null,"max_steps":4,"profile_steps":19,"waived":false});
@@ -29003,7 +29027,7 @@ mod tests {
         app.slash("unrate");
         assert!(
             matches!(reply(&mut app,serde_json::json!({"run_id":"r1","rating":""})),
-            Request::RateRun { rating, .. } if rating.is_empty())
+            Request::RateRun { rating, run_id: Some(run), .. } if rating.is_empty() && run == "r1")
         );
         assert!(!render(&mut app, 125, 30).contains("Last finished Run:"));
         app.slash("limit off");

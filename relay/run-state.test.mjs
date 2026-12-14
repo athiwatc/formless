@@ -34,17 +34,18 @@ test('reload restores the exact verdict and toggling bad off sends no comment or
   vm.runInContext(['rateButtons','currentRunTarget','ensureRunTarget','renderRunBanner'].map(fn).join('\n'),c);
   c.ask=()=>assert.fail('clearing a verdict must not re-prompt');
   c.act=async req=>{
-    if(req.type==='get_session')return {...snapshot('r1'),latest_run:{run_id:'r1',status:'completed'},
+    if(req.type==='get_session')return {...snapshot('r1'),messages:[{id:'a',seq:2,role:'assistant',content:'answer'}],
+      latest_run:{run_id:'r1',status:'completed',start_message_seq:1,end_message_seq:2},
       last_finished_run:{run_id:'r1',rating:'bad'},step_limit:{run_id:null,max_steps:4,profile_steps:19,waived:false}};
     sent.push(req);return {run_id:req.run_id,rating:req.rating};
   };
   await c.openSession('s');
   assert.match(text(elements.get('run-banner')),/Next Run: 4 steps/);
-  const bad=c.rateButtons().children[1];
+  const bad=c.rateButtons('a').children[1];
   assert.equal(bad.props['aria-pressed'],'true');
   await bad.props.onclick();
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{type:'rate_run',session_id:'s',run_id:'r1',rating:'',comment:null}]);
-  assert.equal(c.rateButtons().children[1].props['aria-pressed'],'false');
+  assert.equal(c.rateButtons('a').children[1].props['aria-pressed'],'false');
   c.act=async()=>({...snapshot('other'),session:{id:'other-session'}});
   await c.openSession('other-session');
   assert.equal(c.S.stepLimit,null);assert.equal(c.S.rated,null);
@@ -52,7 +53,7 @@ test('reload restores the exact verdict and toggling bad off sends no comment or
 });
 test('live and racing transitions keep feedback and one-shot caps bound to the right Run',async()=>{
   const {c,elements}=setup(), wait=deferred();
-  vm.runInContext(['rateButtons','renderRunBanner'].map(fn).join('\n'),c);
+  vm.runInContext(['rateButtons','currentRunTarget','renderRunBanner'].map(fn).join('\n'),c);
   c.act=()=>wait.promise;
   const loading=c.openSession('s');
   c.onEvent({type:'run_started',session_id:'s',run_id:'r2'});
@@ -61,7 +62,7 @@ test('live and racing transitions keep feedback and one-shot caps bound to the r
   await loading;
   const banner=()=>text(elements.get('run-banner'));
   assert.match(banner(),/This Run: 4 steps.*Last finished Run: rated good/);
-  assert.equal(c.rateButtons().children[0].props['aria-pressed'],'false');
+  assert.equal(c.rateButtons('old').children[0].props['aria-pressed'],undefined);
   c.onEvent({type:'run_finished',session_id:'s',run_id:'r1',status:'completed'});
   assert.match(banner(),/This Run: 4 steps/);
   c.onEvent({type:'run_finished',session_id:'s',run_id:'r2',status:'completed'});
@@ -70,6 +71,54 @@ test('live and racing transitions keep feedback and one-shot caps bound to the r
   c.onEvent({type:'run_finished',session_id:'s',run_id:'r2',status:'completed'});
   assert.equal(banner(),'Next Run: 7 steps');
   c.clearLiveState();assert.equal(banner(),'');
+});
+test('a rated interruption without an answer has its own banner and cannot clear via an old answer',async()=>{
+  const {c,elements}=setup(),sent=[];
+  vm.runInContext(['rateButtons','currentRunTarget','ensureRunTarget','renderRunBanner','retryRun'].map(fn).join('\n'),c);
+  const messages=[{id:'a',seq:2,role:'assistant',content:'prior answer'},{id:'q',seq:3,role:'user',content:'next'}];
+  let latest={run_id:'r1',status:'completed',start_message_seq:1,end_message_seq:2};
+  c.act=async req=>{
+    if(req.type==='get_session')return {...snapshot(latest.run_id),messages,latest_run:latest,
+      last_finished_run:{run_id:latest.run_id,rating:latest.run_id==='r1'?'good':'bad'}};
+    sent.push(req);return {};
+  };
+  await c.openSession('s');
+  const stale=c.rateButtons('a').children[0];
+  assert.equal(stale.props['aria-pressed'],'true');
+  for(const bounds of [[3,3],[null,null],[2,3],[0,1]]) {
+    latest={run_id:'r2',status:'interrupted',start_message_seq:bounds[0],end_message_seq:bounds[1]};
+    await c.openSession('s');
+    assert.match(text(elements.get('run-banner')),/Last finished Run: rated bad/);
+    assert.equal(c.rateButtons('a').children.some(b=>'aria-pressed' in b.props),false);
+  }
+  await stale.props.onclick();
+  assert.equal(sent.length,0);
+  const actions=c.rateButtons('a');
+  c.ask=async()=>true;
+  assert.equal(text(actions.children[0]),'Retry');
+  await actions.children[0].props.onclick();
+  assert.equal(sent.length,1);assert.equal(sent[0].type,'retry_run');assert.equal(sent[0].expected_run_id,'r2');
+});
+test('Main Chat cap honors the admitted backend until the active Run ends',async()=>{
+  const {c,elements}=setup();
+  vm.runInContext(fn('renderRunBanner'),c);
+  c.S.mainChat={id:'s'};c.renderTopicContext=()=>{};
+  c.act=async()=>({...snapshot('r1'),step_limit:{run_id:null,max_steps:null,profile_steps:19,harness_steps:4,next_harness:true,waived:false}});
+  await c.openSession('s');
+  const banner=()=>text(elements.get('run-banner'));
+  assert.match(banner(),/not enforced \(4 configured\)/);
+  c.onEvent({type:'run_started',session_id:'s',run_id:'r2'});
+  c.onEvent({type:'main_chat_backend_changed',backend:{kind:'inherit'}});
+  assert.match(banner(),/not enforced \(4 configured\)/);
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'r2',status:'completed'});
+  assert.equal(banner(),'Next Run: 19 steps');
+  c.onEvent({type:'run_started',session_id:'s',run_id:'r3'});
+  c.onEvent({type:'main_chat_backend_changed',backend:{kind:'harness'}});
+  assert.equal(banner(),'This Run: 19 steps');
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'r3',status:'completed'});
+  assert.match(banner(),/not enforced \(19 configured\)/);
+  c.onEvent({type:'main_chat_backend_changed',backend:{kind:'provider'}});
+  assert.equal(banner(),'Next Run: 19 steps');
 });
 test('opening an active run seeds final-answer announcement tracking',async()=>{
   const{c}=setup();const heard=[];

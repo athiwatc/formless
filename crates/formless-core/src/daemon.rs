@@ -5258,20 +5258,29 @@ impl Daemon {
                 session_id,
                 max_steps,
             } => {
-                self.with_store(|st| st.get_session(&session_id))?
-                    .context(RequestFailure::not_found("session not found"))?;
                 let profile = self.config().ok().and_then(|cfg| cfg.limits.run_steps);
-                let runs = self.runs.locked();
-                let active = runs.get(&session_id);
                 let cap = max_steps.filter(|n| *n > 0);
-                match cap {
-                    Some(n) => self.step_limits.locked().insert(session_id.clone(), n),
-                    None => self.step_limits.locked().remove(&session_id),
-                };
-                let step_limit = self.step_limit_snapshot(&session_id, active, profile);
-                Ok(
-                    json!({"max_steps": cap, "active_run": active.is_some(), "step_limit": step_limit}),
-                )
+                self.with_store(|st| {
+                    st.get_session(&session_id)?
+                        .context(RequestFailure::not_found("session not found"))?;
+                    let next_harness = matches!(
+                        st.session_main_chat_backend(Some(&session_id))?,
+                        MainChatBackend::Harness { .. }
+                    );
+                    let runs = self.runs.locked();
+                    let active = runs.get(&session_id);
+                    if cap.is_some() && self.limit_uses_harness(active, next_harness) {
+                        return Err(RequestFailure::invalid(
+                            "Main Chat harnesses do not enforce step limits; select a provider to set /limit",
+                        ).into());
+                    }
+                    match cap {
+                        Some(n) => self.step_limits.locked().insert(session_id.clone(), n),
+                        None => self.step_limits.locked().remove(&session_id),
+                    };
+                    let step_limit = self.step_limit_snapshot(&session_id, active, profile, next_harness);
+                    Ok(json!({"max_steps": cap, "active_run": active.is_some(), "step_limit": step_limit}))
+                })
             }
             Request::ResumeRun { session_id } => {
                 let _admission = self.forecast_admission.locked();
@@ -9916,7 +9925,8 @@ impl Daemon {
     /// run `run_end` hooks, and start the next queued message.
     async fn finish_run(self: &Arc<Self>, session_id: String, run_id: String, final_status: &str) {
         self.close_run_steering(&session_id, &run_id);
-        let _policy_owner = self.run_admissions.locked().remove(&run_id);
+        // Keep the admitted backend visible until its matching controls go.
+        let _policy_owner = self.run_admissions.locked().get(&run_id).cloned();
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
@@ -10008,6 +10018,7 @@ impl Daemon {
     /// maps. A /limit set once controls have gone belongs to the next Run.
     fn release_run_controls(&self, session: &str, run: &str) {
         let mut runs = self.runs.locked();
+        self.run_admissions.locked().remove(run);
         if runs.get(session).is_some_and(|c| c.run_id == run) {
             runs.remove(session);
             self.budget_waived.locked().remove(session);
@@ -10016,24 +10027,40 @@ impl Daemon {
         }
     }
 
+    fn limit_uses_harness(&self, active: Option<&RunCtl>, next_harness: bool) -> bool {
+        active
+            .and_then(|ctl| {
+                self.run_admissions
+                    .locked()
+                    .get(&ctl.run_id)
+                    .map(|run| run.harness.is_some())
+            })
+            .unwrap_or(next_harness)
+    }
+
     fn step_limit_snapshot(
         &self,
         session: &str,
         active: Option<&RunCtl>,
         profile_steps: Option<u64>,
+        next_harness: bool,
     ) -> Option<RunStepLimit> {
         let per_run = self.step_limits.locked().get(session).copied();
         let max = per_run.map(u64::from).or(profile_steps)?;
         // Resume bypasses these checks for one continuation (check_budget).
         // Pipeline-only options cannot be resumed.
-        let waived = active.is_some()
+        let harness = self.limit_uses_harness(active, next_harness);
+        let waived = !harness
+            && active.is_some()
             && (self.step_limit_waived.locked().contains(session)
                 || self.budget_waived.locked().contains(session));
         Some(RunStepLimit {
             run_id: active.map(|run| run.run_id.clone()),
-            max_steps: (!waived).then_some(max),
+            max_steps: (!waived && !harness).then_some(max),
             profile_steps,
             waived,
+            harness_steps: harness.then_some(max),
+            next_harness,
         })
     }
 

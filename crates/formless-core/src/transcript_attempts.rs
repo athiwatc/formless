@@ -251,6 +251,10 @@ impl Daemon {
                     .transpose()?
                     .flatten();
                 let last_finished = st.last_finished_run(&id)?;
+                let next_harness = matches!(
+                    st.session_main_chat_backend(Some(&id))?,
+                    MainChatBackend::Harness { .. }
+                );
                 let last_recap = st.latest_recorded_run_recap(&id)?;
                 // Hold the writer mutex through this sample: terminal
                 // capture commits its recap before releasing controls.
@@ -274,7 +278,7 @@ impl Daemon {
                     l,
                     latest,
                     last_finished,
-                    self.step_limit_snapshot(&id, control, profile_steps),
+                    self.step_limit_snapshot(&id, control, profile_steps, next_harness),
                     last_recap,
                     running,
                     steerable_run_id,
