@@ -45076,6 +45076,10 @@ mod tests {
         config.save(&app.paths).unwrap();
         let (client, sent) = DaemonClient::recording();
         app.client = Some(client);
+        app.messages.push(MessageInfo {
+            id: "message-1".into(),
+            ..history_message("s1", 1, "Original".into())
+        });
         app.editing_id = Some("message-1".into());
         app.input.set(" /memory");
 

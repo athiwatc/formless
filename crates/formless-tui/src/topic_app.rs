@@ -1831,6 +1831,16 @@ mod tests {
                         stale: false,
                     });
                 } else {
+                    app.messages.push(MessageInfo {
+                        id: "m".into(),
+                        session_id: "main".into(),
+                        seq: 1,
+                        role: "user".into(),
+                        content: "Original ".into(),
+                        created_at: String::new(),
+                        meta: None,
+                        generated_by: None,
+                    });
                     app.editing_id = Some("m".into());
                 }
                 app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
