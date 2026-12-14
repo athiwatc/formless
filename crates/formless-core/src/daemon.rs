@@ -17101,7 +17101,7 @@ impl Daemon {
         }
         u.cost = cost.filter(|_| u.prompt_tokens + u.completion_tokens > 0);
         if let Some(r) = run_id {
-            u.memories = self.with_reader(|st| st.run_memories(r))?.len() as i64;
+            u.memories = self.with_reader(|st| st.run_memory_count(r))?;
         }
         Ok(u)
     }

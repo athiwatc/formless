@@ -1474,6 +1474,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
         WHERE status IN ('success','failure');
 ";
 
+const RUN_MEMORIES_SQL: &str = "SELECT m.* FROM run_memories rm
+    JOIN memories m ON m.id=rm.memory_id WHERE rm.run_id=?1
+    ORDER BY m.scope, m.created_at, m.rowid";
+const RUN_MEMORY_COUNT_SQL: &str = "SELECT COUNT(*) FROM run_memories WHERE run_id=?1";
+
 const LATEST_CHECKPOINT_SQL: &str = "SELECT id, summary, up_to_seq FROM checkpoints
      WHERE session_id=?1 ORDER BY up_to_seq DESC, rowid DESC LIMIT 1";
 
@@ -10347,11 +10352,20 @@ impl Store {
     }
 
     pub fn list_memories(&self) -> Result<Vec<formless_protocol::MemoryInfo>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT * FROM memories ORDER BY scope, created_at, rowid")?;
+        self.memory_rows(
+            "SELECT * FROM memories ORDER BY scope, created_at, rowid",
+            [],
+        )
+    }
+
+    fn memory_rows(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<formless_protocol::MemoryInfo>> {
+        let mut stmt = self.ps(sql)?;
         let mut rows: Vec<formless_protocol::MemoryInfo> = stmt
-            .query_map([], Self::row_memory)?
+            .query_map(params, Self::row_memory)?
             .collect::<rusqlite::Result<_>>()?;
         for memory in &mut rows {
             if let Ok(scope) = crate::memory::normalize_scope(&memory.scope) {
@@ -10437,20 +10451,16 @@ impl Store {
         Ok(())
     }
 
+    /// Only the linked notes, with the same current fields and order as list_memories.
     pub fn run_memories(&self, run_id: &str) -> Result<Vec<formless_protocol::MemoryInfo>> {
+        self.memory_rows(RUN_MEMORIES_SQL, [run_id])
+    }
+
+    /// Usage needs no note text. Both endpoints cascade on deletion since v88.
+    pub(crate) fn run_memory_count(&self, run_id: &str) -> Result<i64> {
         Ok(self
-            .list_memories()?
-            .into_iter()
-            .filter(|m| {
-                self.conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM run_memories WHERE run_id=?1 AND memory_id=?2)",
-                        params![run_id, m.id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false)
-            })
-            .collect())
+            .ps(RUN_MEMORY_COUNT_SQL)?
+            .query_row([run_id], |row| row.get(0))?)
     }
 
     /// Mark the enabled notes as used (a Session's prompt included them).
@@ -15070,6 +15080,63 @@ mod transcript_page_tests {
 #[cfg(test)]
 #[path = "storage_full_tests.rs"]
 mod storage_full_tests;
+
+#[cfg(test)]
+#[test]
+fn run_memory_reads_are_indexed_and_only_decode_linked_notes() -> Result<()> {
+    let store = Store::open_in_memory()?;
+    let session = store.create_session(None)?.id;
+    let run = store.create_run(&session)?;
+    let other = store.create_run(&session)?;
+    // Insertion order breaks ties, not the memory id or link order.
+    store.conn.execute_batch(
+        "INSERT INTO memories(id,text,dedup_key,enabled,created_at,updated_at) VALUES
+         ('z','first','first',0,'2',''), ('a','second','second',1,'2',''),
+         ('b','earlier','earlier',1,'1','');
+         WITH RECURSIVE fixture(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fixture WHERE n<2000)
+         INSERT INTO memories(id,text,dedup_key,created_at,updated_at)
+         SELECT 'other-'||n, 'fixture', 'other-'||n, '', '' FROM fixture;",
+    )?;
+    store.conn.execute(
+        "INSERT INTO run_memories SELECT ?1,id FROM memories WHERE id LIKE 'other-%'",
+        [&other],
+    )?;
+    store.set_run_memories(&run, &["a".into(), "b".into(), "z".into()])?;
+    // A malformed note in a different Run must not break this report.
+    store
+        .conn
+        .execute("UPDATE memories SET text=x'80' WHERE id='other-1'", [])?;
+    assert!(store.list_memories().is_err());
+    let rows = store.run_memories(&run)?;
+    assert_eq!(
+        rows.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["b", "z", "a"]
+    );
+    assert!(!rows[1].enabled);
+    assert_eq!(store.run_memory_count(&run)?, 3);
+    assert!(store.run_memories("absent")?.is_empty());
+    assert_eq!(store.run_memory_count("absent")?, 0);
+    // Count links without fetching text; detail decoding still surfaces errors.
+    assert_eq!(store.run_memory_count(&other)?, 2000);
+    assert!(store.run_memories(&other).is_err());
+    assert!(store.delete_memory("b")?);
+    assert_eq!(store.run_memory_count(&run)?, 2);
+    assert_eq!(store.run_memories(&run)?.len(), 2);
+
+    for sql in [RUN_MEMORIES_SQL, RUN_MEMORY_COUNT_SQL] {
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([&run], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        assert!(
+            plan.contains("(run_id=?)") && !plan.contains("SCAN "),
+            "{plan}"
+        );
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod run_memory_migration_tests {
