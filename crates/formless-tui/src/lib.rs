@@ -8371,7 +8371,11 @@ impl App {
                 }
             }
         }
-        if self.offline.is_some() && self.client.is_some() && reconnect_state_event(&ev) {
+        // Buffered rows are replayed after the authoritative tail is reconciled.
+        // Keep them out of the cached range until then, even across read retries.
+        let buffered_for_reconnect =
+            self.offline.is_some() && self.client.is_some() && reconnect_state_event(&ev);
+        if buffered_for_reconnect {
             self.reconnect_events.push(ev.clone());
             if attention_key(&ev).is_some() {
                 return;
@@ -8416,7 +8420,8 @@ impl App {
                         self.streaming.clear();
                         self.thinking.clear();
                     }
-                    if !self.messages.iter().any(|m| m.id == message.id) {
+                    if !buffered_for_reconnect && !self.messages.iter().any(|m| m.id == message.id)
+                    {
                         self.messages.push(message);
                     }
                 }
@@ -8802,7 +8807,7 @@ impl App {
                 {
                     self.activity = None;
                 }
-                if !self.messages.iter().any(|m| m.id == message.id) {
+                if !buffered_for_reconnect && !self.messages.iter().any(|m| m.id == message.id) {
                     self.messages.push(message);
                 }
             }
@@ -28931,6 +28936,82 @@ mod tests {
             assert_eq!(app.messages.last().unwrap().seq, tail_start + 99);
             assert_eq!(app.history_revision, Some(9));
         }
+    }
+
+    #[test]
+    fn reconnect_live_messages_never_bridge_a_missing_history_page() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        app.current = Some("s1".into());
+        app.offline = Some((Instant::now(), Instant::now()));
+        app.messages = history_messages(1, 100, "assistant", "cached");
+        app.history_revision = Some(9);
+        app.begin_reconnect_snapshot();
+        let first = next_page_request(&sent);
+        let appended = Event::MessageAppended {
+            session_id: "s1".into(),
+            message: history_message("s1", 251, "appended".into()),
+        };
+        app.on_event(appended.clone());
+        // An incomplete read must not leave the live row in the cache for the retry.
+        call_jump_reply(&mut app, &tx, first.id, Some(serde_json::json!({})));
+        assert!(app.reconnect_request.is_none() && app.offline.is_some());
+        assert_eq!(app.messages.last().unwrap().seq, 100);
+
+        app.begin_reconnect_snapshot();
+        let fresh = next_page_request(&sent);
+        app.on_event(appended);
+        app.streaming = "in flight".into();
+        app.thinking = "reasoning".into();
+        app.on_event(Event::MessageComplete {
+            session_id: "s1".into(),
+            run_id: "run".into(),
+            message: history_messages(252, 252, "assistant", "completed")
+                .pop()
+                .unwrap(),
+        });
+        assert!(app.streaming.is_empty() && app.thinking.is_empty());
+        assert_eq!(app.messages.last().unwrap().seq, 100);
+        call_jump_reply(
+            &mut app,
+            &tx,
+            fresh.id,
+            Some(history_result(
+                history_messages(152, 251, "user", "tail"),
+                true,
+                9,
+                false,
+            )),
+        );
+        assert!(app.messages.iter().map(|m| m.seq).eq(152..=252));
+        assert_eq!(app.messages.last().unwrap().content, "completed-252");
+
+        app.request_older_history_page(152, 0);
+        let older = next_page_request(&sent);
+        assert!(matches!(
+            older.request,
+            Request::GetSessionPage {
+                before_seq: Some(152),
+                known_revision: Some(9),
+                limit: Some(100),
+                ..
+            }
+        ));
+        call_jump_reply(
+            &mut app,
+            &tx,
+            older.id,
+            Some(history_result(
+                history_messages(52, 151, "user", "older"),
+                true,
+                9,
+                false,
+            )),
+        );
+        assert!(app.messages.iter().map(|m| m.seq).eq(52..=252));
     }
 
     #[test]
