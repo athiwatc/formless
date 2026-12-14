@@ -3605,13 +3605,37 @@ test('forecast generation invalidates history, Tool and settings revisions witho
     assert.equal(c.$('forecast-hint').textContent,'',type);
   }
 });
+test('retry warns before dispatch and does not follow a changed Run through the warning', async () => {
+  for (const mode of ['cancel', 'changed', 'confirm']) {
+    const calls = [], warnings = [];
+    const c = forecastContext(['retryRun'], {
+      ask: async options => {
+        warnings.push(options.text);
+        if (mode === 'changed') c.S.liveRun = {id: 'newer'};
+        return mode !== 'cancel';
+      },
+      act: async request => { calls.push(request); return {original_session: '12345678-rest'}; },
+      refreshSessions() {},
+    });
+    c.S.liveRun = {id: 'original'};
+    await c.retryRun('alternate');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Tool effects are not undone and may repeat/);
+    assert.equal(calls.length, mode === 'confirm' ? 1 : 0, mode);
+    if (mode === 'confirm') {
+      assert.equal(calls[0].expected_run_id, 'original');
+      assert.equal(calls[0].model, 'alternate');
+    }
+  }
+});
+
 test('resume and retry require prospective consent before sending their commands', async () => {
   for (const action of ['resume','retry']) {
     for (const accepted of [false,true]) {
       const calls=[];
       const c=forecastContext(['forecastStamp','confirmForecast',action==='resume'?'resumeRun':'retryRun'], {
         request:async r=>{calls.push(r);return r.type==='forecast_run'?{confirmation_required:true,confirmation_id:'quote',hint:'$2',warnings:[]}:{confirmed:true};},
-        ask:async()=>accepted,act:async r=>{calls.push(r);return {};},renderRunBanner(){},refreshSessions(){},
+        ask:async({title})=>title==='Retry this answer?' || accepted,act:async r=>{calls.push(r);return {};},renderRunBanner(){},refreshSessions(){},
       });
       c.S.settings={limits:{forecast_confirm_usd:1}};c.$('input').value='another draft';
       if(action==='resume')await c.resumeRun();else await c.retryRun('specific-model');

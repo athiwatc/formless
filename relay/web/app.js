@@ -6443,6 +6443,8 @@
   // Re-run the last user message, on `model` for that Run when given.
   async function retryRun(model, target = currentRunTarget()) {
     if (!ensureRunTarget(target)) return;
+    if (!(await ask({ title: "Retry this answer?", text: "The old answer stays in a fork. Earlier Tool effects are not undone and may repeat.", ok: "Retry" }))) return;
+    if (!ensureRunTarget(target)) return;
     const sid = target.session;
     if (S.settings && S.settings.limits && S.settings.limits.forecast_confirm_usd != null) {
       try { if (!(await confirmForecast(sid, "", {retry:true,model:model || null,edit_message_id:null}))) return; }
@@ -6451,7 +6453,7 @@
     if (!ensureRunTarget(target)) return;
     const r = await act({ type: "retry_run", session_id: sid, expected_run_id: target.run, model: model || null });
     if (!r) return;
-    note("retrying" + (r.model ? " on " + r.model : "") + (r.original_session ? "; the previous answer is kept in \"… · original answer\"" : ""));
+    note("retrying" + (r.model ? " on " + r.model : "") + (r.original_session ? "; previous answer saved as \"Original " + r.original_session.slice(0, 8) + "\" in Sessions" : ""));
     if (r.original_session) refreshSessions();
   }
 
@@ -12070,7 +12072,7 @@
       return cancelTool(t && t.handle);
     } },
     { name: "resend", group: "Run control", desc: "re-send a stalled provider request", run: retryProviderRequest },
-    { name: "retry", args: "[--model MODEL]", group: "Run control", desc: "re-run your last message, optionally on another model (the old answer stays in a fork)", run: (arg) => retryRun((arg || "").replace(/^--model\s*/, "").trim()) },
+    { name: "retry", args: "[--model MODEL]", group: "Run control", desc: "retry the last task; keeps a fork but does not undo Tool effects", run: (arg) => retryRun((arg || "").replace(/^--model\s*/, "").trim()) },
     { name: "test", args: "[MODEL]", group: "Settings", desc: "test a model: latency, streaming, reasoning, tool calls", run: async (arg) => {
       const s = S.sessions.find((x) => x.id === S.current);
       const model = (arg || "").trim() || (s && s.model) || (S.settings && S.settings.provider && S.settings.provider.model);

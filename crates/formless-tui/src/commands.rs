@@ -4,6 +4,9 @@
 
 use formless_core::fuzzy::fuzzy_match;
 
+pub(crate) const RETRY_WARNING: &str =
+    "Retry does not undo earlier Tool effects. Actions may run again.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
     Session,
@@ -149,7 +152,7 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "retry",
         "[--model MODEL]",
-        "re-run your last message, optionally on another model; the old answer stays in a fork",
+        "retry the last task in place; keeps a fork but does not undo Tool effects",
         Session,
     ),
     cmd(

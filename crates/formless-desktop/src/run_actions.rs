@@ -45,7 +45,7 @@ impl Kind {
         Self::Queue(crate::message_queue::Operation::Enqueue) => "Text only; attachments are not supported. Waits for the current Run, but may start a new Run immediately if the current one ends first. Review the forecast and explicitly confirm. Deferred work is re-estimated by the daemon; it may be held for cost confirmation. Never replayed after a disconnect.",
         Self::Queue(_) => "Changes the reviewed queue item only. Edits are revision-checked by the daemon. Remove cancels this queued follow-up, not the active Run. Queue changes may race with automatic dispatch; nothing is replayed after disconnect.",
         Self::Edit => "Replaces the last user message and removes everything after it. Starts provider work after forecast consent. The composer draft is kept.",
-        Self::Retry => "Re-runs the last user message. The original answer is preserved in a fork. Optional alternate model applies to this Run only. Starts provider work after forecast consent.",
+        Self::Retry => "Re-runs the last task and keeps the old answer in a fork. Earlier Tool effects are not undone and may repeat. An alternate model applies only to this Run. Starts provider work after forecast consent.",
         Self::Compact => "Invokes the provider to summarize this Session. No compaction cost estimate is available. Replaces history in the context with a checkpoint; persisted messages remain. Optional focus below.",
         Self::Delete => "Stops any active Run and deletes this Session. Review the exact Session identity before confirming. Nothing is replayed after a disconnect.",
         Self::Cwd => "Directory on the daemon's machine, not this desktop. Empty clears the override. Applies at the next step of an active Run. Does not start provider work.",
@@ -671,6 +671,7 @@ mod tests {
         ] {
             assert!(action(kind).forecast().is_none());
         }
+        assert!(Kind::Retry.help().contains("Tool effects are not undone"));
         assert!(Kind::Compact.help().contains("Invokes the provider"));
         assert!(Kind::Compact.help().contains("No compaction cost estimate"));
     }
