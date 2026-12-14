@@ -468,7 +468,7 @@ async fn retry_override_is_the_immutable_forecast_and_dispatch_model() {
 }
 
 #[tokio::test]
-async fn retry_run_preserves_steer_provenance_when_content_is_unchanged() {
+async fn retry_run_rejects_a_steer_and_preserves_its_provenance() {
     let env = crate::credential_env::EnvGuard::isolated();
     let (_root, paths, d, sid, mut cfg) = setup(&env);
     cfg.limits.forecast_confirm_usd = None;
@@ -488,21 +488,28 @@ async fn retry_run_preserves_steer_provenance_when_content_is_unchanged() {
             ),
         )
         .unwrap();
-    d.handle(Request::RetryRun {
-        session_id: sid.clone(),
-        expected_run_id: None,
-        model: None,
-        keep_original: false,
-    })
-    .await
-    .unwrap();
+    st.append_message(&sid, "assistant", "kept answer").unwrap();
+    let before = st.last_run(&sid).unwrap();
+    let error = d
+        .handle(Request::RetryRun {
+            session_id: sid.clone(),
+            expected_run_id: None,
+            model: None,
+            keep_original: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("mid-Run steer"));
+    assert_eq!(st.last_run(&sid).unwrap(), before);
+    assert!(d.runs.locked().is_empty());
+    assert_eq!(st.list_sessions().unwrap().len(), 1);
+    assert_eq!(st.list_messages(&sid).unwrap()[1].content, "kept answer");
     let retried = st.get_message(&sid, &user.id).unwrap().unwrap();
     let meta: Value = serde_json::from_str(retried.meta.as_deref().unwrap()).unwrap();
     assert_eq!(meta["review_context"]["path"], "fixture.rs");
     assert_eq!(meta["steer"]["run_id"], "source-run");
     assert_eq!(meta["steer"]["step"], 2);
     assert_eq!(meta["steer"]["context_included"], true);
-    cancel_fixture_run(&d, &sid).await;
 }
 
 #[test]
