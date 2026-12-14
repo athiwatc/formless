@@ -326,6 +326,7 @@ async fn future_attempt_send_midrun_barrier_and_legacy_reset_have_real_wire_boun
     let subscribed = observer
         .request(Request::SubscribeTranscriptAttempts {
             session_id: fixture.session.clone(),
+            step_review_session: None,
         })
         .await;
     assert_eq!(subscribed["mode"], "future_attempts_only_v1");
@@ -386,6 +387,7 @@ async fn future_attempt_send_midrun_barrier_and_legacy_reset_have_real_wire_boun
             sessions: Some(vec![fixture.session.clone()]),
             deltas: true,
             client: None,
+            step_review_session: None,
         })
         .await;
     observer.events.clear();
@@ -447,6 +449,7 @@ async fn future_attempt_provider_retry_has_one_turn_new_attempt_and_a_complete_p
     observer
         .request(Request::SubscribeTranscriptAttempts {
             session_id: fixture.session.clone(),
+            step_review_session: None,
         })
         .await;
     send(&mut observer, &fixture.session).await;

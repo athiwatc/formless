@@ -407,6 +407,7 @@ enum Pending {
     },
     /// A step-mode decision (errors keep the step waiting).
     StepDecision,
+    ReviewStep,
     /// `/status`, `/storage`, `/gc [run]`, `/backup` (SPEC §9.6).
     DaemonStatus,
     Storage,
@@ -3341,6 +3342,7 @@ impl App {
             sessions: Some(vec![session_id.clone()]),
             deltas: true,
             client: Some("TUI".into()),
+            step_review_session: Some(session_id.clone()),
         });
         self.pending.insert(subscribe, Pending::Subscribed);
         self.pending_since.insert(subscribe, Instant::now());
@@ -4180,6 +4182,9 @@ impl App {
                 _ => None,
             };
             let id = c.send(req);
+            if matches!(&kind, Pending::ReviewStep) {
+                self.step_notice.read = Some(id);
+            }
             if matches!(&kind, Pending::ListSessions) {
                 self.marked
                     .legacy_requested(id, self.session_page_generation);
@@ -6989,6 +6994,7 @@ impl App {
                         }
                         // StepResolved clears the waiting call.
                         Pending::StepDecision => {}
+                        Pending::ReviewStep => self.finish_step_review(id, &result),
                         Pending::TestModel => self.notes.push(model_test_note(&result)),
                         Pending::Routing => {
                             self.pager = Some(Pager {
@@ -8169,6 +8175,7 @@ impl App {
                 sessions: Some(vec![id.clone()]),
                 deltas: true,
                 client: Some("TUI".into()),
+                step_review_session: Some(id.clone()),
             },
         );
         if self.offline.is_none() {
@@ -11698,6 +11705,7 @@ impl App {
                     },
                 );
             }
+            "review-step" => self.request_step_review(),
             "step" => {
                 if let Some(session_id) = self.current.clone() {
                     self.step_notice = Default::default();

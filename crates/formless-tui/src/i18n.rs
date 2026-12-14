@@ -408,6 +408,10 @@ const TH: &[(&str, &str)] = &[
         "ย้อนการแก้ไขไฟล์ของงานล่าสุด (ไฟล์เดียวหรือทั้งหมด)",
     ),
     (
+        "TUI: recheck a pending Step before choosing an action",
+        "TUI: ตรวจสอบขั้นตอนที่ค้างอยู่อีกครั้งก่อนเลือกการดำเนินการ",
+    ),
+    (
         "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
         "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น (Enter ทำ, e แก้, s ข้าม)",
     ),

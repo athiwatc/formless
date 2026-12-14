@@ -1,6 +1,7 @@
 //! Read-only evidence from the current connection's latest Session read.
-//! Never retain arguments, reconstruct a live prompt, or answer from inventory.
-use super::{bold_fg, App, Color, Event, Line};
+//! Attachment never captures the composer or retains arguments. Explicit
+//! review re-reads the same pending identity before presenting controls.
+use super::{bold_fg, App, Color, Event, Line, Pending, PendingStep, Request, View};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -9,6 +10,7 @@ pub(super) struct State {
     shown: Option<Identity>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Identity {
     session: String,
     run: String,
@@ -94,12 +96,76 @@ impl App {
         }
     }
 
-    pub(super) fn step_notice_line(&self) -> Option<Line<'static>> {
+    fn current_step_notice(&self) -> Option<&Identity> {
         let (session, run) = self.notice_context()?;
-        let shown = self.step_notice.shown.as_ref()?;
-        (shown.session == session && shown.run == run).then(|| Line::styled(
-            "  Pending Step review detected. Use a client showing the live prompt, or /stop this Run.",
+        self.step_notice
+            .shown
+            .as_ref()
+            .filter(|shown| shown.session == session && shown.run == run)
+    }
+
+    pub(super) fn step_notice_line(&self) -> Option<Line<'static>> {
+        self.current_step_notice()?;
+        Some(Line::styled(
+            "  Pending Step review detected. /review-step checks the live prompt; /stop interrupts the Run.",
             bold_fg(self.color, Color::Magenta),
         ))
+    }
+
+    pub(super) fn request_step_review(&mut self) {
+        let Some(shown) = self.current_step_notice() else {
+            self.notes.push("No pending Step notice to review.".into());
+            return;
+        };
+        self.request(
+            Pending::ReviewStep,
+            Request::GetSessionPage {
+                id: shown.session.clone(),
+                after_seq: None,
+                known_revision: None,
+                before_seq: None,
+                limit: Some(1),
+            },
+        );
+    }
+
+    pub(super) fn finish_step_review(&mut self, request: u64, value: &Value) {
+        // Newer reads, live events and reconnects all invalidate this request.
+        if self.step_notice.read != Some(request) {
+            return;
+        }
+        self.step_notice.read = None;
+        if self.view != View::Chat || !self.input.is_empty() {
+            self.notes
+                .push("Review cancelled. Use /review-step again with the composer empty.".into());
+            return;
+        }
+        let prompt = self
+            .notice_identity(value)
+            .filter(|fresh| self.current_step_notice() == Some(fresh))
+            .and_then(|_| {
+                serde_json::from_value::<formless_protocol::PendingStep>(
+                    value["pending_steps"]["prompts"][0].clone(),
+                )
+                .ok()
+            });
+        self.step_notice = Default::default();
+        let Some(prompt) = prompt else {
+            self.notes
+                .push("Step changed or unavailable. No decision sent.".into());
+            return;
+        };
+        // No RunStarted event is required on attach. Esc in the editor must
+        // still interrupt this confirmed running Session, not just clear text.
+        self.set_session_running(&prompt.session_id, true);
+        self.set_activity(format!("step mode: waiting before {}", prompt.tool_name));
+        self.step = Some(PendingStep {
+            step_id: prompt.step_id,
+            tool_name: prompt.tool_name,
+            arguments: prompt.arguments_preview,
+            draft: None,
+            index: prompt.index,
+            count: prompt.count,
+        });
     }
 }

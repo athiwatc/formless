@@ -1268,6 +1268,9 @@ struct EventFilter {
     sessions: Option<std::collections::HashSet<String>>,
     deltas: bool,
     transcript_attempts: bool,
+    /// Interactive Step review is scoped to the current Session, not all
+    /// the Sessions a displayed or background client may be following.
+    step_review_session: Option<String>,
     /// Explicit opt-in, never inferred from a client label or global feed.
     comparison_notices: bool,
     main_chat_backend: bool,
@@ -1281,6 +1284,7 @@ impl Default for EventFilter {
             sessions: None,
             deltas: true,
             transcript_attempts: false,
+            step_review_session: None,
             comparison_notices: false,
             main_chat_backend: false,
             label: None,
@@ -1645,6 +1649,17 @@ fn current_client() -> Option<(u64, String)> {
 }
 
 impl EventFilter {
+    fn set_step_reviewer(&mut self, session: Option<String>) {
+        // Never retain a previous claim across a subscription replacement.
+        // An absent, wildcard, malformed or out-of-filter claim only watches.
+        self.step_review_session = session.filter(|id| {
+            !id.is_empty()
+                && id.len() <= 256
+                && !id.chars().any(char::is_control)
+                && self.sessions.as_ref().is_some_and(|ids| ids.contains(id))
+        });
+    }
+
     fn watch_comparison_notices(&mut self, session_id: &str) -> bool {
         let eligible = !self.transcript_attempts
             && self
@@ -12735,21 +12750,35 @@ impl Daemon {
             if !mode_on {
                 break;
             }
-            if self.subscriber_count() == 0 {
-                // Initially unattended batches retain their existing behavior.
-                // Losing the last client between decisions must not authorize
-                // the unreviewed tail of an already reviewed batch.
-                if !decisions.is_empty() {
-                    stop = Some(Stop::disconnected(cancel));
-                }
-                break;
-            }
+            let available = self.step_review_available(session_id);
             let (step_id, prompt, rx) = {
                 // Serialize this second mode read and waiter registration with
                 // conditional Step-off without holding mode while taking the subscriber lock.
                 let mode = self.step_sessions.locked();
                 if !mode.contains(session_id) {
                     break;
+                }
+                match available {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Do not run the tail of an already reviewed batch.
+                        if !decisions.is_empty() {
+                            stop = Some(Stop::disconnected(cancel));
+                        }
+                        break;
+                    }
+                    Err(reason) => {
+                        let reason = if cancel.is_cancelled() {
+                            Stop::Interrupted
+                        } else {
+                            reason
+                        };
+                        if decisions.is_empty() {
+                            bail!(reason.message());
+                        }
+                        stop = Some(reason);
+                        break;
+                    }
                 }
                 let step_id = uuid::Uuid::new_v4().to_string();
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -12774,8 +12803,8 @@ impl Daemon {
                 outcome: "interrupted".into(),
             };
             self.broadcast(prompt);
-            // Recheck delivery after registration. Clients could all filter
-            // this Session out, leave, or lose their writers during broadcast.
+            // The last reviewer may have switched, left, or lost its writer
+            // between the initial presence check and this offer.
             self.recheck_offered_step(&step_id);
             let decision = tokio::select! {
                 biased;
@@ -21537,8 +21566,10 @@ impl Daemon {
                             self.deliver_comparison_notices();
                         }
                         ServerMessage::ok(env.id, json!({"watching": eligible}))
-                    } else if let Request::SubscribeTranscriptAttempts { ref session_id } =
-                        env.request
+                    } else if let Request::SubscribeTranscriptAttempts {
+                        ref session_id,
+                        step_review_session,
+                    } = env.request
                     {
                         if session_id.is_empty()
                             || session_id.len() > 256
@@ -21556,6 +21587,7 @@ impl Daemon {
                                     Some(std::collections::HashSet::from([session_id.clone()]));
                                 f.deltas = false;
                                 f.transcript_attempts = true;
+                                f.set_step_reviewer(step_review_session);
                                 f.comparison_notices = false;
                                 before
                             });
@@ -21573,6 +21605,7 @@ impl Daemon {
                         sessions,
                         deltas,
                         client: label,
+                        step_review_session,
                     } = env.request
                     {
                         if relay_memory.is_some()
@@ -21593,10 +21626,12 @@ impl Daemon {
                                 sessions,
                                 deltas,
                                 transcript_attempts: false,
+                                step_review_session: None,
                                 comparison_notices: false,
                                 main_chat_backend: f.main_chat_backend,
                                 label: label.or(f.label.take()),
                             };
+                            f.set_step_reviewer(step_review_session);
                             before
                         });
                         // Both the Sessions it left and the ones it joined.

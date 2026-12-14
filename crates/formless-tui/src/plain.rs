@@ -731,6 +731,7 @@ fn switch_plain_session(
         sessions: Some(vec![session.id.clone()]),
         deltas: true,
         client: Some("TUI (plain)".into()),
+        step_review_session: Some(session.id.clone()),
     });
     request_session_snapshot(client, snapshots, &session.id, state, false)
 }
@@ -1857,6 +1858,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
         sessions: Some(vec![session.id.clone()]),
         deltas: true,
         client: Some("TUI (plain)".into()),
+        step_review_session: Some(session.id.clone()),
     });
 
     let mut voice = crate::voice::Voice::new(cfg.voice, &cfg.security.secret_patterns);
@@ -2581,7 +2583,7 @@ mod tests {
             let snapshot: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
-                matches!(subscribe.request, Request::Subscribe { sessions: Some(ids), .. } if ids == [target])
+                matches!(subscribe.request, Request::Subscribe { sessions: Some(ids), step_review_session: Some(review), .. } if ids == [target] && review == target)
             );
             assert!(matches!(snapshot.request, Request::GetSession { id } if id == target));
             assert_eq!(snapshot.id, request);
@@ -3308,8 +3310,8 @@ mod tests {
         ));
         assert!(matches!(
             &requests[1].request,
-            Request::Subscribe { sessions: Some(sessions), deltas: true, client: Some(client) }
-                if sessions == &["paused"] && client == "TUI (plain)"
+            Request::Subscribe { sessions: Some(sessions), deltas: true, client: Some(client), step_review_session: Some(review) }
+                if sessions == &["paused"] && review == "paused" && client == "TUI (plain)"
         ));
         assert!(matches!(
             &requests[2].request,

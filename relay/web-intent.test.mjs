@@ -2048,6 +2048,17 @@ function liveSetup(extras = {}) {
   c.S.running = new Set(); c.S.approvals = []; c.S.questions = []; c.S.liveTools = [];
   return { c, wait };
 }
+test('Step review attaches only to the open Session on switch and reconnect', async () => {
+  const reviews = [];
+  const { c, wait } = liveSetup({ request: async req => {
+    if (req.type === 'subscribe') reviews.push([Array.from(req.sessions), req.step_review_session]);
+    return {};
+  } });
+  wait.resolve({ messages: [], running: false, pending_events: [] });
+  for (const id of ['A', 'B', 'B']) await c.openSession(id);
+  assert.deepEqual(reviews, [[['A'], 'A'], [['B'], 'B'], [['B'], 'B']]);
+});
+
 test('comparison watch follows only the current, capable subscription', async () => {
   const sent = [], replies = [deferred(), deferred(), deferred()];
   let n = 0;

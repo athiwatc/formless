@@ -2022,11 +2022,15 @@ pasting paths.
   their skip result, and calls not yet decided say they were interrupted
   before a decision. The Run does not dispatch those calls. Esc interrupts the
   Run, including while editing arguments. An initially unattended batch
-  with no client connected still does not wait. If every live connection
-  explicitly filters out this Session, or the last route disappears while
-  waiting, stop before dispatch with the same interrupted-batch reporting.
-  A matching or default all-Session feed is not proof of a reviewer and
-  grants no additional decision rights. Persisted tool-result
+  with no client connected still does not wait. With clients connected,
+  wait only if a live interactive subscription explicitly names this Session
+  for Step review (§9.3). Without one, or if the last reviewer leaves,
+  withdraws the declaration or switches away while waiting, pause before
+  dispatch with the same interrupted-batch reporting. A reviewer can hand
+  off the same pending Step by attaching another reviewer before leaving.
+  After a pause, reconnecting does not revive the old Step: use explicit
+  Resume when offered to start a fresh Run. Presence never makes a decision
+  or grants any Tool permissions. Persisted tool-result
   `meta.result_status` is optional and records non-execution outcomes:
   `skipped` (the user declined to run the call),
   `not_run_interrupted` (a decided call was interrupted before dispatch),
@@ -2040,7 +2044,12 @@ pasting paths.
 - The TUI shows the call and its arguments at the end of the chat: Enter
   runs it, `e` puts the arguments in the input to edit (Enter runs, Esc
   interrupts the Run), `s` skips, `a` runs the rest; the keys work while
-  the input is empty. The web shows a banner with Run, Edit, Skip and Run the rest.
+  the input is empty. On attach, Session switch or reconnect the TUI shows a
+  read-only notice for one complete pending Step. `/review-step` rechecks
+  that exact Session, Run and Step before displaying the controls. A changed,
+  truncated or resolved prompt cannot be accepted from the notice, and simply
+  attaching or rechecking never sends a decision.
+  The web shows a banner with Run, Edit, Skip and Run the rest.
   If a restored prompt only has a bounded arguments preview, the web disables
   Edit with an explanation while keeping Run and Skip available.
 
@@ -4097,6 +4106,16 @@ such as `read_file`, `read_text_file` and `file_read`.
   `deltas`) reach it. Tool/module/proposal events, approvals, the Session
   list and Run start/end stay global. A new connection receives everything;
   the TUI, web and headless clients subscribe to the Session they show.
+- With `step_review_session_v1`, `Subscribe` and `SubscribeTranscriptAttempts`
+  accept optional `step_review_session`, the ID of **one** Session for which
+  this client handles Step prompts. It must be nonempty, at most 256 bytes,
+  free of control characters and included in the explicit subscription.
+  TUI, plain, native desktop and web declare the Session on screen, including
+  on reconnect. Fresh, wildcard, headless and legacy connections are
+  observers. Each accepted subscription replaces the previous declaration;
+  omission or a mismatched ID clears it. Labels, deltas and background
+  subscriptions imply nothing. Existing event delivery and decision checks
+  are unchanged. Older daemons ignore the new field.
 - Optional capability `future_transcript_attempts_v1` adds per-connection
   `SubscribeTranscriptAttempts`, `GetTranscriptBarrier`, and correlated
   answer-only `TranscriptAttempt` start/delta/close frames. It admits complete

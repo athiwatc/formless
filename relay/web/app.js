@@ -11459,7 +11459,7 @@
     // Live traffic only for the Session on screen: the relay then carries
     // (and bills) one Session's tokens, not every Session's.
     S.others = [];
-    request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
+    request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL, step_review_session: id })
       .then((r) => {
         if (seq !== sessionSeq || S.current !== id) return;
         // The client list can arrive before this reply: drop ourselves now.

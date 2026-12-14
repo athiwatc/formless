@@ -103,6 +103,7 @@ async fn labeled_relay_connection_uses_actual_handler_and_releases_queues_after_
             sessions: Some(vec![]),
             deltas: false,
             client: Some("CLI".into()),
+            step_review_session: None,
         },
     )
     .await;
@@ -223,6 +224,7 @@ async fn oversized_relay_subscription_preserves_filter_and_local_ipc_policy() {
             sessions: Some(vec!["kept-session".into()]),
             deltas: false,
             client: Some("kept".into()),
+            step_review_session: None,
         },
     )
     .await;
@@ -255,6 +257,7 @@ async fn oversized_relay_subscription_preserves_filter_and_local_ipc_policy() {
                 sessions,
                 deltas: true,
                 client,
+                step_review_session: None,
             },
         )
         .await;
@@ -287,6 +290,7 @@ async fn oversized_relay_subscription_preserves_filter_and_local_ipc_policy() {
             sessions: None,
             deltas: false,
             client: Some("c".repeat(crate::relay_buffers::CLIENT_LABEL_BYTES + 1)),
+            step_review_session: None,
         },
     )
     .await;
