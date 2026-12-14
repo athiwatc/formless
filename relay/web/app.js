@@ -10514,6 +10514,28 @@
     openDialog(dialog, { ...options, initialFocus: close, onDismiss: done });
     return done;
   }
+  // A decision may outlive the view. Keep Run inspection local to the
+  // dialog and verify both exact IDs even on daemons accepting prefixes.
+  function routingOutcome(d, close) {
+    if (!d.session_id || !d.run_id) return null;
+    const detail = h("p", { class: "muted", role: "status" });
+    const session = h("button", { type: "button", class: "btn ghost small", title: d.session_id,
+      onclick: () => { close(); return openSession(d.session_id); } }, "Session " + d.session_id.slice(0, 8));
+    const run = h("button", { type: "button", class: "btn ghost small", title: d.run_id, onclick: async () => {
+      const current = await act({ type: "get_run", run_id: d.run_id });
+      if (!detail.isConnected) return;
+      if (!current || current.run_id !== d.run_id || current.session_id !== d.session_id) {
+        detail.textContent = "This Run is no longer available.";
+        return;
+      }
+      detail.textContent = "Session " + current.session_id + " · Run " + current.run_id +
+        " · " + current.status + " · " + current.steps + " steps";
+    } }, "Run " + d.run_id.slice(0, 8));
+    const failover = d.failover == null ? "unknown" : d.failover ? "yes" : "no";
+    return h("div", null, session, run, h("p", null,
+      (d.status || "unknown") + " · served: " + (d.served_model || "unconfirmed") +
+      " · failover: " + failover + " · rating: " + (d.rating || "unrated")), detail);
+  }
   // An MCP server's stderr tail (SPEC §7.9).
   async function showMcpLog(name) {
     const trigger = document.activeElement;
@@ -12084,8 +12106,10 @@
       const list = await act({ type: "routing_decisions" });
       if (!list) return;
       if (!list.length) return note("no routing decisions yet (provider.model = \"auto\" or Roles with candidates)");
-      modal("Routing decisions", h("div", null, list.map((d) => h("section", null,
+      const closeRouting = modal("Routing decisions", h("div", null, list.map((d) => h("section", null,
         h("h3", null, (d.kind || "") + " → " + d.picked), h("p", { class: "muted" }, relTime(d.at) + " · " + d.reason),
+        routingOutcome(d, () => closeRouting()),
+        d.candidates_truncated ? h("p", { class: "muted" }, "Candidate list truncated") : null,
         h("table", { class: "table" }, h("tbody", null, (d.candidates || []).map((c) => h("tr", { class: c.model === d.picked ? "" : "muted" },
           h("td", null, (c.model === d.picked ? "▸ " : "") + c.model), h("td", { class: "num" }, c.samples + " samples"),
           h("td", { class: "num" }, c.good_rate != null ? uiFormat(c.good_rate, { style: "percent", maximumFractionDigits: 0 }) + " good" : c.score != null ? "score " + uiFixed(c.score, 2) : ""),

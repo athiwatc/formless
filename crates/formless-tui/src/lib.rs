@@ -18480,6 +18480,23 @@ fn routing_lines(v: &serde_json::Value) -> Vec<String> {
             "  why: {}",
             d["reason"].as_str().unwrap_or_default()
         ));
+        if let (Some(session), Some(run)) = (d["session_id"].as_str(), d["run_id"].as_str()) {
+            out.push(format!("  Session {session} · Run {run}"));
+            out.push(format!(
+                "  {} · served: {} · failover: {} · rating: {}",
+                d["status"].as_str().unwrap_or("unknown"),
+                d["served_model"].as_str().unwrap_or("unconfirmed"),
+                match d["failover"].as_bool() {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                },
+                d["rating"].as_str().unwrap_or("unrated")
+            ));
+        }
+        if d["candidates_truncated"] == true {
+            out.push("  Candidate list truncated".into());
+        }
         for c in d["candidates"].as_array().into_iter().flatten() {
             let mut fig = vec![format!("{} samples", c["samples"])];
             if let Some(r) = c["good_rate"].as_f64() {
@@ -18514,6 +18531,23 @@ fn routing_lines(v: &serde_json::Value) -> Vec<String> {
         out.push("No routing decisions yet: they come from provider.model = \"auto\" and Roles with candidates.".into());
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn routing_report_keeps_owner_and_unknown_outcome_separate_from_the_pick() {
+    let rows = routing_lines(&serde_json::json!([{
+        "session_id":"session-full", "run_id":"run-full", "status":"failed",
+        "kind":"auto", "picked":"selected", "rating":"bad", "reason":"fixture"
+    },{
+        "kind":"auto", "picked":"older", "reason":"legacy"
+    }]))
+    .join("\n");
+    assert!(rows.contains("Session session-full · Run run-full"));
+    assert!(rows.contains("failed · served: unconfirmed · failover: unknown · rating: bad"));
+    assert!(!rows.contains("served: selected"));
+    assert_eq!(rows.matches("Session ").count(), 1);
+    assert!(rows.contains("older"));
 }
 
 /// Text wrapped to `width` columns (display width), line by line.

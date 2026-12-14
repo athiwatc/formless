@@ -5187,3 +5187,36 @@ test('Approvals forgets only the selected denial after confirmation and reloads 
   assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
   assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
 });
+
+test('routing opens exact owner, distinguishes missing evidence and ignores unrelated Run details', async () => {
+  let opened, closed = false;
+  const row = { session_id: 'session-full', run_id: 'run-full', status: 'failed', rating: 'bad' };
+  let result = { ...row, steps: 4, error: 'private error' };
+  const c = setup(['routingOutcome'], {
+    h: (tag, attrs, ...children) => ({ tag, attrs, children, isConnected: true }),
+    openSession: id => { opened = id; },
+    act: async request => {
+      assert.equal(request.type, 'get_run');
+      assert.equal(request.run_id, 'run-full');
+      return result;
+    },
+  });
+  assert.equal(c.routingOutcome({ picked: 'legacy' }), null);
+  const [session, run, outcome, detail] = c.routingOutcome(row, () => { closed = true; }).children;
+  assert.match(outcome.children[0], /failed · served: unconfirmed · failover: unknown · rating: bad/);
+  await run.attrs.onclick();
+  assert.equal(detail.textContent, 'Session session-full · Run run-full · failed · 4 steps');
+  result = { ...row, run_id: 'run-full-prefix' };
+  await run.attrs.onclick();
+  assert.match(detail.textContent, /no longer available/);
+  result = { ...row, session_id: 'unrelated' };
+  await run.attrs.onclick();
+  assert.match(detail.textContent, /no longer available/);
+  detail.isConnected = false;
+  result = { ...row, steps: 55 };
+  await run.attrs.onclick();
+  assert.doesNotMatch(detail.textContent, /55/);
+  await session.attrs.onclick();
+  assert.equal(opened, 'session-full');
+  assert.equal(closed, true);
+});

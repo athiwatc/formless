@@ -301,7 +301,7 @@ impl Daemon {
             st.transaction(|st| {
                 st.get_session(&session_id)?
                     .context(RequestFailure::not_found("session not found"))?;
-                let forecast = self.consented_forecast(st, &cfg, &input)?;
+                let (forecast, audit) = self.consented_forecast(st, &cfg, &input)?;
                 if crate::runs::is_correction(&content) {
                     st.mark_last_run_followup(&session_id, "corrected")?;
                 }
@@ -316,7 +316,7 @@ impl Daemon {
                 }
                 let run = st.create_run(&session_id)?;
                 st.record_pipeline_policy(&run, &policy.marker())?;
-                st.record_forecast(&run, &forecast)?;
+                st.record_admitted_forecast(&run, &forecast, audit)?;
                 self.pipeline_policies.locked().insert(&run, &policy)?;
                 Ok((message, run, admission))
             })

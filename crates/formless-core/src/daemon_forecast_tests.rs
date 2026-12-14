@@ -1100,3 +1100,67 @@ async fn admitted_native_sources_survive_later_file_changes_and_initial_model_om
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn routing_audit_consent_pins_the_exact_branch_without_polluting_the_quote() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (_root, paths, d, sid, mut cfg) = setup(&env);
+    cfg.limits.forecast_confirm_usd = None;
+    cfg.provider.model = "role:worker".into();
+    cfg.roles.insert(
+        "worker".into(),
+        crate::config::RoleCfg {
+            model: "auto".into(),
+            candidates: vec!["model".into(), "alternate".into()],
+            ..Default::default()
+        },
+    );
+    cfg.tools.task_explore_rate = 1.0;
+    cfg.save(&paths).unwrap();
+    let cfg = d.config_with_refresh(true).unwrap();
+    let input = ForecastInput {
+        session_id: Some(sid.clone()),
+        draft: "only for forecast".into(),
+        ..Default::default()
+    };
+    let quote = d
+        .handle(Request::ForecastRun {
+            input: input.clone(),
+            for_send: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(quote["routing_pick"], "model");
+    assert!(quote.get("reason_kind").is_none());
+    assert_eq!(
+        d.handle(Request::RoutingDecisions).await.unwrap(),
+        json!([])
+    );
+    let id = quote["confirmation_id"].as_str().unwrap();
+    let evidence = d.forecast_consents.locked()[id]
+        .audit
+        .as_ref()
+        .unwrap()
+        .report
+        .clone();
+    assert_eq!(evidence["reason_kind"], "explore");
+    let run = d
+        .with_store(|st| {
+            st.transaction(|st| {
+                let (forecast, decision) = d.consented_forecast(st, &cfg, &input)?;
+                assert_eq!(decision.as_ref().unwrap().report, evidence);
+                assert_eq!(quote["fingerprint"], forecast.fingerprint);
+                let run = st.create_run(&sid)?;
+                st.record_admitted_forecast(&run, &forecast, decision)?;
+                Ok(run)
+            })
+        })
+        .unwrap();
+    assert!(!d.forecast_consents.locked().contains_key(id));
+    let report = d.handle(Request::RoutingDecisions).await.unwrap();
+    assert_eq!(report[0]["session_id"], sid);
+    assert_eq!(report[0]["run_id"], run);
+    assert_eq!(report[0]["reason_kind"], "explore");
+    assert_eq!(report[0]["as_of"], evidence["as_of"]);
+    assert!(!report.to_string().contains("only for forecast"));
+}

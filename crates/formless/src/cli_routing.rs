@@ -26,6 +26,27 @@ fn render(value: &Value, json: bool) -> Result<String> {
             field(decision, "picked")
         ));
         lines.push(format!("  reason: {}", field(decision, "reason")));
+        if decision["run_id"].is_string() && decision["session_id"].is_string() {
+            let report = |key: &str| {
+                if decision[key].is_null() {
+                    "unknown".to_string()
+                } else {
+                    field(decision, key)
+                }
+            };
+            lines.push(format!(
+                "  Session {} · Run {} · {} · served: {} · failover: {} · rating: {}",
+                report("session_id"),
+                report("run_id"),
+                report("status"),
+                report("served_model"),
+                report("failover"),
+                report("rating")
+            ));
+        }
+        if decision["candidates_truncated"] == true {
+            lines.push("  Candidate list truncated".into());
+        }
         if let Some(candidates) = decision.get("candidates").and_then(Value::as_array) {
             for candidate in candidates {
                 let picked = decision
@@ -108,6 +129,24 @@ mod tests {
         assert_eq!(
             render(&json!([]), false).unwrap(),
             "No decisions are currently available in this daemon report."
+        );
+    }
+
+    #[test]
+    fn routing_report_for_failed_run_does_not_treat_a_switch_as_an_answer() {
+        let reply = json!([{
+            "session_id":"s", "run_id":"r", "status":"failed", "kind":"fallback",
+            "picked":"alternate", "served_model":null, "reason":"primary → alternate · server",
+            "failover":true, "rating":"bad", "candidates":[]
+        }]);
+        let output = render(&reply, false).unwrap();
+        assert!(output.contains(
+            "Session s · Run r · failed · served: unknown · failover: true · rating: bad"
+        ));
+        assert!(!output.contains("served: alternate"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&render(&reply, true).unwrap()).unwrap(),
+            reply
         );
     }
 

@@ -2110,6 +2110,7 @@ struct ForecastConsent {
     approved: bool,
     requires: bool,
     selected: String,
+    audit: Option<crate::routing_policy::Selection>,
 }
 
 struct MessageSearchMaintenance {
@@ -4885,13 +4886,20 @@ impl Daemon {
                             .cloned()
                     });
                 }
-                let mut forecast = self.with_reader(|st| {
+                let (mut forecast, audit) = self.with_reader(|st| {
                     let selected = if for_send {
                         Some(self.action_model(st, &cfg, &input)?)
                     } else {
                         None
                     };
-                    self.forecast_estimate_selected(st, &cfg, &input, selected.as_deref())
+                    let (f, preview) = self.forecast_estimate_selected_with_pending_attachments(
+                        st,
+                        &cfg,
+                        &input,
+                        selected.as_ref().map(|(model, _)| model.as_str()),
+                        true,
+                    )?;
+                    Ok((f, selected.and_then(|(_, choice)| choice).or(preview)))
                 })?;
                 if forecast.confirmation_required || for_send {
                     let id = uuid::Uuid::new_v4().to_string();
@@ -4910,6 +4918,7 @@ impl Daemon {
                             approved: false,
                             requires: forecast.confirmation_required,
                             selected: forecast.basis.model.clone(),
+                            audit,
                         },
                     );
                     forecast.confirmation_id = Some(id);
@@ -8068,14 +8077,14 @@ impl Daemon {
                     self.test_model(&cfg, provider.as_deref(), &model).await?
                 ))
             }
-            Request::RoutingDecisions => Ok(json!(self
-                .routing_log
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>())),
+            Request::RoutingDecisions => {
+                let mut report = self.with_reader(|st| st.run_routing_decisions())?;
+                // Legacy non-admission decisions remain transient.
+                report.extend(self.routing_log.locked().iter().rev().cloned());
+                report.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+                report.truncate(50);
+                Ok(json!(report))
+            }
             Request::RateLimits => Ok(json!(crate::provider::rate_limits())),
             Request::OllamaPull { model, provider } => {
                 let cfg = self.config()?;
@@ -9127,9 +9136,12 @@ impl Daemon {
                         if let Some(expected) = expected_attachments {
                             reviewed_send::check(st, &session_id, Some(expected))?;
                         }
-                        let forecast = if harness.is_some() {
-                            main_chat_backend::harness_forecast(st, &cfg, &input)?
-                                .context("Main Chat backend changed during admission")?
+                        let (forecast, audit) = if harness.is_some() {
+                            (
+                                main_chat_backend::harness_forecast(st, &cfg, &input)?
+                                    .context("Main Chat backend changed during admission")?,
+                                None,
+                            )
                         } else {
                             self.consented_forecast(st, &cfg, &input)?
                         };
@@ -9147,7 +9159,7 @@ impl Daemon {
                             self.prepare_run_admission(st, &cfg, &session_id, &forecast, None)?
                         };
                         let run_id = st.create_run(&session_id)?;
-                        st.record_forecast(&run_id, &forecast)?;
+                        st.record_admitted_forecast(&run_id, &forecast, audit)?;
                         let outcome = json!({"started":true,"run_id":run_id});
                         if let Some(client_msg_id) = durable_client_msg_id.as_deref() {
                             st.record_durable_send_receipt(&session_id, client_msg_id, &outcome)?;
@@ -9185,7 +9197,7 @@ impl Daemon {
     ) -> Result<(T, String, Arc<RunAdmission>)> {
         self.ensure_storage_available()?;
         self.with_store(|st| {
-            let forecast = self.consented_forecast(st, cfg, input)?;
+            let (forecast, audit) = self.consented_forecast(st, cfg, input)?;
             st.transaction(|st| {
                 let resumed_from = if input.resume {
                     st.last_run(session_id)?.map(|(run, _)| run)
@@ -9227,7 +9239,7 @@ impl Daemon {
                 if let Some(parent) = run_usd_parent.as_deref() {
                     st.set_run_usd_parent(&id, parent)?;
                 }
-                st.record_forecast(&id, &forecast)?;
+                st.record_admitted_forecast(&id, &forecast, audit)?;
                 if let Some(previous) = resumed_from.as_deref() {
                     st.rebind_pending_steers_for_resume(session_id, previous, &id, &candidate_ids)?;
                     st.resume_session_plan(session_id, previous, &id)?;
@@ -9390,6 +9402,7 @@ impl Daemon {
         selected: Option<&str>,
     ) -> Result<RunForecast> {
         self.forecast_estimate_selected_with_pending_attachments(st, cfg, input, selected, true)
+            .map(|(f, _)| f)
     }
     fn forecast_estimate_selected_with_pending_attachments(
         &self,
@@ -9398,9 +9411,9 @@ impl Daemon {
         input: &ForecastInput,
         selected: Option<&str>,
         include_pending_attachments: bool,
-    ) -> Result<RunForecast> {
+    ) -> Result<(RunForecast, Option<crate::routing_policy::Selection>)> {
         st.read_transaction(|st| {
-            crate::forecast::estimate_store_with_window_and_pending_attachments(
+            crate::forecast::estimate_with_selection(
                 st,
                 cfg,
                 input,
@@ -9416,7 +9429,12 @@ impl Daemon {
             )
         })
     }
-    fn action_model(&self, st: &Store, cfg: &Config, input: &ForecastInput) -> Result<String> {
+    fn action_model(
+        &self,
+        st: &Store,
+        cfg: &Config,
+        input: &ForecastInput,
+    ) -> Result<(String, Option<crate::routing_policy::Selection>)> {
         let session = input
             .session_id
             .as_deref()
@@ -9431,7 +9449,7 @@ impl Daemon {
         let provider = cfg.provider_cfg_ref(Some(name))?;
         let model = selection.model;
         if !ProviderCfg::is_auto_model(&model) {
-            return Ok(model);
+            return Ok((model, None));
         }
         if let Some(role) = role.filter(|r| !r.candidates.is_empty()) {
             let candidates: Vec<_> = role
@@ -9448,7 +9466,7 @@ impl Daemon {
                     rand::random::<f64>() < cfg.tools.task_explore_rate,
                 )?
                 .context("no role model candidates")?
-                .model);
+                .selection(role_name, false));
         }
         let mut max = 0;
         for candidate in provider.routing_candidates() {
@@ -9469,22 +9487,19 @@ impl Daemon {
             cfg.tools.inline_limit,
         )?
         .len();
+        let complex = crate::routing::is_complex_tokens(
+            max,
+            tools,
+            if selection.main_provider {
+                provider.routing_complex_chars
+            } else {
+                cfg.provider.routing_complex_chars
+            },
+        );
         Ok(st
-            .routing_auto_choice(
-                cfg,
-                name,
-                crate::routing::is_complex_tokens(
-                    max,
-                    tools,
-                    if selection.main_provider {
-                        provider.routing_complex_chars
-                    } else {
-                        cfg.provider.routing_complex_chars
-                    },
-                ),
-            )?
+            .routing_auto_choice(cfg, name, complex)?
             .context("no model candidates")?
-            .model)
+            .selection(None, complex))
     }
     fn ensure_session_description_trust(st: &Store, session_id: &str) -> Result<()> {
         if st
@@ -9504,7 +9519,7 @@ impl Daemon {
         st: &Store,
         cfg: &Config,
         input: &ForecastInput,
-    ) -> Result<RunForecast> {
+    ) -> Result<(RunForecast, Option<crate::routing_policy::Selection>)> {
         if let Some(session_id) = input.session_id.as_deref() {
             Self::ensure_session_description_trust(st, session_id)?;
         }
@@ -9530,18 +9545,22 @@ impl Daemon {
         for (id, selected, fingerprint, _) in choices {
             let f = self.forecast_estimate_selected(st, cfg, input, Some(&selected))?;
             if f.fingerprint == fingerprint {
-                self.forecast_consents.locked().remove(&id);
-                return Ok(f);
+                let consent = self
+                    .forecast_consents
+                    .locked()
+                    .remove(&id)
+                    .context("forecast expired")?;
+                return Ok((f, consent.audit));
             }
         }
-        let selected = self.action_model(st, cfg, input)?;
+        let (selected, audit) = self.action_model(st, cfg, input)?;
         let f = self.forecast_estimate_selected(st, cfg, input, Some(&selected))?;
         if f.confirmation_required {
             return Err(anyhow::Error::new(RequestFailure::invalid(
                 "forecast confirmation required; preview and confirm current inputs before sending",
             )));
         }
-        Ok(f)
+        Ok((f, audit))
     }
 
     fn start_run_forecast(
@@ -9559,8 +9578,8 @@ impl Daemon {
         let cfg = self.config()?;
         let (run_id, admission) = self.with_store(|st| {
             st.transaction(|st| {
-                let forecast = match forecast {
-                    Some(f) => f,
+                let (forecast, audit) = match forecast {
+                    Some(f) => (f, None),
                     None => self.consented_forecast(
                         st,
                         &cfg,
@@ -9574,7 +9593,7 @@ impl Daemon {
                 let admission =
                     self.prepare_run_admission(st, &cfg, &session_id, &forecast, None)?;
                 let id = st.create_run(&session_id)?;
-                st.record_forecast(&id, &forecast)?;
+                st.record_admitted_forecast(&id, &forecast, audit)?;
                 Ok((id, admission))
             })
         })?;
@@ -10203,14 +10222,15 @@ impl Daemon {
                     draft: next_content,
                     ..Default::default()
                 };
-                let forecast = if harness.is_some() {
-                    main_chat_backend::harness_forecast(st, &cfg, &input)?
-                        .context("Main Chat backend changed during admission")?
+                let (forecast, audit) = if harness.is_some() {
+                    (main_chat_backend::harness_forecast(st, &cfg, &input)?
+                        .context("Main Chat backend changed during admission")?, None)
                 } else {
-                    let selected = self.action_model(st, &cfg, &input)?;
-                    self.forecast_estimate_selected_with_pending_attachments(
+                    let (selected, audit) = self.action_model(st, &cfg, &input)?;
+                    let (forecast, _) = self.forecast_estimate_selected_with_pending_attachments(
                         st, &cfg, &input, Some(&selected), !no_pending_attachments,
-                    )?
+                    )?;
+                    (forecast, audit)
                 };
                 if forecast.confirmation_required {
                     held_for_confirmation = true;
@@ -10234,7 +10254,7 @@ impl Daemon {
                     self.prepare_run_admission(st, &cfg, &session_id, &forecast, None)?
                 };
                 let id = st.create_run(&session_id)?;
-                st.record_forecast(&id, &forecast)?;
+                st.record_admitted_forecast(&id, &forecast, audit)?;
                 Ok(Some((msg, id, admission)))
             })
         });
@@ -11075,6 +11095,23 @@ impl Daemon {
                     &outcome,
                     cancel.is_cancelled(),
                 );
+            }
+            // Only this primary call owns this outcome. Nested model calls
+            // on the same Run must not claim or overwrite its routing choice.
+            let switches = routing_call.switches(&model);
+            if routing_pick.is_some()
+                || !switches.is_empty()
+                || outcome.as_ref().is_ok_and(|result| result.used_fallback)
+            {
+                let served = outcome
+                    .as_ref()
+                    .ok()
+                    .map(|r| (r.model_used.as_str(), r.used_fallback));
+                if let Err(error) = self.with_store(|st| {
+                    st.record_primary_routing_result(run_id, &model, served, &switches)
+                }) {
+                    tracing::warn!("could not save primary routing outcome: {error:#}");
+                }
             }
             // Keep the legacy request-health counters independently of the
             // correlated routing-quality receipt. HTTP availability faults are
@@ -12135,7 +12172,7 @@ impl Daemon {
                         session_id: Some(fork.id),
                         ..Default::default()
                     };
-                    let selected = self.action_model(&copy, &cfg, &input)?;
+                    let (selected, _) = self.action_model(&copy, &cfg, &input)?;
                     let f =
                         self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
                     if f.confirmation_required {
@@ -12218,7 +12255,7 @@ impl Daemon {
                         session_id: Some(fork.id.clone()),
                         ..Default::default()
                     };
-                    let selected = self.action_model(st, &cfg, &input)?;
+                    let (selected, audit) = self.action_model(st, &cfg, &input)?;
                     validate(model, &selection.provider, &selected)?;
                     // Auto routes only become concrete here. Reject the entire
                     // batch before any of the tentative Runs can be published.
@@ -12236,7 +12273,7 @@ impl Daemon {
                     let admission =
                         self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
                     let run = st.create_run(&fork.id)?;
-                    st.record_forecast(&run, &forecast)?;
+                    st.record_admitted_forecast(&run, &forecast, audit)?;
                     prepared.push((fork, message, run, admission, model.clone()));
                 }
                 let runs = prepared

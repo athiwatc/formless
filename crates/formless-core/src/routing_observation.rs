@@ -80,6 +80,7 @@ struct State {
     outcome: Outcome,
     attempts: Vec<AttemptRecord>,
     reserved: usize,
+    overlapping: bool,
     identity_bytes: usize,
     finished: Option<(i64, u64)>,
     task_notified: bool,
@@ -102,7 +103,50 @@ pub(crate) struct Call {
     state: Mutex<State>,
     sink: Sink,
 }
+/// An observed change of physical model, not a guess based on a response
+/// label or provider error text. No request/response content crosses here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Switch {
+    pub from: String,
+    pub to: String,
+    pub class: &'static str,
+}
+
 impl Call {
+    pub(crate) fn switches(&self, requested: &str) -> Vec<Switch> {
+        let state = self.state.locked();
+        // Receipts are in settlement order. If transport requests overlap
+        // (or one is still pinned) there is no reliable predecessor to blame.
+        if state.truncated || state.overlapping || state.reserved != state.attempts.len() {
+            return vec![];
+        }
+        let mut switches = vec![];
+        let mut previous = requested;
+        let mut class = "unknown";
+        for attempt in state.attempts.iter().filter(|a| a.sent) {
+            let current = attempt.identity.model.as_str();
+            // A new transport retry can restart on the original model.
+            if current != previous && current != requested {
+                switches.push(Switch {
+                    from: previous.to_owned(),
+                    to: current.to_owned(),
+                    class,
+                });
+            }
+            previous = current;
+            class = match (attempt.status, attempt.neutral) {
+                (Some(429), _) | (_, Some(Neutral::RateLimit)) => "rate_limit",
+                (Some(401 | 403), _) | (_, Some(Neutral::Auth)) => "auth",
+                (Some(500..=599), _) | (_, Some(Neutral::Server)) => "server",
+                (Some(400..=499), _) => "client",
+                (_, Some(Neutral::Network)) => "network",
+                (_, Some(Neutral::Unavailable)) => "unavailable",
+                _ => "unknown",
+            };
+        }
+        switches
+    }
+
     pub fn new(sink: Sink) -> Arc<Self> {
         Self::new_kind(sink, false, false)
     }
@@ -137,6 +181,7 @@ impl Call {
                 }),
                 attempts: Vec::new(),
                 reserved: 0,
+                overlapping: false,
                 identity_bytes: 0,
                 finished: None,
                 task_notified: false,
@@ -245,6 +290,9 @@ impl Call {
             if state.reserved < MAX_ATTEMPTS
                 && state.identity_bytes.saturating_add(bytes) <= MAX_IDENTITY_BYTES
             {
+                if state.reserved != state.attempts.len() {
+                    state.overlapping = true;
+                }
                 state.reserved += 1;
                 state.identity_bytes += bytes;
                 Some(AttemptRecord {
@@ -793,4 +841,68 @@ mod usage_receipt {
             reported: u.reported,
         }))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn routing_audit_switches_use_sent_attempts_not_retries_or_error_text() {
+    let call = Call::new(Arc::new(|_| {}));
+    for (m, status, sent) in [
+        ("primary", 503, true),
+        ("primary", 429, true),
+        ("unsent", 401, false),
+        ("other", 404, true),
+        ("last", 500, true),
+        ("primary", 200, true),
+    ] {
+        let a = call.attempt(Identity {
+            provider: "p".into(),
+            endpoint: "not-reported".into(),
+            model: m.into(),
+        });
+        if sent {
+            a.sent();
+        }
+        a.status(status);
+        a.settle(None, true);
+    }
+    let changes = call.switches("primary");
+    assert_eq!(
+        changes,
+        vec![
+            Switch {
+                from: "primary".into(),
+                to: "other".into(),
+                class: "rate_limit"
+            },
+            Switch {
+                from: "other".into(),
+                to: "last".into(),
+                class: "client"
+            },
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn routing_audit_never_infers_a_predecessor_from_overlapping_settlements() {
+    let call = Call::new(Arc::new(|_| {}));
+    let sent = |model: &str| {
+        let a = call.attempt(Identity {
+            provider: "p".into(),
+            endpoint: "not-reported".into(),
+            model: model.into(),
+        });
+        a.sent();
+        a
+    };
+    let first = sent("primary");
+    let second = sent("other");
+    second.status(200);
+    second.settle(None, true);
+    assert!(call.switches("primary").is_empty());
+    first.status(429);
+    first.settle(None, true);
+    assert!(call.switches("primary").is_empty());
 }
