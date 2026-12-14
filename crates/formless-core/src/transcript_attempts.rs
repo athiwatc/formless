@@ -208,6 +208,7 @@ impl Daemon {
         before_seq: Option<i64>,
         limit: Option<usize>,
     ) -> Result<Value> {
+        let profile_steps = self.config().ok().and_then(|cfg| cfg.limits.run_steps);
         let (
             session,
             messages,
@@ -217,6 +218,8 @@ impl Daemon {
             queued,
             last,
             latest_run,
+            last_finished_run,
+            step_limit,
             last_recap,
             running,
             steerable_run_id,
@@ -247,6 +250,7 @@ impl Daemon {
                     .map(|(rid, _)| st.inspect_run(&rid))
                     .transpose()?
                     .flatten();
+                let last_finished = st.last_finished_run(&id)?;
                 let last_recap = st.latest_recorded_run_recap(&id)?;
                 // Hold the writer mutex through this sample: terminal
                 // capture commits its recap before releasing controls.
@@ -269,6 +273,8 @@ impl Daemon {
                     q,
                     l,
                     latest,
+                    last_finished,
+                    self.step_limit_snapshot(&id, control, profile_steps),
                     last_recap,
                     running,
                     steerable_run_id,
@@ -295,6 +301,7 @@ impl Daemon {
         };
         Ok(
             json!({"session": session, "messages": messages, "history_has_older": history_has_older, "history_revision": history_revision, "history_reset": history_reset, "queued": texts, "queued_items": queued, "plan": plan, "plan_state": plan_state, "last_recap": last_recap, "step_mode": self.step_sessions.locked().contains(&id), "unfinished_run": last_run, "running": running, "steerable_run_id": steerable_run_id, "provider_retrying": provider_retrying,
+                "last_finished_run": last_finished_run, "step_limit": step_limit,
                 "latest_run": latest_run, "pending_events": self.pending_attention.locked().clone(), "pending_steps": self.pending_steps_snapshot(&id) }),
         )
     }

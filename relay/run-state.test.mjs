@@ -29,6 +29,48 @@ test('actual openSession restores exact terminal recap and lifecycle; clear and 
   const block=c.recapBlock(c.S.recap);assert.match(text(block.children[0]),/paused.*7 calls.*2 unfinished calls/);assert.match(text(block),/programs.*MCP tools/);
   c.act=async()=>({...snapshot('r2'),last_recap:null,plan_state:null});await c.openSession('s');assert.equal(c.S.recap,null);assert.equal(c.S.planState,null);
 });
+test('reload restores the exact verdict and toggling bad off sends no comment or new prompt',async()=>{
+  const {c,elements}=setup(), sent=[];
+  vm.runInContext(['rateButtons','currentRunTarget','ensureRunTarget','renderRunBanner'].map(fn).join('\n'),c);
+  c.ask=()=>assert.fail('clearing a verdict must not re-prompt');
+  c.act=async req=>{
+    if(req.type==='get_session')return {...snapshot('r1'),latest_run:{run_id:'r1',status:'completed'},
+      last_finished_run:{run_id:'r1',rating:'bad'},step_limit:{run_id:null,max_steps:4,profile_steps:19,waived:false}};
+    sent.push(req);return {run_id:req.run_id,rating:req.rating};
+  };
+  await c.openSession('s');
+  assert.match(text(elements.get('run-banner')),/Next Run: 4 steps/);
+  const bad=c.rateButtons().children[1];
+  assert.equal(bad.props['aria-pressed'],'true');
+  await bad.props.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{type:'rate_run',session_id:'s',run_id:'r1',rating:'',comment:null}]);
+  assert.equal(c.rateButtons().children[1].props['aria-pressed'],'false');
+  c.act=async()=>({...snapshot('other'),session:{id:'other-session'}});
+  await c.openSession('other-session');
+  assert.equal(c.S.stepLimit,null);assert.equal(c.S.rated,null);
+  assert.equal(text(elements.get('run-banner')),'');
+});
+test('live and racing transitions keep feedback and one-shot caps bound to the right Run',async()=>{
+  const {c,elements}=setup(), wait=deferred();
+  vm.runInContext(['rateButtons','renderRunBanner'].map(fn).join('\n'),c);
+  c.act=()=>wait.promise;
+  const loading=c.openSession('s');
+  c.onEvent({type:'run_started',session_id:'s',run_id:'r2'});
+  wait.resolve({...snapshot('r1'),last_finished_run:{run_id:'r1',rating:'good'},
+    step_limit:{run_id:null,max_steps:4,profile_steps:19,waived:false}});
+  await loading;
+  const banner=()=>text(elements.get('run-banner'));
+  assert.match(banner(),/This Run: 4 steps.*Last finished Run: rated good/);
+  assert.equal(c.rateButtons().children[0].props['aria-pressed'],'false');
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'r1',status:'completed'});
+  assert.match(banner(),/This Run: 4 steps/);
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'r2',status:'completed'});
+  assert.equal(banner(),'Next Run: 19 steps');assert.equal(c.S.rated,null);
+  c.S.stepLimit={run_id:null,max_steps:7,profile_steps:19,waived:false};
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'r2',status:'completed'});
+  assert.equal(banner(),'Next Run: 7 steps');
+  c.clearLiveState();assert.equal(banner(),'');
+});
 test('opening an active run seeds final-answer announcement tracking',async()=>{
   const{c}=setup();const heard=[];
   c.announceChat=text=>heard.push(text);

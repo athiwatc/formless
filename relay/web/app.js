@@ -6380,7 +6380,7 @@
         const answerHere = lastAnswer && entry.items.includes(rendered.get(lastAnswer.id)) && !isRunning()
           && !(S.topicsAvailable && currentTopicAttempt());
         if (answerHere) {
-          const decorationKey = JSON.stringify([S.recap, S.rated, lastAnswer.id]);
+          const decorationKey = JSON.stringify([S.recap, S.rated, S.liveRun?.id, lastAnswer.id]);
           if (!entry.decorations) entry.decorations = h("div", { class: "turn-actions" });
           if (entry.decorationKey !== decorationKey) {
             entry.decorations.replaceChildren(...(S.recap ? [recapBlock(S.recap)] : []), rateButtons());
@@ -6424,13 +6424,14 @@
       }
       if (!ensureRunTarget(target)) return;
       const r = await act({ type: "rate_run", session_id: target.session, run_id: target.run, rating, comment });
-      if (r && target.session === S.current && target.run === (S.liveRun?.id || null)) {
-        S.rated = { session: target.session, rating: r.rating };
+      if (r && target.session === S.current && target.sequence === sessionSeq
+          && target.run === (S.liveRun?.id || null) && (!target.run || !r.run_id || target.run === r.run_id)) {
+        S.rated = r.rating ? { session: target.session, run: r.run_id || target.run, rating: r.rating } : null;
         renderHistory();
         note(r.rating ? "rated " + (r.rating === "good" ? "👍" : "👎") : "rating cleared");
       }
     };
-    const cur = S.rated && S.rated.session === S.current ? S.rated.rating : "";
+    const cur = S.rated?.session === S.current && S.rated?.run === (S.liveRun?.id || null) ? S.rated.rating : "";
     const btn = (rating, label, title) => h("button", { class: "btn ghost small" + (cur === rating ? " active" : ""), type: "button", title, "aria-pressed": String(cur === rating),
       onclick: () => rate(cur === rating ? "" : rating) }, label);
     return h("div", { class: "rate" }, btn("good", "👍", "Good answer"), btn("bad", "👎", "Bad answer"),
@@ -7457,9 +7458,16 @@
     renderWakeLock();
     const box = $("run-banner");
     const u = S.unfinished;
-    const resumable = u && ["paused", "interrupted"].includes(u.status);
-    box.classList.toggle("hidden", !resumable || isRunning());
-    if (!resumable) return box.replaceChildren();
+    const resumable = u && ["paused", "interrupted"].includes(u.status) && !isRunning();
+    const hints = [];
+    const cap = S.stepLimit;
+    if (cap) hints.push(h("span", { class: "banner-text" }, cap.waived ? "This Run: step limit waived"
+      : (cap.run_id ? "This Run" : "Next Run") + ": " + cap.max_steps + " steps"));
+    // A later unfinished Run must not inherit the last answer's toggle.
+    if (S.rated && S.rated.session === S.current && S.rated.run !== S.liveRun?.id)
+      hints.push(h("span", { class: "banner-text" }, "Last finished Run: rated " + S.rated.rating));
+    box.classList.toggle("hidden", !resumable && !hints.length);
+    if (!resumable) return box.replaceChildren(...hints);
     // An explained provider error (SPEC §4.4): what happened, what to do,
     // and the raw error behind "details".
     const x = u.explained;
@@ -7469,7 +7477,7 @@
         h("details", null, h("summary", null, "details"), h("code", null, u.error || x.details)))
       : h("span", { class: "banner-text" }, "⏸ The last Run was " + u.status + (u.error ? ": " + truncate(u.error, 200) : ""));
     box.replaceChildren(
-      text,
+      ...hints, text,
       h("button", { class: "btn small primary", type: "button", onclick: async () => {
         await resumeRun();
       } }, tr("Resume")),
@@ -11196,10 +11204,27 @@
     S.activity = null;
     clearLiveText();
     S.liveTools = []; S.liveRun = null;
-    renderWakeLock();
+    S.rated = null; S.stepLimit = null; S.unfinished = null;
+    renderRunBanner();
     renderApproval();
   }
+  // Apply live and snapshot-racing transitions identically. A terminal
+  // event can release only its own cap, never an already queued /limit.
+  function updateRunControls(ev) {
+    let cap = S.stepLimit;
+    const start = ev.type === "run_started";
+    if (cap?.run_id && (start ? cap.run_id !== ev.run_id : cap.run_id === ev.run_id)) {
+      cap = S.stepLimit = cap.profile_steps == null ? null
+        : { run_id: null, max_steps: cap.profile_steps, profile_steps: cap.profile_steps, waived: false };
+    }
+    if (start && cap && !cap.run_id) S.stepLimit = { ...cap, run_id: ev.run_id };
+    if (ev.type === "run_finished" && ev.status !== "paused" && S.rated?.run !== ev.run_id) S.rated = null;
+  }
   function restoreSessionRunState(id, result, events) {
+    const finished = result.last_finished_run;
+    S.rated = finished?.run_id && ["good", "bad"].includes(finished.rating)
+      ? { session: id, run: finished.run_id, rating: finished.rating } : null;
+    S.stepLimit = result.step_limit || null;
     let latest = result.latest_run && result.latest_run.run_id;
     let recorded = result.last_recap || null;
     if (recorded && latest && recorded.run_id !== latest) recorded = null;
@@ -11207,6 +11232,7 @@
     for (const ev of events) {
       if (ev.session_id !== id) continue;
       if (ev.type === "run_started") { latest = ev.run_id; recorded = null; }
+      if (["run_started", "run_finished", "run_paused"].includes(ev.type) && (!latest || latest === ev.run_id)) updateRunControls(ev);
       if (ev.type === "run_recap" && (!latest || latest === ev.run_id)) recorded = { run_id: ev.run_id, recap: ev.recap };
       if (ev.type === "plan_updated") {
         const metadata = ev.plan_state || null;
@@ -11431,6 +11457,8 @@
       S.historyRevision = null;
       clearLiveText();
       S.liveTools = []; S.liveRun = null;
+      S.rated = null; S.stepLimit = null; S.unfinished = null;
+      renderRunBanner();
       if (S.activity?.retryAt) S.activity = null;
     }
     if (!stay && S.view !== "chat") setView("chat");
@@ -11497,10 +11525,10 @@
       if (!snapshot.events.some((ev) => ev.session_id === id && ["run_started", "run_finished", "run_paused"].includes(ev.type))) {
         S.unfinished = r.unfinished_run || null;
       }
-      renderRunBanner();
       S.queued = r.queued_items || [];
       renderQueue();
       restoreSessionRunState(id, r, snapshot.events);
+      renderRunBanner();
       if (S.liveRun && !S.liveRun.ended && S.running.has(id)) {
         announcedRun = { session: id, id: S.liveRun.id, afterSeq: Math.max(-1, ...S.messages.map((message) => message.seq ?? -1)) };
       }
@@ -12125,8 +12153,13 @@
       const n = (arg || "").trim();
       const max = /^(off|none|0)$/.test(n) ? null : parseInt(n, 10);
       if (max !== null && !(max > 0)) return note("usage: /limit N (steps) or /limit off", true);
-      const r = await act({ type: "set_step_limit", session_id: S.current, max_steps: max });
-      if (r) note(r.max_steps ? (r.active_run ? "this Run" : "the next Run") + " stops after " + r.max_steps + " steps (pauses: /resume continues)" : "no step limit");
+      const sid = S.current, seq = sessionSeq;
+      const r = await act({ type: "set_step_limit", session_id: sid, max_steps: max });
+      if (!r || sid !== S.current || seq !== sessionSeq) return;
+      S.stepLimit = r.step_limit || null;
+      renderRunBanner();
+      if (S.stepLimit?.waived) return note("step limit waived for this continuation");
+      note(r.max_steps ? (r.active_run ? "this Run" : "the next Run") + " stops after " + r.max_steps + " steps (pauses: /resume continues)" : "step limit override removed");
     } },
     { name: "resume", group: "Run control", desc: "continue an interrupted or paused Run", run: async () => {
       await resumeRun();
@@ -13109,10 +13142,12 @@
         break;
       case "run_started":
         S.running.add(ev.session_id);
-        if (here) { S.unfinished = null; renderRunBanner(); S.runTools = null; renderRunTools(); S.rated = null; S.recap = null; S.recapRunId = null; }
         if (here) {
+          S.unfinished = null; S.runTools = null; renderRunTools(); S.recap = null; S.recapRunId = null;
           announcedRun = { session: ev.session_id, id: ev.run_id, afterSeq: Math.max(-1, ...S.messages.map((message) => message.seq ?? -1)) };
           clearLiveText(); S.liveTools = (S.liveTools || []).filter(t => t.status === "running" && t.handle); S.liveRun = { id: ev.run_id, ended: false }; setActivity("waiting for model");
+          updateRunControls(ev);
+          renderRunBanner();
           announceChat("Run started", ev.session_id, true);
         }
         break;
@@ -13252,6 +13287,7 @@
         if (here) {
           if (S.planState && S.planState.run_id === ev.run_id) S.planState = { ...S.planState, run_status: ev.type === "run_paused" ? "paused" : ev.status };
           renderPlan();
+          updateRunControls(ev);
           // Preserve a paused run's explanation only while it can resume.
           // Topic orchestration can finalize the same run as abandoned.
           if (ev.type === "run_paused") S.unfinished = { run_id: ev.run_id, status: "paused", error: ev.error, explained: ev.explained };

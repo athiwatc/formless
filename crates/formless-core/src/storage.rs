@@ -6666,6 +6666,22 @@ impl Store {
         Ok(())
     }
 
+    /// Do not skip an unrated result or attribute its predecessor's verdict
+    /// to a newer, unfinished Run. Free text stays out of Session snapshots.
+    pub(crate) fn last_finished_run(&self, session: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self
+            .ps("SELECT id, rating FROM runs WHERE session_id=?1
+             AND status NOT IN ('running','paused','resumed')
+             ORDER BY created_at DESC, rowid DESC LIMIT 1")?
+            .query_row(params![session], |row| {
+                Ok(serde_json::json!({
+                    "run_id": row.get::<_, String>(0)?,
+                    "rating": row.get::<_, String>(1)?,
+                }))
+            })
+            .optional()?)
+    }
+
     /// Rate a Session's latest finished Run (or `run_id`): "good", "bad"
     /// or "" to clear, with an optional comment. A bad rating counts as
     /// the `rated_bad` outcome for Run metrics and the primary role's
@@ -6705,7 +6721,7 @@ impl Store {
                     run_id,
                     session_id,
                     rating,
-                    comment.filter(|c| !c.trim().is_empty())
+                    comment.filter(|c| !rating.is_empty() && !c.trim().is_empty())
                 ],
             )?;
             if changed == 0 {
@@ -6858,6 +6874,30 @@ impl Store {
             let id: String = first.get(0)?;
             anyhow::ensure!(ids.next()?.is_none(), "ambiguous Run id");
             st.inspect_exact_run(&id)
+        })
+    }
+
+    /// Only an individual Run detail request reads the free-text feedback.
+    /// Resolve prefixes and read the feedback at the same SQLite snapshot.
+    pub(crate) fn inspect_run_detail(&self, query: &str) -> Result<Option<serde_json::Value>> {
+        self.read_transaction(|st| {
+            let Some(mut run) = st.inspect_run(query)? else {
+                return Ok(None);
+            };
+            let session = run["session_id"].as_str().context("Run has no Session")?;
+            let feedback: Option<(String, Option<String>)> = st
+                .ps("SELECT rating, CASE WHEN rating<>'' THEN rating_comment END
+                 FROM runs JOIN sessions ON sessions.id=runs.session_id
+                 WHERE runs.id=?1 AND runs.session_id=?2 AND sessions.deleted_at IS NULL")?
+                .query_row(params![run["run_id"].as_str(), session], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            if let Some((rating, comment)) = feedback {
+                run["rating"] = rating.into();
+                run["rating_comment"] = comment.into();
+            }
+            Ok(Some(run))
         })
     }
 

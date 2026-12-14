@@ -74,6 +74,12 @@ pub(super) fn show(value: &Value) -> String {
     if value.get("error").is_some_and(|error| !error.is_null()) {
         writeln!(out, "Stored error: {}", field(value, "error")).unwrap();
     }
+    if matches!(value["rating"].as_str(), Some("good" | "bad")) {
+        writeln!(out, "Rating: {}", field(value, "rating")).unwrap();
+        if value["rating_comment"].is_string() {
+            writeln!(out, "Rating comment: {}", field(value, "rating_comment")).unwrap();
+        }
+    }
     if let Some(spend) = value.get("spend").filter(|value| value.is_object()) {
         out.push_str("Spend report (available estimates):\n");
         for (label, key) in [
@@ -163,6 +169,14 @@ mod tests {
         );
         assert!(show(&serde_json::json!({"created_at":"2026-11-20T12:01:00Z","updated_at":"2026-11-20T12:00:00Z","spend_error":"configuration could not be loaded"})).contains("Duration: not reported\nSpend report: unavailable (configuration could not be loaded)"));
     }
+    #[test]
+    fn run_detail_renders_only_rated_feedback_as_terminal_safe_text() {
+        let mut value = serde_json::json!({"rating":"bad","rating_comment":"wrong\n\u{1b}[32mไทย"});
+        assert!(show(&value).contains("Rating: bad\nRating comment: wrong\\u{a}\\u{1b}[32mไทย"));
+        value["rating"] = "".into();
+        assert!(!show(&value).contains("wrong"));
+    }
+
     #[test]
     fn cancellation_acknowledgments_never_claim_a_terminal_outcome() {
         assert_eq!(

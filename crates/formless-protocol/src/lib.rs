@@ -2441,6 +2441,16 @@ pub struct RunForecast {
     pub hint: String,
 }
 
+/// Effective main-loop cap for the identified active Run or the next Run.
+/// A one-shot override expires at the terminal event; the profile cap does not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunStepLimit {
+    pub run_id: Option<String>,
+    pub max_steps: Option<u64>,
+    pub profile_steps: Option<u64>,
+    pub waived: bool,
+}
+
 /// One Run's metrics (SPEC §8.7).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunMetricsInfo {
