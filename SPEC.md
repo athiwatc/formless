@@ -2021,10 +2021,15 @@ pasting paths.
   with results: approved calls say `not run (interrupted)`, skipped calls keep
   their skip result, and calls not yet decided say they were interrupted
   before a decision. The Run does not dispatch those calls. Esc interrupts the
-  Run, including while editing arguments; with no client connected the Run
-  does not wait. Persisted tool-result `meta.result_status` is optional and
-  records non-execution outcomes: `skipped` (the user declined to run the
-  call), `not_run_interrupted` (a decided call was interrupted before dispatch),
+  Run, including while editing arguments. An initially unattended batch
+  with no client connected still does not wait. If every live connection
+  explicitly filters out this Session, or the last route disappears while
+  waiting, stop before dispatch with the same interrupted-batch reporting.
+  A matching or default all-Session feed is not proof of a reviewer and
+  grants no additional decision rights. Persisted tool-result
+  `meta.result_status` is optional and records non-execution outcomes:
+  `skipped` (the user declined to run the call),
+  `not_run_interrupted` (a decided call was interrupted before dispatch),
   `interrupted_before_decision` (the call was not decided before interruption),
   or `not_run_truncated` (the tool call was not run because its arguments were
   truncated). This is distinct from `meta.is_error`, which remains the
