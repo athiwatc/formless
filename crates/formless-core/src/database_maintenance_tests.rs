@@ -53,8 +53,9 @@ fn database_maintenance_checkpoints_wal_and_defers_truncation_during_runs() {
     let session_id = daemon
         .with_store(|store| Ok(store.create_session(None)?.id))
         .unwrap();
-    assert!(
-        !daemon.readers.is_empty(),
+    assert_eq!(
+        daemon.readers.idle_count(),
+        READER_CONNECTIONS,
         "daemon reader connections stay open"
     );
 
@@ -174,12 +175,7 @@ async fn live_external_reader_does_not_stall_chat_reads_writes_or_run_admission(
     let read_session_id = session_id.clone();
     let chat_read = std::thread::spawn(move || {
         reader_ready_tx
-            .send(
-                read_daemon
-                    .readers
-                    .iter()
-                    .all(|reader| reader.try_lock().is_err()),
-            )
+            .send(read_daemon.readers.idle_count() == 0)
             .unwrap();
         read_daemon.with_reader(|store| Ok(store.get_session(&read_session_id)?.is_some()))
     });

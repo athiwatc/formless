@@ -4301,6 +4301,11 @@ such as `read_file`, `read_text_file` and `file_read`.
    timeout, in-memory temp tables, a 32 MiB page cache, a 256 MiB read map
    and a 64 MiB WAL cap. A statement cache keeps the few dozen statements the
    loop re-runs from being re-parsed, and `PRAGMA optimize` runs on close.
+ - **Reader checkout.** Client queries using the daemon's read-only pool
+   rotate through available connections. When all readers are busy, queries
+   queue in arrival order for the next available reader. A failed or panicking
+   query returns its connection just like a successful one. Idle maintenance
+   only reserves the pool if every reader is free and no query is queued.
  - **Idle database maintenance.** Hourly, the daemon passively checkpoints
    the WAL without waiting for readers. It runs `PRAGMA optimize` and truncates
    the WAL only when no Run, Invocation or pending handle is active and no
