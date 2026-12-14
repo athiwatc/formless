@@ -1619,7 +1619,12 @@ where
     };
     match utility.await {
         Ok(value) => Ok(value),
-        Err(error) if error.is::<crate::provider::UsageAccountingFailure>() => Err(error),
+        Err(error)
+            if error.is::<crate::provider::UsageAccountingFailure>()
+                || error.is::<crate::provider::CompactionInterrupted>() =>
+        {
+            Err(error)
+        }
         Err(error) => {
             tracing::warn!(
                 source,
@@ -10780,8 +10785,8 @@ impl Daemon {
         let (context_tokens, window_source) = self.context_window(&provider, &model).await;
         self.record_run_memories(session_id, run_id);
 
-        let compaction = self.maybe_compact(
-            &provider,
+        self.maybe_compact(
+            &provider.for_run_compaction(cancel),
             &cfg,
             session_id,
             run_id,
@@ -10789,8 +10794,8 @@ impl Daemon {
             context_tokens,
             window_source,
             pipeline.as_ref().map(|p| &p.options),
-        );
-        interruptible_compaction(cancel, compaction).await?;
+        )
+        .await?;
 
         if let Some((_, _, checkpoint, _, _)) = &first {
             if self.with_reader(|st| {
@@ -11170,17 +11175,19 @@ impl Daemon {
                         text: "The model's context window is full; compacting and asking again."
                             .into(),
                     });
-                    let compaction = self.compact_for_run(
-                        &provider,
-                        &cfg,
-                        session_id,
-                        run_id,
-                        &model,
-                        context_tokens,
-                        up_to,
-                        None,
-                    );
-                    match interruptible_compaction(cancel, compaction).await {
+                    match self
+                        .compact_for_run(
+                            &provider.for_run_compaction(cancel),
+                            &cfg,
+                            session_id,
+                            run_id,
+                            &model,
+                            context_tokens,
+                            up_to,
+                            None,
+                        )
+                        .await
+                    {
                         // An interrupt isn't a failed summary: neither retry
                         // the request nor commit the interrupted candidate.
                         Err(e) if run_cancelled(cancel, cancel_flag) => return Err(e),
@@ -21260,6 +21267,7 @@ impl Daemon {
             {
                 Ok(summary) => (summary, None),
                 Err(e) => {
+                    task_provider.check_compaction_cancel()?;
                     self.broadcast(Event::Note {
                         session_id: Some(session_id.to_string()),
                         text: format!("Server-side compaction unavailable ({e}); using daemon-side compaction."),
@@ -21292,6 +21300,7 @@ impl Daemon {
             .await?;
             (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
         };
+        task_provider.check_compaction_cancel()?;
         let summary = if previous.is_empty() || condense {
             summary
         } else {
@@ -27336,14 +27345,24 @@ mod internal_usage_tests {
     }
 
     #[tokio::test]
-    async fn compaction_interrupt_wins_before_polling_work() {
+    async fn compaction_interrupt_prevents_new_requests() {
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let result = interruptible_compaction::<()>(&cancel, async {
-            panic!("cancelled compaction must not start")
-        })
-        .await;
-        assert_eq!(result.unwrap_err().to_string(), "interrupted");
+        let provider = Provider::new(ProviderCfg::default(), "fixture".into())
+            .unwrap()
+            .with_request_hook(Arc::new(|| panic!("cancelled request entered admission")));
+        let scoped = provider.for_run_compaction(&cancel);
+        for result in [
+            scoped
+                .summarize_with_output_limit("fixture", "utility", 32)
+                .await,
+            scoped.compact_server("fixture", "utility").await,
+        ] {
+            assert!(result
+                .unwrap_err()
+                .is::<crate::provider::CompactionInterrupted>());
+        }
+        assert!(provider.check_compaction_cancel().is_ok());
     }
 
     #[tokio::test]
@@ -27369,8 +27388,9 @@ mod internal_usage_tests {
             ratio: 1.0,
         });
         let cancel = CancellationToken::new();
-        let summary = summarize_in_chunks(
-            &provider,
+        let scoped = provider.for_run_compaction(&cancel);
+        let work = summarize_in_chunks(
+            &scoped,
             "synthetic history",
             "utility",
             Some("utility"),
@@ -27379,7 +27399,6 @@ mod internal_usage_tests {
             "session",
             "run",
         );
-        let work = interruptible_compaction(&cancel, summary);
         tokio::pin!(work);
         let notice = tokio::select! {
             notice = timeout(Duration::from_secs(5), rx.recv()) => notice.unwrap().unwrap(),
@@ -27392,9 +27411,108 @@ mod internal_usage_tests {
             .await
             .unwrap()
             .unwrap_err();
+        assert!(error.is::<crate::provider::CompactionInterrupted>());
         assert_eq!(error.to_string(), "interrupted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    // A refresh accepted by the issuer must finish and persist its replacement
+    // even when Esc arrives before the response. No operating-system keyring,
+    // real account, or external endpoint is involved.
+    #[tokio::test]
+    async fn compaction_interrupt_finishes_rotation_without_resending() {
+        use crate::auth::{load_oauth_tokens, save_oauth_tokens, OAuthTokens};
+        use tokio::time::{timeout, Duration};
+        let _env = crate::credential_env::EnvGuard::isolated();
+        crate::profile_transfer::install_mock_keyring();
+        for server_side in [false, true] {
+            for expired in [false, true] {
+                let root =
+                    std::env::temp_dir().join(format!("fl-rotation-{}", uuid::Uuid::new_v4()));
+                let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
+                std::fs::create_dir_all(&paths.config_dir).unwrap();
+                let cancel = CancellationToken::new();
+                let interrupt = cancel.clone();
+                let release = Arc::new(tokio::sync::Notify::new());
+                let gate = release.clone();
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = calls.clone();
+                let route = if server_side {
+                    "/compact"
+                } else {
+                    "/chat/completions"
+                };
+                let app = axum::Router::new()
+                    .route(route, axum::routing::post(move || {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        async { axum::http::StatusCode::UNAUTHORIZED }
+                    }))
+                    .route("/token", axum::routing::post(move || {
+                        interrupt.cancel();
+                        let gate = gate.clone();
+                        async move {
+                            gate.notified().await;
+                            axum::Json(json!({"access_token":"replacement","refresh_token":"rotated","expires_in":3600}))
+                        }
+                    }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut cfg = ProviderCfg {
+                    base_url: format!("http://{}", listener.local_addr().unwrap()),
+                    model: "utility".into(),
+                    ..Default::default()
+                };
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                cfg.auth.mode = "oauth".into();
+                cfg.auth.client_id = "fixture".into();
+                cfg.auth.token_url = format!("{}/token", cfg.base_url);
+                cfg.auth.authorize_url = format!("{}/authorize", cfg.base_url);
+                let mut tokens = OAuthTokens {
+                    access_token: "original".into(),
+                    refresh_token: Some("first".into()),
+                    expires_at: None,
+                    token_type: "Bearer".into(),
+                    scope: None,
+                };
+                save_oauth_tokens(&paths, &cfg.auth, &tokens).unwrap();
+                let provider = Provider::for_profile(cfg.clone(), paths.clone())
+                    .await
+                    .unwrap()
+                    .for_run_compaction(&cancel);
+                if expired {
+                    tokens.expires_at = Some(1);
+                    save_oauth_tokens(&paths, &cfg.auth, &tokens).unwrap();
+                }
+                let work = async {
+                    if server_side {
+                        provider.compact_server("fixture", "utility").await
+                    } else {
+                        provider
+                            .summarize_with_output_limit("fixture", "utility", 32)
+                            .await
+                    }
+                };
+                tokio::pin!(work);
+                tokio::select! {
+                    result = &mut work => panic!("compaction ended before rotation: {result:?}"),
+                    signal = timeout(Duration::from_secs(5), cancel.cancelled()) => signal.unwrap(),
+                }
+                release.notify_one();
+                let error = timeout(Duration::from_secs(5), work)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    error.is::<crate::provider::CompactionInterrupted>(),
+                    "{error:#}"
+                );
+                let stored = load_oauth_tokens(&paths, &cfg.auth).unwrap();
+                assert_eq!(stored.refresh_token.as_deref(), Some("rotated"));
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!expired));
+                server.abort();
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -29039,20 +29157,6 @@ fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::Message
         }
     }
     out.join("\n")
-}
-
-/// Cancel the entire Run-owned compaction, outside the server/utility
-/// fallback logic. A dropped retry wait must not look like a failed model
-/// request that should be retried elsewhere. Prefer Esc if both are ready.
-async fn interruptible_compaction<T>(
-    cancel: &CancellationToken,
-    work: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => bail!("interrupted"),
-        result = work => result,
-    }
 }
 
 /// Summarise `input`, in pieces when it is bigger than half the context
