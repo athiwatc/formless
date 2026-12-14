@@ -12697,9 +12697,9 @@ impl Daemon {
                 outcome: "interrupted".into(),
             };
             self.broadcast(prompt);
-            // The last client may have left after the count but before
-            // registration, or lost its writer during this broadcast.
-            self.retire_disconnected_steps(None);
+            // Recheck delivery after registration. Clients could all filter
+            // this Session out, leave, or lose their writers during broadcast.
+            self.recheck_offered_step(&step_id);
             let decision = tokio::select! {
                 biased;
                 d = rx => d.ok(),
@@ -12713,11 +12713,10 @@ impl Daemon {
                     (action, arguments)
                 }
                 Some(Reply::ModeOff) => ("all".to_string(), None),
-                missing @ (None | Some(Reply::Disconnected)) => {
-                    let reason = if missing.is_some() {
-                        Stop::disconnected(cancel)
-                    } else {
-                        Stop::Interrupted
+                missing @ (None | Some(Reply::Stopped(_))) => {
+                    let reason = match missing {
+                        Some(Reply::Stopped(reason)) if !cancel.is_cancelled() => reason,
+                        _ => Stop::Interrupted,
                     };
                     if decisions.is_empty() {
                         bail!(reason.message());
@@ -21474,8 +21473,7 @@ impl Daemon {
                                 "invalid transcript Session identity".into(),
                             )
                         } else {
-                            let before = {
-                                let mut f = filter.locked();
+                            let before = self.update_session_filter(&filter, |f| {
                                 let before = f.sessions.take().unwrap_or_default();
                                 f.sessions =
                                     Some(std::collections::HashSet::from([session_id.clone()]));
@@ -21483,7 +21481,7 @@ impl Daemon {
                                 f.transcript_attempts = true;
                                 f.comparison_notices = false;
                                 before
-                            };
+                            });
                             if ComparisonNotice::release(&self.comparison_notices, conn) {
                                 self.deliver_comparison_notices();
                             }
@@ -21511,11 +21509,11 @@ impl Daemon {
                             continue;
                         }
                         // Per connection, so handled here rather than in `handle`.
-                        let before = {
-                            let mut f = filter.locked();
+                        let sessions = sessions.map(|s| s.into_iter().collect());
+                        let before = self.update_session_filter(&filter, |f| {
                             let before = f.sessions.take().unwrap_or_default();
                             *f = EventFilter {
-                                sessions: sessions.map(|s| s.into_iter().collect()),
+                                sessions,
                                 deltas,
                                 transcript_attempts: false,
                                 comparison_notices: false,
@@ -21523,7 +21521,7 @@ impl Daemon {
                                 label: label.or(f.label.take()),
                             };
                             before
-                        };
+                        });
                         // Both the Sessions it left and the ones it joined.
                         let now = filter.locked().sessions.clone().unwrap_or_default();
                         self.broadcast_clients(before.union(&now));

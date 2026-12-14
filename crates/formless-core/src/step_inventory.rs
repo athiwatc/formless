@@ -7,7 +7,7 @@ use formless_protocol::{PendingStep, PendingSteps, MAX_PENDING_STEPS, STEP_PREVI
 pub(super) enum Reply {
     Decision(String, Option<String>),
     ModeOff,
-    Disconnected,
+    Stopped(Stop),
 }
 
 /// Internal only: an undecided Step still emits StepResolved("interrupted").
@@ -15,6 +15,7 @@ pub(super) enum Reply {
 pub(super) enum Stop {
     Interrupted,
     Disconnected,
+    NoRoute,
 }
 impl Stop {
     pub(super) fn disconnected(cancel: &CancellationToken) -> Self {
@@ -29,6 +30,7 @@ impl Stop {
         match self {
             Self::Interrupted => "interrupted",
             Self::Disconnected => crate::errors::STEP_DISCONNECTED,
+            Self::NoRoute => crate::errors::STEP_NO_ROUTE,
         }
     }
 }
@@ -36,6 +38,9 @@ impl Stop {
 pub(super) struct Waiter {
     pub prompt: PendingStep,
     pub decision: tokio::sync::oneshot::Sender<Reply>,
+    /// Only apply Session-filter retirement after fan-out, never during
+    /// registration. This does not imply receipt or reviewer capability.
+    offered: bool,
 }
 impl Waiter {
     pub(super) fn new(prompt: &Event, decision: tokio::sync::oneshot::Sender<Reply>) -> Self {
@@ -67,6 +72,7 @@ impl Waiter {
                 count: *count,
             },
             decision,
+            offered: false,
         }
     }
 }
@@ -92,27 +98,77 @@ impl Drop for Waiting<'_> {
 }
 
 impl Daemon {
-    /// Transport liveness only, not a claim about which Session a client
-    /// can review. Serialize the last removal and draining with new arrivals.
     pub(super) fn retire_disconnected_steps(&self, departing: Option<u64>) {
-        let detached = {
-            let mut subs = self.subs.locked();
+        self.update_step_routes(|subs| {
             if let Some(conn) = departing {
                 subs.retain(|sub| sub.conn != conn);
             }
-            if subs
-                .iter()
-                .any(|sub| !sub.tx.is_closed() && !sub.kick.is_cancelled())
-            {
-                return;
-            }
-            // A decision or explicit Step-off that already took a sender
-            // still owns it. Never broadcast or wake under either lock.
-            std::mem::take(&mut *self.step_waiters.locked())
-        };
-        for waiter in detached.into_values() {
-            let _ = waiter.decision.send(Reply::Disconnected);
+        });
+    }
+
+    pub(super) fn recheck_offered_step(&self, id: &str) {
+        // Never arm a replacement waiter for the same Session or Run.
+        if let Some(waiter) = self.step_waiters.locked().get_mut(id) {
+            waiter.offered = true;
         }
+        self.retire_disconnected_steps(None);
+    }
+
+    pub(super) fn update_session_filter<R>(
+        &self,
+        filter: &StdMutex<EventFilter>,
+        change: impl FnOnce(&mut EventFilter) -> R,
+    ) -> R {
+        self.update_step_routes(|_| change(&mut filter.locked()))
+    }
+
+    /// Serialize filter replacement, attach/detach and waiter claims. A Step
+    /// follows the Session branch of EventFilter::wants. An absent filter
+    /// (including a fresh connection) or any matching route is inconclusive:
+    /// delivery is not proof of a reviewer, and never confers authority.
+    fn update_step_routes<R>(&self, change: impl FnOnce(&mut Vec<Subscriber>) -> R) -> R {
+        let (result, detached, reason) = {
+            let mut subs = self.subs.locked();
+            let result = change(&mut subs);
+            let mut waiters = self.step_waiters.locked();
+            if waiters.is_empty() {
+                return result;
+            }
+            // Bound scratch by pending Sessions, not by the subscription lists.
+            let mut missing: HashSet<_> = waiters
+                .values()
+                .map(|w| w.prompt.session_id.clone())
+                .collect();
+            let mut reason = Stop::Disconnected;
+            for sub in subs.iter() {
+                if sub.tx.is_closed() || sub.kick.is_cancelled() {
+                    continue;
+                }
+                reason = Stop::NoRoute;
+                let filter = sub.filter.locked();
+                let Some(ids) = &filter.sessions else {
+                    return result;
+                };
+                missing.retain(|id| !ids.contains(id));
+                if missing.is_empty() {
+                    return result;
+                }
+            }
+            // An explicit decision or Step-off that already claimed a sender
+            // still owns it. Never broadcast or wake under either lock.
+            let detached = waiters
+                .extract_if(|_, w| {
+                    (w.offered || reason == Stop::Disconnected)
+                        && missing.contains(&w.prompt.session_id)
+                })
+                .map(|(_, waiter)| waiter)
+                .collect::<Vec<_>>();
+            (result, detached, reason)
+        };
+        for waiter in detached {
+            let _ = waiter.decision.send(Reply::Stopped(reason));
+        }
+        result
     }
 
     pub(super) fn set_step_mode(&self, session_id: &str, on: bool) {
@@ -718,9 +774,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filter_changes_do_not_retire_a_step_before_its_own_offer() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let _events = f.subscribe();
+        let filter = f.daemon.subs.locked()[0].filter.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let prompt = Event::StepPending {
+            session_id: f.session.clone(),
+            run_id: "r".into(),
+            step_id: "current".into(),
+            tool_name: "fixture-read".into(),
+            arguments: "{}".into(),
+            index: 0,
+            count: 1,
+        };
+        f.daemon
+            .step_waiters
+            .locked()
+            .insert("current".into(), Waiter::new(&prompt, tx));
+        let replace = |id: &str| {
+            f.daemon.update_session_filter(&filter, |filter| {
+                filter.sessions = Some(HashSet::from([id.to_owned()]));
+            })
+        };
+        replace(&f.other);
+        f.daemon.recheck_offered_step("previous");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        replace(&f.session);
+        f.daemon.broadcast(prompt);
+        f.daemon.recheck_offered_step("current");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        replace(&f.other);
+        // Rejoining before the receiver polls cannot revive an old claim.
+        replace(&f.session);
+        assert!(matches!(rx.try_recv(), Ok(Reply::Stopped(Stop::NoRoute))));
+        assert!(f
+            .daemon
+            .pending_steps_snapshot(&f.session)
+            .prompts
+            .is_empty());
+    }
+
+    async fn send_route(
+        client: &mut BufReader<tokio::io::DuplexStream>,
+        id: u64,
+        request: Request,
+    ) {
+        let mut line = serde_json::to_vec(&RequestEnvelope {
+            id,
+            protocol: PROTOCOL_VERSION,
+            request,
+        })
+        .unwrap();
+        line.push(b'\n');
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            client.write_all(&line).await.unwrap();
+            loop {
+                let line = read_frame(client, 64 * 1024).await.unwrap().unwrap();
+                if let ServerMessage::Response { id: reply, ok, .. } =
+                    serde_json::from_str(&line).unwrap()
+                {
+                    assert_eq!(reply, id);
+                    assert!(ok);
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("subscription response");
+    }
+
+    #[tokio::test]
+    async fn step_only_retires_when_every_live_route_excludes_its_session() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        for exit in ["subscribe", "attempts", "disconnect"] {
+            let f = Fixture::new();
+            let open = || {
+                let (peer, stream) = tokio::io::duplex(8192);
+                (
+                    BufReader::new(peer),
+                    tokio::spawn(f.daemon.clone().handle_conn(stream)),
+                )
+            };
+            let subscribe = |sessions| Request::Subscribe {
+                sessions,
+                deltas: false,
+                client: None,
+            };
+            let (mut first, serving) = open();
+            send_route(
+                &mut first,
+                1,
+                subscribe(Some(vec![f.session.clone(), f.other.clone()])),
+            )
+            .await;
+            let (mut second, watching) = open();
+            send_route(&mut second, 1, Request::Ping).await;
+            let cancel = CancellationToken::new();
+            let call = || {
+                [ToolCall {
+                    id: "fixture".into(),
+                    name: "fixture-read".into(),
+                    arguments: "{}".into(),
+                }]
+            };
+            let (mut a_calls, mut b_calls) = (call(), call());
+            f.daemon.set_step_mode(&f.session, true);
+            f.daemon.set_step_mode(&f.other, true);
+            let a = f.daemon.step_gate(&f.session, "a", &mut a_calls, &cancel);
+            let b = f.daemon.step_gate(&f.other, "b", &mut b_calls, &cancel);
+            tokio::pin!(a, b);
+            assert!(futures_util::poll!(&mut a).is_pending());
+            assert!(futures_util::poll!(&mut b).is_pending());
+            let inventory = |id: &str| f.daemon.pending_steps_snapshot(id);
+            let original = inventory(&f.session);
+            let other = inventory(&f.other);
+            assert_eq!((original.prompts.len(), other.prompts.len()), (1, 1));
+
+            // Fresh default, explicit wildcard and then single matching route.
+            send_route(&mut first, 2, subscribe(Some(vec![f.other.clone()]))).await;
+            assert_eq!(inventory(&f.session), original);
+            send_route(&mut second, 2, subscribe(None)).await;
+            assert_eq!(inventory(&f.session), original);
+            send_route(&mut second, 3, subscribe(Some(vec![f.session.clone()]))).await;
+            assert_eq!(inventory(&f.session), original);
+
+            if exit != "disconnect" {
+                let replacement = if exit == "attempts" {
+                    Request::SubscribeTranscriptAttempts {
+                        session_id: f.other.clone(),
+                    }
+                } else {
+                    subscribe(Some(vec![f.other.clone()]))
+                };
+                send_route(&mut second, 4, replacement).await;
+                assert_eq!(f.daemon.subscriber_count(), 2);
+                assert!(inventory(&f.session).prompts.is_empty());
+            }
+            drop(second);
+            watching.await.unwrap();
+            assert_eq!(f.daemon.subscriber_count(), 1);
+            assert_eq!(inventory(&f.other), other);
+            assert!(futures_util::poll!(&mut b).is_pending());
+            assert!(
+                matches!(futures_util::poll!(&mut a), std::task::Poll::Ready(Err(e)) if e.to_string() == Stop::NoRoute.message())
+            );
+            assert!(f.daemon.step_sessions.locked().contains(&f.session));
+
+            // An unrelated observer present from registration cannot strand A either.
+            let fresh = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                f.start(CancellationToken::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fresh.unwrap_err().to_string(), Stop::NoRoute.message());
+            assert_eq!(inventory(&f.other), other);
+            f.daemon.set_step_mode(&f.other, false);
+            let (skips, decisions, stop) = b.await.unwrap();
+            assert!(skips.is_empty() && stop.is_none());
+            assert_eq!(decisions["fixture"], "all");
+            drop(first);
+            serving.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn losing_the_last_transport_between_or_during_steps_stops_the_batch() {
         let _env = crate::credential_env::EnvGuard::isolated();
-        for between in [true, false] {
+        for (between, filtered) in [(true, false), (false, false), (true, true), (false, true)] {
             let f = Fixture::new();
             let mut events = f.subscribe();
             f.daemon.set_step_mode(&f.session, true);
@@ -750,13 +980,27 @@ mod tests {
                     assert!(futures_util::poll!(&mut gate).is_pending());
                     let _ = pending(&mut events).await;
                 }
-                f.daemon.retire_disconnected_steps(Some(1));
+                if filtered {
+                    let filter = f.daemon.subs.locked()[0].filter.clone();
+                    f.daemon.update_session_filter(&filter, |filter| {
+                        filter.sessions = Some(HashSet::new())
+                    });
+                } else {
+                    f.daemon.retire_disconnected_steps(Some(1));
+                }
                 let std::task::Poll::Ready(result) = futures_util::poll!(&mut gate) else {
                     panic!("disconnected Step still waiting")
                 };
                 result.unwrap()
             };
-            assert_eq!(stop, Some(Stop::Disconnected));
+            assert_eq!(
+                stop,
+                Some(if filtered {
+                    Stop::NoRoute
+                } else {
+                    Stop::Disconnected
+                })
+            );
             assert_eq!(decisions.len(), 2);
             assert_eq!(decisions["first"], "continue");
             assert_eq!(decisions["second"], "skip");

@@ -340,21 +340,52 @@ fn raw_call(name: &str, args: &str) -> Value {
 /// terminal state without attaching a second client until the wait is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn last_step_client_disconnect_pauses_until_an_explicit_fresh_resume() {
+    check_step_route_loss(&[(StepLoss::Disconnect, 0), (StepLoss::Disconnect, 2)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn step_session_filter_loss_pauses_without_dispatch_until_a_fresh_resume() {
+    check_step_route_loss(&[(StepLoss::UnrelatedOnly, 0), (StepLoss::Switch, 2)]).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepLoss {
+    Disconnect,
+    UnrelatedOnly,
+    Switch,
+}
+
+async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
     let env = credential_env::EnvGuard::isolated();
-    for decided in [0, 2] {
+    for &(loss, decided) in cases {
         let (mut fixture, mut client) = Fixture::new(&env, true, false).await;
         fixture.tool("step_record", &[], "function run(i) { return i; }");
         let session = fixture.session.clone();
         let snapshot = || Request::GetSession {
             id: session.clone(),
         };
+        let paths = Paths::from_dirs(fixture.root.join("d"), fixture.root.join("c")).unwrap();
+        let other =
+            (loss != StepLoss::Disconnect).then(|| fixture.store.create_session(None).unwrap().id);
+        let subscribe = |id: &str| Request::Subscribe {
+            sessions: Some(vec![id.to_owned()]),
+            deltas: true,
+            client: Some("race-acceptance".into()),
+        };
         client
-            .rpc(Request::Subscribe {
-                sessions: Some(vec![session.clone()]),
-                deltas: true,
-                client: Some("race-acceptance".into()),
-            })
+            .rpc(subscribe(if loss == StepLoss::UnrelatedOnly {
+                other.as_deref().unwrap()
+            } else {
+                &session
+            }))
             .await;
+        // Client::connect explicitly subscribes to every Session. It has
+        // made no claim about review capability and never decides a Step.
+        let mut wildcard = if loss == StepLoss::Switch {
+            Some(Client::connect(&paths).await)
+        } else {
+            None
+        };
         client
             .rpc(Request::SetStepMode {
                 session_id: session.clone(),
@@ -367,7 +398,12 @@ async fn last_step_client_disconnect_pauses_until_an_explicit_fresh_resume() {
             ("step_record", json!({"n": 2})),
             ("step_record", json!({"n": 3})),
         ]));
-        for expected in 0..=decided {
+        let offered = if loss == StepLoss::UnrelatedOnly {
+            0
+        } else {
+            decided + 1
+        };
+        for expected in 0..offered {
             let Event::StepPending {
                 run_id,
                 step_id,
@@ -390,12 +426,48 @@ async fn last_step_client_disconnect_pauses_until_an_explicit_fresh_resume() {
                         arguments: None,
                     })
                     .await;
+            } else if let Some(watcher) = &mut wildcard {
+                let other = other.as_deref().unwrap();
+                let Event::StepPending {
+                    run_id, session_id, ..
+                } = watcher
+                    .event(
+                        |e| matches!(e, Event::StepPending { step_id: id, .. } if id == &step_id),
+                    )
+                    .await
+                else {
+                    unreachable!()
+                };
+                assert_eq!(run_id, original);
+                assert_eq!(session_id, session);
+                client.rpc(subscribe(other)).await;
+                // The legacy wildcard still covers A. Keep the *same* Step,
+                // then make the final matching A→B switch on that connection.
+                let snapshot_before = watcher.rpc(snapshot()).await;
+                let pending = &snapshot_before["pending_steps"]["prompts"];
+                assert_eq!(pending.as_array().unwrap().len(), 1);
+                assert_eq!(pending[0]["session_id"], session);
+                assert_eq!(pending[0]["run_id"], original);
+                assert_eq!(pending[0]["step_id"], step_id);
+                assert_eq!(pending[0]["index"], expected);
+                assert!(fixture.store.run_invocations(&original).unwrap().is_empty());
+                watcher.rpc(subscribe(&session)).await;
+                assert_eq!(
+                    &watcher.rpc(snapshot()).await["pending_steps"]["prompts"],
+                    pending
+                );
+                watcher.rpc(subscribe(other)).await;
             }
         }
-        drop(client);
+        // In the filtered cases keep *all* IPC clients alive through pause.
+        let mut retained = if loss == StepLoss::Disconnect {
+            drop(client);
+            None
+        } else {
+            Some(client)
+        };
 
-        // Direct read, not another subscriber: reconnecting before teardown
-        // could legitimately leave the original Step alive.
+        // Observe without introducing a new wildcard route first.
         tokio::time::timeout(Duration::from_secs(10), async {
             while fixture.daemon.handle(snapshot()).await.unwrap()["running"] == true {
                 tokio::task::yield_now().await;
@@ -403,15 +475,32 @@ async fn last_step_client_disconnect_pauses_until_an_explicit_fresh_resume() {
         })
         .await
         .expect("orphaned Step did not retire");
-        let paths = Paths::from_dirs(fixture.root.join("d"), fixture.root.join("c")).unwrap();
+        if let Some(observer) = &mut retained {
+            observer.finished(&original, "paused").await;
+            if loss == StepLoss::UnrelatedOnly {
+                assert!(!observer
+                    .events
+                    .iter()
+                    .any(|ev| matches!(ev, Event::StepPending { .. })));
+            }
+            if let Some(watcher) = &mut wildcard {
+                watcher.finished(&original, "paused").await;
+            }
+        }
         let mut reattached = Client::connect(&paths).await;
+        if loss != StepLoss::Disconnect {
+            reattached.rpc(subscribe(&session)).await;
+        }
         let state = reattached.rpc(snapshot()).await;
         assert_eq!(state["unfinished_run"]["run_id"], original);
         assert_eq!(state["unfinished_run"]["status"], "paused");
-        assert!(state["unfinished_run"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("last client disconnected"));
+        assert!(state["unfinished_run"]["error"].as_str().unwrap().contains(
+            if loss == StepLoss::Disconnect {
+                "last client disconnected"
+            } else {
+                "no connected client was subscribed"
+            }
+        ));
         assert_eq!(state["step_mode"], true);
         assert_eq!(state["pending_steps"]["prompts"], json!([]));
         assert_eq!(fixture.provider_count.load(Ordering::SeqCst), 1);

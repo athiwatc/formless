@@ -8,6 +8,8 @@ use formless_protocol::ErrorExplained;
 /// Exact local pause reason; a disconnected reviewer isn't a provider failure.
 pub(crate) const STEP_DISCONNECTED: &str = "Step review paused: the last client disconnected with calls still undecided. No calls in this batch ran.";
 
+pub(crate) const STEP_NO_ROUTE: &str = "Step review paused: no connected client was subscribed to this Session. No calls in this batch ran.";
+
 /// What the explanation can name: the provider's endpoint and model.
 pub struct ErrorContext<'a> {
     pub base_url: &'a str,
@@ -203,11 +205,16 @@ pub fn explain(raw: &str, ctx: &ErrorContext) -> ErrorExplained {
         .as_ref()
         .and_then(|url| url.host_str())
         .is_some_and(crate::config::is_loopback_host);
-    let (category, message, action) = if raw == STEP_DISCONNECTED {
+    let (category, message, action) = if matches!(raw, STEP_DISCONNECTED | STEP_NO_ROUTE) {
+        let next = if raw == STEP_NO_ROUTE {
+            "Open this Session in a client that handles Step prompts."
+        } else {
+            "Reconnect and reopen the Session."
+        };
         (
             "other",
             raw.to_string(),
-            Some("Reconnect and reopen the Session. In a normal chat, use Resume if offered to start a new Run, not to replay the old Step.".into()),
+            Some(format!("{next} In a normal chat, use Resume if offered to start a new Run, not to replay the old Step.")),
         )
     } else if t.starts_with("stuck: repeated daemon correction:") {
         (
@@ -367,8 +374,8 @@ pub fn explain_with_previous(
         return current;
     };
     // A local pause and a provider error can both use the wire category "other".
-    if raw == STEP_DISCONNECTED
-        || previous == STEP_DISCONNECTED
+    if matches!(raw, STEP_DISCONNECTED | STEP_NO_ROUTE)
+        || matches!(previous, STEP_DISCONNECTED | STEP_NO_ROUTE)
         || explain(previous, ctx).category != current.category
     {
         return current;
@@ -635,6 +642,20 @@ mod tests {
             }
             assert!(!action.contains("/resume"), "{action}");
         }
+    }
+
+    #[test]
+    fn step_route_pause_is_local_and_not_an_automatic_retry() {
+        let c = ctx("https://example.test/v1");
+        let other = "unclassified provider failure";
+        assert!(!is_transient(STEP_NO_ROUTE));
+        let pause = explain_with_previous(STEP_NO_ROUTE, Some(other), &c);
+        assert_eq!(pause.message, STEP_NO_ROUTE);
+        assert!(pause.action.unwrap().contains("Resume if offered"));
+        assert_eq!(
+            explain_with_previous(other, Some(STEP_NO_ROUTE), &c),
+            explain(other, &c)
+        );
     }
 
     #[test]
