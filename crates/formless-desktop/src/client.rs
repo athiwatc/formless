@@ -1601,6 +1601,7 @@ impl Engine {
                 sessions: Some(sessions),
                 deltas: self.live_available && !self.reader.requested,
                 client: Some("Desktop".into()),
+                step_review_session: self.active.clone(),
             },
             Pending::Subscribe,
         );
@@ -4867,6 +4868,29 @@ mod tests {
         engine.dirty_list = false;
         engine.updates.clear();
         engine
+    }
+
+    #[test]
+    fn step_review_follows_only_the_active_session_not_background_compaction() {
+        let mut engine = ready();
+        engine
+            .compacting
+            .lock()
+            .unwrap()
+            .insert("background".into());
+        for session in [Some("a"), Some("b"), None] {
+            engine.select(session.map(str::to_owned), 1);
+            let Request::Subscribe {
+                sessions: Some(ids),
+                step_review_session,
+                ..
+            } = engine.outgoing.pop_front().unwrap().request
+            else {
+                panic!("expected subscription")
+            };
+            assert!(ids.iter().any(|id| id == "background"));
+            assert_eq!(step_review_session.as_deref(), session);
+        }
     }
 
     #[test]

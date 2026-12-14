@@ -163,6 +163,7 @@ impl Engine {
         self.request(
             Request::SubscribeTranscriptAttempts {
                 session_id: owner.session_id.clone(),
+                step_review_session: Some(owner.session_id.clone()),
             },
             Pending::StreamSubscribe(owner),
         );

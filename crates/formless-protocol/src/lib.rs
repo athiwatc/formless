@@ -599,6 +599,8 @@ pub struct HarnessPermissionOption {
 
 /// Disable Step mode only if the Session is still idle at the daemon.
 pub const IDLE_STEP_OFF_FEATURE: &str = "idle_step_off_v1";
+/// Positive, per-connection Step reviewer presence; not a decision or permission.
+pub const STEP_REVIEW_FEATURE: &str = "step_review_session_v1";
 
 /// Run IDs displayed and sent by the exact Steer review use a bounded ASCII form.
 pub fn valid_reviewed_run_id(id: &str) -> bool {
@@ -633,6 +635,7 @@ pub const FEATURES: &[&str] = &[
     TOPIC_ORCHESTRATION_FEATURE,
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
+    STEP_REVIEW_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     JOB_OPTIONS_PATCH_FEATURE,
     TOOL_DATA_METADATA_FEATURE,
@@ -3674,12 +3677,19 @@ pub enum Request {
         deltas: bool,
         #[serde(default)]
         client: Option<String>,
+        /// The single Session this interactive client can review. Must be in
+        /// the explicit list above; omission and wildcards are observer-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_review_session: Option<String>,
     },
     /// Opt in on this connection to correlated answer attempts for one Session.
     /// Suppresses legacy answer/reasoning chunks. Subscribe resets this mode.
     /// Requires future_transcript_attempts_v1; use GetTranscriptBarrier next.
     SubscribeTranscriptAttempts {
         session_id: String,
+        /// Defaults to observer-only, even after an interactive Subscribe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_review_session: Option<String>,
     },
     /// Canonical GetSession data plus a later producer barrier. Only attempts
     /// started strictly after that barrier may be admitted. This is NOT a
@@ -6274,6 +6284,22 @@ mod tests {
     }
 
     #[test]
+    fn step_review_presence_is_an_optional_session_on_both_subscription_shapes() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert!(FEATURES.contains(&STEP_REVIEW_FEATURE));
+        for mut wire in [
+            serde_json::json!({"type":"subscribe", "sessions":["a", "b"], "deltas":false, "client":"test"}),
+            serde_json::json!({"type":"subscribe_transcript_attempts", "session_id":"a"}),
+        ] {
+            let old: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(old).unwrap(), wire);
+            wire["step_review_session"] = serde_json::json!("a");
+            let reviewer: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(reviewer).unwrap(), wire);
+        }
+    }
+
+    #[test]
     fn older_and_newer_envelopes_still_parse() {
         // One version behind: a Subscribe from before `client` existed.
         let old: RequestEnvelope = serde_json::from_str(
@@ -6284,6 +6310,7 @@ mod tests {
             old.request,
             Request::Subscribe {
                 client: None,
+                step_review_session: None,
                 deltas: true,
                 ..
             }

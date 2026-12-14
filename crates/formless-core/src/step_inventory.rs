@@ -97,7 +97,77 @@ impl Drop for Waiting<'_> {
     }
 }
 
+impl EventFilter {
+    fn step_reviewer(&self) -> Option<&str> {
+        self.step_review_session
+            .as_deref()
+            .filter(|id| self.sessions.as_ref().is_some_and(|ids| ids.contains(*id)))
+    }
+}
+
+/// Shared eligibility rule for initial offers and rechecks. The callback
+/// reports when all required Sessions have a live reviewer.
+fn missing_reviewers(subs: &[Subscriber], mut covered: impl FnMut(&str) -> bool) -> Option<Stop> {
+    let mut reason = Stop::Disconnected;
+    for sub in subs {
+        if sub.tx.is_closed() || sub.kick.is_cancelled() {
+            continue;
+        }
+        reason = Stop::NoRoute;
+        if sub
+            .filter
+            .locked()
+            .step_reviewer()
+            .is_some_and(&mut covered)
+        {
+            return None;
+        }
+    }
+    Some(reason)
+}
+
+/// Retire only missing Sessions under the caller's locks. A Step-off or
+/// decision that already claimed a sender still owns it. Wake after unlock.
+fn detach_missing_reviewers(
+    subs: &[Subscriber],
+    waiters: &mut HashMap<String, Waiter>,
+) -> Option<(Vec<Waiter>, Stop)> {
+    if waiters.is_empty() {
+        return None;
+    }
+    // Bound scratch by pending Sessions, not by the subscription lists.
+    let mut missing: HashSet<_> = waiters
+        .values()
+        .map(|w| w.prompt.session_id.clone())
+        .collect();
+    let reason = missing_reviewers(subs, |id| {
+        missing.remove(id);
+        missing.is_empty()
+    })?;
+    let detached = waiters
+        .extract_if(|_, w| {
+            (w.offered || reason == Stop::Disconnected) && missing.contains(&w.prompt.session_id)
+        })
+        .map(|(_, waiter)| waiter)
+        .collect();
+    Some((detached, reason))
+}
+
 impl Daemon {
+    /// No clients at all retains the existing initially unattended behavior.
+    /// With clients, do not offer even a transient prompt to observers alone.
+    /// Recheck after fan-out to cover a concurrent change during registration.
+    pub(super) fn step_review_available(&self, session: &str) -> Result<bool, Stop> {
+        let subs = self.subs.locked();
+        if subs.is_empty() {
+            return Ok(false);
+        }
+        match missing_reviewers(&subs, |id| id == session) {
+            None => Ok(true),
+            Some(reason) => Err(reason),
+        }
+    }
+
     pub(super) fn retire_disconnected_steps(&self, departing: Option<u64>) {
         self.update_step_routes(|subs| {
             if let Some(conn) = departing {
@@ -122,47 +192,17 @@ impl Daemon {
         self.update_step_routes(|_| change(&mut filter.locked()))
     }
 
-    /// Serialize filter replacement, attach/detach and waiter claims. A Step
-    /// follows the Session branch of EventFilter::wants. An absent filter
-    /// (including a fresh connection) or any matching route is inconclusive:
-    /// delivery is not proof of a reviewer, and never confers authority.
+    /// Serialize subscription changes, detach and waiter claims. A reviewer
+    /// can hold only its explicitly selected Session, not a background feed.
+    /// Presence is not a decision and never confers authority.
     fn update_step_routes<R>(&self, change: impl FnOnce(&mut Vec<Subscriber>) -> R) -> R {
         let (result, detached, reason) = {
             let mut subs = self.subs.locked();
             let result = change(&mut subs);
             let mut waiters = self.step_waiters.locked();
-            if waiters.is_empty() {
+            let Some((detached, reason)) = detach_missing_reviewers(&subs, &mut waiters) else {
                 return result;
-            }
-            // Bound scratch by pending Sessions, not by the subscription lists.
-            let mut missing: HashSet<_> = waiters
-                .values()
-                .map(|w| w.prompt.session_id.clone())
-                .collect();
-            let mut reason = Stop::Disconnected;
-            for sub in subs.iter() {
-                if sub.tx.is_closed() || sub.kick.is_cancelled() {
-                    continue;
-                }
-                reason = Stop::NoRoute;
-                let filter = sub.filter.locked();
-                let Some(ids) = &filter.sessions else {
-                    return result;
-                };
-                missing.retain(|id| !ids.contains(id));
-                if missing.is_empty() {
-                    return result;
-                }
-            }
-            // An explicit decision or Step-off that already claimed a sender
-            // still owns it. Never broadcast or wake under either lock.
-            let detached = waiters
-                .extract_if(|_, w| {
-                    (w.offered || reason == Stop::Disconnected)
-                        && missing.contains(&w.prompt.session_id)
-                })
-                .map(|(_, waiter)| waiter)
-                .collect::<Vec<_>>();
+            };
             (result, detached, reason)
         };
         for waiter in detached {
@@ -282,7 +322,11 @@ mod tests {
             self.daemon.subs.locked().push(Subscriber {
                 conn: 1,
                 tx: tx.into(),
-                filter: Arc::new(StdMutex::new(EventFilter::default())),
+                filter: Arc::new(StdMutex::new(EventFilter {
+                    sessions: Some(HashSet::from([self.session.clone()])),
+                    step_review_session: Some(self.session.clone()),
+                    ..Default::default()
+                })),
                 kick: CancellationToken::new(),
                 gaps: BTreeMap::new(),
             });
@@ -652,13 +696,13 @@ mod tests {
         let f = Fixture::new();
         let (client, server) = tokio::io::duplex(4096);
         let raw = tokio::spawn(f.daemon.clone().handle_conn(server));
-        let (_peer, stream) = tokio::io::duplex(4096);
+        let (mut peer, stream) = tokio::io::duplex(4096);
         let memory = f
             .daemon
             .relay_memory
             .client(CancellationToken::new())
             .unwrap();
-        let (tx, _frames) = mpsc::channel(OUTBOUND_MESSAGES);
+        let (tx, mut frames) = mpsc::channel(OUTBOUND_MESSAGES);
         let relay = tokio::spawn(f.daemon.clone().handle_conn_relay(
             stream,
             RelayOutput {
@@ -669,6 +713,22 @@ mod tests {
         let bound = std::time::Duration::from_secs(3);
         tokio::time::timeout(bound, async {
             memory.started().await.unwrap();
+            let mut line = serde_json::to_vec(&RequestEnvelope {
+                id: 1,
+                protocol: PROTOCOL_VERSION,
+                request: review(&f.session),
+            })
+            .unwrap();
+            line.push(b'\n');
+            peer.write_all(&line).await.unwrap();
+            while let Some(frame) = frames.recv().await {
+                if let ServerMessage::Response { id: 1, ok, .. } =
+                    serde_json::from_str(&frame.line).unwrap()
+                {
+                    assert!(ok);
+                    break;
+                }
+            }
             while f.daemon.subscriber_count() != 2 {
                 tokio::task::yield_now().await;
             }
@@ -851,10 +911,191 @@ mod tests {
         .expect("subscription response");
     }
 
+    fn review(id: &str) -> Request {
+        Request::Subscribe {
+            sessions: Some(vec![id.to_owned()]),
+            deltas: false,
+            client: None,
+            step_review_session: Some(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn step_reviewer_presence_requires_a_live_explicit_in_scope_claim() {
+        let connection = |conn| {
+            let (tx, rx) = mpsc::channel(4);
+            (
+                Subscriber {
+                    conn,
+                    tx: tx.into(),
+                    filter: Arc::new(StdMutex::new(EventFilter::default())),
+                    kick: CancellationToken::new(),
+                    gaps: BTreeMap::new(),
+                },
+                rx,
+            )
+        };
+        let (one, first_rx) = connection(1);
+        let (two, _second_rx) = connection(2);
+        let subs = [one, two];
+        let missing = |session: &str| missing_reviewers(&subs, |id| id == session);
+        let change = |i: usize, sessions: Option<&[&str]>, claim: Option<&str>| {
+            let mut filter = subs[i].filter.locked();
+            filter.label = Some("TUI".into());
+            filter.sessions = sessions.map(|ids| ids.iter().map(|id| id.to_string()).collect());
+            filter.set_step_reviewer(claim.map(str::to_owned));
+        };
+        assert_eq!(missing("a"), Some(Stop::NoRoute));
+        change(0, None, Some("a"));
+        change(1, Some(&["a"]), None);
+        assert_eq!(missing("a"), Some(Stop::NoRoute));
+        for bad in ["", "bad\n", &"x".repeat(257)] {
+            change(0, Some(&[bad]), Some(bad));
+            assert_eq!(missing(bad), Some(Stop::NoRoute));
+        }
+        change(0, Some(&["b"]), Some("a"));
+        assert_eq!(missing("a"), Some(Stop::NoRoute));
+        change(0, Some(&["a", "b"]), Some("b"));
+        assert_eq!(missing("a"), Some(Stop::NoRoute));
+        assert_eq!(missing("b"), None);
+        change(1, Some(&["a"]), Some("a"));
+        let mut waiting = HashSet::from(["a", "b"]);
+        assert_eq!(
+            missing_reviewers(&subs, |id| {
+                waiting.remove(id);
+                waiting.is_empty()
+            }),
+            None
+        );
+        change(1, Some(&["a"]), None);
+        assert_eq!(missing("a"), Some(Stop::NoRoute));
+        drop(first_rx);
+        assert_eq!(missing("b"), Some(Stop::NoRoute));
+        subs[1].kick.cancel();
+        assert_eq!(missing("b"), Some(Stop::Disconnected));
+    }
+
+    #[test]
+    fn step_reviewer_detach_preserves_other_and_unoffered_waiters() {
+        let (tx, receiver) = mpsc::channel(4);
+        let subs = [Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: Arc::new(StdMutex::new(EventFilter {
+                sessions: Some(HashSet::from(["a".into(), "b".into()])),
+                step_review_session: Some("b".into()),
+                ..Default::default()
+            })),
+            kick: CancellationToken::new(),
+            gaps: BTreeMap::new(),
+        }];
+        let mut waiters = HashMap::new();
+        let mut receivers = Vec::new();
+        for (session, step, offered) in [
+            ("a", "one", true),
+            ("b", "two", true),
+            ("a", "three", false),
+        ] {
+            let (decision, rx) = tokio::sync::oneshot::channel();
+            receivers.push(rx);
+            let mut waiter = Waiter::new(
+                &Event::StepPending {
+                    session_id: session.into(),
+                    run_id: "r".into(),
+                    step_id: step.into(),
+                    tool_name: "fixture".into(),
+                    arguments: "{}".into(),
+                    index: 0,
+                    count: 1,
+                },
+                decision,
+            );
+            waiter.offered = offered;
+            waiters.insert(step.to_owned(), waiter);
+        }
+        let (retired, reason) = detach_missing_reviewers(&subs, &mut waiters).unwrap();
+        assert_eq!(reason, Stop::NoRoute);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].prompt.step_id, "one");
+        for waiter in retired {
+            assert!(waiter.decision.send(Reply::Stopped(reason)).is_ok());
+        }
+        assert!(matches!(
+            receivers[0].try_recv(),
+            Ok(Reply::Stopped(Stop::NoRoute))
+        ));
+        assert!(waiters.contains_key("two") && waiters.contains_key("three"));
+        drop(receiver);
+        let (retired, reason) = detach_missing_reviewers(&subs, &mut waiters).unwrap();
+        assert_eq!(reason, Stop::Disconnected);
+        assert_eq!(retired.len(), 2);
+        assert!(waiters.is_empty());
+    }
+
     #[tokio::test]
-    async fn step_only_retires_when_every_live_route_excludes_its_session() {
+    async fn fresh_legacy_wildcard_headless_and_background_clients_cannot_hold_steps() {
         let _env = crate::credential_env::EnvGuard::isolated();
-        for exit in ["subscribe", "attempts", "disconnect"] {
+        let f = Fixture::new();
+        let (peer, stream) = tokio::io::duplex(8192);
+        let mut client = BufReader::new(peer);
+        let serving = tokio::spawn(f.daemon.clone().handle_conn(stream));
+        let subscribe = |sessions, step_review_session| Request::Subscribe {
+            sessions,
+            deltas: true,
+            client: Some("TUI".into()),
+            step_review_session,
+        };
+        let selected = || Some(vec![f.session.clone()]);
+        let claim = || Some(f.session.clone());
+        for request in [
+            Request::Ping,               // fresh, no Subscribe
+            subscribe(selected(), None), // legacy, despite matching label and Session
+            subscribe(None, claim()),    // even an opt-in requires explicit membership
+            subscribe(Some(vec![f.other.clone()]), claim()),
+            subscribe(
+                Some(vec![f.session.clone(), f.other.clone()]),
+                Some(f.other.clone()),
+            ),
+            Request::SubscribeTranscriptAttempts {
+                session_id: f.session.clone(),
+                step_review_session: None,
+            },
+            Request::SubscribeTranscriptAttempts {
+                session_id: f.session.clone(),
+                step_review_session: Some(f.other.clone()),
+            },
+        ] {
+            send_route(&mut client, 1, request).await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                f.start(CancellationToken::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.unwrap_err().to_string(), Stop::NoRoute.message());
+            assert!(f
+                .daemon
+                .pending_steps_snapshot(&f.session)
+                .prompts
+                .is_empty());
+            assert!(f.daemon.step_sessions.locked().contains(&f.session));
+        }
+        drop(client);
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn step_retires_when_the_last_reviewer_leaves_even_if_observers_remain() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        for exit in [
+            "subscribe",
+            "attempts",
+            "disconnect",
+            "legacy",
+            "wildcard",
+            "passive-attempts",
+        ] {
             let f = Fixture::new();
             let open = || {
                 let (peer, stream) = tokio::io::duplex(8192);
@@ -863,20 +1104,21 @@ mod tests {
                     tokio::spawn(f.daemon.clone().handle_conn(stream)),
                 )
             };
-            let subscribe = |sessions| Request::Subscribe {
-                sessions,
-                deltas: false,
-                client: None,
-            };
             let (mut first, serving) = open();
+            // First follows A in the background, but can only review B.
             send_route(
                 &mut first,
                 1,
-                subscribe(Some(vec![f.session.clone(), f.other.clone()])),
+                Request::Subscribe {
+                    sessions: Some(vec![f.session.clone(), f.other.clone()]),
+                    deltas: true,
+                    client: None,
+                    step_review_session: Some(f.other.clone()),
+                },
             )
             .await;
             let (mut second, watching) = open();
-            send_route(&mut second, 1, Request::Ping).await;
+            send_route(&mut second, 1, review(&f.session)).await;
             let cancel = CancellationToken::new();
             let call = || {
                 [ToolCall {
@@ -898,21 +1140,37 @@ mod tests {
             let other = inventory(&f.other);
             assert_eq!((original.prompts.len(), other.prompts.len()), (1, 1));
 
-            // Fresh default, explicit wildcard and then single matching route.
-            send_route(&mut first, 2, subscribe(Some(vec![f.other.clone()]))).await;
+            // Either subscription mode may reaffirm A without replacing the Step.
+            send_route(
+                &mut second,
+                2,
+                Request::SubscribeTranscriptAttempts {
+                    session_id: f.session.clone(),
+                    step_review_session: Some(f.session.clone()),
+                },
+            )
+            .await;
             assert_eq!(inventory(&f.session), original);
-            send_route(&mut second, 2, subscribe(None)).await;
-            assert_eq!(inventory(&f.session), original);
-            send_route(&mut second, 3, subscribe(Some(vec![f.session.clone()]))).await;
+            send_route(&mut second, 3, review(&f.session)).await;
             assert_eq!(inventory(&f.session), original);
 
             if exit != "disconnect" {
-                let replacement = if exit == "attempts" {
-                    Request::SubscribeTranscriptAttempts {
+                let replacement = match exit {
+                    "attempts" => Request::SubscribeTranscriptAttempts {
                         session_id: f.other.clone(),
-                    }
-                } else {
-                    subscribe(Some(vec![f.other.clone()]))
+                        step_review_session: Some(f.other.clone()),
+                    },
+                    "passive-attempts" => Request::SubscribeTranscriptAttempts {
+                        session_id: f.session.clone(),
+                        step_review_session: None,
+                    },
+                    "legacy" | "wildcard" => Request::Subscribe {
+                        sessions: (exit == "legacy").then(|| vec![f.session.clone()]),
+                        deltas: true,
+                        client: None,
+                        step_review_session: None,
+                    },
+                    _ => review(&f.other),
                 };
                 send_route(&mut second, 4, replacement).await;
                 assert_eq!(f.daemon.subscriber_count(), 2);

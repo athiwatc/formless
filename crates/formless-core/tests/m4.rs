@@ -109,6 +109,20 @@ impl Client {
             next: 0,
         }
     }
+    async fn enable_review(&mut self, id: &str) {
+        self.rpc(formless_protocol::Request::Subscribe {
+            sessions: Some(vec![id.to_owned()]),
+            deltas: true,
+            client: Some("Step fixture".into()),
+            step_review_session: Some(id.to_owned()),
+        })
+        .await;
+        self.rpc(formless_protocol::Request::SetStepMode {
+            session_id: id.to_owned(),
+            on: true,
+        })
+        .await;
+    }
     async fn rpc(&mut self, req: formless_protocol::Request) -> Value {
         use tokio::io::AsyncWriteExt;
         self.next += 1;
@@ -1023,11 +1037,7 @@ async fn interrupting_a_truncated_tool_batch_preserves_step_results() {
         .as_str()
         .unwrap()
         .to_string();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "run these calls".into(),
@@ -1933,6 +1943,7 @@ async fn subscriptions_scope_live_events_per_client() {
             sessions: Some(vec![one.clone()]),
             deltas: true,
             client: Some("test".into()),
+            step_review_session: None,
         })
         .await;
     all.send(Request::SendMessage {
@@ -2013,6 +2024,7 @@ async fn clients_on_a_session_see_each_other() {
         sessions: Some(vec![id.clone()]),
         deltas: true,
         client: Some(client.into()),
+        step_review_session: None,
     };
     let me = tui.rpc(sub("TUI")).await;
     assert!(me["conn"].as_u64().is_some());
@@ -3362,11 +3374,7 @@ async fn step_mode_pauses_edits_and_skips_calls() {
         .as_str()
         .unwrap()
         .to_string();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "go".into(),
@@ -3502,11 +3510,7 @@ async fn interrupting_a_later_step_persists_earlier_decisions_without_dispatchin
         .as_str()
         .unwrap()
         .to_string();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "run these calls".into(),
@@ -3746,11 +3750,7 @@ async fn interrupting_approval_prepass_persists_step_results_without_dispatch() 
         .as_str()
         .unwrap()
         .to_string();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "run these calls".into(),
@@ -3930,11 +3930,7 @@ async fn invalid_step_edit_stays_pending_and_is_not_persisted_or_dispatched() {
         .as_str()
         .unwrap()
         .to_string();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "go".into(),
@@ -4082,11 +4078,7 @@ async fn edited_relative_capability_requires_approval_and_denial_prevents_execut
         .unwrap()
         .set_session_cwd(&id, Some(work.to_str().unwrap()))
         .unwrap();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "edit the output path".into(),
@@ -4240,11 +4232,7 @@ async fn step_edits_fail_closed_for_missing_tools_and_malformed_schemas() {
         .as_str()
         .unwrap()
         .to_string();
-    c.rpc(Request::SetStepMode {
-        session_id: id.clone(),
-        on: true,
-    })
-    .await;
+    c.enable_review(&id).await;
     c.send(Request::SendMessage {
         session_id: id.clone(),
         content: "run both calls".into(),
@@ -4785,6 +4773,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                 sessions: Some(vec![origin.to_owned()]),
                 deltas: true,
                 client: Some("TUI".into()),
+                step_review_session: None,
             })
             .await;
         assert_eq!(reply["comparison_ack_v1"], true);

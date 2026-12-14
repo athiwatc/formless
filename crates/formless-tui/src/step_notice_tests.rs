@@ -16,7 +16,14 @@ fn step_notice_read(app: &mut App, sent: &mpsc::Receiver<String>) -> u64 {
     sent.try_iter()
         .find_map(|line| {
             let req: RequestEnvelope = serde_json::from_str(&line).unwrap();
-            matches!(req.request, Request::GetSessionPage { limit: Some(100), .. }).then_some(req.id)
+            matches!(
+                req.request,
+                Request::GetSessionPage {
+                    limit: Some(100),
+                    ..
+                }
+            )
+            .then_some(req.id)
         })
         .unwrap()
 }
@@ -126,9 +133,15 @@ fn step_notice_reconnect_never_overwrites_live_events_or_revives_a_resolved_prom
     ] {
         let mut app = test_app();
         app.daemon_lost();
-        let (client, _) = DaemonClient::recording();
+        let (client, sent) = DaemonClient::recording();
         let (tx, inbox) = mpsc::channel();
         app.attach_daemon(client, inbox);
+        assert!(sent.try_iter().any(|line| {
+            let req: RequestEnvelope = serde_json::from_str(&line).unwrap();
+            matches!(req.request, Request::Subscribe {
+                step_review_session: Some(id), ..
+            } if id == "s1")
+        }));
         let request = app.reconnect_request.as_ref().unwrap().0;
         let live = matches!(&event, Some(Event::StepPending { .. }));
         let show = event.is_none();
@@ -287,7 +300,10 @@ fn check_unprimed_step_notice(listed_switch: bool) {
             .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
             .find(|request| matches!(&request.request, Request::GetSessionPage { id, limit: Some(100), .. } if id == "s1"))
             .unwrap().id;
-        assert!(matches!(app.pending.get(&read), Some(Pending::GetSessionPage { .. })));
+        assert!(matches!(
+            app.pending.get(&read),
+            Some(Pending::GetSessionPage { .. })
+        ));
         if resolved_before_reply {
             app.on_event(step_notice_resolved("p1"));
         }
@@ -316,4 +332,100 @@ fn step_notice_startup_uses_the_snapshot_without_a_live_run_event() {
 #[test]
 fn step_notice_listed_switch_uses_the_snapshot_without_a_live_run_event() {
     check_unprimed_step_notice(true);
+}
+
+fn step_notice_review(app: &mut App, sent: &mpsc::Receiver<String>) -> u64 {
+    app.input.set("/review-step");
+    app.key(key(KeyCode::Enter));
+    let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+    assert!(matches!(request.request, Request::GetSessionPage {
+        id, limit: Some(1), ..
+    } if id == "s1"));
+    assert!(sent.try_recv().is_err());
+    request.id
+}
+
+#[test]
+fn step_notice_recheck_presents_complete_prompt_before_skip_or_edit_interrupt() {
+    for edit in [false, true] {
+        let mut app = test_app();
+        let (tx, sent) = lifecycle_test_transport(&mut app);
+        let read = step_notice_read(&mut app, &sent);
+        call_jump_reply(&mut app, &tx, read, Some(step_notice_snapshot()));
+        assert!(!app.running() && app.step.is_none());
+        assert!(app
+            .step_notice_line()
+            .unwrap()
+            .to_string()
+            .contains("/review-step"));
+        let review = step_notice_review(&mut app, &sent);
+        assert!(app.step.is_none());
+        call_jump_reply(&mut app, &tx, review, Some(step_notice_snapshot()));
+        assert!(app.running() && app.step_notice_line().is_none());
+        let step = app.step.as_ref().unwrap();
+        assert_eq!(step.arguments, r#"{"value":"inert fixture"}"#);
+        assert_eq!(
+            (step.tool_name.as_str(), step.index, step.count),
+            ("fixture-tool", 0, 1)
+        );
+        assert!(sent.try_recv().is_err());
+        if edit {
+            app.key(key(KeyCode::Char('e')));
+            assert!(app.editing_step && app.input.expanded().contains("inert fixture"));
+            app.key(key(KeyCode::Esc));
+            let req: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(req.request, Request::InterruptRun { session_id } if session_id=="s1")
+            );
+        } else {
+            app.key(key(KeyCode::Char('s')));
+            let req: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert!(
+                matches!(req.request, Request::StepDecision { step_id, action, arguments:None } if step_id=="p1" && action=="skip")
+            );
+        }
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[test]
+fn step_notice_recheck_never_captures_drafts_or_revives_incomplete_stale_prompts() {
+    for race in [
+        "draft",
+        "switch",
+        "resolved",
+        "replaced",
+        "truncated",
+        "superseded",
+    ] {
+        let (mut app, tx, sent) = step_notice_connection();
+        let read = step_notice_read(&mut app, &sent);
+        call_jump_reply(&mut app, &tx, read, Some(step_notice_snapshot()));
+        let review = step_notice_review(&mut app, &sent);
+        let mut snapshot = step_notice_snapshot();
+        match race {
+            "draft" => app.input.set("draft"),
+            "switch" => {
+                app.switch_session("s2".into());
+                app.switch_session("s1".into());
+                for line in sent.try_iter() {
+                    let req: RequestEnvelope = serde_json::from_str(&line).unwrap();
+                    assert!(!matches!(req.request, Request::StepDecision { .. }));
+                }
+            }
+            "resolved" => app.on_event(step_notice_resolved("p1")),
+            "replaced" => snapshot["pending_steps"]["prompts"][0]["step_id"] = "p2".into(),
+            "truncated" => snapshot["pending_steps"]["prompts"][0]["arguments_bytes"] = 6000.into(),
+            "superseded" => {
+                step_notice_read(&mut app, &sent);
+            }
+            _ => unreachable!(),
+        }
+        call_jump_reply(&mut app, &tx, review, Some(snapshot));
+        assert!(app.step.is_none() && !app.editing_step, "{race}");
+        if race == "draft" {
+            assert_eq!(app.input.expanded(), "draft");
+        }
+        assert!(sent.try_recv().is_err(), "{race}");
+    }
 }

@@ -267,6 +267,12 @@ pub const COMMANDS: &[Command] = &[
         Run,
     ),
     cmd(
+        "review-step",
+        "",
+        "TUI: recheck a pending Step before choosing an action",
+        Run,
+    ),
+    cmd(
         "good",
         "[comment]",
         "rate the last answer 👍 (feeds Run metrics and routing)",

@@ -34,6 +34,7 @@ pub fn run(paths: &Paths, model: &str, provider: Option<&str>) -> Result<()> {
         sessions: None,
         deltas: false,
         client: Some("plain CLI pull".into()),
+        step_review_session: None,
     });
     loop {
         match events

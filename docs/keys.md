@@ -110,6 +110,7 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/resend` | re-send a stalled provider request |
 | `/compare-models A B [prompt]` | the same prompt on two models; each can run tools in the shared working directory |
 | `/step` | step mode: pause before top-level Tool calls only (Enter run, e edit, s skip) |
+| `/review-step` | TUI: recheck a pending Step before choosing an action |
 | `/good [comment]` | rate the last answer 👍 (feeds Run metrics and routing) |
 | `/bad [comment]` | rate the last answer 👎 (feeds Run metrics and routing) |
 | `/unrate` | clear your rating of the last answer |

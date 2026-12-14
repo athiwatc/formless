@@ -60,6 +60,7 @@ impl Client {
                 sessions: None,
                 deltas: true,
                 client: Some("race-acceptance".into()),
+                step_review_session: None,
             })
             .await;
         client
@@ -348,11 +349,18 @@ async fn step_session_filter_loss_pauses_without_dispatch_until_a_fresh_resume()
     check_step_route_loss(&[(StepLoss::UnrelatedOnly, 0), (StepLoss::Switch, 2)]).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn step_observer_only_and_last_reviewer_loss_require_fresh_resume() {
+    check_step_route_loss(&[(StepLoss::ObserverOnly, 0), (StepLoss::ObserverRemains, 2)]).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StepLoss {
     Disconnect,
     UnrelatedOnly,
     Switch,
+    ObserverOnly,
+    ObserverRemains,
 }
 
 async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
@@ -371,17 +379,24 @@ async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
             sessions: Some(vec![id.to_owned()]),
             deltas: true,
             client: Some("race-acceptance".into()),
+            step_review_session: Some(id.to_owned()),
+        };
+        let passive = || Request::Subscribe {
+            sessions: Some(vec![session.clone()]),
+            deltas: true,
+            client: Some("CLI".into()),
+            step_review_session: None,
         };
         client
-            .rpc(subscribe(if loss == StepLoss::UnrelatedOnly {
-                other.as_deref().unwrap()
-            } else {
-                &session
-            }))
+            .rpc(match loss {
+                StepLoss::UnrelatedOnly => subscribe(other.as_deref().unwrap()),
+                StepLoss::ObserverOnly => passive(),
+                _ => subscribe(&session),
+            })
             .await;
-        // Client::connect explicitly subscribes to every Session. It has
-        // made no claim about review capability and never decides a Step.
-        let mut wildcard = if loss == StepLoss::Switch {
+        // Start as a wildcard observer; later either explicitly take over
+        // review or simply keep watching the same Session.
+        let mut wildcard = if matches!(loss, StepLoss::Switch | StepLoss::ObserverRemains) {
             Some(Client::connect(&paths).await)
         } else {
             None
@@ -398,7 +413,7 @@ async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
             ("step_record", json!({"n": 2})),
             ("step_record", json!({"n": 3})),
         ]));
-        let offered = if loss == StepLoss::UnrelatedOnly {
+        let offered = if matches!(loss, StepLoss::UnrelatedOnly | StepLoss::ObserverOnly) {
             0
         } else {
             decided + 1
@@ -440,9 +455,15 @@ async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
                 };
                 assert_eq!(run_id, original);
                 assert_eq!(session_id, session);
+                if loss == StepLoss::ObserverRemains {
+                    watcher.rpc(passive()).await;
+                    client.rpc(subscribe(other)).await;
+                    continue;
+                }
+                // Hand over to a second interactive reviewer before leaving.
+                // The new reviewer must see exactly the original pending Step.
+                watcher.rpc(subscribe(&session)).await;
                 client.rpc(subscribe(other)).await;
-                // The legacy wildcard still covers A. Keep the *same* Step,
-                // then make the final matching A→B switch on that connection.
                 let snapshot_before = watcher.rpc(snapshot()).await;
                 let pending = &snapshot_before["pending_steps"]["prompts"];
                 assert_eq!(pending.as_array().unwrap().len(), 1);
@@ -467,7 +488,7 @@ async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
             Some(client)
         };
 
-        // Observe without introducing a new wildcard route first.
+        // Observe without introducing a new reviewer first.
         tokio::time::timeout(Duration::from_secs(10), async {
             while fixture.daemon.handle(snapshot()).await.unwrap()["running"] == true {
                 tokio::task::yield_now().await;
@@ -477,7 +498,7 @@ async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
         .expect("orphaned Step did not retire");
         if let Some(observer) = &mut retained {
             observer.finished(&original, "paused").await;
-            if loss == StepLoss::UnrelatedOnly {
+            if matches!(loss, StepLoss::UnrelatedOnly | StepLoss::ObserverOnly) {
                 assert!(!observer
                     .events
                     .iter()
@@ -498,7 +519,7 @@ async fn check_step_route_loss(cases: &[(StepLoss, usize)]) {
             if loss == StepLoss::Disconnect {
                 "last client disconnected"
             } else {
-                "no connected client was subscribed"
+                "no connected client was available to review Steps"
             }
         ));
         assert_eq!(state["step_mode"], true);
