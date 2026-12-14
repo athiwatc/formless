@@ -51,6 +51,46 @@ test('reload restores the exact verdict and toggling bad off sends no comment or
   assert.equal(c.S.stepLimit,null);assert.equal(c.S.rated,null);
   assert.equal(text(elements.get('run-banner')),'');
 });
+test('legacy completion without bounds can be rated and cleared only by its exact Run in the banner',async()=>{
+  const {c,elements}=setup(), sent=[], pending=deferred();
+  vm.runInContext(['rateButtons','currentRunTarget','ensureRunTarget','renderRunBanner'].map(fn).join('\n'),c);
+  let rating='bad', wait=false;
+  c.ask=()=>assert.fail('clearing a verdict must not re-prompt');
+  c.act=async req=>{
+    if(req.type==='get_session')return {...snapshot('legacy'),messages:[{id:'previous',seq:2,role:'assistant',content:'earlier answer'}],
+      latest_run:{run_id:'legacy',status:'completed',start_message_seq:null,end_message_seq:null},
+      last_finished_run:{run_id:'legacy',rating}};
+    sent.push(req);
+    if(wait)return pending.promise;
+    rating=req.rating;
+    return {run_id:req.run_id,rating};
+  };
+  const banner=()=>elements.get('run-banner');
+  const buttons=()=>banner().children.find(n=>n.props.class==='rate').children;
+  await c.openSession('s');
+  assert.match(text(banner()),/Last finished Run legacy: rated bad/);
+  assert.equal(c.rateButtons('previous').children.some(b=>'aria-pressed' in b.props),false);
+  assert.equal(buttons().length,2);
+  assert.equal(buttons()[1].props['aria-pressed'],'true');
+  await buttons()[1].props.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{type:'rate_run',session_id:'s',run_id:'legacy',rating:'',comment:null}]);
+  assert.equal(buttons()[1].props['aria-pressed'],'false');
+  await buttons()[0].props.onclick();
+  assert.equal(sent[1].run_id,'legacy');
+  assert.equal(sent[1].rating,'good');
+  assert.equal(buttons()[0].props['aria-pressed'],'true');
+  // Same Session and Run after reconnect; a stale clear must not win.
+  wait=true;
+  const stale=buttons()[0], clearing=stale.props.onclick();
+  assert.equal(sent.length,3);
+  await c.openSession('s');
+  pending.resolve({run_id:'legacy',rating:''});
+  await clearing;
+  await stale.props.onclick();
+  assert.equal(sent.length,3);
+  assert.equal(c.S.rated.rating,'good');
+  assert.equal(buttons()[0].props['aria-pressed'],'true');
+});
 test('live and racing transitions keep feedback and one-shot caps bound to the right Run',async()=>{
   const {c,elements}=setup(), wait=deferred();
   vm.runInContext(['rateButtons','currentRunTarget','renderRunBanner'].map(fn).join('\n'),c);

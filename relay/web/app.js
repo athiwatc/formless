@@ -6413,32 +6413,35 @@
     note("The Session or latest Run changed. Open the action again.", true);
     return false;
   }
-  function rateButtons(answerId) {
+  function rateButtons(answerId, standalone = false) {
     // Capture the owner at render, not when a stale button is pressed.
     // Retry always targets the latest Run, independently of answer ownership.
     const target = currentRunTarget();
-    const owned = target.run && answerId && S.liveRun.answerId === answerId;
+    const owned = () => target.run && S.liveRun?.id === target.run && (standalone
+      ? S.liveRun.legacyFeedback && !S.liveRun.answerId && S.liveRun.ended && !isRunning()
+      : answerId && S.liveRun.answerId === answerId);
     const rate = async (rating) => {
-      if (!owned || !ensureRunTarget(target) || S.liveRun?.answerId !== answerId) return;
+      if (!owned() || !ensureRunTarget(target)) return;
       let comment = null;
       if (rating === "bad") {
         const input = h("textarea", { rows: 4, "aria-label": "Optional rating comment" });
         const save = await ask({ title: "What was wrong?", body: h("div", null, input), ok: "Submit rating" });
         if (save) comment = input.value || null;
       }
-      if (!ensureRunTarget(target) || S.liveRun?.answerId !== answerId) return;
+      if (!owned() || !ensureRunTarget(target)) return;
       const r = await act({ type: "rate_run", session_id: target.session, run_id: target.run, rating, comment });
       if (r && target.session === S.current && target.sequence === sessionSeq
-          && target.run === S.liveRun?.id && S.liveRun.answerId === answerId && (!r.run_id || target.run === r.run_id)) {
+          && owned() && (!r.run_id || target.run === r.run_id)) {
         S.rated = r.rating ? { session: target.session, run: r.run_id || target.run, rating: r.rating } : null;
-        renderHistory();
+        if (standalone) renderRunBanner(); else renderHistory();
         note(r.rating ? "rated " + (r.rating === "good" ? "👍" : "👎") : "rating cleared");
       }
     };
     const cur = S.rated?.session === S.current && S.rated?.run === (S.liveRun?.id || null) ? S.rated.rating : "";
     const btn = (rating, label, title) => h("button", { class: "btn ghost small" + (cur === rating ? " active" : ""), type: "button", title, "aria-pressed": String(cur === rating),
       onclick: () => rate(cur === rating ? "" : rating) }, label);
-    return h("div", { class: "rate" }, ...(owned ? [btn("good", "👍", "Good answer"), btn("bad", "👎", "Bad answer")] : []),
+    if (standalone) return h("div", { class: "rate" }, btn("good", "👍", "Good Run"), btn("bad", "👎", "Bad Run"));
+    return h("div", { class: "rate" }, ...(owned() ? [btn("good", "👍", "Good answer"), btn("bad", "👎", "Bad answer")] : []),
       h("button", { class: "btn ghost small", type: "button", title: "Re-run your last message (/retry)", onclick: () => retryRun("") }, tr("Retry")),
       h("button", { class: "btn ghost small", type: "button", title: "Re-run your last message on another model; this answer stays in a fork", onclick: () => {
         const target = currentRunTarget();
@@ -7470,7 +7473,12 @@
       : cap.waived ? "This Run: step limit waived"
       : (cap.run_id ? "This Run" : "Next Run") + ": " + cap.max_steps + " steps"));
     // A later unfinished Run must not inherit the last answer's toggle.
-    if (S.rated && S.rated.session === S.current && (S.rated.run !== S.liveRun?.id || !S.liveRun.answerId))
+    if (S.liveRun?.legacyFeedback && S.liveRun.ended && !S.liveRun.answerId && !isRunning()
+        && !(S.topicsAvailable && currentTopicAttempt())) {
+      const rating = S.rated?.session === S.current && S.rated.run === S.liveRun.id ? S.rated.rating : "";
+      hints.push(h("span", { class: "banner-text" }, "Last finished Run " + S.liveRun.id
+        + (rating ? ": rated " + rating : ": rate this Run")), rateButtons(null, true));
+    } else if (S.rated && S.rated.session === S.current && (S.rated.run !== S.liveRun?.id || !S.liveRun.answerId))
       hints.push(h("span", { class: "banner-text" }, "Last finished Run: rated " + S.rated.rating));
     box.classList.toggle("hidden", !resumable && !hints.length);
     if (!resumable) return box.replaceChildren(...hints);
@@ -11276,6 +11284,11 @@
     S.recap = recorded && recorded.recap;
     S.recapRunId = recorded && recorded.run_id;
     S.liveRun = latest ? { id: latest, ended: !S.running.has(id), answerId } : null;
+    // Pre-boundary Runs have a canonical owner but no provable answer.
+    // Offer feedback on the Run itself, never on an older transcript row.
+    if (latest && latest === result.latest_run?.run_id && latest === finished?.run_id
+        && status === "completed" && (start == null || end == null) && !answerId)
+      S.liveRun.legacyFeedback = true;
   }
   function applySessionLiveState(id, result, liveEvents) {
     if (typeof result.running !== "boolean" || !Array.isArray(result.pending_events)) return;
