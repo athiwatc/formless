@@ -5,20 +5,54 @@ use crate::routing_observation::Switch;
 use crate::routing_policy::{audit_label, Selection};
 use serde_json::{json, Value};
 
-pub(super) const SCHEMA: &str = "
-CREATE TABLE run_routing_decisions (
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS run_routing_decisions (
   id INTEGER PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   at TEXT NOT NULL,
   is_switch INTEGER NOT NULL CHECK (is_switch IN (0, 1)),
   report TEXT NOT NULL CHECK(length(report) <= 16384),
   served_model TEXT, failover INTEGER CHECK (failover IN (0, 1)));
-CREATE INDEX run_routing_owner ON run_routing_decisions(run_id, is_switch);
-CREATE TRIGGER run_routing_retention AFTER INSERT ON run_routing_decisions
+CREATE INDEX IF NOT EXISTS run_routing_owner ON run_routing_decisions(run_id, is_switch);
+CREATE TRIGGER IF NOT EXISTS run_routing_retention AFTER INSERT ON run_routing_decisions
 BEGIN
   DELETE FROM run_routing_decisions WHERE id <=
     (SELECT id FROM run_routing_decisions ORDER BY id DESC LIMIT 1 OFFSET 200);
 END;";
+
+/// A database stamped at an earlier version may already have these objects.
+/// Leave matching rows and definitions intact; do not advance the version
+/// over an incompatible table, index or retention rule.
+pub(super) fn migrate_v90(conn: &Connection) -> Result<()> {
+    let existing = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master WHERE name COLLATE NOCASE IN
+             ('run_routing_decisions','run_routing_owner','run_routing_retention')",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !existing.is_empty() {
+        // Use SQLite's own stored definitions, including CHECK and FK clauses.
+        let expected = Connection::open_in_memory()?;
+        expected.execute_batch(SCHEMA)?;
+        for (kind, name, sql) in existing {
+            let matches: bool = expected.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2 AND sql=?3)",
+                params![kind, name, sql],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(matches, "incompatible routing schema object {name}");
+        }
+    }
+    conn.execute_batch(SCHEMA)?;
+    Ok(())
+}
 
 impl Store {
     /// Called inside the same admission transaction as Run creation. There
@@ -265,6 +299,71 @@ mod tests {
         );
         drop(st);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v90_replay_preserves_rows_and_enforces_retention_and_owner() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("formless-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("profile.db");
+        let st = Store::open(&path)?;
+        let sid = st.create_session(None)?.id;
+        let run = admit(&st, &sid);
+        let before = st.run_routing_decisions()?;
+        assert_eq!(before.len(), 1);
+        st.conn.execute_batch("PRAGMA user_version=89;")?;
+        drop(st);
+        let st = Store::open(&path)?;
+        assert_eq!(
+            st.conn
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            SCHEMA_VERSION
+        );
+        assert_eq!(st.run_routing_decisions()?, before);
+        for n in 0..201 {
+            st.record_primary_routing_result(
+                &run,
+                "picked",
+                Some((&format!("fallback-{n}"), true)),
+                &[],
+            )?;
+        }
+        let count = || {
+            st.conn
+                .query_row("SELECT count(*) FROM run_routing_decisions", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+        };
+        assert_eq!(count()?, 200);
+        st.delete_session(&sid)?;
+        assert_eq!(count()?, 0);
+        drop(st);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn v90_rejects_an_incompatible_table_without_advancing_or_replacing_it() -> Result<()> {
+        let c = schema_at(89)?;
+        c.execute_batch(
+            "PRAGMA user_version=89;
+            CREATE TABLE run_routing_decisions(
+              id INTEGER PRIMARY KEY, run_id TEXT, at TEXT, is_switch INTEGER,
+              report TEXT, served_model TEXT, failover INTEGER);
+            INSERT INTO run_routing_decisions(id) VALUES (42);",
+        )?;
+        let err = migrate(&c, None, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("incompatible routing schema object"));
+        assert_eq!(
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            89
+        );
+        assert_eq!(
+            c.query_row("SELECT id FROM run_routing_decisions", [], |r| r
+                .get::<_, i64>(0))?,
+            42
+        );
+        Ok(())
     }
 
     #[test]

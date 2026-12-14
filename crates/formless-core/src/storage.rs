@@ -2513,7 +2513,7 @@ const MIGRATIONS: [(i64, MigrationStep); 88] = [
         )?;
         Ok(())
     }),
-    (90, |c| Ok(c.execute_batch(routing_audit::SCHEMA)?)),
+    (90, routing_audit::migrate_v90),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
