@@ -610,6 +610,9 @@ pub fn rename_profile(
 }
 
 #[cfg(test)]
+pub(crate) use tests::install_mock_keyring;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -669,7 +672,7 @@ mod tests {
         }
     }
 
-    fn install_mock_keyring() {
+    pub(crate) fn install_mock_keyring() {
         static MOCK: Once = Once::new();
         MOCK.call_once(|| {
             keyring::set_default_credential_builder(Box::<SharedMockBuilder>::default())
