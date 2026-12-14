@@ -18,6 +18,103 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn step_limit_uses_the_admitted_harness_until_controls_are_released() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-harness-limit-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.limits.run_steps = Some(19);
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let sid = daemon.with_store(Store::main_chat).unwrap().id;
+        let get = || Request::GetSession { id: sid.clone() };
+        let limit = |max_steps| Request::SetStepLimit {
+            session_id: sid.clone(),
+            max_steps,
+        };
+        let harness = MainChatBackend::Harness {
+            harness: HarnessKind::Muse,
+            acp_agent: None,
+        };
+        // A pending override may predate a switch to the harness. It is
+        // stored but not enforced; a new /limit must not overwrite it.
+        daemon.handle(limit(Some(4))).await.unwrap();
+        daemon
+            .with_store(|st| st.set_main_chat_backend(&harness))
+            .unwrap();
+        assert!(daemon.handle(limit(Some(1))).await.is_err());
+        let idle = daemon.handle(get()).await.unwrap();
+        assert_eq!(
+            idle["step_limit"],
+            json!({
+                "run_id":null, "max_steps":null, "harness_steps":4, "profile_steps":19,
+                "waived":false, "next_harness":true
+            })
+        );
+        let cleared = daemon.handle(limit(None)).await.unwrap();
+        assert_eq!(cleared["step_limit"]["harness_steps"], 19);
+        assert!(cleared["step_limit"]["max_steps"].is_null());
+
+        // No process is started. Exercise the real request handlers with
+        // a reserved harness Run whose successor will use a provider.
+        let run = daemon.with_store(|st| st.create_run(&sid)).unwrap();
+        let (control, _rx) = RunCtl::reserve(run.clone());
+        daemon.runs.locked().insert(sid.clone(), control);
+        let mut admission = Daemon::main_harness_admission(
+            &cfg,
+            MainChatHarness {
+                kind: HarnessKind::Muse,
+                agent: None,
+                executable: PathBuf::new(),
+                argv0: None,
+            },
+        );
+        daemon
+            .run_admissions
+            .locked()
+            .insert(run.clone(), admission.clone());
+        daemon
+            .with_store(|st| st.set_main_chat_backend(&MainChatBackend::Inherit))
+            .unwrap();
+        let active = daemon.handle(get()).await.unwrap();
+        assert_eq!(active["step_limit"]["run_id"], run);
+        assert_eq!(active["step_limit"]["harness_steps"], 19);
+        assert!(active["step_limit"]["max_steps"].is_null());
+        assert!(daemon.handle(limit(Some(2))).await.is_err());
+        assert_eq!(
+            daemon.handle(limit(None)).await.unwrap()["step_limit"],
+            active["step_limit"]
+        );
+
+        // Reverse the roles: an admitted native Run still honors its cap
+        // when a harness is selected for the next Run.
+        daemon.run_admissions.locked().remove(&run);
+        Arc::get_mut(&mut admission).unwrap().harness = None;
+        daemon
+            .run_admissions
+            .locked()
+            .insert(run.clone(), admission);
+        daemon
+            .with_store(|st| st.set_main_chat_backend(&harness))
+            .unwrap();
+        let native = daemon.handle(limit(Some(2))).await.unwrap();
+        assert_eq!(native["step_limit"]["max_steps"], 2);
+        assert_eq!(native["step_limit"]["next_harness"], true);
+        assert_eq!(
+            native["step_limit"],
+            daemon.handle(get()).await.unwrap()["step_limit"]
+        );
+        daemon.release_run_controls(&sid, &run);
+        assert!(daemon.run_admissions.locked().get(&run).is_none());
+        assert_eq!(
+            daemon.handle(get()).await.unwrap()["step_limit"],
+            cleared["step_limit"]
+        );
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn main_harness_prompts_close_on_drop_and_answered_clarifications_enter_context() {
         let root = std::env::temp_dir().join(format!("fl-main-prompts-{}", uuid::Uuid::new_v4()));
         let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();

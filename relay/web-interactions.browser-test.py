@@ -86,12 +86,12 @@ HOOK = r"""
     F.reveal();
     S.current="first";
     S.sessions=[session("first","First Session"),session("second","Second Session")];
-    S.liveRun={id:"run-a",ended:true};
+    S.liveRun={id:"run-a",ended:true,answerId:"answer-a"};
     S.queued=[{id:7,revision:12,content:"  first\r\nsecond  "}];
     renderQueue();
     F.reply("list_models", {models:["first-model","other-model"]});
     F.reply("run_files", {run_id:"run-a",files:[{path:"fixture.txt",status:"modified",revertible:true}]});
-    const controls=h("div", {id:"fixture-actions"}, rateButtons(),
+    const controls=h("div", {id:"fixture-actions"}, rateButtons("answer-a"),
       h("button", {type:"button",onclick:showRunFiles}, "Files"));
     $("composer").prepend(controls);
   };
@@ -580,6 +580,16 @@ def action_dialogs(page):
     model.fill("custom/model")
     model.press("Enter")
     expect(picker).to_have_count(0)
+    expect(modal.get_by_text("Earlier Tool effects are not undone and may repeat.", exact=False)).to_be_visible()
+    assert not calls(page, "retry_run")
+    page.keyboard.press("Escape")
+    expect(modal).to_be_hidden()
+    assert not calls(page, "retry_run")
+    retry.click()
+    model.fill("custom/model")
+    model.press("Enter")
+    modal.get_by_role("button", name="Retry", exact=True).click()
+    expect(modal).to_be_hidden()
     assert page.evaluate("__interaction.calls.find(x=>x.type==='retry_run')") == {
         "type": "retry_run", "session_id": "first", "expected_run_id": "run-a", "model": "custom/model",
     }

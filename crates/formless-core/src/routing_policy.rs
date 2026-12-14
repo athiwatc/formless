@@ -62,6 +62,85 @@ pub struct Choice {
     pub explanation: Value,
 }
 
+/// Only captures data already chosen by the selector. This sidecar is never
+/// part of a forecast fingerprint, provider request, or training evidence.
+#[derive(Debug, Clone)]
+pub(crate) struct Selection {
+    pub(crate) report: Value,
+}
+
+/// Audit identifiers are short model/role labels, never arbitrary settings,
+/// endpoint URLs, prompts, credentials or provider bodies.
+pub(crate) fn audit_label(id: &str) -> &str {
+    if id.is_empty()
+        || id.len() > 128
+        || id.contains("://")
+        || id.starts_with('/')
+        || id.starts_with("sk-")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-:.+/".contains(&b))
+    {
+        return "[redacted]";
+    }
+    id
+}
+
+impl Choice {
+    pub(crate) fn selection(
+        self,
+        role: Option<&str>,
+        complex: bool,
+    ) -> (String, Option<Selection>) {
+        // Copy an allowlist, not the config or the forecast. Preserve the
+        // actual rule and candidate figures; cap stored size even for a very
+        // long configured model list. The chosen row always survives the cap.
+        const CAP: usize = 32;
+        let rows = self.explanation["candidates"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let mut figures = Vec::new();
+        for row in rows {
+            let label = row["model"].as_str().unwrap_or_default();
+            let mut item = json!({"model": audit_label(label)});
+            for key in [
+                "samples",
+                "qualified",
+                "good_rate",
+                "avg_ms",
+                "avg_tokens",
+                "usd_per_success",
+            ] {
+                let v = &row[key];
+                if v.is_number() || v.is_boolean() || v.is_null() {
+                    item[key] = v.clone();
+                }
+            }
+            if figures.len() < CAP {
+                figures.push(item);
+            } else if label == self.model {
+                figures[CAP - 1] = item;
+                break;
+            }
+        }
+        let kind = match role {
+            Some(name) => format!("role:{}", audit_label(name)),
+            None if complex => "auto (complex task)".to_owned(),
+            None => "auto (simple task)".to_owned(),
+        };
+        let report = json!({
+            "kind": kind, "picked": audit_label(&self.model),
+            "requested": role.map(|r| format!("role:{}",audit_label(r))).unwrap_or_else(||"auto".to_owned()),
+            "window_days": self.explanation["window_days"].as_u64(),
+            "as_of": self.explanation["as_of"],
+            "reason_kind": self.explanation["reason_kind"],
+            "reason": self.explanation["reason"],
+            "candidates": figures, "candidates_truncated": rows.len() > CAP,
+        });
+        (self.model, Some(Selection { report }))
+    }
+}
+
 pub fn window_start(now: DateTime<Utc>, days: u32) -> Result<DateTime<Utc>> {
     if days == 0 {
         bail!("provider.routing_window_days must be positive");
@@ -781,4 +860,105 @@ mod tests {
         assert!(window_start(now, 0).is_err());
         assert!(select_task(&config(), &[], &[], 0, 0.8, false).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn routing_audit_selector_evidence_matches_branch_on_randomized_samples() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(1052);
+    let mut cfg = Config::default().provider;
+    let models = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    cfg.routing_models = models.clone();
+    cfg.routing_fast_models.clear();
+    cfg.routing_min_samples = 5;
+    cfg.routing_quality_bar = 0.75;
+    for _ in 0..512 {
+        let stats: Vec<Stat> = models
+            .iter()
+            .map(|name| {
+                let samples = rng.gen_range(0..15);
+                Stat {
+                    model: name.clone(),
+                    samples,
+                    good: rng.gen_range(0..=samples),
+                    total_ms: rng.gen_range(1..1000) as f64,
+                    total_tokens: rng.gen_bool(0.8).then_some(100.0),
+                    usd: rng.gen_bool(0.5).then_some(0.1),
+                }
+            })
+            .collect();
+        let explore = rng.gen_bool(0.5);
+        let qualifiers = stats
+            .iter()
+            .filter(|s| s.samples >= 5 && s.good * 4 >= s.samples * 3)
+            .collect::<Vec<_>>();
+        let legacy = best_legacy(&models, &stats);
+        for (choice, primary) in [
+            (
+                select_task(&cfg, &models, &stats, 5, 0.75, explore)
+                    .unwrap()
+                    .unwrap(),
+                false,
+            ),
+            (select_auto(&cfg, &stats, false).unwrap().unwrap(), true),
+        ] {
+            let exploring = if primary {
+                stats
+                    .iter()
+                    .any(|s| Some(&s.model) == legacy.as_ref() && s.samples < 5)
+            } else {
+                explore && stats.iter().any(|s| s.samples < 5)
+            };
+            let expected = if exploring {
+                "explore"
+            } else if qualifiers.is_empty() {
+                if primary {
+                    "legacy_score"
+                } else {
+                    "cold_start"
+                }
+            } else if qualifiers.iter().any(|s| s.usd.is_some()) {
+                "known_usd"
+            } else {
+                "unpriced_effort"
+            };
+            let (picked, sidecar) = choice.selection((!primary).then_some("worker"), false);
+            let report = sidecar.unwrap().report;
+            assert_eq!(report["reason_kind"], expected);
+            assert_eq!(report["picked"], picked);
+            assert_eq!(report["candidates"].as_array().unwrap().len(), 3);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn routing_audit_caps_candidates_and_excludes_non_labels() {
+    let models = (0..40)
+        .map(|i| format!("model-{i}"))
+        .chain([
+            "https://endpoint.invalid/private".to_string(),
+            "sk-private".to_string(),
+        ])
+        .collect::<Vec<_>>();
+    let stats = [Stat {
+        model: "model-39".into(),
+        samples: 5,
+        good: 5,
+        total_ms: 2.0,
+        total_tokens: None,
+        usd: Some(0.01),
+    }];
+    let mut c = select_task(&Config::default().provider, &models, &stats, 5, 0.7, false)
+        .unwrap()
+        .unwrap();
+    c.explanation["unknown"] = json!("private");
+    let (_, a) = c.selection(Some("private\nrole"), false);
+    let report = a.unwrap().report;
+    assert_eq!(report["candidates_truncated"], true);
+    assert_eq!(report["candidates"].as_array().unwrap().len(), 32);
+    assert_eq!(report["candidates"][31]["model"], "model-39");
+    assert!(!report.to_string().contains("private"));
+    assert_eq!(audit_label("https://example.invalid/key"), "[redacted]");
+    assert_eq!(audit_label("sk-example"), "[redacted]");
 }

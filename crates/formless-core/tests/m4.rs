@@ -3039,7 +3039,7 @@ async fn retry_reruns_the_last_message_on_another_model() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["name"] == "Q · original answer"),
+            .any(|s| s["name"] == format!("Original {:.8} · Q", s["id"].as_str().unwrap())),
         "{sessions}"
     );
     server.abort();

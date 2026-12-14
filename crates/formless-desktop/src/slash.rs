@@ -91,7 +91,7 @@ pub const COMMANDS: &[Entry] = &[
     entry!(
         "retry",
         "[--model MODEL]",
-        "re-run your last message, optionally on another model; the old answer stays in a fork",
+        "retry the last task in place; keeps a fork but does not undo Tool effects",
         Command::RunAction(Kind::Retry),
         Run
     ),

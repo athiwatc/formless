@@ -922,12 +922,22 @@ task, with quality as a gate**.
 - Historical per-call Metrics remain available independently of the
   recent, provider-scoped routing evidence. Transport failover is unchanged.
 - Pinned roles (a concrete `model`) are unaffected.
-- **Explained.** Every routing decision (per-role candidates, and
-  `provider.model = "auto"`) is kept (the last 50, in memory) with each
-  candidate's samples, good rate, average time, score or relative cost,
-  whether it passed the quality gate, and the rule that decided
-  (exploring, nothing qualified yet, or the cheapest qualified).
-  `RoutingDecisions`; CLI `formless routing [--json]`, TUI `/routing` (pager), web `/routing` (dialog). The CLI preserves report order and returned figures; this wrapper does not change attribution or the report limitations tracked in #1052.
+- **Explained.** Selection returns the chosen model, rule and candidate
+  figures together. For primary auto/Role routes the daemon keeps that exact
+  choice on admission, including confirmed forecasts, retries and comparison
+  forks. Previews alone do not add an entry. The Run-owned audit (schema v90)
+  keeps the newest 200 entries per profile, including observed primary
+  fallback switches with a coarse error class when known. It records up to
+  32 candidate rows including the pick, marking incomplete lists. The latest
+  observed primary answer is distinct from attempted fallback targets; missing
+  evidence stays unknown. Status and rating follow the exact Run at read time.
+  Deleted Sessions are hidden and purging removes their entries. These rows
+  do not affect routing, billing or retries. Choices outside primary Run
+  admission, including nested Tool-side calls, remain in memory only.
+  `RoutingDecisions` returns up to 50 newest entries; CLI `formless routing
+  [--json]`, TUI `/routing` (pager), web `/routing` (dialog with links to
+  the exact Session and Run). The primary audit excludes prompts, answers,
+  credentials, URLs, rating comments and free-text provider errors.
 
 ## 5. Agent loop, Sessions, and Runs
 
@@ -1263,7 +1273,18 @@ automatically.
   N`) caps the active Run, or the next one when idle, at N steps; it
   replaces `limits.run_steps` for that Run and is cleared when the Run
   ends. Reaching it pauses the Run with the budget banner: `/resume`
-  continues past it, `/abandon` stops. `/limit off` removes it.
+  continues past it, `/abandon` stops. `/limit off` removes the override,
+  restoring the profile limit. A one-Run override is in memory only: a
+  daemon restart drops it, not the saved profile setting. `GetSession`,
+  `GetSessionPage` and `SetStepLimit` return `step_limit`, null when
+  unconfigured or `{run_id, max_steps, profile_steps, waived}`: a null
+  Run ID means next Run, and a waived continuation has no effective
+  `max_steps`. Main Chat harnesses do not enforce the native step cap:
+  `/limit N` is rejected there, but `/limit off` can clear a pending
+  override. A configured cap then appears as `harness_steps`, with
+  `max_steps` null. `next_harness: true` means the next Run is set to use
+  a harness. Switching backends never changes an admitted Run's mode.
+  The web and TUI display this state on attach and reconnect.
   A step is one successfully completed provider turn in the main agent loop;
   retries within a request do not each add a step. Sub-agent turns and
   Tool-side model completions are excluded, so this cap does not bound work
@@ -3828,7 +3849,8 @@ wanted. Each Run therefore records:
 - **duration**
 - its **status**: completed, interrupted, paused or resumed
 - a **follow-up**:
-  - `edited`: the user edited a message and re-ran.
+  - `edited`: the user edited a message and re-ran, or explicitly retried
+    the answer (including on another model).
   - `corrected`: the next message opens like "that's wrong", "not what I
     asked" or "it didn't work".
   The first follow-up wins.
@@ -3842,7 +3864,16 @@ wanted. Each Run therefore records:
   rating on one may be cleared. The TUI has
   `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
-  comment).
+  comment). Both clients restore the verdict from `last_finished_run` in
+  `GetSession` and `GetSessionPage`: null or `{run_id, rating}`, including
+  an empty rating on a newer unrated result. A newer unfinished Run does
+  not inherit the previous verdict. The TUI targets the displayed Run
+  when clearing it. Web verdict buttons require an answer belonging to
+  that Run; an interruption with no matching answer gets a separate
+  verdict label, not a toggle on an older answer. Retry still targets
+  the latest Run. Clicking a selected verdict again
+  clears both the rating and its comment. Free text is absent from Session
+  snapshots; use `runs show ID` to inspect a specific Run's feedback.
 
 A Run's **outcome** is `rated_bad` after a 👎 (an explicit verdict
 outranks inferred ones), else its follow-up when it has one, otherwise
@@ -5994,12 +6025,17 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Session switching and editing undo retain that intent. Templates cannot execute
   anything on discovery or expansion; explicit send follows normal message and
   attachment handling.
-- **Retry.** `/retry` re-runs your last message without retyping it
-  (`RetryRun`); `/retry --model X` runs it on X for that Run only. The
-  answer being replaced is kept first in a fork of the Session named
-  "… · original answer", so you can switch back from `/sessions`. The web
-  shows Retry and "Retry with…" under the last answer, and `/edit` still
-  puts the message in the input to change it before re-running.
+- **Retry.** `/retry` re-runs your last user message (`RetryRun`);
+  `/retry --model X` selects X for this Run only. If the last user message
+  was a mid-Run steer, both preview and retry refuse the fragment: send the
+  full task as a new message instead. By default the previous answer is
+  preserved in a Session named "Original <short fork ID> · <name>" in
+  `/sessions`. Retrying a preserved answer replaces the label rather than
+  stacking labels. Forking, marking the replaced Run `edited` (§8.7),
+  truncating the transcript and admitting the new Run commit together.
+  Tool side effects are not undone and can happen again. The web shows
+  Retry and "Retry with…" under the last answer; `/edit` puts the message
+  in the input to change before re-running.
 - **Session switcher.** Ctrl+K (⌘/Ctrl+K on the web) opens a fuzzy
   switcher over Session names, tags and last messages from any view,
   newest first until you type. Enter opens the Session; Ctrl+N (Ctrl/⌘+
@@ -7739,13 +7775,17 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   destinations require `--overwrite` with an explicit output path. The bundle includes
   every active registry Tool (MCP tools come back with their server), the
   shared modules, Skills, memories, recurring jobs and the config
-  (providers, Roles, MCP servers, settings) with every value that can
-  hold a credential blanked and listed in `blanked` (providers'
-  `extra_headers` and auth secrets/tokens, MCP `env` values and
-  `headers`); API keys never leave the keychain. The machine-local `[voice]`
-  helper commands are omitted. `--sessions` adds every
-  Session's transcript. `formless import-all FILE` (`ImportAll`) only
-  adds: providers, Roles and MCP servers this machine lacks; modules
+  (providers, Roles, MCP servers, settings). `blanked` lists omitted values:
+  default and named provider headers, query parameters, OAuth token URL and
+  both OAuth parameter maps; MCP environment values, headers and OAuth client
+  ID. Provider endpoints and MCP URLs with user information, a query or a
+  fragment are also blanked. A `*` in a hint stands for an unnamed key.
+  Machine-local `[voice]` helpers are omitted. `--sessions` adds every
+  Session's transcript. Keep the bundle private: `review_notice` flags MCP
+  commands, arguments and URLs for inspection. Other free-form fields and
+  content can still include credentials; this is not a general content scan.
+  `formless import-all FILE` (`ImportAll`) only adds: named providers, Roles
+  and disabled, untrusted MCP servers this machine lacks; modules
   before Tools; Tools as imports (renamed on collision for individual
   imports, §7.8; import-all skips existing names); Skills disabled for
   review unless their names already exist; memories (duplicates skipped);
@@ -7765,8 +7805,9 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   remain standalone when no matching local Session-bound job exists.
   Recurring job schedules use the destination machine's local time; bundles do
   not carry a separate timezone.
-  The result reports added and skipped-existing counts per kind, the values
-  to fill in and anything that failed.
+  The result reports added and skipped-existing counts per kind, known blanked
+  fields and anything that failed. `config_skipped` explains why the default
+  provider, hooks, security policy and relay settings remain local when present.
 - **Deletion:** Session delete removes transcripts + Invocation payloads but
   keeps anonymised per-Tool tallies (payloads gone, counts stay). Tool purge
   removes everything incl. tallies. **Full reset** (Settings or
@@ -8232,7 +8273,9 @@ follow never invents a boundary or refreshes that legacy transcript without one.
 Connection loss is an error.
 
 Human `runs show` uses labeled stored identifiers, status/error, timestamps,
-message boundaries, counters and recorded token sums. Available spend is
+message boundaries, counters and recorded token sums. `GetRun` and
+`runs show` also include the rating and optional comment for a rated
+Run whose Session has not been deleted. Available spend is
 labeled as a report of estimates, with known subtotal, optional total and
 returned completeness flags; unavailable amounts are not invented as zero.
 Human `runs cancel` reports a cancellation request for a matching accepting

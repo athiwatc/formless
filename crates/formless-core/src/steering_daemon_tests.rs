@@ -632,3 +632,67 @@ async fn cancel_after_final_answer_before_close_is_interrupted_and_resume_consum
         Some("completed")
     );
 }
+
+#[tokio::test]
+async fn attached_step_limit_matches_active_override_waiver_and_next_run_during_publication() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new();
+    let get = || Request::GetSession {
+        id: f.session.clone(),
+    };
+    let limit = |n| Request::SetStepLimit {
+        session_id: f.session.clone(),
+        max_steps: n,
+    };
+    f.daemon
+        .handle(Request::SetSetting {
+            key: "limits.run_steps".into(),
+            value: json!(19),
+        })
+        .await
+        .unwrap();
+    let profile = f.daemon.handle(get()).await.unwrap();
+    assert_eq!(profile["step_limit"]["max_steps"], 19);
+    let ack = f.daemon.handle(limit(Some(4))).await.unwrap();
+    let active = f.daemon.handle(get()).await.unwrap();
+    assert_eq!(ack["step_limit"], active["step_limit"]);
+    assert_eq!(
+        active["step_limit"],
+        json!({"run_id":f.run, "max_steps":4, "profile_steps":19, "waived":false})
+    );
+    assert_eq!(
+        f.daemon.handle(limit(None)).await.unwrap()["step_limit"]["max_steps"],
+        19
+    );
+    f.daemon
+        .step_limit_waived
+        .locked()
+        .insert(f.session.clone());
+    let waived = f.daemon.handle(get()).await.unwrap();
+    assert_eq!(waived["step_limit"]["waived"], true);
+    assert!(waived["step_limit"]["max_steps"].is_null());
+
+    // The old tail must not delete an override set after control release.
+    let weak = Arc::downgrade(&f.daemon);
+    let sid = f.session.clone();
+    *f.daemon.run_publication_test.locked() = Some(Arc::new(move || {
+        let daemon = weak.upgrade().unwrap();
+        let next = daemon
+            .handle(Request::SetStepLimit {
+                session_id: sid.clone(),
+                max_steps: Some(7),
+            })
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["active_run"], false);
+        assert_eq!(next["step_limit"]["waived"], false);
+        assert!(next["step_limit"]["run_id"].is_null());
+    }));
+    f.daemon
+        .finish_run_tail(&f.session, &f.run, "completed", None)
+        .await;
+    let next = f.daemon.handle(get()).await.unwrap();
+    assert_eq!(next["step_limit"]["max_steps"], 7);
+    assert!(next["step_limit"]["run_id"].is_null());
+}

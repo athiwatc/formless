@@ -80,7 +80,7 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/search` | search all Sessions |
 | `/editor` | compose the current buffer in $VISUAL/$EDITOR (also Ctrl+G) |
 | `/edit` | edit your last message and retry from there |
-| `/retry [--model MODEL]` | re-run your last message, optionally on another model; the old answer stays in a fork |
+| `/retry [--model MODEL]` | retry the last task in place; keeps a fork but does not undo Tool effects |
 | `/attach PATH` | attach a file to your next message |
 | `/paste` | attach an image from the clipboard (also Ctrl+V) |
 | `/speak` | read the last completed answer aloud (terminal only) |

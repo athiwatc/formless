@@ -1960,12 +1960,14 @@ test('live MessageComplete → RunRecap → RunFinished updates recap/rating out
   c.S.daemonOnline = true; c.S.running = new Set(['A']);
   c.rendered = cached;
   vm.runInContext('const rendered = globalThis.rendered; const WHO = { assistant: "Formless" };', c);
-  c.onEvent({ type: 'message_complete', session_id: 'A', message: { id: 'answer', role: 'assistant', content: 'answer' } });
+  c.renderRunTools = () => {};
+  c.S.liveRun = { id:'run-a', ended:false };
+  c.onEvent({ type: 'message_complete', session_id: 'A', run_id:'run-a', message: { id: 'answer', role: 'assistant', content: 'answer' } });
   c.flushEventRender();
   const originalBody = cached.get('answer');
   assert.equal(all(transcript).filter(n => n.attrs.class === 'rate').length, 0);
-  c.onEvent({ type: 'run_recap', session_id: 'A', recap: { label: 'summary' } });
-  c.onEvent({ type: 'run_finished', session_id: 'A', status: 'completed' });
+  c.onEvent({ type: 'run_recap', session_id: 'A', run_id:'run-a', recap: { label: 'summary' } });
+  c.onEvent({ type: 'run_finished', session_id: 'A', run_id:'run-a', status: 'completed' });
   c.flushEventRender();
   assert.equal(cached.get('answer'), originalBody);
   assert.equal(all(transcript).filter(n => n.tag === 'recap').length, 1);
@@ -1973,6 +1975,12 @@ test('live MessageComplete → RunRecap → RunFinished updates recap/rating out
   assert.ok(rate);
   await rate.children[0].attrs.onclick();
   assert.ok(all(transcript).some(n => n.attrs['aria-pressed'] === 'true'));
+  c.onEvent({ type: 'run_started', session_id: 'A', run_id: 'run-b' });
+  c.onEvent({ type: 'run_finished', session_id: 'A', run_id: 'run-b', status: 'interrupted' });
+  c.S.rated = { session:'A', run:'run-b', rating:'bad' };
+  c.flushEventRender();
+  assert.ok(all(transcript).every(n => n.attrs['aria-pressed'] == null));
+  assert.ok(all(transcript).some(n => n.attrs.title === 'Re-run your last message (/retry)'));
   c.S.running.add('A'); c.S.messages.push({ id: 'next', role: 'assistant', content: 'next' });
   c.renderHistory(); assert.equal(all(transcript).filter(n => n.attrs.class === 'rate').length, 0);
   c.S.running.delete('A'); c.renderHistory();
@@ -3605,13 +3613,37 @@ test('forecast generation invalidates history, Tool and settings revisions witho
     assert.equal(c.$('forecast-hint').textContent,'',type);
   }
 });
+test('retry warns before dispatch and does not follow a changed Run through the warning', async () => {
+  for (const mode of ['cancel', 'changed', 'confirm']) {
+    const calls = [], warnings = [];
+    const c = forecastContext(['retryRun'], {
+      ask: async options => {
+        warnings.push(options.text);
+        if (mode === 'changed') c.S.liveRun = {id: 'newer'};
+        return mode !== 'cancel';
+      },
+      act: async request => { calls.push(request); return {original_session: '12345678-rest'}; },
+      refreshSessions() {},
+    });
+    c.S.liveRun = {id: 'original'};
+    await c.retryRun('alternate');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Tool effects are not undone and may repeat/);
+    assert.equal(calls.length, mode === 'confirm' ? 1 : 0, mode);
+    if (mode === 'confirm') {
+      assert.equal(calls[0].expected_run_id, 'original');
+      assert.equal(calls[0].model, 'alternate');
+    }
+  }
+});
+
 test('resume and retry require prospective consent before sending their commands', async () => {
   for (const action of ['resume','retry']) {
     for (const accepted of [false,true]) {
       const calls=[];
       const c=forecastContext(['forecastStamp','confirmForecast',action==='resume'?'resumeRun':'retryRun'], {
         request:async r=>{calls.push(r);return r.type==='forecast_run'?{confirmation_required:true,confirmation_id:'quote',hint:'$2',warnings:[]}:{confirmed:true};},
-        ask:async()=>accepted,act:async r=>{calls.push(r);return {};},renderRunBanner(){},refreshSessions(){},
+        ask:async({title})=>title==='Retry this answer?' || accepted,act:async r=>{calls.push(r);return {};},renderRunBanner(){},refreshSessions(){},
       });
       c.S.settings={limits:{forecast_confirm_usd:1}};c.$('input').value='another draft';
       if(action==='resume')await c.resumeRun();else await c.retryRun('specific-model');
@@ -3995,7 +4027,7 @@ function summaryQueue() {
 function summaryHarness() {
   const requests=summaryQueue(),dialogs=summaryQueue(),calls=[],prompts=new Map(),notes=[],events=[];
   const document={createTreeWalker(root){const items=[];function walk(n){if(!n||typeof n==='string')return;(n.children||[]).forEach((child,i)=>{if(typeof child==='string')items.push({get data(){return n.children[i];},set data(value){n.children[i]=value;}});else walk(child);});}walk(root);return{nextNode:()=>items.shift()||null};}};
-  const c=setup(['invalidateBranchSummary','branchSummaryStampMatches','branchSummaryCurrent','branchSummaryEvent','branchSummaryHash','branchSummaryPreviewMatches','branchSummaryReviewText','summariseBranchCommand','resolveSessionRef','showBidi','clearLiveState','pullTracking','clearPullTracking'],{crypto:webcrypto,TextEncoder,h:node,document,NodeFilter:{SHOW_TEXT:4},sessionSeq:0,clearQuestions(){},renderApproval(){},note:text=>notes.push(text),onEvent:ev=>events.push(ev),
+  const c=setup(['invalidateBranchSummary','branchSummaryStampMatches','branchSummaryCurrent','branchSummaryEvent','branchSummaryHash','branchSummaryPreviewMatches','branchSummaryReviewText','summariseBranchCommand','resolveSessionRef','showBidi','clearLiveState','pullTracking','clearPullTracking'],{crypto:webcrypto,TextEncoder,h:node,document,NodeFilter:{SHOW_TEXT:4},sessionSeq:0,clearQuestions(){},renderApproval(){},renderRunBanner(){},note:text=>notes.push(text),onEvent:ev=>events.push(ev),
     ask(opts){const d=deferred(),prompt={opts,...d};prompts.set(opts.tag,prompt);dialogs.push(prompt);return d.promise;},
     cancelAsk(tag){const prompt=prompts.get(tag);if(prompt){prompts.delete(tag);prompt.resolve(null);}},
     act(request){const d=deferred();calls.push(JSON.parse(JSON.stringify(request)));requests.push({request,...d});return d.promise;}});
@@ -5186,4 +5218,37 @@ test('Approvals forgets only the selected denial after confirmation and reloads 
   assert.deepEqual(requests.filter(r => r.type === 'forget_denial'), [{type:'forget_denial',capability:'fs:read:/fixture'}]);
   assert.equal(c.$('security-overview').textContent, 'Always denied: 0');
   assert.equal(c.$('remembered-denials').textContent, 'No remembered denials.');
+});
+
+test('routing opens exact owner, distinguishes missing evidence and ignores unrelated Run details', async () => {
+  let opened, closed = false;
+  const row = { session_id: 'session-full', run_id: 'run-full', status: 'failed', rating: 'bad' };
+  let result = { ...row, steps: 4, error: 'private error' };
+  const c = setup(['routingOutcome'], {
+    h: (tag, attrs, ...children) => ({ tag, attrs, children, isConnected: true }),
+    openSession: id => { opened = id; },
+    act: async request => {
+      assert.equal(request.type, 'get_run');
+      assert.equal(request.run_id, 'run-full');
+      return result;
+    },
+  });
+  assert.equal(c.routingOutcome({ picked: 'legacy' }), null);
+  const [session, run, outcome, detail] = c.routingOutcome(row, () => { closed = true; }).children;
+  assert.match(outcome.children[0], /failed · served: unconfirmed · failover: unknown · rating: bad/);
+  await run.attrs.onclick();
+  assert.equal(detail.textContent, 'Session session-full · Run run-full · failed · 4 steps');
+  result = { ...row, run_id: 'run-full-prefix' };
+  await run.attrs.onclick();
+  assert.match(detail.textContent, /no longer available/);
+  result = { ...row, session_id: 'unrelated' };
+  await run.attrs.onclick();
+  assert.match(detail.textContent, /no longer available/);
+  detail.isConnected = false;
+  result = { ...row, steps: 55 };
+  await run.attrs.onclick();
+  assert.doesNotMatch(detail.textContent, /55/);
+  await session.attrs.onclick();
+  assert.equal(opened, 'session-full');
+  assert.equal(closed, true);
 });

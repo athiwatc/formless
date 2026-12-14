@@ -2441,6 +2441,23 @@ pub struct RunForecast {
     pub hint: String,
 }
 
+/// Effective main-loop cap for the identified active Run or the next Run.
+/// A one-shot override expires at the terminal event; the profile cap does not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunStepLimit {
+    pub run_id: Option<String>,
+    pub max_steps: Option<u64>,
+    pub profile_steps: Option<u64>,
+    pub waived: bool,
+    /// A Main Chat harness bypasses the native loop. This is the configured
+    /// cap, not a promise of enforcement; max_steps is null in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_steps: Option<u64>,
+    /// The selected backend can change independently of an admitted Run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_harness: bool,
+}
+
 /// One Run's metrics (SPEC §8.7).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunMetricsInfo {
@@ -3631,7 +3648,8 @@ pub enum Request {
     /// Re-run the Session's last user message (`/retry [--model X]`),
     /// on `model` for that Run only when given. With `keep_original`
     /// (default) the current answer is kept in a fork of the Session
-    /// named "… · original answer" before it is replaced.
+    /// named "Original <short fork ID> · …" before it is replaced. A trailing
+    /// mid-Run steer cannot be retried as a standalone task.
     RetryRun {
         session_id: String,
         /// Reject when the latest Run has changed since the user selected it.
@@ -3792,15 +3810,17 @@ pub enum Request {
     },
     /// Everything for a new machine as one `formless.all/1` bundle (SPEC
     /// §15): Tools, modules, Skills, memories, jobs, and the config with
-    /// credentials blanked; Sessions too when `sessions`.
+    /// known credential fields blanked and a review notice; Sessions too
+    /// when `sessions`.
     ExportAll {
         #[serde(default)]
         sessions: bool,
     },
     /// Load a `formless.all/1` bundle. Tools and Skills import as usual
     /// (renamed on collision; Skills disabled for review), memories and
-    /// modules are added, jobs come in paused, and providers, Roles and MCP
-    /// servers this machine lacks are added (blanked secrets to fill in).
+    /// modules are added, jobs come in paused, and named providers, Roles
+    /// and MCP servers this machine lacks are added. Reports local config
+    /// sections not imported and known blanked settings to review.
     ImportAll {
         bundle: serde_json::Value,
     },
