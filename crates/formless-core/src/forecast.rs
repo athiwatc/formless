@@ -306,11 +306,9 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
             copy.edit_message(session, edit, &input.draft)?
                 .context("user message not found")?;
         } else if input.retry {
-            let (id, _, content) = copy
-                .last_user_message(session)?
-                .context("nothing to retry")?;
-            copy.edit_message(session, &id, &content)?
-                .context("user message not found")?;
+            // Project exactly the same turn and feedback as admission. The
+            // preserved Session is independent and never needed in a preview.
+            copy.prepare_retry(session, false)?;
         } else {
             let (id, status) = copy
                 .last_run(session)?
@@ -1489,6 +1487,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(configured.context_source, "configured");
+    }
+
+    #[test]
+    fn retry_forecast_refuses_a_steer_before_the_turn_is_rewritten() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        st.append_message(&sid, "user", "task").unwrap();
+        st.append_message_meta(&sid, "user", "fragment", Some(r#"{"steer":{}}"#.into()))
+            .unwrap();
+        let input = ForecastInput {
+            session_id: Some(sid.clone()),
+            retry: true,
+            ..Default::default()
+        };
+        let err = estimate_store(&st, &config(), &input).unwrap_err();
+        assert!(err.to_string().contains("mid-Run steer"), "{err}");
+        assert_eq!(st.list_messages(&sid).unwrap().len(), 2);
     }
 
     #[test]

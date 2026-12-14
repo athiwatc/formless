@@ -5021,6 +5021,51 @@ impl Store {
         })
     }
 
+    /// Rewrite one explicitly requested retry. Admission wraps this in its
+    /// transaction so a later failure also rolls back the fork and feedback.
+    pub(crate) fn prepare_retry(
+        &self,
+        session_id: &str,
+        keep_original: bool,
+    ) -> Result<Option<SessionInfo>> {
+        self.transaction(|st| {
+            anyhow::ensure!(!st.session_deleted(session_id)?, "Session not found");
+            let (id, seq, content) = st.last_user_message(session_id)?.context("nothing to retry")?;
+            anyhow::ensure!(
+                !Self::is_steer_message(&st.get_message(session_id, &id)?.context("user message not found")?),
+                "The last user message is a mid-Run steer, not a task. Send the full task as a new message instead."
+            );
+            let has_answer: bool = st.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq>?2
+                   AND role IN ('assistant','tool'))",
+                params![session_id, seq],
+                |row| row.get(0),
+            )?;
+            let original = if keep_original && has_answer {
+                let source = st.get_session(session_id)?.context("Session not found")?;
+                // Put the fork identifier first so even a truncated Session
+                // list distinguishes retries. Never use message text as a title.
+                let prefix = |id: &str| format!("Original {:.8} · ", id);
+                let stem = if source.forked_from.is_some() {
+                    source.name.strip_prefix(&prefix(&source.id)).unwrap_or(&source.name)
+                        .trim_end_matches(" · original answer")
+                } else {
+                    &source.name
+                };
+                let fork = st.fork_session(session_id, None, None)?.context("Session not found")?;
+                let name = format!("{}{stem}", prefix(&fork.id));
+                Some(st.rename_session(&fork.id, &name)?.context("retry fork disappeared")?)
+            } else {
+                None
+            };
+            if has_answer {
+                st.mark_followup_after(session_id, "edited", Some(seq))?;
+            }
+            st.edit_message(session_id, &id, &content)?.context("user message not found")?;
+            Ok(original)
+        })
+    }
+
     /// Edit a user message in place and delete everything after it
     /// (later messages and checkpoints that covered them), for edit-and-retry.
     /// Returns the edited message, or `None` if not found / not a user message.
@@ -6445,13 +6490,25 @@ impl Store {
     /// goal: `edited` (the user edited and re-ran) or `corrected` (the next
     /// message reads like "that's wrong"). The first follow-up wins.
     pub fn mark_last_run_followup(&self, session_id: &str, followup: &str) -> Result<()> {
+        self.mark_followup_after(session_id, followup, None)
+    }
+
+    // An unanswered/newer task must not downgrade a previous Run whose
+    // recorded transcript ended before this answer. Legacy Runs lack anchors.
+    fn mark_followup_after(
+        &self,
+        session_id: &str,
+        followup: &str,
+        prompt_seq: Option<i64>,
+    ) -> Result<()> {
         self.transaction(|st| {
             let changed: Option<String> = st
                 .conn
                 .query_row(
                     "UPDATE runs SET followup=?2 WHERE id=(SELECT id FROM runs WHERE session_id=?1
-                   ORDER BY created_at DESC, rowid DESC LIMIT 1) AND followup='' RETURNING id",
-                    params![session_id, followup],
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1) AND followup=''
+                     AND (?3 IS NULL OR end_message_seq IS NULL OR end_message_seq>?3) RETURNING id",
+                    params![session_id, followup, prompt_seq],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -14451,6 +14508,106 @@ mod primary_task_rating_tests {
                 "completed",
             )
             .unwrap();
+    }
+
+    #[test]
+    fn retry_updates_the_replaced_run_and_primary_task_with_or_without_a_fork() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(Some("Q".into())).unwrap().id;
+        st.append_message(&sid, "user", "private prompt").unwrap();
+        let mut kept = Vec::new();
+        for (i, keep) in [true, true, false].into_iter().enumerate() {
+            let run = st.create_run(&sid).unwrap();
+            let answer = format!("answer {i}");
+            st.append_message(&sid, "assistant", &answer).unwrap();
+            st.set_run_status(&run, "completed").unwrap();
+            record_primary(&st, &sid, &run, &format!("task-{i}"));
+            let fork = st.prepare_retry(&sid, keep).unwrap();
+            assert_eq!(fork.is_some(), keep);
+            if let Some(fork) = fork {
+                assert_eq!(fork.name, format!("Original {:.8} · Q", fork.id));
+                assert_eq!(fork.forked_from.as_deref(), Some(sid.as_str()));
+                assert_eq!(st.list_messages(&fork.id).unwrap()[1].content, answer);
+                kept.push(fork);
+            }
+            assert_eq!(st.run_metric(&run).unwrap().unwrap().outcome, "edited");
+            assert_eq!(primary_outcome(&st, &run), "edited");
+            assert_eq!(st.list_messages(&sid).unwrap().len(), 1);
+        }
+        assert_eq!(st.list_sessions().unwrap().len(), 3);
+        assert_ne!(kept[0].name, kept[1].name);
+        // A retry of a preserved answer stays flat, even with no Run rows
+        // in that fork. Pre-numbering legacy titles are normalized too.
+        let nested = st.prepare_retry(&kept[0].id, true).unwrap().unwrap();
+        assert_eq!(nested.name, format!("Original {:.8} · Q", nested.id));
+        st.rename_session(&kept[1].id, "Q · original answer · original answer")
+            .unwrap();
+        let legacy = st.prepare_retry(&kept[1].id, true).unwrap().unwrap();
+        assert_eq!(legacy.name, format!("Original {:.8} · Q", legacy.id));
+    }
+
+    #[test]
+    fn retry_is_atomic_and_does_not_discredit_an_unrelated_answer() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        st.append_message(&sid, "user", "task").unwrap();
+        let run = st.create_run(&sid).unwrap();
+        st.append_message(&sid, "assistant", "answer").unwrap();
+        st.set_run_status(&run, "completed").unwrap();
+        record_primary(&st, &sid, &run, "primary");
+        // Fail after the fork and feedback have both been written.
+        st.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER stop_retry BEFORE DELETE ON messages
+            BEGIN SELECT RAISE(ABORT, 'synthetic edit failure'); END;",
+            )
+            .unwrap();
+        assert!(st
+            .prepare_retry(&sid, true)
+            .unwrap_err()
+            .to_string()
+            .contains("synthetic edit failure"));
+        assert_eq!(st.list_sessions().unwrap().len(), 1);
+        assert_eq!(st.list_messages(&sid).unwrap()[1].content, "answer");
+        assert_eq!(st.run_metric(&run).unwrap().unwrap().outcome, "completed");
+        assert_eq!(primary_outcome(&st, &run), "completed");
+        st.conn.execute_batch("DROP TRIGGER stop_retry;").unwrap();
+
+        // A later unattached turn is not part of this Run.
+        st.append_message(&sid, "user", "another task").unwrap();
+        st.append_message(&sid, "assistant", "separate reply")
+            .unwrap();
+        st.prepare_retry(&sid, false).unwrap();
+        assert_eq!(st.run_metric(&run).unwrap().unwrap().outcome, "completed");
+        assert_eq!(primary_outcome(&st, &run), "completed");
+    }
+
+    #[test]
+    fn retry_refuses_a_trailing_steer_without_touching_history_or_feedback() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session(None).unwrap().id;
+        st.append_message(&sid, "user", "task").unwrap();
+        let run = st.create_run(&sid).unwrap();
+        st.append_message(&sid, "assistant", "partial").unwrap();
+        st.append_message_meta(
+            &sid,
+            "user",
+            "just a fragment",
+            Some(json!({"steer":{"run_id":run}}).to_string()),
+        )
+        .unwrap();
+        st.append_message(&sid, "tool", "synthetic").unwrap();
+        st.set_run_status(&run, "completed").unwrap();
+        record_primary(&st, &sid, &run, "primary");
+        for keep in [true, false] {
+            let error = st.prepare_retry(&sid, keep).unwrap_err().to_string();
+            assert!(error.contains("mid-Run steer"), "{error}");
+            assert!(!error.contains("fragment"));
+        }
+        assert_eq!(st.list_sessions().unwrap().len(), 1);
+        assert_eq!(st.list_messages(&sid).unwrap().len(), 4);
+        assert_eq!(st.run_metric(&run).unwrap().unwrap().outcome, "completed");
+        assert_eq!(primary_outcome(&st, &run), "completed");
     }
 
     #[test]

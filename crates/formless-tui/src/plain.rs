@@ -1417,7 +1417,7 @@ fn dispatch_plain_pull<T>(
     plain_pull_request(arguments, active_pull_id).map(send)
 }
 
-const PLAIN_CONTROL_HELP: &str = "Run controls: /retry [--model MODEL], /limit N|off, /good [comment], /bad [comment], /unrate and /queue (list queued messages). Enter on an empty line resumes a paused or interrupted Run.";
+const PLAIN_CONTROL_HELP: &str = "Run controls: /retry [--model MODEL], /limit N|off, /good [comment], /bad [comment], /unrate and /queue (list queued messages). Retry does not undo Tool effects and may repeat them. Enter on an empty line resumes a paused or interrupted Run.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum PlainCommand {
@@ -2199,6 +2199,7 @@ fn run_inner(paths: Paths, start: ChatStart, label: &str, mut speak: bool) -> Re
             match command {
                 Err(usage) => say(usage),
                 Ok(PlainCommand::Retry { model }) => {
+                    say(crate::commands::RETRY_WARNING);
                     let request = plain_command_request(PlainCommand::Retry { model }, &session.id);
                     let outcome = Config::load(&paths).and_then(|config| {
                         forecast_control_dispatch(
@@ -2906,6 +2907,7 @@ mod tests {
         assert!(matches!(parse_plain_command("/queue rm 1"), Some(Err(_))));
         assert!(parse_plain_command("/retryx").is_none());
         assert!(parse_plain_command("//retry").is_none());
+        assert!(PLAIN_CONTROL_HELP.contains("does not undo Tool effects"));
         for command in ["/retry", "/limit", "/good", "/bad", "/unrate", "/queue"] {
             assert!(PLAIN_CONTROL_HELP.contains(command), "{command}");
         }

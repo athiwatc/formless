@@ -3631,7 +3631,8 @@ pub enum Request {
     /// Re-run the Session's last user message (`/retry [--model X]`),
     /// on `model` for that Run only when given. With `keep_original`
     /// (default) the current answer is kept in a fork of the Session
-    /// named "… · original answer" before it is replaced.
+    /// named "Original <short fork ID> · …" before it is replaced. A trailing
+    /// mid-Run steer cannot be retried as a standalone task.
     RetryRun {
         session_id: String,
         /// Reject when the latest Run has changed since the user selected it.

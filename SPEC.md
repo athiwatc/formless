@@ -3828,7 +3828,8 @@ wanted. Each Run therefore records:
 - **duration**
 - its **status**: completed, interrupted, paused or resumed
 - a **follow-up**:
-  - `edited`: the user edited a message and re-ran.
+  - `edited`: the user edited a message and re-ran, or explicitly retried
+    the answer (including on another model).
   - `corrected`: the next message opens like "that's wrong", "not what I
     asked" or "it didn't work".
   The first follow-up wins.
@@ -5989,12 +5990,17 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Session switching and editing undo retain that intent. Templates cannot execute
   anything on discovery or expansion; explicit send follows normal message and
   attachment handling.
-- **Retry.** `/retry` re-runs your last message without retyping it
-  (`RetryRun`); `/retry --model X` runs it on X for that Run only. The
-  answer being replaced is kept first in a fork of the Session named
-  "… · original answer", so you can switch back from `/sessions`. The web
-  shows Retry and "Retry with…" under the last answer, and `/edit` still
-  puts the message in the input to change it before re-running.
+- **Retry.** `/retry` re-runs your last user message (`RetryRun`);
+  `/retry --model X` selects X for this Run only. If the last user message
+  was a mid-Run steer, both preview and retry refuse the fragment: send the
+  full task as a new message instead. By default the previous answer is
+  preserved in a Session named "Original <short fork ID> · <name>" in
+  `/sessions`. Retrying a preserved answer replaces the label rather than
+  stacking labels. Forking, marking the replaced Run `edited` (§8.7),
+  truncating the transcript and admitting the new Run commit together.
+  Tool side effects are not undone and can happen again. The web shows
+  Retry and "Retry with…" under the last answer; `/edit` puts the message
+  in the input to change before re-running.
 - **Session switcher.** Ctrl+K (⌘/Ctrl+K on the web) opens a fuzzy
   switcher over Session names, tags and last messages from any view,
   newest first until you type. Enter opens the Session; Ctrl+N (Ctrl/⌘+

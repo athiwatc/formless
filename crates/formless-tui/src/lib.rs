@@ -7223,8 +7223,8 @@ impl App {
                                 .map(|m| format!(" on {m}"))
                                 .unwrap_or_default();
                             self.notes.push(match result["original_session"].as_str() {
-                                Some(_) => format!(
-                                    "retrying{on}; the previous answer is kept in the Session \"… · original answer\" (/sessions)"
+                                Some(id) => format!(
+                                    "retrying{on}; previous answer saved as Original {id:.8} in /sessions"
                                 ),
                                 None => format!("retrying{on}"),
                             });
@@ -10904,6 +10904,7 @@ impl App {
                 };
                 let arg = cmd.trim_start_matches("retry").trim();
                 let model = arg.strip_prefix("--model").unwrap_or(arg).trim();
+                self.notes.push(commands::RETRY_WARNING.into());
                 self.forecast_control(ForecastAction::Retry {
                     session_id,
                     model: Some(model.to_string()).filter(|m| !m.is_empty()),
@@ -16040,10 +16041,15 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
     if app.view == View::Chat || app.multi_pane {
         draw_toasts(f, toast_area, app);
     }
-    if let Some((_, forecast, _)) = &app.forecast.modal {
+    if let Some((_, forecast, action)) = &app.forecast.modal {
         let area = f.area();
         let width = area.width.saturating_sub(6);
-        let height = 7.min(area.height);
+        let warning = if matches!(action, ForecastAction::Retry { .. }) {
+            commands::RETRY_WARNING
+        } else {
+            ""
+        };
+        let height = (if warning.is_empty() { 7 } else { 9 }).min(area.height);
         let rect = Rect::new(
             area.x + 3,
             area.y + area.height.saturating_sub(height) / 2,
@@ -16051,7 +16057,7 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
             height,
         );
         f.render_widget(Clear, rect);
-        f.render_widget(Paragraph::new(format!("{}\n{} comparable Runs; local forecast, not a limit.\n\nEnter/y confirm · Esc/n keep draft",forecast.hint,forecast.comparable_runs)).wrap(Wrap{trim:false}).block(ui::panel(" Forecast confirmation ",app.color,Color::Yellow)),rect);
+        f.render_widget(Paragraph::new(format!("{}\n{} comparable Runs; local forecast, not a limit.\n{warning}\nEnter/y confirm · Esc/n keep draft",forecast.hint,forecast.comparable_runs)).wrap(Wrap{trim:false}).block(ui::panel(" Forecast confirmation ",app.color,Color::Yellow)),rect);
     }
     if app.quit_confirm {
         draw_quit_confirm(f, app);
@@ -45018,6 +45024,10 @@ mod tests {
             } else {
                 "resume"
             });
+            assert_eq!(
+                app.notes.iter().any(|n| n == commands::RETRY_WARNING),
+                retry
+            );
             let preview: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             match preview.request {
                 Request::ForecastRun { input, for_send } => {

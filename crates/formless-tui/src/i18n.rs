@@ -384,8 +384,8 @@ const TH: &[(&str, &str)] = &[
         "ทิ้งงานที่ถูกขัดจังหวะหรือหยุดไว้",
     ),
     (
-        "re-run your last message, optionally on another model; the old answer stays in a fork",
-        "ส่งข้อความล่าสุดอีกครั้ง (เลือกโมเดลอื่นได้) คำตอบเดิมเก็บไว้ในเซสชันที่แยกออกมา",
+        "retry the last task in place; keeps a fork but does not undo Tool effects",
+        "ลองงานล่าสุดอีกครั้ง เก็บคำตอบเดิมแยกไว้ แต่ไม่ย้อนผลจากการใช้เครื่องมือ",
     ),
     (
         "cap the current (or next) Run at N steps; it pauses there",

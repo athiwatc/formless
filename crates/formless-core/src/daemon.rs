@@ -5174,14 +5174,20 @@ impl Daemon {
                         "session has an active run; interrupt it before retrying",
                     )));
                 }
-                if let Some(expected) = expected_run_id.as_deref() {
-                    let latest = self.with_store(|st| st.last_run(&session_id))?;
-                    if latest.as_ref().map(|(id, _)| id.as_str()) != Some(expected) {
-                        return Err(RequestFailure::invalid(
-                            "the latest Run changed; open Retry again",
-                        )
-                        .into());
+                let check_target = |st: &Store| -> Result<()> {
+                    if let Some(expected) = expected_run_id.as_deref() {
+                        let latest = st.last_run(&session_id)?;
+                        if latest.as_ref().map(|(id, _)| id.as_str()) != Some(expected) {
+                            return Err(RequestFailure::invalid(
+                                "the latest Run changed; open Retry again",
+                            )
+                            .into());
+                        }
                     }
+                    Ok(())
+                };
+                if expected_run_id.is_some() {
+                    self.with_store(check_target)?;
                 }
                 let cfg = self.config()?;
                 let model = model
@@ -5195,32 +5201,10 @@ impl Daemon {
                 };
                 let (original, id, admission) =
                     self.admit_action(&session_id, &cfg, &input, |st| {
-                        let msgs = st.list_messages(&session_id)?;
-                        let last = msgs
-                            .iter()
-                            .rposition(|m| m.role == "user")
-                            .context("nothing to retry")?;
-                        let user = &msgs[last];
-                        let original = if keep_original
-                            && msgs[last + 1..]
-                                .iter()
-                                .any(|m| m.role == "assistant" || m.role == "tool")
-                        {
-                            let name = st
-                                .get_session(&session_id)?
-                                .map(|s| s.name)
-                                .unwrap_or_default();
-                            st.fork_session(
-                                &session_id,
-                                Some(format!("{name} · original answer")),
-                                None,
-                            )?
-                        } else {
-                            None
-                        };
-                        st.edit_message(&session_id, &user.id, &user.content)?
-                            .context(RequestFailure::not_found("user message not found"))?;
-                        Ok(original)
+                        // Validate again inside the same write as the fork, feedback
+                        // and edit, not just before reading forecast consent.
+                        check_target(st)?;
+                        st.prepare_retry(&session_id, keep_original)
                     })?;
                 if let Some(fork) = &original {
                     self.broadcast(Event::SessionUpdated {

@@ -580,6 +580,16 @@ def action_dialogs(page):
     model.fill("custom/model")
     model.press("Enter")
     expect(picker).to_have_count(0)
+    expect(modal.get_by_text("Earlier Tool effects are not undone and may repeat.", exact=False)).to_be_visible()
+    assert not calls(page, "retry_run")
+    page.keyboard.press("Escape")
+    expect(modal).to_be_hidden()
+    assert not calls(page, "retry_run")
+    retry.click()
+    model.fill("custom/model")
+    model.press("Enter")
+    modal.get_by_role("button", name="Retry", exact=True).click()
+    expect(modal).to_be_hidden()
     assert page.evaluate("__interaction.calls.find(x=>x.type==='retry_run')") == {
         "type": "retry_run", "session_id": "first", "expected_run_id": "run-a", "model": "custom/model",
     }
