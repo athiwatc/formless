@@ -52,6 +52,7 @@ pub mod qr;
 mod query;
 mod registry_history;
 mod review_wrap;
+mod run_controls;
 mod search_display;
 mod search_jump;
 mod session_marks;
@@ -429,9 +430,9 @@ enum Pending {
     /// `/retry [--model X]`: the last message is re-running.
     RetryRun,
     /// `/good` / `/bad`: the rating was stored.
-    RateRun,
+    RateRun(u64),
     /// `/limit N`: the step cap for the current or next Run.
-    StepLimit,
+    StepLimit(u64),
     /// `/approvals [family]`: the central list (SPEC §10.3).
     Approvals,
     ApprovalDenials {
@@ -685,7 +686,8 @@ fn reconnect_state_event(event: &Event) -> bool {
     attention_key(event).is_some()
         || matches!(
             event,
-            Event::RunStarted { .. }
+            Event::MainChatBackendChanged { .. }
+                | Event::RunStarted { .. }
                 | Event::RunFinished { .. }
                 | Event::RunPaused { .. }
                 | Event::QueueChanged { .. }
@@ -2452,6 +2454,7 @@ struct App {
     context_fill: HashMap<String, (i64, i64)>,
     /// The current Session's unfinished last Run: (status, reason).
     run_banner: Option<(String, String)>,
+    run_controls: run_controls::RunControls,
     /// The last provider error in full, for `/details`.
     last_error: Option<String>,
     /// The persisted tool call `[`/`]` focused (its call id), and the
@@ -2993,6 +2996,7 @@ impl App {
             context_fill: HashMap::new(),
             session_runs: Vec::new(),
             run_banner: None,
+            run_controls: Default::default(),
             last_error: None,
             call_focus: None,
             expanded_calls: HashSet::new(),
@@ -3257,6 +3261,7 @@ impl App {
         self.step = None;
         self.editing_step = false;
         self.run_banner = None;
+        self.run_controls = Default::default();
         self.conn = None;
         self.others.clear();
         self.notifications.clear();
@@ -3428,6 +3433,7 @@ impl App {
             self.stash_current_draft(&session_id);
             self.voice.reset();
             self.current = None;
+            self.run_controls = Default::default();
             self.current_session_info = None;
             self.history_generation = self.history_generation.wrapping_add(1);
             self.history_revision = None;
@@ -3567,6 +3573,7 @@ impl App {
         let mut recorded: Option<formless_protocol::RecordedRunRecap> =
             serde_json::from_value(result["last_recap"].clone()).ok();
         recorded = recorded.filter(|r| latest_run.as_ref().is_none_or(|id| id == &r.run_id));
+        let mut controls = run_controls::RunControls::snapshot(&result);
         let mut run_banner = result["unfinished_run"].as_object().map(|run| {
             (
                 run["status"].as_str().unwrap_or_default().to_string(),
@@ -3589,11 +3596,17 @@ impl App {
         // was already rendered while the snapshot request was outstanding.
         for event in &events {
             match event {
+                Event::MainChatBackendChanged { backend }
+                    if self.topic.main().is_some_and(|main| main.id == session_id) =>
+                {
+                    controls.backend_changed(backend);
+                }
                 Event::RunStarted {
                     session_id: sid,
                     run_id,
                 } if sid == &session_id => {
                     latest_run = Some(run_id.clone());
+                    controls.started(run_id);
                     recorded = None;
                     running = true;
                     run_banner = None;
@@ -3604,6 +3617,7 @@ impl App {
                     run_id,
                 } if sid == &session_id && latest_run.as_ref().is_none_or(|id| id == run_id) => {
                     running = false;
+                    controls.ended(run_id, status);
                     if let Some(state) = plan_state
                         .as_mut()
                         .filter(|s| s.run_id.as_ref() == Some(run_id))
@@ -3623,6 +3637,7 @@ impl App {
                     run_id,
                 } if sid == &session_id && latest_run.as_ref().is_none_or(|id| id == run_id) => {
                     running = false;
+                    controls.ended(run_id, "paused");
                     if let Some(state) = plan_state
                         .as_mut()
                         .filter(|s| s.run_id.as_ref() == Some(run_id))
@@ -3715,6 +3730,7 @@ impl App {
             self.running_sessions.remove(&session_id);
             self.activity = None;
         }
+        self.run_controls = controls;
         self.run_banner = if running { None } else { run_banner };
         self.clear_attention();
         self.finish_reconnect();
@@ -7209,14 +7225,20 @@ impl App {
                                 ));
                             }
                         }
-                        Pending::RateRun => self.notes.push(
-                            match result["rating"].as_str() {
-                                Some("good") => "rated the last answer 👍 · /unrate clears it",
-                                Some("bad") => "rated the last answer 👎 · /unrate clears it",
-                                _ => "rating cleared",
+                        Pending::RateRun(generation) => {
+                            if generation != self.history_generation {
+                                continue;
                             }
-                            .into(),
-                        ),
+                            self.run_controls.rated(&result);
+                            self.notes.push(
+                                match result["rating"].as_str() {
+                                    Some("good") => "rated the last answer 👍 · /unrate clears it",
+                                    Some("bad") => "rated the last answer 👎 · /unrate clears it",
+                                    _ => "rating cleared",
+                                }
+                                .into(),
+                            );
+                        }
                         Pending::RetryRun => {
                             let on = result["model"]
                                 .as_str()
@@ -7230,7 +7252,22 @@ impl App {
                             });
                             self.refresh_session_list();
                         }
-                        Pending::StepLimit => {
+                        Pending::StepLimit(generation) => {
+                            if generation != self.history_generation {
+                                continue;
+                            }
+                            self.run_controls.step_limit =
+                                serde_json::from_value(result["step_limit"].clone()).ok();
+                            if self
+                                .run_controls
+                                .step_limit
+                                .as_ref()
+                                .is_some_and(|cap| cap.waived)
+                            {
+                                self.notes
+                                    .push("step limit waived for this continuation".into());
+                                continue;
+                            }
                             let which = if result["active_run"].as_bool() == Some(true) {
                                 "this Run"
                             } else {
@@ -7240,7 +7277,7 @@ impl App {
                                 Some(n) => format!(
                                     "{which} stops after {n} main-loop turns (retries count once; sub-agent and Tool-side model completions are excluded; pauses: /resume continues, /abandon stops)"
                                 ),
-                                None => format!("no step limit for {which}"),
+                                None => format!("step limit override removed for {which}"),
                             });
                         }
                         Pending::Remember => self.notes.push(memory_remember_notice(&result)),
@@ -7786,6 +7823,7 @@ impl App {
     }
 
     fn restore_run_state(&mut self, result: &serde_json::Value) {
+        self.run_controls = run_controls::RunControls::snapshot(result);
         self.plan_state = serde_json::from_value(result["plan_state"].clone()).ok();
         let record = serde_json::from_value::<Option<formless_protocol::RecordedRunRecap>>(
             result["last_recap"].clone(),
@@ -8220,6 +8258,7 @@ impl App {
         self.queued.clear();
         self.recap = None;
         self.recap_run_id = None;
+        self.run_controls = Default::default();
         self.plan_state = None;
         self.run_state_revision = self.run_state_revision.wrapping_add(1);
         self.plan.clear();
@@ -8414,7 +8453,17 @@ impl App {
             ev @ (Event::HarnessPermissionRequested { .. }
             | Event::HarnessPermissionClosed { .. }) => self.topic_permission_event(ev),
             Event::TopicChanged { topic_id } => self.topic_changed(topic_id),
-            Event::MainChatBackendChanged { backend } => self.topic.main_backend_changed(backend),
+            Event::MainChatBackendChanged { backend } => {
+                if self
+                    .topic
+                    .main()
+                    .is_some_and(|main| self.is_current(&main.id))
+                {
+                    self.run_controls.backend_changed(&backend);
+                    self.run_state_revision = self.run_state_revision.wrapping_add(1);
+                }
+                self.topic.main_backend_changed(backend);
+            }
             Event::MessageAppended {
                 session_id,
                 message,
@@ -8824,6 +8873,7 @@ impl App {
                     return;
                 }
                 self.run_banner = None;
+                self.run_controls.started(&run_id);
                 self.run_state_revision = self.run_state_revision.wrapping_add(1);
                 self.recap = None;
                 self.recap_run_id = None;
@@ -8861,6 +8911,7 @@ impl App {
                 // newer Run is active. Their exact IDs and handles remain live.
                 self.live_tools
                     .retain(|call| call.status == "running" && call.handle.is_some());
+                self.run_controls.ended(&run_id, &status);
                 self.live_run = Some((run_id, true));
                 if status != "completed" {
                     self.notes.push(format!("run {status}"));
@@ -8870,12 +8921,18 @@ impl App {
                 session_id,
                 error,
                 explained,
-                ..
+                run_id,
             } => {
+                if self.is_current(&session_id)
+                    && self.live_run.as_ref().is_some_and(|(id, _)| id != &run_id)
+                {
+                    return;
+                }
                 self.observe_run_transition(&session_id, false);
                 if !self.is_current(&session_id) {
                     return;
                 }
+                self.run_controls.ended(&run_id, "paused");
                 self.activity = None;
                 self.last_error = Some(error.clone());
                 match explained {
@@ -9576,6 +9633,7 @@ impl App {
                     self.voice.reset();
                     self.step_notice = Default::default();
                     self.current = None;
+                    self.run_controls = Default::default();
                     self.current_session_info = None;
                     self.history_generation = self.history_generation.wrapping_add(1);
                     self.history_revision = None;
@@ -11832,10 +11890,16 @@ impl App {
                 let (verb, comment) = cmd.split_once(' ').unwrap_or((cmd, ""));
                 let rating = if verb == "unrate" { "" } else { verb };
                 self.request(
-                    Pending::RateRun,
+                    Pending::RateRun(self.history_generation),
                     Request::RateRun {
                         session_id,
-                        run_id: None,
+                        // The daemon's default also considers legacy verdicts
+                        // on newer paused Runs. Clear exactly the one we show.
+                        run_id: if verb == "unrate" {
+                            self.run_controls.displayed_rating_run()
+                        } else {
+                            None
+                        },
                         rating: rating.into(),
                         comment: Some(comment.trim().to_string()).filter(|c| !c.is_empty()),
                     },
@@ -11858,7 +11922,7 @@ impl App {
                     },
                 };
                 self.request(
-                    Pending::StepLimit,
+                    Pending::StepLimit(self.history_generation),
                     Request::SetStepLimit {
                         session_id,
                         max_steps,
@@ -22349,8 +22413,10 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
         }
     }
     if app.messages.is_empty() && !app.running() && app.run_banner.is_none() {
+        let mut lines = welcome_lines(app.color, height);
+        lines.extend(app.run_controls.line());
         return ChatRender {
-            lines: welcome_lines(app.color, height),
+            lines,
             ..Default::default()
         };
     }
@@ -22376,6 +22442,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
     if let Some(recap) = app.recap.as_ref().filter(|_| !app.running()) {
         lines.extend(recap_lines(recap, app.recap_open, app.color));
     }
+    lines.extend(app.run_controls.line());
     if let Some((status, reason)) = app.run_banner.as_ref().filter(|_| !app.running()) {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
@@ -22666,6 +22733,7 @@ fn append_chat_tail(
     }
     if app.messages.is_empty() && !app.running() && app.run_banner.is_none() {
         *lines = welcome_lines(app.color, height);
+        lines.extend(app.run_controls.line());
         return;
     }
     if app.show_thinking && !app.thinking.is_empty() {
@@ -22688,6 +22756,7 @@ fn append_chat_tail(
     if let Some(recap) = app.recap.as_ref().filter(|_| !app.running()) {
         lines.extend(recap_lines(recap, app.recap_open, app.color));
     }
+    lines.extend(app.run_controls.line());
     if let Some((status, reason)) = app.run_banner.as_ref().filter(|_| !app.running()) {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
@@ -27717,6 +27786,7 @@ mod tests {
             context_fill: HashMap::new(),
             session_runs: Vec::new(),
             run_banner: None,
+            run_controls: Default::default(),
             last_error: None,
             call_focus: None,
             expanded_calls: HashSet::new(),
@@ -28920,6 +28990,92 @@ mod tests {
             "messages": [], "running": running, "pending_events": attention,
             "queued_items": [], "plan": [], "step_mode": false, "unfinished_run": null,
         })
+    }
+
+    #[test]
+    fn run_controls_render_on_attach_and_reconnect_and_follow_the_owning_run() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        let (tx, rx) = mpsc::channel();
+        app.inbox = Some(rx);
+        let reply = |app: &mut App, result| {
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            tx.send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(result),
+                error: None,
+            })
+            .unwrap();
+            app.drain_daemon();
+            request.request
+        };
+        let mut snapshot = reconnect_snapshot(false, vec![]);
+        snapshot["messages"] = serde_json::json!([msg("assistant", "answer")]);
+        // The newer paused Run can have a legacy rating. /unrate must
+        // never fall back to that Run when the displayed verdict is r1.
+        snapshot["latest_run"] = serde_json::json!({"run_id":"paused", "status":"paused"});
+        snapshot["last_finished_run"] = serde_json::json!({"run_id":"r1","rating":"bad"});
+        snapshot["step_limit"] =
+            serde_json::json!({"run_id":null,"max_steps":4,"profile_steps":19,"waived":false});
+        app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+        assert!(matches!(
+            reply(&mut app, snapshot.clone()),
+            Request::GetSession { .. }
+        ));
+        let text = render(&mut app, 125, 30);
+        assert!(
+            text.contains("Last finished Run: rated bad") && text.contains("Next Run: 4 steps"),
+            "{text}"
+        );
+        app.slash("unrate");
+        assert!(
+            matches!(reply(&mut app,serde_json::json!({"run_id":"r1","rating":""})),
+            Request::RateRun { rating, run_id: Some(run), .. } if rating.is_empty() && run == "r1")
+        );
+        assert!(!render(&mut app, 125, 30).contains("Last finished Run:"));
+        app.slash("limit off");
+        assert!(matches!(
+            reply(
+                &mut app,
+                serde_json::json!({"active_run":false,"max_steps":null,
+            "step_limit":{"run_id":null,"max_steps":19,"profile_steps":19,"waived":false}})
+            ),
+            Request::SetStepLimit {
+                max_steps: None,
+                ..
+            }
+        ));
+        assert!(render(&mut app, 125, 30).contains("Next Run: 19 steps"));
+
+        app.reconnect_request = Some((77, "s1".into()));
+        app.reconnect_events.push(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r2".into(),
+        });
+        app.apply_reconnect_snapshot(77, snapshot);
+        let text = render(&mut app, 125, 30);
+        assert!(
+            text.contains("Last finished Run: rated bad") && text.contains("This Run: 4 steps"),
+            "{text}"
+        );
+        let finish = |run: &str| Event::RunFinished {
+            session_id: "s1".into(),
+            run_id: run.into(),
+            status: "completed".into(),
+        };
+        app.on_event(finish("r1"));
+        assert!(render(&mut app, 125, 30).contains("This Run: 4 steps"));
+        app.on_event(finish("r2"));
+        let text = render(&mut app, 125, 30);
+        assert!(
+            text.contains("Next Run: 19 steps") && !text.contains("Last finished Run:"),
+            "{text}"
+        );
+        app.switch_session("s2".into());
+        assert!(app.run_controls.line().is_none());
     }
 
     #[test]

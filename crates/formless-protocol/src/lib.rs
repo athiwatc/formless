@@ -2441,6 +2441,23 @@ pub struct RunForecast {
     pub hint: String,
 }
 
+/// Effective main-loop cap for the identified active Run or the next Run.
+/// A one-shot override expires at the terminal event; the profile cap does not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunStepLimit {
+    pub run_id: Option<String>,
+    pub max_steps: Option<u64>,
+    pub profile_steps: Option<u64>,
+    pub waived: bool,
+    /// A Main Chat harness bypasses the native loop. This is the configured
+    /// cap, not a promise of enforcement; max_steps is null in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_steps: Option<u64>,
+    /// The selected backend can change independently of an admitted Run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_harness: bool,
+}
+
 /// One Run's metrics (SPEC §8.7).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunMetricsInfo {

@@ -1960,12 +1960,14 @@ test('live MessageComplete → RunRecap → RunFinished updates recap/rating out
   c.S.daemonOnline = true; c.S.running = new Set(['A']);
   c.rendered = cached;
   vm.runInContext('const rendered = globalThis.rendered; const WHO = { assistant: "Formless" };', c);
-  c.onEvent({ type: 'message_complete', session_id: 'A', message: { id: 'answer', role: 'assistant', content: 'answer' } });
+  c.renderRunTools = () => {};
+  c.S.liveRun = { id:'run-a', ended:false };
+  c.onEvent({ type: 'message_complete', session_id: 'A', run_id:'run-a', message: { id: 'answer', role: 'assistant', content: 'answer' } });
   c.flushEventRender();
   const originalBody = cached.get('answer');
   assert.equal(all(transcript).filter(n => n.attrs.class === 'rate').length, 0);
-  c.onEvent({ type: 'run_recap', session_id: 'A', recap: { label: 'summary' } });
-  c.onEvent({ type: 'run_finished', session_id: 'A', status: 'completed' });
+  c.onEvent({ type: 'run_recap', session_id: 'A', run_id:'run-a', recap: { label: 'summary' } });
+  c.onEvent({ type: 'run_finished', session_id: 'A', run_id:'run-a', status: 'completed' });
   c.flushEventRender();
   assert.equal(cached.get('answer'), originalBody);
   assert.equal(all(transcript).filter(n => n.tag === 'recap').length, 1);
@@ -1973,6 +1975,12 @@ test('live MessageComplete → RunRecap → RunFinished updates recap/rating out
   assert.ok(rate);
   await rate.children[0].attrs.onclick();
   assert.ok(all(transcript).some(n => n.attrs['aria-pressed'] === 'true'));
+  c.onEvent({ type: 'run_started', session_id: 'A', run_id: 'run-b' });
+  c.onEvent({ type: 'run_finished', session_id: 'A', run_id: 'run-b', status: 'interrupted' });
+  c.S.rated = { session:'A', run:'run-b', rating:'bad' };
+  c.flushEventRender();
+  assert.ok(all(transcript).every(n => n.attrs['aria-pressed'] == null));
+  assert.ok(all(transcript).some(n => n.attrs.title === 'Re-run your last message (/retry)'));
   c.S.running.add('A'); c.S.messages.push({ id: 'next', role: 'assistant', content: 'next' });
   c.renderHistory(); assert.equal(all(transcript).filter(n => n.attrs.class === 'rate').length, 0);
   c.S.running.delete('A'); c.renderHistory();
@@ -4019,7 +4027,7 @@ function summaryQueue() {
 function summaryHarness() {
   const requests=summaryQueue(),dialogs=summaryQueue(),calls=[],prompts=new Map(),notes=[],events=[];
   const document={createTreeWalker(root){const items=[];function walk(n){if(!n||typeof n==='string')return;(n.children||[]).forEach((child,i)=>{if(typeof child==='string')items.push({get data(){return n.children[i];},set data(value){n.children[i]=value;}});else walk(child);});}walk(root);return{nextNode:()=>items.shift()||null};}};
-  const c=setup(['invalidateBranchSummary','branchSummaryStampMatches','branchSummaryCurrent','branchSummaryEvent','branchSummaryHash','branchSummaryPreviewMatches','branchSummaryReviewText','summariseBranchCommand','resolveSessionRef','showBidi','clearLiveState','pullTracking','clearPullTracking'],{crypto:webcrypto,TextEncoder,h:node,document,NodeFilter:{SHOW_TEXT:4},sessionSeq:0,clearQuestions(){},renderApproval(){},note:text=>notes.push(text),onEvent:ev=>events.push(ev),
+  const c=setup(['invalidateBranchSummary','branchSummaryStampMatches','branchSummaryCurrent','branchSummaryEvent','branchSummaryHash','branchSummaryPreviewMatches','branchSummaryReviewText','summariseBranchCommand','resolveSessionRef','showBidi','clearLiveState','pullTracking','clearPullTracking'],{crypto:webcrypto,TextEncoder,h:node,document,NodeFilter:{SHOW_TEXT:4},sessionSeq:0,clearQuestions(){},renderApproval(){},renderRunBanner(){},note:text=>notes.push(text),onEvent:ev=>events.push(ev),
     ask(opts){const d=deferred(),prompt={opts,...d};prompts.set(opts.tag,prompt);dialogs.push(prompt);return d.promise;},
     cancelAsk(tag){const prompt=prompts.get(tag);if(prompt){prompts.delete(tag);prompt.resolve(null);}},
     act(request){const d=deferred();calls.push(JSON.parse(JSON.stringify(request)));requests.push({request,...d});return d.promise;}});

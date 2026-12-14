@@ -1263,7 +1263,18 @@ automatically.
   N`) caps the active Run, or the next one when idle, at N steps; it
   replaces `limits.run_steps` for that Run and is cleared when the Run
   ends. Reaching it pauses the Run with the budget banner: `/resume`
-  continues past it, `/abandon` stops. `/limit off` removes it.
+  continues past it, `/abandon` stops. `/limit off` removes the override,
+  restoring the profile limit. A one-Run override is in memory only: a
+  daemon restart drops it, not the saved profile setting. `GetSession`,
+  `GetSessionPage` and `SetStepLimit` return `step_limit`, null when
+  unconfigured or `{run_id, max_steps, profile_steps, waived}`: a null
+  Run ID means next Run, and a waived continuation has no effective
+  `max_steps`. Main Chat harnesses do not enforce the native step cap:
+  `/limit N` is rejected there, but `/limit off` can clear a pending
+  override. A configured cap then appears as `harness_steps`, with
+  `max_steps` null. `next_harness: true` means the next Run is set to use
+  a harness. Switching backends never changes an admitted Run's mode.
+  The web and TUI display this state on attach and reconnect.
   A step is one successfully completed provider turn in the main agent loop;
   retries within a request do not each add a step. Sub-agent turns and
   Tool-side model completions are excluded, so this cap does not bound work
@@ -3843,7 +3854,16 @@ wanted. Each Run therefore records:
   rating on one may be cleared. The TUI has
   `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
-  comment).
+  comment). Both clients restore the verdict from `last_finished_run` in
+  `GetSession` and `GetSessionPage`: null or `{run_id, rating}`, including
+  an empty rating on a newer unrated result. A newer unfinished Run does
+  not inherit the previous verdict. The TUI targets the displayed Run
+  when clearing it. Web verdict buttons require an answer belonging to
+  that Run; an interruption with no matching answer gets a separate
+  verdict label, not a toggle on an older answer. Retry still targets
+  the latest Run. Clicking a selected verdict again
+  clears both the rating and its comment. Free text is absent from Session
+  snapshots; use `runs show ID` to inspect a specific Run's feedback.
 
 A Run's **outcome** is `rated_bad` after a 👎 (an explicit verdict
 outranks inferred ones), else its follow-up when it has one, otherwise
@@ -8233,7 +8253,9 @@ follow never invents a boundary or refreshes that legacy transcript without one.
 Connection loss is an error.
 
 Human `runs show` uses labeled stored identifiers, status/error, timestamps,
-message boundaries, counters and recorded token sums. Available spend is
+message boundaries, counters and recorded token sums. `GetRun` and
+`runs show` also include the rating and optional comment for a rated
+Run whose Session has not been deleted. Available spend is
 labeled as a report of estimates, with known subtotal, optional total and
 returned completeness flags; unavailable amounts are not invented as zero.
 Human `runs cancel` reports a cancellation request for a matching accepting

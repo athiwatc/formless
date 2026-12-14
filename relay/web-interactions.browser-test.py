@@ -86,12 +86,12 @@ HOOK = r"""
     F.reveal();
     S.current="first";
     S.sessions=[session("first","First Session"),session("second","Second Session")];
-    S.liveRun={id:"run-a",ended:true};
+    S.liveRun={id:"run-a",ended:true,answerId:"answer-a"};
     S.queued=[{id:7,revision:12,content:"  first\r\nsecond  "}];
     renderQueue();
     F.reply("list_models", {models:["first-model","other-model"]});
     F.reply("run_files", {run_id:"run-a",files:[{path:"fixture.txt",status:"modified",revertible:true}]});
-    const controls=h("div", {id:"fixture-actions"}, rateButtons(),
+    const controls=h("div", {id:"fixture-actions"}, rateButtons("answer-a"),
       h("button", {type:"button",onclick:showRunFiles}, "Files"));
     $("composer").prepend(controls);
   };

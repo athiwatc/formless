@@ -5242,15 +5242,29 @@ impl Daemon {
                 session_id,
                 max_steps,
             } => {
-                self.with_store(|st| st.get_session(&session_id))?
-                    .context(RequestFailure::not_found("session not found"))?;
-                let mut limits = self.step_limits.locked();
-                match max_steps.filter(|n| *n > 0) {
-                    Some(n) => limits.insert(session_id.clone(), n),
-                    None => limits.remove(&session_id),
-                };
-                let active = self.runs.locked().contains_key(&session_id);
-                Ok(json!({"max_steps": max_steps.filter(|n| *n > 0), "active_run": active}))
+                let profile = self.config().ok().and_then(|cfg| cfg.limits.run_steps);
+                let cap = max_steps.filter(|n| *n > 0);
+                self.with_store(|st| {
+                    st.get_session(&session_id)?
+                        .context(RequestFailure::not_found("session not found"))?;
+                    let next_harness = matches!(
+                        st.session_main_chat_backend(Some(&session_id))?,
+                        MainChatBackend::Harness { .. }
+                    );
+                    let runs = self.runs.locked();
+                    let active = runs.get(&session_id);
+                    if cap.is_some() && self.limit_uses_harness(active, next_harness) {
+                        return Err(RequestFailure::invalid(
+                            "Main Chat harnesses do not enforce step limits; select a provider to set /limit",
+                        ).into());
+                    }
+                    match cap {
+                        Some(n) => self.step_limits.locked().insert(session_id.clone(), n),
+                        None => self.step_limits.locked().remove(&session_id),
+                    };
+                    let step_limit = self.step_limit_snapshot(&session_id, active, profile, next_harness);
+                    Ok(json!({"max_steps": cap, "active_run": active.is_some(), "step_limit": step_limit}))
+                })
             }
             Request::ResumeRun { session_id } => {
                 let _admission = self.forecast_admission.locked();
@@ -7443,7 +7457,7 @@ impl Daemon {
             }
             Request::GetRun { run_id } => {
                 let mut run = self
-                    .with_reader(|st| st.inspect_run(&run_id))?
+                    .with_reader(|st| st.inspect_run_detail(&run_id))?
                     .context(RequestFailure::not_found("Run not found"))?;
                 if let Ok(cfg) = Config::load(&self.paths) {
                     if let Some(actual) = run["run_id"].as_str().map(str::to_owned) {
@@ -9895,7 +9909,8 @@ impl Daemon {
     /// run `run_end` hooks, and start the next queued message.
     async fn finish_run(self: &Arc<Self>, session_id: String, run_id: String, final_status: &str) {
         self.close_run_steering(&session_id, &run_id);
-        let _policy_owner = self.run_admissions.locked().remove(&run_id);
+        // Keep the admitted backend visible until its matching controls go.
+        let _policy_owner = self.run_admissions.locked().get(&run_id).cloned();
         use futures_util::FutureExt;
         // run_panicked reaches this outside run_loop's unwind boundary too.
         // Whatever a tail step does, the queue drain remains reachable.
@@ -9917,13 +9932,7 @@ impl Daemon {
                 self.finish_tail_failed(&session_id, "Run finish", &p);
                 // An unwind before normal control release must not strand the
                 // Session. A newer Run's controls remain independently owned.
-                let mut runs = self.runs.locked();
-                if runs
-                    .get(&session_id)
-                    .is_some_and(|run| run.run_id == run_id)
-                {
-                    runs.remove(&session_id);
-                }
+                self.release_run_controls(&session_id, &run_id);
                 final_status
             }
         };
@@ -9989,6 +9998,56 @@ impl Daemon {
         }
     }
 
+    /// Snapshot, /limit and release all take runs before the per-Session
+    /// maps. A /limit set once controls have gone belongs to the next Run.
+    fn release_run_controls(&self, session: &str, run: &str) {
+        let mut runs = self.runs.locked();
+        self.run_admissions.locked().remove(run);
+        if runs.get(session).is_some_and(|c| c.run_id == run) {
+            runs.remove(session);
+            self.budget_waived.locked().remove(session);
+            self.step_limit_waived.locked().remove(session);
+            self.step_limits.locked().remove(session);
+        }
+    }
+
+    fn limit_uses_harness(&self, active: Option<&RunCtl>, next_harness: bool) -> bool {
+        active
+            .and_then(|ctl| {
+                self.run_admissions
+                    .locked()
+                    .get(&ctl.run_id)
+                    .map(|run| run.harness.is_some())
+            })
+            .unwrap_or(next_harness)
+    }
+
+    fn step_limit_snapshot(
+        &self,
+        session: &str,
+        active: Option<&RunCtl>,
+        profile_steps: Option<u64>,
+        next_harness: bool,
+    ) -> Option<RunStepLimit> {
+        let per_run = self.step_limits.locked().get(session).copied();
+        let max = per_run.map(u64::from).or(profile_steps)?;
+        // Resume bypasses these checks for one continuation (check_budget).
+        // Pipeline-only options cannot be resumed.
+        let harness = self.limit_uses_harness(active, next_harness);
+        let waived = !harness
+            && active.is_some()
+            && (self.step_limit_waived.locked().contains(session)
+                || self.budget_waived.locked().contains(session));
+        Some(RunStepLimit {
+            run_id: active.map(|run| run.run_id.clone()),
+            max_steps: (!waived && !harness).then_some(max),
+            profile_steps,
+            waived,
+            harness_steps: harness.then_some(max),
+            next_harness,
+        })
+    }
+
     async fn finish_run_tail<'a>(
         self: &Arc<Self>,
         session_id: &str,
@@ -10052,28 +10111,11 @@ impl Daemon {
         // Locks a panicking Run may have poisoned are still taken. Only this
         // Run's own entry goes: a newer Run of the Session keeps its
         // controls (#726).
-        {
-            let mut runs = self.runs.locked();
-            if runs.get(&session_id).is_some_and(|c| c.run_id == run_id) {
-                runs.remove(&session_id);
-            }
-        }
+        self.release_run_controls(&session_id, &run_id);
         #[cfg(test)]
         if let Some(hook) = self.run_publication_test.locked().take() {
             hook();
         }
-        self.budget_waived
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session_id);
-        self.step_limit_waived
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session_id);
-        self.step_limits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&session_id);
         // Resolve jobs before optional effects such as naming and hooks.
         self.finish_tail_step(&session_id, "job completion", || {
             self.job_run_ended(&session_id, &run_id, final_status);
