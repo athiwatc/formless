@@ -238,7 +238,7 @@ enum Cmd {
         json: bool,
     },
     /// Everything for a new machine in one file: Tools, modules, Skills,
-    /// memories, jobs, providers/Roles/MCP servers (no keys or secrets)
+    /// memories, jobs, providers/Roles/MCP servers. Review privately before sharing.
     ExportAll {
         /// Include every Session's transcript
         #[arg(long)]
@@ -3228,8 +3228,12 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 }
             );
             if n("blanked") > 0 {
-                println!("left out:  {} secret value(s) (API keys never leave the keychain); fill them in after import", n("blanked"));
+                println!(
+                    "left out:  {} config value(s); review the blanked fields after import",
+                    n("blanked")
+                );
             }
+            println!("review:    {}", formless_core::config::EXPORT_REVIEW_NOTICE);
             Ok(())
         }
         Some(Cmd::ImportAll { file }) => {
@@ -3263,12 +3267,14 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 r["skipped_existing"]["roles"],
                 r["skipped_existing"]["mcp_servers"]
             );
+            for reason in r["config_skipped"].as_array().into_iter().flatten() {
+                println!("skipped:   {}", reason.as_str().unwrap_or_default());
+            }
             println!("review:    MCP servers are disabled and untrusted; inspect commands before enabling.");
             for server in r["mcp_review"].as_array().into_iter().flatten() {
                 println!(
-                    "  {}: {}",
-                    server["name"].as_str().unwrap_or_default(),
-                    server["target"].as_str().unwrap_or_default()
+                    "  {}: inspect disabled server in the local configuration",
+                    server["name"]
                 );
             }
             println!(
@@ -3276,7 +3282,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 r["tool_capability_families"]
             );
             for b in r["blanked"].as_array().into_iter().flatten() {
-                println!("fill in:   {}", b.as_str().unwrap_or_default());
+                println!("omitted:   {}", b.as_str().unwrap_or_default());
             }
             for f in r["failed"].as_array().into_iter().flatten() {
                 println!("failed:    {}", f.as_str().unwrap_or_default());

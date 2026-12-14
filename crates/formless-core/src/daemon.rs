@@ -14973,6 +14973,7 @@ impl Daemon {
             "jobs": jobs,
             "config": config,
             "blanked": blanked,
+            "review_notice": crate::config::EXPORT_REVIEW_NOTICE,
         });
         if sessions {
             let ids: Vec<String> = self
@@ -15019,6 +15020,8 @@ impl Daemon {
         // Config first (providers and Roles the Tools may name), then
         // modules (Tools load them), then the rest.
         let incoming: Config = serde_json::from_value(bundle["config"].clone()).unwrap_or_default();
+        let blanked = incoming.portable_fill_ins(&bundle["blanked"]);
+        let config_skipped = crate::config::skipped_local_config(&bundle["config"]);
         let mut server_review = Vec::new();
         self.with_config_edit(|cfg| {
             for (k, v) in incoming.providers {
@@ -15041,7 +15044,15 @@ impl Daemon {
                 if !cfg.mcp.servers.contains_key(&k) {
                     v.disabled = true;
                     v.trusted = false;
-                    server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
+                    // A bundle may include opaque command arguments. Point
+                    // at the fields to review rather than echoing their values.
+                    let target = if v.transport == "http" {
+                        "review the URL in the local configuration"
+                    } else {
+                        "review the command and arguments in the local configuration"
+                    };
+                    server_review
+                        .push(json!({"name":k, "target":target, "disabled":true, "trusted":false}));
                     crate::mcp_log::remove(&self.paths, &k)?;
                     cfg.mcp.servers.insert(k, v);
                     count(&mut added, "mcp_servers");
@@ -15346,7 +15357,7 @@ impl Daemon {
             "tools": added["tools"], "modules": added["modules"], "skills": added["skills"], "memories": added["memories"],
             "jobs": added["jobs"], "sessions": added["sessions"], "providers": added["providers"], "roles": added["roles"],
             "mcp_servers": added["mcp_servers"], "added": added, "skipped_existing": skipped_existing,
-            "blanked": bundle["blanked"], "failed": failed,
+            "blanked": blanked, "config_skipped": config_skipped, "failed": failed,
             "mcp_review": server_review, "tool_capability_families": capability_families,
             "review_notice": "MCP servers are disabled and untrusted; inspect each command before enabling. Jobs are paused and Skills disabled.",
         }))

@@ -7740,13 +7740,17 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   destinations require `--overwrite` with an explicit output path. The bundle includes
   every active registry Tool (MCP tools come back with their server), the
   shared modules, Skills, memories, recurring jobs and the config
-  (providers, Roles, MCP servers, settings) with every value that can
-  hold a credential blanked and listed in `blanked` (providers'
-  `extra_headers` and auth secrets/tokens, MCP `env` values and
-  `headers`); API keys never leave the keychain. The machine-local `[voice]`
-  helper commands are omitted. `--sessions` adds every
-  Session's transcript. `formless import-all FILE` (`ImportAll`) only
-  adds: providers, Roles and MCP servers this machine lacks; modules
+  (providers, Roles, MCP servers, settings). `blanked` lists omitted values:
+  default and named provider headers, query parameters, OAuth token URL and
+  both OAuth parameter maps; MCP environment values, headers and OAuth client
+  ID. Provider endpoints and MCP URLs with user information, a query or a
+  fragment are also blanked. A `*` in a hint stands for an unnamed key.
+  Machine-local `[voice]` helpers are omitted. `--sessions` adds every
+  Session's transcript. Keep the bundle private: `review_notice` flags MCP
+  commands, arguments and URLs for inspection. Other free-form fields and
+  content can still include credentials; this is not a general content scan.
+  `formless import-all FILE` (`ImportAll`) only adds: named providers, Roles
+  and disabled, untrusted MCP servers this machine lacks; modules
   before Tools; Tools as imports (renamed on collision for individual
   imports, §7.8; import-all skips existing names); Skills disabled for
   review unless their names already exist; memories (duplicates skipped);
@@ -7766,8 +7770,9 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   remain standalone when no matching local Session-bound job exists.
   Recurring job schedules use the destination machine's local time; bundles do
   not carry a separate timezone.
-  The result reports added and skipped-existing counts per kind, the values
-  to fill in and anything that failed.
+  The result reports added and skipped-existing counts per kind, known blanked
+  fields and anything that failed. `config_skipped` explains why the default
+  provider, hooks, security policy and relay settings remain local when present.
 - **Deletion:** Session delete removes transcripts + Invocation payloads but
   keeps anonymised per-Tool tallies (payloads gone, counts stay). Tool purge
   removes everything incl. tallies. **Full reset** (Settings or

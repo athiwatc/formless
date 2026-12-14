@@ -3793,15 +3793,17 @@ pub enum Request {
     },
     /// Everything for a new machine as one `formless.all/1` bundle (SPEC
     /// §15): Tools, modules, Skills, memories, jobs, and the config with
-    /// credentials blanked; Sessions too when `sessions`.
+    /// known credential fields blanked and a review notice; Sessions too
+    /// when `sessions`.
     ExportAll {
         #[serde(default)]
         sessions: bool,
     },
     /// Load a `formless.all/1` bundle. Tools and Skills import as usual
     /// (renamed on collision; Skills disabled for review), memories and
-    /// modules are added, jobs come in paused, and providers, Roles and MCP
-    /// servers this machine lacks are added (blanked secrets to fill in).
+    /// modules are added, jobs come in paused, and named providers, Roles
+    /// and MCP servers this machine lacks are added. Reports local config
+    /// sections not imported and known blanked settings to review.
     ImportAll {
         bundle: serde_json::Value,
     },
