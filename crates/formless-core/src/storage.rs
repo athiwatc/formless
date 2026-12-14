@@ -1505,13 +1505,22 @@ fn grouped_usage_sql(by: &str, bounded: bool, utc_offset_minutes: Option<i32>) -
     // Usage records a Run, not a task. Resolve at most one unambiguous
     // role per Run before joining, so repeated tasks never multiply charges.
     let role_join = if by == "role" {
-        "LEFT JOIN (
-           SELECT run_id, MIN(role) AS role FROM task_stats
-           WHERE run_id <> ''
-           GROUP BY run_id HAVING MIN(role) = MAX(role) AND MIN(role) <> ''
-         ) r ON r.run_id = u.run_id"
+        // Only group tasks for Runs in the requested usage window. Filter
+        // by Run ID, not task time: a Run may straddle the cutoff.
+        let in_range = if bounded {
+            "AND run_id IN (SELECT run_id FROM run_usage WHERE created_at >= ?1)"
+        } else {
+            ""
+        };
+        format!(
+            "LEFT JOIN (
+               SELECT run_id, MIN(role) AS role FROM task_stats
+               WHERE run_id <> '' {in_range}
+               GROUP BY run_id HAVING MIN(role) = MAX(role) AND MIN(role) <> ''
+             ) r ON r.run_id = u.run_id"
+        )
     } else {
-        ""
+        String::new()
     };
     let (label, order) = if by == "session" {
         (
@@ -1634,7 +1643,7 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
          )
          INSERT INTO run_usage (session_id, run_id, model, prompt_tokens, completion_tokens,
                                 reasoning_tokens, cached_tokens, created_at, source, provider)
-         SELECT ?1, 'fixture', 'model', 1, 2, 0, 0,
+         SELECT ?1, printf('run-%d', n), 'model', 1, 2, 0, 0,
                 printf('2026-01-%02dT00:00:00Z', n % 28 + 1), 'run', ''
          FROM fixture",
             params![session],
@@ -1649,6 +1658,17 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
          INSERT INTO checkpoints (id, session_id, summary, up_to_seq, created_at)
          SELECT printf('fixture-%d', n), ?1, 'old', n, '2026-01-01T00:00:00Z' FROM fixture",
             params![session],
+        )
+        .unwrap();
+    // 1,929 Runs have no usage in the last day. Even the 71 in range
+    // have task history before the cutoff, which must still inform roles.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO task_stats (id, role, model, session_id, run_id, task_hash,
+                                     ms, tokens, turns, outcome, created_at)
+             SELECT run_id, 'scout', model, session_id, run_id, '', 1, 3, 1,
+                    'completed', '2025-12-31T00:00:00Z' FROM run_usage",
         )
         .unwrap();
     let newest = store.save_checkpoint(&session, "newest", 200).unwrap();
@@ -1677,17 +1697,28 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
     assert_eq!(latest, (newest, "newest".into(), 200));
 
     let since = "2026-01-28T00:00:00Z";
+    let range_search = "USING INDEX idx_run_usage_created (created_at>?)";
     let check_range = |sql: &str| {
         let usage_plan = plan(sql, since);
-        assert!(
-            usage_plan.contains("USING INDEX idx_run_usage_created (created_at>?)"),
-            "{usage_plan}"
-        );
+        assert!(usage_plan.contains(range_search), "{usage_plan}");
+        usage_plan
     };
     check_range(&usage_by_model_sql(true));
     for group in ["model", "provider", "purpose", "session", "role", "day"] {
-        check_range(&grouped_usage_sql(group, true, None));
+        let usage_plan = check_range(&grouped_usage_sql(group, true, None));
+        if group == "role" {
+            // Both the candidate Runs and the reported requests use the
+            // cutoff index. Never scan task history per request.
+            assert_eq!(usage_plan.matches(range_search).count(), 2, "{usage_plan}");
+            assert!(!usage_plan.contains("CORRELATED"), "{usage_plan}");
+        }
     }
+    let roles = store.usage_grouped(Some(since), "role").unwrap();
+    assert_eq!(roles.len(), 1);
+    assert_eq!(
+        (roles[0].0.as_str(), roles[0].3, roles[0].4),
+        ("scout", 71, 142)
+    );
     assert_eq!(
         store.usage_by_model(None).unwrap()["model"],
         (2000, 4000, 0)
