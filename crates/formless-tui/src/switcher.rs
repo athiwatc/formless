@@ -401,7 +401,9 @@ mod tests {
             matches!(&requests[0].request, Request::Subscribe {sessions:Some(ids),..} if ids==&["chat3"])
         );
         let (last, before) = requests.split_last().unwrap();
-        assert!(matches!(&last.request, Request::GetSession {id} if id=="chat3"));
+        assert!(
+            matches!(&last.request, Request::GetSessionPage {id, limit: Some(100), ..} if id=="chat3")
+        );
         assert!(before[1..].iter().all(|e| matches!(
             e.request,
             Request::ContextUsage { .. } | Request::RunMetrics { .. } | Request::PendingApprovals
@@ -433,6 +435,32 @@ mod tests {
             );
             assert!(sent.try_recv().is_err());
             assert_eq!(a.sessions, vec![row(1), row(2)]);
+        }
+    }
+
+    #[test]
+    fn ctrl_k_off_page_falls_back_only_for_unsupported_history() {
+        for code in [formless_protocol::codes::UNSUPPORTED, "unavailable"] {
+            let (mut a, tx, sent) = fixture();
+            let read = open_off_page(&mut a, &tx, &sent);
+            tx.send(ServerMessage::Response {
+                id: read,
+                ok: false,
+                result: Some(json!({"code": code})),
+                error: Some("history read failed".into()),
+            })
+            .unwrap();
+            a.drain_daemon();
+            if code == formless_protocol::codes::UNSUPPORTED {
+                let fallback: RequestEnvelope =
+                    serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                assert!(matches!(fallback.request, Request::GetSession { id } if id == "chat3"));
+                page(&mut a, &tx, fallback.id, snapshot(true));
+                assert!(a.running());
+            } else {
+                assert!(!a.running());
+            }
+            assert!(sent.try_recv().is_err());
         }
     }
 
@@ -625,7 +653,9 @@ mod tests {
             assert!(
                 matches!(requests.first(),Some(Request::Subscribe{sessions:Some(ids),..}) if ids==&["chat201"])
             );
-            assert!(matches!(requests.last(),Some(Request::GetSession{id}) if id=="chat201"));
+            assert!(
+                matches!(requests.last(), Some(Request::GetSessionPage { id, limit: Some(100), .. }) if id == "chat201")
+            );
         }
     }
 
@@ -833,7 +863,7 @@ mod tests {
         assert!(
             a.pending
                 .values()
-                .any(|kind| matches!(kind, crate::Pending::GetSession)),
+                .any(|kind| matches!(kind, crate::Pending::GetSessionPage { .. })),
             "an on-page selection keeps its ordinary read"
         );
         assert!(!a.pending.contains_key(&second) && !a.pending_since.contains_key(&second));
