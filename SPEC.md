@@ -922,12 +922,22 @@ task, with quality as a gate**.
 - Historical per-call Metrics remain available independently of the
   recent, provider-scoped routing evidence. Transport failover is unchanged.
 - Pinned roles (a concrete `model`) are unaffected.
-- **Explained.** Every routing decision (per-role candidates, and
-  `provider.model = "auto"`) is kept (the last 50, in memory) with each
-  candidate's samples, good rate, average time, score or relative cost,
-  whether it passed the quality gate, and the rule that decided
-  (exploring, nothing qualified yet, or the cheapest qualified).
-  `RoutingDecisions`; CLI `formless routing [--json]`, TUI `/routing` (pager), web `/routing` (dialog). The CLI preserves report order and returned figures; this wrapper does not change attribution or the report limitations tracked in #1052.
+- **Explained.** Selection returns the chosen model, rule and candidate
+  figures together. For primary auto/Role routes the daemon keeps that exact
+  choice on admission, including confirmed forecasts, retries and comparison
+  forks. Previews alone do not add an entry. The Run-owned audit (schema v90)
+  keeps the newest 200 entries per profile, including observed primary
+  fallback switches with a coarse error class when known. It records up to
+  32 candidate rows including the pick, marking incomplete lists. The latest
+  observed primary answer is distinct from attempted fallback targets; missing
+  evidence stays unknown. Status and rating follow the exact Run at read time.
+  Deleted Sessions are hidden and purging removes their entries. These rows
+  do not affect routing, billing or retries. Choices outside primary Run
+  admission, including nested Tool-side calls, remain in memory only.
+  `RoutingDecisions` returns up to 50 newest entries; CLI `formless routing
+  [--json]`, TUI `/routing` (pager), web `/routing` (dialog with links to
+  the exact Session and Run). The primary audit excludes prompts, answers,
+  credentials, URLs, rating comments and free-text provider errors.
 
 ## 5. Agent loop, Sessions, and Runs
 

@@ -1791,7 +1791,7 @@ fn provider_step_accounting_rolls_back_when_model_event_write_fails() {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 89;
+pub const SCHEMA_VERSION: i64 = 90;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -2099,7 +2099,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 87] = [
+const MIGRATIONS: [(i64, MigrationStep); 88] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2513,6 +2513,7 @@ const MIGRATIONS: [(i64, MigrationStep); 87] = [
         )?;
         Ok(())
     }),
+    (90, routing_audit::migrate_v90),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -13334,6 +13335,8 @@ mod native_cost_basis_tests {
     }
 }
 
+#[path = "routing_audit.rs"]
+mod routing_audit;
 #[path = "routing_storage.rs"]
 mod routing_storage;
 

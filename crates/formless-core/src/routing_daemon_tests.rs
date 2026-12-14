@@ -439,6 +439,20 @@ async fn actual_run_fallback_records_served_quality_and_all_billed_physical_spen
     assert_eq!(metadata["model"]["name"], "served");
     assert_eq!(metadata["model"]["via"], "fallback");
     assert_eq!(metadata["model"]["requested"], "requested");
+    let report = f.daemon().handle(Request::RoutingDecisions).await.unwrap();
+    let switch = report
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "fallback")
+        .unwrap();
+    assert_eq!(switch["session_id"], f.sid);
+    assert_eq!(switch["requested"], "requested");
+    assert_eq!(switch["served_model"], "served");
+    assert_eq!(switch["failover"], true);
+    assert_eq!(switch["provider_error_class"], "client");
+    assert_eq!(switch["status"], "completed");
+    assert!(!report.to_string().contains("private"));
     tokio::time::timeout(Duration::from_secs(10), async {
         while Arc::strong_count(f.daemon()) != 1 {
             tokio::task::yield_now().await;
@@ -545,6 +559,18 @@ async fn migrated_primary_role_route_success_records_selected_model() {
     assert_eq!(meta["model"]["name"], "requested");
     assert_eq!(meta["model"]["requested"], "requested");
     assert_eq!(meta["model"]["via"], "routing:requested");
+    let report = f.daemon().handle(Request::RoutingDecisions).await.unwrap();
+    let admitted = report
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["session_id"] == f.sid && r["run_id"].is_string())
+        .collect::<Vec<_>>();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0]["picked"], "requested");
+    assert_eq!(admitted[0]["served_model"], "requested");
+    assert_eq!(admitted[0]["failover"], false);
+    assert_eq!(admitted[0]["success"], true);
     f.shutdown().await;
 }
 

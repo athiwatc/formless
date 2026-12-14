@@ -276,8 +276,27 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
     selected: Option<&str>,
     include_pending_attachments: bool,
 ) -> Result<RunForecast> {
+    estimate_with_selection(
+        st,
+        cfg,
+        input,
+        cached,
+        selected,
+        include_pending_attachments,
+    )
+    .map(|(f, _)| f)
+}
+
+pub(crate) fn estimate_with_selection(
+    st: &Store,
+    cfg: &Config,
+    input: &ForecastInput,
+    cached: Option<&dyn Fn(&str, &ProviderCfg, &str) -> Option<u32>>,
+    selected: Option<&str>,
+    include_pending_attachments: bool,
+) -> Result<(RunForecast, Option<crate::routing_policy::Selection>)> {
     if let Some(forecast) = crate::daemon::main_chat_backend::harness_forecast(st, cfg, input)? {
-        return Ok(forecast);
+        return Ok((forecast, None));
     }
     let mut canonical = input.clone();
     if let Some(model) = &input.options.model {
@@ -325,7 +344,7 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
             attachments: Vec::new(),
             ..input.clone()
         };
-        let mut result = estimate_store_with_window_and_pending_attachments(
+        let (mut result, audit) = estimate_with_selection(
             &copy,
             cfg,
             &projected,
@@ -339,7 +358,7 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
             input.resume,
             input.retry,
         ));
-        return Ok(result);
+        return Ok((result, audit));
     }
     let session = input
         .session_id
@@ -360,24 +379,24 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
     let pcfg = cfg.provider_cfg(Some(name))?;
     let mut model = selection.model;
     let was_routed = ProviderCfg::is_auto_model(&model);
-    if was_routed {
-        if let Some(r) = rcfg.filter(|r| !r.candidates.is_empty()) {
-            let candidates: Vec<_> = r.candidates.iter().map(|m| pcfg.resolve_alias(m)).collect();
-            model = st
-                .routing_role_choice(cfg, selected_role.unwrap(), name, &candidates, false)?
-                .context("no model candidates")?
-                .model;
-        } else {
-            model = st
-                .routing_auto_choice(cfg, name, false)?
-                .context("no model candidates")?
-                .model;
-        }
-    }
+    // Concrete selections have already been chosen (possibly by exploration).
+    // Never recompute an explanation from a second sample of routing evidence.
+    let mut audit = None;
     if let Some(selected) = selected {
-        // This override comes from action_model/consent and is already
-        // resolved, including any auto-routing choice.
         model = selected.to_string();
+    } else if was_routed {
+        let choice = if let Some(r) = rcfg.filter(|r| !r.candidates.is_empty()) {
+            let candidates: Vec<_> = r.candidates.iter().map(|m| pcfg.resolve_alias(m)).collect();
+            st.routing_role_choice(cfg, selected_role.unwrap(), name, &candidates, false)?
+                .context("no model candidates")?
+                .selection(selected_role, false)
+        } else {
+            st.routing_auto_choice(cfg, name, false)?
+                .context("no model candidates")?
+                .selection(None, false)
+        };
+        model = choice.0;
+        audit = choice.1;
     }
     let routing_pick = was_routed.then(|| model.clone());
     let (window, window_source) = if let Some(window) = pcfg.model_context_tokens.get(&model) {
@@ -749,7 +768,7 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
     if legacy_skill_index {
         f.hint = format!("Blocked: legacy Skill index; use /fork · {}", f.hint);
     }
-    Ok(f)
+    Ok((f, audit))
 }
 
 pub fn resume_note(status: &str) -> String {
