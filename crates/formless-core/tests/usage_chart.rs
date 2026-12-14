@@ -50,6 +50,14 @@ async fn usage_groups_by_day_or_key_and_prices_it() {
     store
         .record_usage(&b, "r2", "cheap", &use_(0, 1_000_000, 0))
         .unwrap();
+    for (role, hash) in [("scout", "first"), ("critic", "second"), ("planner", "")] {
+        store
+            .record_task(role, "cheap", &a, "r1", hash, 0, 0, 1, "completed")
+            .unwrap();
+    }
+    store
+        .record_task("scout", "cheap", &b, "r2", "", 0, 0, 1, "completed")
+        .unwrap();
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let ping = daemon.handle(Request::Ping).await.unwrap();
     assert!(ping["features"]
@@ -87,7 +95,16 @@ async fn usage_groups_by_day_or_key_and_prices_it() {
         .collect();
     assert_eq!(keys, ["Alpha", "Beta"]);
     let roles = daemon.handle(by(Some("role"))).await.unwrap();
+    assert_eq!(roles.as_array().unwrap().len(), 2);
     assert_eq!(roles[0]["key"], "main");
+    assert_eq!(roles[0]["prompt_tokens"], 1_000_010);
+    assert!(
+        roles[0]["cost"].is_null(),
+        "mixed Run includes an unpriced model"
+    );
+    assert_eq!(roles[1]["key"], "scout");
+    assert_eq!(roles[1]["completion_tokens"], 1_000_000);
+    assert_eq!(roles[1]["cost"], 2.0);
 
     let none = daemon
         .handle(Request::UsageByDay {

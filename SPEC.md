@@ -5591,8 +5591,13 @@ daemon security report.
   the offset is omitted, or shifted by the supplied caller UTC offset in minutes
   (`-1439..=1439`; invalid values are rejected), or with `by` = "model",
   "role" or "session" per that key over the range, priced with
-  `provider.prices` (no cost when a model in the bucket has no price). Session
-  rows carry the stable `session_id` and display the Session name in `key`.
+  `provider.prices` (no cost when a model in the bucket has no price).
+  Role grouping is a Run-level estimate, not per-task billing: usage records
+  have no task ID. If all recorded tasks for a Run name the same nonempty
+  role, that role gets the Run's usage. Mixed roles, missing task history
+  and empty roles fall back to `main`. Each request counts once, even when
+  several tasks share the role.
+  Session rows carry the stable `session_id` and display the Session name in `key`.
   They use the ID as the label when the Session record is missing. The
   TUI Metrics view charts it for the selected range: a bar per day (or key)
   split into cached, fresh prompt and completion tokens, with totals and

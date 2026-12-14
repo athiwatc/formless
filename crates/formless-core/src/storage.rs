@@ -1497,12 +1497,30 @@ fn grouped_usage_sql(by: &str, bounded: bool, utc_offset_minutes: Option<i32>) -
         "provider" => "CASE u.provider WHEN '' THEN 'default' ELSE u.provider END",
         "purpose" => "u.source",
         "session" => "u.session_id",
-        "role" => {
-            "COALESCE((SELECT t.role FROM task_stats t WHERE t.run_id=u.run_id LIMIT 1), 'main')"
-        }
+        "role" => "COALESCE(r.role, 'main')",
         _ => shifted_day
             .as_deref()
             .unwrap_or("substr(u.created_at, 1, 10)"),
+    };
+    // Usage records a Run, not a task. Resolve at most one unambiguous
+    // role per Run before joining, so repeated tasks never multiply charges.
+    let role_join = if by == "role" {
+        // Only group tasks for Runs in the requested usage window. Filter
+        // by Run ID, not task time: a Run may straddle the cutoff.
+        let in_range = if bounded {
+            "AND run_id IN (SELECT run_id FROM run_usage WHERE created_at >= ?1)"
+        } else {
+            ""
+        };
+        format!(
+            "LEFT JOIN (
+               SELECT run_id, MIN(role) AS role FROM task_stats
+               WHERE run_id <> '' {in_range}
+               GROUP BY run_id HAVING MIN(role) = MAX(role) AND MIN(role) <> ''
+             ) r ON r.run_id = u.run_id"
+        )
+    } else {
+        String::new()
     };
     let (label, order) = if by == "session" {
         (
@@ -1524,9 +1542,92 @@ fn grouped_usage_sql(by: &str, bounded: bool, utc_offset_minutes: Option<i32>) -
            SUM(u.cached_tokens), SUM(u.cache_write_tokens),
            CASE WHEN COUNT(u.cost)=COUNT(*) THEN SUM(u.cost) END, MAX(u.cost_unknown), {label}
          FROM run_usage u
+         {role_join}
          {filter}
          GROUP BY 1, 2, 3, (u.cost IS NULL), u.cost_unknown ORDER BY {order}"
     )
+}
+
+#[cfg(test)]
+#[test]
+fn role_usage_counts_each_request_once_even_when_tasks_share_a_run() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap().id;
+    // Sub-agents finish before the primary. Task costs cannot be inferred
+    // from their order or model: all of these calls used the same model.
+    for (run, role, hash) in [
+        ("mixed", "scout", "first"),
+        ("mixed", "critic", "second"),
+        ("mixed", "planner", ""),
+        ("same", "scout", "first"),
+        ("same", "scout", ""),
+        ("blank", "", ""),
+    ] {
+        store
+            .record_task(role, "m", &session, run, hash, 0, 0, 1, "completed")
+            .unwrap();
+    }
+    for (run, source, prompt_tokens) in [
+        ("mixed", "run", 10),
+        ("mixed", "agent", 20),
+        ("mixed", "agent", 30),
+        ("same", "run", 40),
+        ("legacy", "run", 50), // predates task stats
+        ("blank", "run", 60),
+    ] {
+        let usage = crate::provider::Usage {
+            prompt_tokens,
+            completion_tokens: 3,
+            cached_tokens: 2,
+            cache_write_tokens: 1,
+            cost: Some(0.125),
+            ..Default::default()
+        };
+        store
+            .record_usage_from(&session, run, "m", &usage, source)
+            .unwrap();
+    }
+
+    let roles = store.usage_grouped(None, "role").unwrap();
+    // Exercise the chart's bounded reader under a different scan order.
+    store
+        .conn
+        .execute_batch("PRAGMA reverse_unordered_selects = ON")
+        .unwrap();
+    let labeled = store
+        .usage_grouped_with_labels(Some("1970-01-01T00:00:00Z"), "role", Some(420))
+        .unwrap();
+    assert_eq!(
+        labeled,
+        roles
+            .iter()
+            .cloned()
+            .map(|row| (row, None))
+            .collect::<Vec<_>>()
+    );
+
+    let totals: Vec<_> = roles
+        .iter()
+        .map(|(role, _, _, p, c, cached, written, cost, _)| {
+            (role.as_str(), *p, *c, *cached, *written, cost.unwrap())
+        })
+        .collect();
+    assert_eq!(
+        totals,
+        [
+            ("main", 170, 15, 10, 5, 0.625),
+            ("scout", 40, 3, 2, 1, 0.125)
+        ]
+    );
+
+    let (ledger, _) = store.usage_rows(None, None).unwrap();
+    assert_eq!(ledger.len(), 1);
+    let (_, _, prompt, completion, cached, written, cost, _) = ledger[0];
+    let (a, b) = (totals[0], totals[1]);
+    assert_eq!(
+        (a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4, a.5 + b.5),
+        (prompt, completion, cached, written, cost.unwrap())
+    );
 }
 
 #[cfg(test)]
@@ -1542,7 +1643,7 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
          )
          INSERT INTO run_usage (session_id, run_id, model, prompt_tokens, completion_tokens,
                                 reasoning_tokens, cached_tokens, created_at, source, provider)
-         SELECT ?1, 'fixture', 'model', 1, 2, 0, 0,
+         SELECT ?1, printf('run-%d', n), 'model', 1, 2, 0, 0,
                 printf('2026-01-%02dT00:00:00Z', n % 28 + 1), 'run', ''
          FROM fixture",
             params![session],
@@ -1557,6 +1658,17 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
          INSERT INTO checkpoints (id, session_id, summary, up_to_seq, created_at)
          SELECT printf('fixture-%d', n), ?1, 'old', n, '2026-01-01T00:00:00Z' FROM fixture",
             params![session],
+        )
+        .unwrap();
+    // 1,929 Runs have no usage in the last day. Even the 71 in range
+    // have task history before the cutoff, which must still inform roles.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO task_stats (id, role, model, session_id, run_id, task_hash,
+                                     ms, tokens, turns, outcome, created_at)
+             SELECT run_id, 'scout', model, session_id, run_id, '', 1, 3, 1,
+                    'completed', '2025-12-31T00:00:00Z' FROM run_usage",
         )
         .unwrap();
     let newest = store.save_checkpoint(&session, "newest", 200).unwrap();
@@ -1585,17 +1697,28 @@ fn checkpoint_and_usage_range_queries_use_their_indexes() {
     assert_eq!(latest, (newest, "newest".into(), 200));
 
     let since = "2026-01-28T00:00:00Z";
+    let range_search = "USING INDEX idx_run_usage_created (created_at>?)";
     let check_range = |sql: &str| {
         let usage_plan = plan(sql, since);
-        assert!(
-            usage_plan.contains("USING INDEX idx_run_usage_created (created_at>?)"),
-            "{usage_plan}"
-        );
+        assert!(usage_plan.contains(range_search), "{usage_plan}");
+        usage_plan
     };
     check_range(&usage_by_model_sql(true));
     for group in ["model", "provider", "purpose", "session", "role", "day"] {
-        check_range(&grouped_usage_sql(group, true, None));
+        let usage_plan = check_range(&grouped_usage_sql(group, true, None));
+        if group == "role" {
+            // Both the candidate Runs and the reported requests use the
+            // cutoff index. Never scan task history per request.
+            assert_eq!(usage_plan.matches(range_search).count(), 2, "{usage_plan}");
+            assert!(!usage_plan.contains("CORRELATED"), "{usage_plan}");
+        }
     }
+    let roles = store.usage_grouped(Some(since), "role").unwrap();
+    assert_eq!(roles.len(), 1);
+    assert_eq!(
+        (roles[0].0.as_str(), roles[0].3, roles[0].4),
+        ("scout", 71, 142)
+    );
     assert_eq!(
         store.usage_by_model(None).unwrap()["model"],
         (2000, 4000, 0)
