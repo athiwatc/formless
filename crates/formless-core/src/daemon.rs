@@ -2035,6 +2035,8 @@ mod send_dedupe_tests;
 mod model_listing_health;
 #[path = "onboarding_tour.rs"]
 mod onboarding_tour;
+#[path = "reader_pool.rs"]
+mod reader_pool;
 #[path = "reviewed_send.rs"]
 mod reviewed_send;
 #[cfg(test)]
@@ -2406,7 +2408,7 @@ pub struct Daemon {
     pub(crate) store: Arc<StdMutex<Store>>,
     /// Read-only connections for client queries (lists, search, exports),
     /// so a slow read never holds up writes behind the main store lock.
-    readers: Vec<StdMutex<Store>>,
+    readers: reader_pool::ReaderPool,
     resource_cache: Arc<tokio::sync::Mutex<ResourceCacheState>>,
     resource_cache_changed: tokio::sync::watch::Sender<()>,
     pub(crate) runs: Arc<StdMutex<HashMap<String, RunCtl>>>,
@@ -2868,9 +2870,11 @@ impl Daemon {
             restart_handles.clear();
         }
         record_startup_phase(&startup_phases, "orphan_recovery", orphan_sweep);
-        let readers = (0..READER_CONNECTIONS)
-            .map(|_| Store::open_reader(&paths.db_file()).map(StdMutex::new))
-            .collect::<Result<Vec<_>>>()?;
+        let readers = reader_pool::ReaderPool::new(
+            (0..READER_CONNECTIONS)
+                .map(|_| Store::open_reader(&paths.db_file()))
+                .collect::<Result<Vec<_>>>()?,
+        )?;
         // `provider.proxy` applies from start-up (restart to change it).
         let http = if offline {
             reqwest::Client::builder().no_proxy().build()?
@@ -3670,20 +3674,9 @@ impl Daemon {
         send_all(&self.subs, ev);
     }
 
-    /// Run a read-only query on a free reader connection (waiting on the
-    /// first one only when all are busy).
+    /// Run a read-only query on the next available reader.
     pub(crate) fn with_reader<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let free = self.readers.iter().find_map(|r| r.try_lock().ok());
-        let guard = match free {
-            Some(g) => g,
-            // Recovered like every lock (#717); `readers` is never empty.
-            None => self
-                .readers
-                .first()
-                .ok_or_else(|| anyhow!("no store readers"))?
-                .locked(),
-        };
-        f(&guard)
+        self.readers.with_reader(f)
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -22744,10 +22737,7 @@ impl Daemon {
 
         let idle = self.ensure_maintenance_idle().is_ok();
         let reader_guards = if idle {
-            self.readers
-                .iter()
-                .map(|reader| reader.try_lock().ok())
-                .collect::<Option<Vec<_>>>()
+            self.readers.try_reserve_all()
         } else {
             None
         };
