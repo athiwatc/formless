@@ -553,7 +553,7 @@ jobs:
             packaging-out/winget/*.yaml
           push-to-registry: false
           create-storage-record: false
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         id: release
         with:
           body_path: release-notes.md
@@ -806,7 +806,7 @@ jobs:
       - name: Tag the built commit without moving existing tags
         if: github.event_name == 'push'
         run: git push origin "HEAD:refs/tags/$RELEASE_ID"
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && format('dry-run-{0}-{1}', github.run_id, github.run_attempt) || env.RELEASE_ID }}
           target_commitish: ${{ github.sha }}
