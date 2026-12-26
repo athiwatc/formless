@@ -3,6 +3,7 @@
 //! description and input fields, and proposed for merging.
 
 use formless_protocol::{ToolInfo, ToolVersionInfo};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Pairs scoring at least this are flagged.
@@ -108,7 +109,8 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
     }
-    a.intersection(b).count() as f64 / a.union(b).count() as f64
+    let common = a.intersection(b).count();
+    common as f64 / (a.len() + b.len() - common) as f64
 }
 
 #[path = "dupes_code.rs"]
@@ -130,54 +132,126 @@ fn fields_alike(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     }
 }
 
+/// Compare many pairs without repeatedly tokenizing fields or retaining source.
+pub(crate) struct Signature {
+    name: String,
+    code: [u8; 32],
+    names: BTreeSet<String>,
+    description: BTreeSet<String>,
+    fields: Option<BTreeSet<String>>,
+}
+
+impl Signature {
+    pub(crate) fn new(name: &str, description: &str, schema: &str, code: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            code: Sha256::digest(code_key(code)).into(),
+            names: name_tokens(name),
+            description: words(description),
+            fields: schema_fields(schema),
+        }
+    }
+
+    fn from_tool((t, v): (&ToolInfo, &ToolVersionInfo)) -> Self {
+        Self::new(&t.name, &t.description, &v.input_schema, &v.code)
+    }
+
+    fn compare(&self, other: &Self) -> Similarity {
+        if self.code == other.code {
+            return Similarity::SameCode;
+        }
+        Similarity::Fields {
+            name: jaccard(&self.names, &other.names),
+            desc: jaccard(&self.description, &other.description),
+            fields: self
+                .fields
+                .as_ref()
+                .zip(other.fields.as_ref())
+                .map_or(0.0, |(a, b)| fields_alike(a, b)),
+        }
+    }
+}
+
+enum Similarity {
+    SameCode,
+    Fields { name: f64, desc: f64, fields: f64 },
+}
+impl Similarity {
+    fn score(&self) -> f64 {
+        match *self {
+            Self::SameCode => 1.0,
+            Self::Fields { name, desc, fields } => 0.4 * name + 0.3 * desc + 0.3 * fields,
+        }
+    }
+
+    fn reason(&self) -> String {
+        let Self::Fields { name, desc, fields } = *self else {
+            return "identical code".into();
+        };
+        let mut why = Vec::new();
+        if name >= 0.5 {
+            why.push("similar names");
+        }
+        if desc >= 0.5 {
+            why.push("similar descriptions");
+        }
+        if fields >= 0.5 {
+            why.push("same input fields");
+        }
+        why.join(", ")
+    }
+}
+
 /// How alike two Tools are (0..1), and why.
 pub fn similarity(
     a: (&ToolInfo, &ToolVersionInfo),
     b: (&ToolInfo, &ToolVersionInfo),
 ) -> (f64, String) {
-    if code_key(&a.1.code) == code_key(&b.1.code) {
-        return (1.0, "identical code".into());
-    }
-    let name = jaccard(&name_tokens(&a.0.name), &name_tokens(&b.0.name));
-    let desc = jaccard(&words(&a.0.description), &words(&b.0.description));
-    let fields = schema_fields(&a.1.input_schema)
-        .zip(schema_fields(&b.1.input_schema))
-        .map_or(0.0, |(a, b)| fields_alike(&a, &b));
-    let score = 0.4 * name + 0.3 * desc + 0.3 * fields;
-    let mut why = Vec::new();
-    if name >= 0.5 {
-        why.push("similar names");
-    }
-    if desc >= 0.5 {
-        why.push("similar descriptions");
-    }
-    if fields >= 0.5 {
-        why.push("same input fields");
-    }
-    (score, why.join(", "))
+    let comparison = Signature::from_tool(a).compare(&Signature::from_tool(b));
+    (comparison.score(), comparison.reason())
+}
+
+/// One hit against the registry, in the same stable order as filtering
+/// the full pair report. No pair of non-hits is examined.
+pub(crate) fn similar_names<'a>(tools: &'a [Signature], name: &str) -> Vec<&'a str> {
+    let Some(hit) = tools.iter().find(|tool| tool.name == name) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<_> = tools
+        .iter()
+        .filter(|other| other.name != name)
+        .filter_map(|other| {
+            let score = hit.compare(other).score();
+            (score >= THRESHOLD).then_some((score, other.name.as_str()))
+        })
+        .collect();
+    matches.sort_by(|a, b| b.0.total_cmp(&a.0));
+    matches.into_iter().map(|(_, name)| name).collect()
 }
 
 /// Every flagged pair among active, non-MCP Tools, most alike first.
 pub fn near_duplicates(tools: &[(ToolInfo, ToolVersionInfo)]) -> Vec<DupPair> {
-    let tools: Vec<&(ToolInfo, ToolVersionInfo)> = tools
+    let tools: Vec<_> = tools
         .iter()
         .filter(|(t, _)| !t.retired && !t.name.starts_with(crate::mcp::PREFIX))
+        .map(|(t, v)| Signature::from_tool((t, v)))
         .collect();
     let mut out = Vec::new();
     for (i, a) in tools.iter().enumerate() {
         for b in &tools[i + 1..] {
-            let (score, reason) = similarity((&a.0, &a.1), (&b.0, &b.1));
+            let comparison = a.compare(b);
+            let score = comparison.score();
             if score >= THRESHOLD {
-                let (x, y) = if a.0.name <= b.0.name {
-                    (&a.0.name, &b.0.name)
+                let (x, y) = if a.name <= b.name {
+                    (&a.name, &b.name)
                 } else {
-                    (&b.0.name, &a.0.name)
+                    (&b.name, &a.name)
                 };
                 out.push(DupPair {
                     a: x.clone(),
                     b: y.clone(),
                     score,
-                    reason,
+                    reason: comparison.reason(),
                 });
             }
         }
